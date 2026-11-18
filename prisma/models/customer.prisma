@@ -1,0 +1,183 @@
+// Customer domain models. SQL-only constraints live in prisma/migrations.
+
+model UserFavoriteStation {
+  user_id    String   @db.Uuid
+  station_id String   @db.Uuid
+  created_at DateTime @default(now()) @db.Timestamptz(6)
+  station    Station  @relation("R_user_favorite_stations_station_id_stations", fields: [station_id], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_user_favorite_stations_station_id_stations")
+  user       User     @relation("R_user_favorite_stations_user_id_users", fields: [user_id], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_user_favorite_stations_user_id_users")
+
+  @@id([user_id, station_id])
+  @@index([station_id], map: "ix_user_favorite_stations_station_id")
+  @@index([user_id], map: "ix_user_favorite_stations_user_id")
+  @@map("user_favorite_stations")
+}
+
+model StationReview {
+  id                  String           @id @default(uuid()) @db.Uuid
+  station_id          String           @db.Uuid
+  user_id             String           @db.Uuid
+  charging_session_id String?          @db.Uuid
+  rating              Int              @db.SmallInt
+  review_text         String?
+  status              String           @db.VarChar(20)
+  reviewed_at         DateTime?        @db.Timestamptz(6)
+  created_at          DateTime         @default(now()) @db.Timestamptz(6)
+  updated_at          DateTime         @default(now()) @updatedAt @db.Timestamptz(6)
+  charging_session    ChargingSession? @relation("R_station_reviews_charging_session_id_user_id_station_id_charging_sessions", fields: [charging_session_id, user_id, station_id], references: [id, user_id, station_id], onDelete: Restrict, onUpdate: NoAction, map: "fk_station_reviews_charging_session_id_user_id_st_0ff014c3d3")
+  station             Station          @relation("R_station_reviews_station_id_stations", fields: [station_id], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_station_reviews_station_id_stations")
+  user                User             @relation("R_station_reviews_user_id_users", fields: [user_id], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_station_reviews_user_id_users")
+
+  @@unique([id, user_id, station_id], map: "uq_station_reviews_id_user_id_station_id")
+  @@index([charging_session_id], map: "ix_station_reviews_charging_session_id")
+  @@index([station_id], map: "ix_station_reviews_station_id")
+  @@index([user_id], map: "ix_station_reviews_user_id")
+  @@map("station_reviews")
+}
+
+model NotificationPreference {
+  id         String   @id @default(uuid()) @db.Uuid
+  user_id    String   @db.Uuid
+  channel    String   @db.VarChar(20)
+  category   String   @db.VarChar(50)
+  enabled    Boolean  @default(true)
+  created_at DateTime @default(now()) @db.Timestamptz(6)
+  updated_at DateTime @default(now()) @updatedAt @db.Timestamptz(6)
+  user       User     @relation("R_notification_preferences_user_id_users", fields: [user_id], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_notification_preferences_user_id_users")
+
+  @@unique([user_id, channel, category], map: "uq_notification_preferences_user_id_channel_category")
+  @@map("notification_preferences")
+}
+
+model DevicePushToken {
+  id              String    @id @default(uuid()) @db.Uuid
+  user_id         String    @db.Uuid
+  provider        String    @db.VarChar(20)
+  token_hash      String    @db.VarChar(255)
+  encrypted_token String
+  device_id       String?   @db.VarChar(255)
+  platform        String    @db.VarChar(20)
+  last_seen_at    DateTime? @db.Timestamptz(6)
+  revoked_at      DateTime? @db.Timestamptz(6)
+  created_at      DateTime  @default(now()) @db.Timestamptz(6)
+  updated_at      DateTime  @default(now()) @updatedAt @db.Timestamptz(6)
+  user            User      @relation("R_device_push_tokens_user_id_users", fields: [user_id], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_device_push_tokens_user_id_users")
+
+  @@unique([token_hash], map: "uq_device_push_tokens_token_hash")
+  @@index([user_id], map: "ix_device_push_tokens_user_id")
+  @@map("device_push_tokens")
+}
+
+model Notification {
+  id              String    @id @default(uuid()) @db.Uuid
+  user_id         String    @db.Uuid
+  category        String    @db.VarChar(50)
+  title           String    @db.VarChar(200)
+  body            String
+  data            Json      @default("{}") @db.JsonB
+  read_at         DateTime? @db.Timestamptz(6)
+  sent_at         DateTime? @db.Timestamptz(6)
+  delivery_status String    @db.VarChar(20)
+  created_at      DateTime  @default(now()) @db.Timestamptz(6)
+  updated_at      DateTime  @default(now()) @updatedAt @db.Timestamptz(6)
+  user            User      @relation("R_notifications_user_id_users", fields: [user_id], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_notifications_user_id_users")
+
+  @@index([user_id, created_at(sort: Desc)], map: "ix_notifications_user_id_created_at_DESC")
+  @@map("notifications")
+}
+
+model SupportTicket {
+  id                  String           @id @default(uuid()) @db.Uuid
+  user_id             String           @db.Uuid
+  organization_id     String?          @db.Uuid
+  charging_session_id String?          @db.Uuid
+  station_id          String?          @db.Uuid
+  ticket_number       String           @db.VarChar(40)
+  subject             String           @db.VarChar(200)
+  category            String           @db.VarChar(50)
+  priority            String           @db.VarChar(20)
+  status              String           @db.VarChar(20)
+  assigned_to_user_id String?          @db.Uuid
+  resolved_at         DateTime?        @db.Timestamptz(6)
+  created_at          DateTime         @default(now()) @db.Timestamptz(6)
+  updated_at          DateTime         @default(now()) @updatedAt @db.Timestamptz(6)
+  charging_session    ChargingSession? @relation("R_support_tickets_charging_session_id_station_id_organization_id_charging_sessions", fields: [charging_session_id, station_id, organization_id], references: [id, station_id, organization_id], onDelete: Restrict, onUpdate: NoAction, map: "fk_support_tickets_charging_session_id_station_id_e8fdd91b3a")
+  station             Station?         @relation("R_support_tickets_station_id_organization_id_stations", fields: [station_id, organization_id], references: [id, organization_id], onDelete: Restrict, onUpdate: NoAction, map: "fk_support_tickets_station_id_organization_id_stations")
+  support_messages    SupportMessage[] @relation("R_support_messages_ticket_id_support_tickets")
+  organization        Organization?    @relation("R_support_tickets_organization_id_organizations", fields: [organization_id], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_support_tickets_organization_id_organizations")
+  assigned_to_user    User?            @relation("R_support_tickets_assigned_to_user_id_users", fields: [assigned_to_user_id], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_support_tickets_assigned_to_user_id_users")
+  user                User             @relation("R_support_tickets_user_id_users", fields: [user_id], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_support_tickets_user_id_users")
+
+  @@unique([ticket_number], map: "uq_support_tickets_ticket_number")
+  @@index([assigned_to_user_id], map: "ix_support_tickets_assigned_to_user_id")
+  @@index([charging_session_id], map: "ix_support_tickets_charging_session_id")
+  @@index([organization_id], map: "ix_support_tickets_organization_id")
+  @@index([station_id], map: "ix_support_tickets_station_id")
+  @@index([user_id], map: "ix_support_tickets_user_id")
+  @@map("support_tickets")
+}
+
+model SupportMessage {
+  id             String        @id @default(uuid()) @db.Uuid
+  ticket_id      String        @db.Uuid
+  sender_user_id String?       @db.Uuid
+  message        String
+  attachments    Json          @default("[]") @db.JsonB
+  is_internal    Boolean       @default(false)
+  created_at     DateTime      @default(now()) @db.Timestamptz(6)
+  updated_at     DateTime      @default(now()) @updatedAt @db.Timestamptz(6)
+  ticket         SupportTicket @relation("R_support_messages_ticket_id_support_tickets", fields: [ticket_id], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_support_messages_ticket_id_support_tickets")
+  sender_user    User?         @relation("R_support_messages_sender_user_id_users", fields: [sender_user_id], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_support_messages_sender_user_id_users")
+
+  @@index([sender_user_id], map: "ix_support_messages_sender_user_id")
+  @@index([ticket_id], map: "ix_support_messages_ticket_id")
+  @@map("support_messages")
+}
+
+model Coupon {
+  id                     String             @id @default(uuid()) @db.Uuid
+  organization_id        String             @db.Uuid
+  code                   String             @db.VarChar(50)
+  description            String?
+  discount_type          String             @db.VarChar(20)
+  discount_value         Decimal            @db.Decimal(20, 6)
+  max_discount_amount    Decimal?           @db.Decimal(20, 6)
+  minimum_order_amount   Decimal?           @db.Decimal(20, 6)
+  currency               String?            @db.Char(3)
+  total_redemption_limit Int?               @db.Integer
+  per_user_limit         Int?               @db.Integer
+  valid_from             DateTime           @db.Timestamptz(6)
+  valid_until            DateTime           @db.Timestamptz(6)
+  status                 String             @db.VarChar(20)
+  created_at             DateTime           @default(now()) @db.Timestamptz(6)
+  updated_at             DateTime           @default(now()) @updatedAt @db.Timestamptz(6)
+  coupon_redemptions     CouponRedemption[] @relation("R_coupon_redemptions_coupon_id_organization_id_coupons")
+  organization           Organization       @relation("R_coupons_organization_id_organizations", fields: [organization_id], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_coupons_organization_id_organizations")
+
+  @@unique([id, organization_id], map: "uq_coupons_id_organization_id")
+  @@unique([organization_id, code], map: "uq_coupons_organization_id_code")
+  @@map("coupons")
+}
+
+model CouponRedemption {
+  id                  String           @id @default(uuid()) @db.Uuid
+  coupon_id           String           @db.Uuid
+  organization_id     String           @db.Uuid
+  user_id             String           @db.Uuid
+  charging_session_id String?          @db.Uuid
+  reservation_id      String?          @db.Uuid
+  discount_amount     Decimal          @db.Decimal(20, 6)
+  currency            String           @db.Char(3)
+  redeemed_at         DateTime         @db.Timestamptz(6)
+  created_at          DateTime         @default(now()) @db.Timestamptz(6)
+  charging_session    ChargingSession? @relation("R_coupon_redemptions_charging_session_id_user_id_organization_id_charging_sessions", fields: [charging_session_id, user_id, organization_id], references: [id, user_id, organization_id], onDelete: Restrict, onUpdate: NoAction, map: "fk_coupon_redemptions_charging_session_id_user_id_c088efdc84")
+  reservation         Reservation?     @relation("R_coupon_redemptions_reservation_id_user_id_organization_id_reservations", fields: [reservation_id, user_id, organization_id], references: [id, user_id, organization_id], onDelete: Restrict, onUpdate: NoAction, map: "fk_coupon_redemptions_reservation_id_user_id_orga_22a3149481")
+  coupon              Coupon           @relation("R_coupon_redemptions_coupon_id_organization_id_coupons", fields: [coupon_id, organization_id], references: [id, organization_id], onDelete: Restrict, onUpdate: NoAction, map: "fk_coupon_redemptions_coupon_id_organization_id_coupons")
+  user                User             @relation("R_coupon_redemptions_user_id_users", fields: [user_id], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_coupon_redemptions_user_id_users")
+
+  @@index([coupon_id, user_id], map: "ix_coupon_redemptions_coupon_id_user_id")
+  @@index([charging_session_id], map: "ix_coupon_redemptions_charging_session_id")
+  @@index([reservation_id], map: "ix_coupon_redemptions_reservation_id")
+  @@index([user_id], map: "ix_coupon_redemptions_user_id")
+  @@map("coupon_redemptions")
+}

@@ -1,0 +1,91 @@
+// Billing domain models. SQL-only constraints live in prisma/migrations.
+
+model Invoice {
+  id                  String              @id @default(uuid()) @db.Uuid
+  organization_id     String              @db.Uuid
+  user_id             String              @db.Uuid
+  charging_session_id String?             @db.Uuid
+  reservation_id      String?             @db.Uuid
+  invoice_number      String              @db.VarChar(60)
+  currency            String              @db.Char(3)
+  subtotal            Decimal             @db.Decimal(20, 6)
+  tax_total           Decimal             @db.Decimal(20, 6)
+  discount_total      Decimal             @default(0) @db.Decimal(20, 6)
+  grand_total         Decimal             @db.Decimal(20, 6)
+  status              String              @db.VarChar(20)
+  issued_at           DateTime?           @db.Timestamptz(6)
+  due_at              DateTime?           @db.Timestamptz(6)
+  pdf_storage_key     String?
+  billing_snapshot    Json                @db.JsonB
+  created_at          DateTime            @default(now()) @db.Timestamptz(6)
+  updated_at          DateTime            @default(now()) @updatedAt @db.Timestamptz(6)
+  invoice_settlements InvoiceSettlement[] @relation("R_invoice_settlements_invoice_id_user_id_currency_invoices")
+  charging_session    ChargingSession?    @relation("R_invoices_charging_session_id_user_id_organization_id_charging_sessions", fields: [charging_session_id, user_id, organization_id], references: [id, user_id, organization_id], onDelete: Restrict, onUpdate: NoAction, map: "fk_invoices_charging_session_id_user_id_organizat_5193199b92")
+  reservation         Reservation?        @relation("R_invoices_reservation_id_user_id_organization_id_reservations", fields: [reservation_id, user_id, organization_id], references: [id, user_id, organization_id], onDelete: Restrict, onUpdate: NoAction, map: "fk_invoices_reservation_id_user_id_organization_i_969bb8a9b2")
+  credit_notes        CreditNote[]        @relation("R_credit_notes_invoice_id_currency_invoices")
+  invoice_items       InvoiceItem[]       @relation("R_invoice_items_invoice_id_invoices")
+  organization        Organization        @relation("R_invoices_organization_id_organizations", fields: [organization_id], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_invoices_organization_id_organizations")
+  user                User                @relation("R_invoices_user_id_users", fields: [user_id], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_invoices_user_id_users")
+
+  @@unique([id, currency], map: "uq_invoices_id_currency")
+  @@unique([id, user_id, currency], map: "uq_invoices_id_user_id_currency")
+  @@unique([organization_id, invoice_number], map: "uq_invoices_organization_id_invoice_number")
+  @@index([user_id, issued_at(sort: Desc)], map: "ix_invoices_user_id_issued_at_DESC")
+  @@index([charging_session_id], map: "ix_invoices_charging_session_id")
+  @@index([reservation_id], map: "ix_invoices_reservation_id")
+  @@map("invoices")
+}
+
+model InvoiceItem {
+  id          String   @id @default(uuid()) @db.Uuid
+  invoice_id  String   @db.Uuid
+  description String   @db.VarChar(255)
+  item_type   String   @db.VarChar(30)
+  quantity    Decimal  @db.Decimal(20, 6)
+  unit_price  Decimal  @db.Decimal(20, 6)
+  tax_rate    Decimal  @default(0) @db.Decimal(7, 4)
+  tax_amount  Decimal  @db.Decimal(20, 6)
+  line_total  Decimal  @db.Decimal(20, 6)
+  created_at  DateTime @default(now()) @db.Timestamptz(6)
+  updated_at  DateTime @default(now()) @updatedAt @db.Timestamptz(6)
+  invoice     Invoice  @relation("R_invoice_items_invoice_id_invoices", fields: [invoice_id], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_invoice_items_invoice_id_invoices")
+
+  @@index([invoice_id], map: "ix_invoice_items_invoice_id")
+  @@map("invoice_items")
+}
+
+model InvoiceSettlement {
+  id                    String             @id @default(uuid()) @db.Uuid
+  invoice_id            String             @db.Uuid
+  user_id               String             @db.Uuid
+  payment_id            String?            @db.Uuid
+  wallet_transaction_id String?            @db.Uuid
+  amount_applied        Decimal            @db.Decimal(20, 6)
+  currency              String             @db.Char(3)
+  applied_at            DateTime           @db.Timestamptz(6)
+  idempotency_key       String             @db.VarChar(150)
+  created_at            DateTime           @default(now()) @db.Timestamptz(6)
+  invoice               Invoice            @relation("R_invoice_settlements_invoice_id_user_id_currency_invoices", fields: [invoice_id, user_id, currency], references: [id, user_id, currency], onDelete: Restrict, onUpdate: NoAction, map: "fk_invoice_settlements_invoice_id_user_id_currency_invoices")
+  payment               Payment?           @relation("R_invoice_settlements_payment_id_user_id_currency_payments", fields: [payment_id, user_id, currency], references: [id, user_id, currency], onDelete: Restrict, onUpdate: NoAction, map: "fk_invoice_settlements_payment_id_user_id_currency_payments")
+  wallet_transaction    WalletTransaction? @relation("R_invoice_settlements_wallet_transaction_id_user_id_currency_wallet_transactions", fields: [wallet_transaction_id, user_id, currency], references: [id, user_id, currency], onDelete: Restrict, onUpdate: NoAction, map: "fk_invoice_settlements_wallet_transaction_id_user_4cb46e919d")
+
+  @@unique([invoice_id, idempotency_key], map: "uq_invoice_settlements_invoice_id_idempotency_key")
+  @@index([invoice_id, applied_at], map: "ix_invoice_settlements_invoice_id_applied_at")
+  @@map("invoice_settlements")
+}
+
+model CreditNote {
+  id                 String   @id @default(uuid()) @db.Uuid
+  invoice_id         String   @db.Uuid
+  credit_note_number String   @db.VarChar(60)
+  amount             Decimal  @db.Decimal(20, 6)
+  currency           String   @db.Char(3)
+  reason             String
+  issued_at          DateTime @db.Timestamptz(6)
+  created_at         DateTime @default(now()) @db.Timestamptz(6)
+  invoice            Invoice  @relation("R_credit_notes_invoice_id_currency_invoices", fields: [invoice_id, currency], references: [id, currency], onDelete: Restrict, onUpdate: NoAction, map: "fk_credit_notes_invoice_id_currency_invoices")
+
+  @@unique([credit_note_number], map: "uq_credit_notes_credit_note_number")
+  @@index([invoice_id], map: "ix_credit_notes_invoice_id")
+  @@map("credit_notes")
+}

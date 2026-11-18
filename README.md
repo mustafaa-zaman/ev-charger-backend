@@ -4,7 +4,7 @@ Step 1 foundation for the global EV charging platform. This is one NestJS/Fastif
 
 ## Local setup
 
-Requires Node.js 20.19+ and PostgreSQL with PostGIS. Copy `.env.example` to `.env` and set a local PostgreSQL URL. In the target database, enable PostGIS with `CREATE EXTENSION IF NOT EXISTS postgis;`. No domain tables or migrations exist yet.
+Requires Node.js 20.19+ and PostgreSQL with PostGIS. Copy `.env.example` to `.env` and set separate non-owner application (`DATABASE_URL`) and migration (`MIGRATION_DATABASE_URL`) credentials. The local development database uses a dedicated `ev-charger-db` container and persistent `ev-charger-pgdata` volume on port 55432. The initial migration creates PostGIS, citext, btree_gist and the approved domain schema.
 
 ```sh
 npm install
@@ -28,4 +28,4 @@ Endpoints:
 
 `DATABASE_URL` is mandatory in production. `CORS_ORIGINS` is a comma-separated list of allowed browser origins. The default is no cross-origin browser access. Do not use the example password in any shared environment.
 
-Step 2 database models/migrations and business APIs are intentionally absent pending approval.
+Database models are grouped in `prisma/models/`; migrations are centralized in `prisma/migrations/`. Apply pending migrations with `npx prisma migrate deploy` using the migration URL. Business APIs remain a later stage.

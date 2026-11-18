@@ -1,0 +1,174 @@
+// Organizations domain models. SQL-only constraints live in prisma/migrations.
+
+model Organization {
+  id                       String                   @id @default(uuid()) @db.Uuid
+  name                     String                   @db.VarChar(200)
+  slug                     String                   @db.VarChar(220)
+  legal_name               String?                  @db.VarChar(255)
+  registration_number      String?                  @db.VarChar(100)
+  tax_number               String?                  @db.VarChar(100)
+  country_code             String                   @db.Char(2)
+  default_currency         String                   @db.Char(3)
+  default_timezone         String                   @db.VarChar(60)
+  support_email            String?                  @db.Citext
+  support_phone_e164       String?                  @db.VarChar(20)
+  logo_url                 String?
+  status                   String                   @db.VarChar(20)
+  created_at               DateTime                 @default(now()) @db.Timestamptz(6)
+  updated_at               DateTime                 @default(now()) @updatedAt @db.Timestamptz(6)
+  audit_logs               AuditLog[]               @relation("R_audit_logs_organization_id_organizations")
+  charging_tokens          ChargingToken[]          @relation("R_charging_tokens_issuer_organization_id_organizations")
+  coupons                  Coupon[]                 @relation("R_coupons_organization_id_organizations")
+  financial_ledger_entries FinancialLedgerEntry[]   @relation("R_financial_ledger_entries_organization_id_organizations")
+  invoices                 Invoice[]                @relation("R_invoices_organization_id_organizations")
+  organization_invitations OrganizationInvitation[] @relation("R_organization_invitations_organization_id_organizations")
+  organization_members     OrganizationMember[]     @relation("R_organization_members_organization_id_organizations")
+  organization_setting     OrganizationSetting?     @relation("R_organization_settings_organization_id_organizations")
+  payment_intents          PaymentIntent[]          @relation("R_payment_intents_organization_id_organizations")
+  reservation_policy       ReservationPolicy?       @relation("R_reservation_policies_organization_id_organizations")
+  roles                    Role[]                   @relation("R_roles_organization_id_organizations")
+  session_tariff_snapshots SessionTariffSnapshot[]  @relation("R_session_tariff_snapshots_organization_id_organizations")
+  stations                 Station[]                @relation("R_stations_organization_id_organizations")
+  support_tickets          SupportTicket[]          @relation("R_support_tickets_organization_id_organizations")
+  tariffs                  Tariff[]                 @relation("R_tariffs_organization_id_organizations")
+  tax_rules                TaxRule[]                @relation("R_tax_rules_organization_id_organizations")
+
+  @@unique([slug], map: "uq_organizations_slug")
+  @@map("organizations")
+}
+
+model OrganizationSetting {
+  id                     String       @id @default(uuid()) @db.Uuid
+  organization_id        String       @db.Uuid
+  public_station_listing Boolean      @default(true)
+  reservation_enabled    Boolean      @default(false)
+  wallet_enabled         Boolean      @default(false)
+  default_tax_inclusive  Boolean      @default(false)
+  billing_settings       Json         @default("{}") @db.JsonB
+  notification_settings  Json         @default("{}") @db.JsonB
+  branding_settings      Json         @default("{}") @db.JsonB
+  created_at             DateTime     @default(now()) @db.Timestamptz(6)
+  updated_at             DateTime     @default(now()) @updatedAt @db.Timestamptz(6)
+  organization           Organization @relation("R_organization_settings_organization_id_organizations", fields: [organization_id], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_organization_settings_organization_id_organizations")
+
+  @@unique([organization_id], map: "uq_organization_settings_organization_id")
+  @@map("organization_settings")
+}
+
+model Role {
+  id                       String                   @id @default(uuid()) @db.Uuid
+  organization_id          String?                  @db.Uuid
+  key                      String                   @db.VarChar(100)
+  name                     String                   @db.VarChar(100)
+  scope                    String                   @db.VarChar(20)
+  description              String?
+  is_system                Boolean                  @default(false)
+  created_at               DateTime                 @default(now()) @db.Timestamptz(6)
+  updated_at               DateTime                 @default(now()) @updatedAt @db.Timestamptz(6)
+  organization_invitations OrganizationInvitation[] @relation("R_organization_invitations_role_id_organization_id_roles")
+  organization_members     OrganizationMember[]     @relation("R_organization_members_role_id_organization_id_roles")
+  user_platform_roles      UserPlatformRole[]       @relation("R_user_platform_roles_role_id_role_scope_roles")
+  role_permissions         RolePermission[]         @relation("R_role_permissions_role_id_roles")
+  organization             Organization?            @relation("R_roles_organization_id_organizations", fields: [organization_id], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_roles_organization_id_organizations")
+
+  @@unique([id, organization_id], map: "uq_roles_id_organization_id")
+  @@unique([id, scope], map: "uq_roles_id_scope")
+  @@index([organization_id], map: "ix_roles_organization_id")
+  @@map("roles")
+}
+
+model Permission {
+  id               String           @id @default(uuid()) @db.Uuid
+  key              String           @db.VarChar(150)
+  description      String?
+  created_at       DateTime         @default(now()) @db.Timestamptz(6)
+  updated_at       DateTime         @default(now()) @updatedAt @db.Timestamptz(6)
+  role_permissions RolePermission[] @relation("R_role_permissions_permission_id_permissions")
+
+  @@unique([key], map: "uq_permissions_key")
+  @@map("permissions")
+}
+
+model RolePermission {
+  role_id       String     @db.Uuid
+  permission_id String     @db.Uuid
+  permission    Permission @relation("R_role_permissions_permission_id_permissions", fields: [permission_id], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_role_permissions_permission_id_permissions")
+  role          Role       @relation("R_role_permissions_role_id_roles", fields: [role_id], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_role_permissions_role_id_roles")
+
+  @@id([role_id, permission_id])
+  @@index([permission_id], map: "ix_role_permissions_permission_id")
+  @@index([role_id], map: "ix_role_permissions_role_id")
+  @@map("role_permissions")
+}
+
+model UserPlatformRole {
+  user_id    String   @db.Uuid
+  role_id    String   @db.Uuid
+  role_scope String   @default("PLATFORM") @db.VarChar(20)
+  created_at DateTime @default(now()) @db.Timestamptz(6)
+  role       Role     @relation("R_user_platform_roles_role_id_role_scope_roles", fields: [role_id, role_scope], references: [id, scope], onDelete: Restrict, onUpdate: NoAction, map: "fk_user_platform_roles_role_id_role_scope_roles")
+  user       User     @relation("R_user_platform_roles_user_id_users", fields: [user_id], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_user_platform_roles_user_id_users")
+
+  @@id([user_id, role_id])
+  @@index([user_id], map: "ix_user_platform_roles_user_id")
+  @@map("user_platform_roles")
+}
+
+model OrganizationMember {
+  id                        String                   @id @default(uuid()) @db.Uuid
+  organization_id           String                   @db.Uuid
+  user_id                   String                   @db.Uuid
+  role_id                   String                   @db.Uuid
+  status                    String                   @db.VarChar(20)
+  access_scope              String                   @db.VarChar(20)
+  invited_by_user_id        String?                  @db.Uuid
+  joined_at                 DateTime?                @db.Timestamptz(6)
+  created_at                DateTime                 @default(now()) @db.Timestamptz(6)
+  updated_at                DateTime                 @default(now()) @updatedAt @db.Timestamptz(6)
+  role                      Role                     @relation("R_organization_members_role_id_organization_id_roles", fields: [role_id, organization_id], references: [id, organization_id], onDelete: Restrict, onUpdate: NoAction, map: "fk_organization_members_role_id_organization_id_roles")
+  station_staff_assignments StationStaffAssignment[] @relation("R_station_staff_assignments_organization_member_id_organization_id_organization_members")
+  organization              Organization             @relation("R_organization_members_organization_id_organizations", fields: [organization_id], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_organization_members_organization_id_organizations")
+  invited_by_user           User?                    @relation("R_organization_members_invited_by_user_id_users", fields: [invited_by_user_id], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_organization_members_invited_by_user_id_users")
+  user                      User                     @relation("R_organization_members_user_id_users", fields: [user_id], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_organization_members_user_id_users")
+
+  @@unique([id, organization_id], map: "uq_organization_members_id_organization_id")
+  @@unique([organization_id, user_id], map: "uq_organization_members_organization_id_user_id")
+  @@index([user_id, status], map: "ix_organization_members_user_id_status")
+  @@index([invited_by_user_id], map: "ix_organization_members_invited_by_user_id")
+  @@map("organization_members")
+}
+
+model StationStaffAssignment {
+  id                     String             @id @default(uuid()) @db.Uuid
+  organization_id        String             @db.Uuid
+  station_id             String             @db.Uuid
+  organization_member_id String             @db.Uuid
+  created_at             DateTime           @default(now()) @db.Timestamptz(6)
+  organization_member    OrganizationMember @relation("R_station_staff_assignments_organization_member_id_organization_id_organization_members", fields: [organization_member_id, organization_id], references: [id, organization_id], onDelete: Restrict, onUpdate: NoAction, map: "fk_station_staff_assignments_organization_member__244e198309")
+  station                Station            @relation("R_station_staff_assignments_station_id_organization_id_stations", fields: [station_id, organization_id], references: [id, organization_id], onDelete: Restrict, onUpdate: NoAction, map: "fk_station_staff_assignments_station_id_organizat_14b4c8c944")
+
+  @@unique([organization_member_id, station_id], map: "uq_station_staff_assignments_organization_member__48a819ff97")
+  @@map("station_staff_assignments")
+}
+
+model OrganizationInvitation {
+  id                 String       @id @default(uuid()) @db.Uuid
+  organization_id    String       @db.Uuid
+  email              String?      @db.Citext
+  phone_e164         String?      @db.VarChar(20)
+  role_id            String       @db.Uuid
+  token_hash         String       @db.VarChar(255)
+  invited_by_user_id String       @db.Uuid
+  expires_at         DateTime     @db.Timestamptz(6)
+  accepted_at        DateTime?    @db.Timestamptz(6)
+  revoked_at         DateTime?    @db.Timestamptz(6)
+  created_at         DateTime     @default(now()) @db.Timestamptz(6)
+  updated_at         DateTime     @default(now()) @updatedAt @db.Timestamptz(6)
+  role               Role         @relation("R_organization_invitations_role_id_organization_id_roles", fields: [role_id, organization_id], references: [id, organization_id], onDelete: Restrict, onUpdate: NoAction, map: "fk_organization_invitations_role_id_organization_id_roles")
+  organization       Organization @relation("R_organization_invitations_organization_id_organizations", fields: [organization_id], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_organization_invitations_organization_id_organizations")
+  invited_by_user    User         @relation("R_organization_invitations_invited_by_user_id_users", fields: [invited_by_user_id], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_organization_invitations_invited_by_user_id_users")
+
+  @@index([invited_by_user_id], map: "ix_organization_invitations_invited_by_user_id")
+  @@index([organization_id], map: "ix_organization_invitations_organization_id")
+  @@map("organization_invitations")
+}

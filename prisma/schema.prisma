@@ -6,5 +6,3 @@ generator client {
 datasource db {
   provider = "postgresql"
 }
-
-// Models and migrations are intentionally reserved for Step 2.

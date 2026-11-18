@@ -1,0 +1,107 @@
+// Users domain models. SQL-only constraints live in prisma/migrations.
+
+model User {
+  id                                   String                      @id @default(uuid()) @db.Uuid
+  first_name                           String                      @db.VarChar(100)
+  last_name                            String?                     @db.VarChar(100)
+  email                                String?                     @db.Citext
+  phone_e164                           String?                     @db.VarChar(20)
+  profile_image_url                    String?
+  status                               String                      @db.VarChar(20)
+  email_verified_at                    DateTime?                   @db.Timestamptz(6)
+  phone_verified_at                    DateTime?                   @db.Timestamptz(6)
+  preferred_language                   String                      @default("en") @db.VarChar(10)
+  created_at                           DateTime                    @default(now()) @db.Timestamptz(6)
+  updated_at                           DateTime                    @default(now()) @updatedAt @db.Timestamptz(6)
+  audit_logs                           AuditLog[]                  @relation("R_audit_logs_actor_user_id_users")
+  auth_identities                      AuthIdentity[]              @relation("R_auth_identities_user_id_users")
+  charger_commands                     ChargerCommand[]            @relation("R_charger_commands_requested_by_user_id_users")
+  charging_authorizations              ChargingAuthorization[]     @relation("R_charging_authorizations_user_id_users")
+  charging_session_adjustments         ChargingSessionAdjustment[] @relation("R_charging_session_adjustments_approved_by_user_id_users")
+  charging_sessions                    ChargingSession[]           @relation("R_charging_sessions_user_id_users")
+  charging_tokens                      ChargingToken[]             @relation("R_charging_tokens_user_id_users")
+  coupon_redemptions                   CouponRedemption[]          @relation("R_coupon_redemptions_user_id_users")
+  device_push_tokens                   DevicePushToken[]           @relation("R_device_push_tokens_user_id_users")
+  financial_ledger_entries             FinancialLedgerEntry[]      @relation("R_financial_ledger_entries_user_id_users")
+  invoices                             Invoice[]                   @relation("R_invoices_user_id_users")
+  notification_preferences             NotificationPreference[]    @relation("R_notification_preferences_user_id_users")
+  notifications                        Notification[]              @relation("R_notifications_user_id_users")
+  organization_invitations             OrganizationInvitation[]    @relation("R_organization_invitations_invited_by_user_id_users")
+  organization_members_invited_by_user OrganizationMember[]        @relation("R_organization_members_invited_by_user_id_users")
+  organization_members_user            OrganizationMember[]        @relation("R_organization_members_user_id_users")
+  otp_challenges                       OtpChallenge[]              @relation("R_otp_challenges_user_id_users")
+  payment_intents                      PaymentIntent[]             @relation("R_payment_intents_user_id_users")
+  payment_methods                      PaymentMethod[]             @relation("R_payment_methods_user_id_users")
+  payments                             Payment[]                   @relation("R_payments_user_id_users")
+  reservations                         Reservation[]               @relation("R_reservations_user_id_users")
+  station_closures                     StationClosure[]            @relation("R_station_closures_created_by_user_id_users")
+  station_reviews                      StationReview[]             @relation("R_station_reviews_user_id_users")
+  support_messages                     SupportMessage[]            @relation("R_support_messages_sender_user_id_users")
+  support_tickets_assigned_to_user     SupportTicket[]             @relation("R_support_tickets_assigned_to_user_id_users")
+  support_tickets_user                 SupportTicket[]             @relation("R_support_tickets_user_id_users")
+  user_favorite_stations               UserFavoriteStation[]       @relation("R_user_favorite_stations_user_id_users")
+  user_platform_roles                  UserPlatformRole[]          @relation("R_user_platform_roles_user_id_users")
+  user_sessions                        UserSession[]               @relation("R_user_sessions_user_id_users")
+  vehicles                             Vehicle[]                   @relation("R_vehicles_user_id_users")
+  wallets                              Wallet[]                    @relation("R_wallets_user_id_users")
+
+  @@unique([phone_e164], map: "uq_users_phone_e164")
+  @@map("users")
+}
+
+model AuthIdentity {
+  id               String    @id @default(uuid()) @db.Uuid
+  user_id          String    @db.Uuid
+  provider         String    @db.VarChar(30)
+  provider_subject String    @db.VarChar(255)
+  provider_email   String?   @db.Citext
+  verified_at      DateTime? @db.Timestamptz(6)
+  created_at       DateTime  @default(now()) @db.Timestamptz(6)
+  updated_at       DateTime  @default(now()) @updatedAt @db.Timestamptz(6)
+  user             User      @relation("R_auth_identities_user_id_users", fields: [user_id], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_auth_identities_user_id_users")
+
+  @@unique([provider, provider_subject], map: "uq_auth_identities_provider_provider_subject")
+  @@index([user_id], map: "ix_auth_identities_user_id")
+  @@map("auth_identities")
+}
+
+model OtpChallenge {
+  id           String    @id @default(uuid()) @db.Uuid
+  user_id      String?   @db.Uuid
+  destination  String    @db.VarChar(255)
+  purpose      String    @db.VarChar(30)
+  otp_hash     String    @db.VarChar(255)
+  expires_at   DateTime  @db.Timestamptz(6)
+  verified_at  DateTime? @db.Timestamptz(6)
+  attempts     Int       @default(0) @db.SmallInt
+  max_attempts Int       @db.SmallInt
+  request_ip   String?   @db.Inet
+  created_at   DateTime  @default(now()) @db.Timestamptz(6)
+  updated_at   DateTime  @default(now()) @updatedAt @db.Timestamptz(6)
+  user         User?     @relation("R_otp_challenges_user_id_users", fields: [user_id], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_otp_challenges_user_id_users")
+
+  @@index([destination, purpose, created_at], map: "ix_otp_challenges_destination_purpose_created_at")
+  @@index([expires_at], map: "ix_otp_challenges_expires_at")
+  @@index([user_id], map: "ix_otp_challenges_user_id")
+  @@map("otp_challenges")
+}
+
+model UserSession {
+  id                 String    @id @default(uuid()) @db.Uuid
+  user_id            String    @db.Uuid
+  refresh_token_hash String    @db.VarChar(255)
+  device_id          String?   @db.VarChar(255)
+  device_name        String?   @db.VarChar(150)
+  platform           String?   @db.VarChar(30)
+  ip_address         String?   @db.Inet
+  user_agent         String?
+  expires_at         DateTime  @db.Timestamptz(6)
+  revoked_at         DateTime? @db.Timestamptz(6)
+  last_used_at       DateTime? @db.Timestamptz(6)
+  created_at         DateTime  @default(now()) @db.Timestamptz(6)
+  updated_at         DateTime  @default(now()) @updatedAt @db.Timestamptz(6)
+  user               User      @relation("R_user_sessions_user_id_users", fields: [user_id], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_user_sessions_user_id_users")
+
+  @@index([user_id, expires_at], map: "ix_user_sessions_user_id_expires_at")
+  @@map("user_sessions")
+}

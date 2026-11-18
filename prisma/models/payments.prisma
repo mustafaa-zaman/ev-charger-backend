@@ -1,0 +1,124 @@
+// Payments domain models. SQL-only constraints live in prisma/migrations.
+
+model PaymentMethod {
+  id                 String    @id @default(uuid()) @db.Uuid
+  user_id            String    @db.Uuid
+  provider           String    @db.VarChar(40)
+  provider_method_id String    @db.VarChar(255)
+  method_type        String    @db.VarChar(20)
+  display_label      String?   @db.VarChar(100)
+  last_four          String?   @db.VarChar(4)
+  is_default         Boolean   @default(false)
+  status             String    @db.VarChar(20)
+  created_at         DateTime  @default(now()) @db.Timestamptz(6)
+  updated_at         DateTime  @default(now()) @updatedAt @db.Timestamptz(6)
+  payments           Payment[] @relation("R_payments_payment_method_id_user_id_payment_methods")
+  user               User      @relation("R_payment_methods_user_id_users", fields: [user_id], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_payment_methods_user_id_users")
+
+  @@unique([id, user_id], map: "uq_payment_methods_id_user_id")
+  @@unique([provider, provider_method_id], map: "uq_payment_methods_provider_provider_method_id")
+  @@index([user_id], map: "ix_payment_methods_user_id")
+  @@map("payment_methods")
+}
+
+model PaymentIntent {
+  id                  String           @id @default(uuid()) @db.Uuid
+  user_id             String           @db.Uuid
+  organization_id     String?          @db.Uuid
+  purpose             String           @db.VarChar(30)
+  charging_session_id String?          @db.Uuid
+  reservation_id      String?          @db.Uuid
+  wallet_id           String?          @db.Uuid
+  amount              Decimal          @db.Decimal(20, 6)
+  currency            String           @db.Char(3)
+  status              String           @db.VarChar(25)
+  idempotency_key     String           @db.VarChar(150)
+  expires_at          DateTime?        @db.Timestamptz(6)
+  created_at          DateTime         @default(now()) @db.Timestamptz(6)
+  updated_at          DateTime         @default(now()) @updatedAt @db.Timestamptz(6)
+  charging_session    ChargingSession? @relation("R_payment_intents_charging_session_id_user_id_organization_id_charging_sessions", fields: [charging_session_id, user_id, organization_id], references: [id, user_id, organization_id], onDelete: Restrict, onUpdate: NoAction, map: "fk_payment_intents_charging_session_id_user_id_or_59e32cebd1")
+  reservation         Reservation?     @relation("R_payment_intents_reservation_id_user_id_organization_id_reservations", fields: [reservation_id, user_id, organization_id], references: [id, user_id, organization_id], onDelete: Restrict, onUpdate: NoAction, map: "fk_payment_intents_reservation_id_user_id_organiz_2751c5401c")
+  wallet              Wallet?          @relation("R_payment_intents_wallet_id_user_id_currency_wallets", fields: [wallet_id, user_id, currency], references: [id, user_id, currency], onDelete: Restrict, onUpdate: NoAction, map: "fk_payment_intents_wallet_id_user_id_currency_wallets")
+  payments            Payment[]        @relation("R_payments_payment_intent_id_user_id_currency_payment_intents")
+  organization        Organization?    @relation("R_payment_intents_organization_id_organizations", fields: [organization_id], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_payment_intents_organization_id_organizations")
+  user                User             @relation("R_payment_intents_user_id_users", fields: [user_id], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_payment_intents_user_id_users")
+
+  @@unique([id, user_id, currency], map: "uq_payment_intents_id_user_id_currency")
+  @@unique([user_id, idempotency_key], map: "uq_payment_intents_user_id_idempotency_key")
+  @@index([charging_session_id], map: "ix_payment_intents_charging_session_id")
+  @@index([organization_id], map: "ix_payment_intents_organization_id")
+  @@index([reservation_id], map: "ix_payment_intents_reservation_id")
+  @@index([wallet_id], map: "ix_payment_intents_wallet_id")
+  @@map("payment_intents")
+}
+
+model Payment {
+  id                                 String                 @id @default(uuid()) @db.Uuid
+  payment_intent_id                  String                 @db.Uuid
+  user_id                            String                 @db.Uuid
+  payment_method_id                  String?                @db.Uuid
+  provider                           String                 @db.VarChar(40)
+  provider_payment_id                String?                @db.VarChar(255)
+  provider_order_id                  String?                @db.VarChar(255)
+  amount_authorized                  Decimal?               @db.Decimal(20, 6)
+  amount_captured                    Decimal                @default(0) @db.Decimal(20, 6)
+  currency                           String                 @db.Char(3)
+  status                             String                 @db.VarChar(25)
+  authorized_at                      DateTime?              @db.Timestamptz(6)
+  captured_at                        DateTime?              @db.Timestamptz(6)
+  failure_code                       String?                @db.VarChar(100)
+  failure_message                    String?
+  created_at                         DateTime               @default(now()) @db.Timestamptz(6)
+  updated_at                         DateTime               @default(now()) @updatedAt @db.Timestamptz(6)
+  invoice_settlements                InvoiceSettlement[]    @relation("R_invoice_settlements_payment_id_user_id_currency_payments")
+  payment_intent                     PaymentIntent          @relation("R_payments_payment_intent_id_user_id_currency_payment_intents", fields: [payment_intent_id, user_id, currency], references: [id, user_id, currency], onDelete: Restrict, onUpdate: NoAction, map: "fk_payments_payment_intent_id_user_id_currency_pa_9ea5695c65")
+  wallet_transactions_refund_payment WalletTransaction[]    @relation("R_wallet_transactions_refund_payment_id_user_id_currency_payments")
+  wallet_transactions_topup_payment  WalletTransaction[]    @relation("R_wallet_transactions_topup_payment_id_user_id_currency_payments")
+  payment_method                     PaymentMethod?         @relation("R_payments_payment_method_id_user_id_payment_methods", fields: [payment_method_id, user_id], references: [id, user_id], onDelete: Restrict, onUpdate: NoAction, map: "fk_payments_payment_method_id_user_id_payment_methods")
+  refunds                            Refund[]               @relation("R_refunds_payment_id_currency_payments")
+  financial_ledger_entries           FinancialLedgerEntry[] @relation("R_financial_ledger_entries_payment_id_payments")
+  user                               User                   @relation("R_payments_user_id_users", fields: [user_id], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_payments_user_id_users")
+
+  @@unique([id, currency], map: "uq_payments_id_currency")
+  @@unique([id, user_id, currency], map: "uq_payments_id_user_id_currency")
+  @@index([payment_intent_id, status], map: "ix_payments_payment_intent_id_status")
+  @@index([payment_method_id], map: "ix_payments_payment_method_id")
+  @@index([user_id], map: "ix_payments_user_id")
+  @@map("payments")
+}
+
+model Refund {
+  id                 String    @id @default(uuid()) @db.Uuid
+  payment_id         String    @db.Uuid
+  provider           String    @db.VarChar(40)
+  provider_refund_id String?   @db.VarChar(255)
+  amount             Decimal   @db.Decimal(20, 6)
+  currency           String    @db.Char(3)
+  status             String    @db.VarChar(20)
+  reason             String?
+  processed_at       DateTime? @db.Timestamptz(6)
+  idempotency_key    String    @db.VarChar(150)
+  created_at         DateTime  @default(now()) @db.Timestamptz(6)
+  updated_at         DateTime  @default(now()) @updatedAt @db.Timestamptz(6)
+  payment            Payment   @relation("R_refunds_payment_id_currency_payments", fields: [payment_id, currency], references: [id, currency], onDelete: Restrict, onUpdate: NoAction, map: "fk_refunds_payment_id_currency_payments")
+
+  @@unique([payment_id, idempotency_key], map: "uq_refunds_payment_id_idempotency_key")
+  @@map("refunds")
+}
+
+model PaymentWebhookEvent {
+  id                 String    @id @default(uuid()) @db.Uuid
+  provider           String    @db.VarChar(40)
+  provider_event_id  String    @db.VarChar(255)
+  event_type         String    @db.VarChar(100)
+  payload            Json      @db.JsonB
+  signature_verified Boolean
+  processing_status  String    @db.VarChar(20)
+  received_at        DateTime  @db.Timestamptz(6)
+  processed_at       DateTime? @db.Timestamptz(6)
+  created_at         DateTime  @default(now()) @db.Timestamptz(6)
+  updated_at         DateTime  @default(now()) @updatedAt @db.Timestamptz(6)
+
+  @@unique([provider, provider_event_id], map: "uq_payment_webhook_events_provider_provider_event_id")
+  @@map("payment_webhook_events")
+}

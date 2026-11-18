@@ -1,0 +1,121 @@
+// Stations domain models. SQL-only constraints live in prisma/migrations.
+
+model Station {
+  id                        String                               @id @default(uuid()) @db.Uuid
+  organization_id           String                               @db.Uuid
+  name                      String                               @db.VarChar(200)
+  slug                      String                               @db.VarChar(220)
+  description               String?
+  address_line_1            String                               @db.VarChar(255)
+  address_line_2            String?                              @db.VarChar(255)
+  landmark                  String?                              @db.VarChar(255)
+  city                      String                               @db.VarChar(120)
+  state                     String?                              @db.VarChar(120)
+  state_code                String?                              @db.VarChar(30)
+  country_code              String                               @db.Char(2)
+  postal_code               String?                              @db.VarChar(30)
+  latitude                  Float                                @db.DoublePrecision
+  longitude                 Float                                @db.DoublePrecision
+  location                  Unsupported("geography(Point,4326)") @default(dbgenerated())
+  timezone                  String                               @db.VarChar(60)
+  is_public                 Boolean                              @default(true)
+  status                    String                               @db.VarChar(20)
+  opening_type              String                               @db.VarChar(20)
+  support_phone_e164        String?                              @db.VarChar(20)
+  support_email             String?                              @db.Citext
+  created_at                DateTime                             @default(now()) @db.Timestamptz(6)
+  updated_at                DateTime                             @default(now()) @updatedAt @db.Timestamptz(6)
+  charging_devices          ChargingDevice[]                     @relation("R_charging_devices_station_id_organization_id_stations")
+  qr_codes                  QrCode[]                             @relation("R_qr_codes_station_id_organization_id_stations")
+  station_staff_assignments StationStaffAssignment[]             @relation("R_station_staff_assignments_station_id_organization_id_stations")
+  support_tickets           SupportTicket[]                      @relation("R_support_tickets_station_id_organization_id_stations")
+  tariff_assignments        TariffAssignment[]                   @relation("R_tariff_assignments_station_id_organization_id_stations")
+  station_amenities         StationAmenity[]                     @relation("R_station_amenities_station_id_stations")
+  station_closures          StationClosure[]                     @relation("R_station_closures_station_id_stations")
+  station_media             StationMedia[]                       @relation("R_station_media_station_id_stations")
+  station_operating_hours   StationOperatingHour[]               @relation("R_station_operating_hours_station_id_stations")
+  station_reviews           StationReview[]                      @relation("R_station_reviews_station_id_stations")
+  organization              Organization                         @relation("R_stations_organization_id_organizations", fields: [organization_id], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_stations_organization_id_organizations")
+  user_favorite_stations    UserFavoriteStation[]                @relation("R_user_favorite_stations_station_id_stations")
+
+  @@unique([id, organization_id], map: "uq_stations_id_organization_id")
+  @@unique([organization_id, slug], map: "uq_stations_organization_id_slug")
+  @@index([country_code, status], map: "ix_stations_country_code_status")
+  @@index([organization_id, status], map: "ix_stations_organization_id_status")
+  @@map("stations")
+}
+
+model StationOperatingHour {
+  id          String    @id @default(uuid()) @db.Uuid
+  station_id  String    @db.Uuid
+  day_of_week Int       @db.SmallInt
+  opens_at    DateTime? @db.Time(6)
+  closes_at   DateTime? @db.Time(6)
+  is_closed   Boolean   @default(false)
+  valid_from  DateTime? @db.Date
+  valid_until DateTime? @db.Date
+  created_at  DateTime  @default(now()) @db.Timestamptz(6)
+  updated_at  DateTime  @default(now()) @updatedAt @db.Timestamptz(6)
+  station     Station   @relation("R_station_operating_hours_station_id_stations", fields: [station_id], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_station_operating_hours_station_id_stations")
+
+  @@index([station_id, day_of_week], map: "ix_station_operating_hours_station_id_day_of_week")
+  @@map("station_operating_hours")
+}
+
+model StationClosure {
+  id                 String   @id @default(uuid()) @db.Uuid
+  station_id         String   @db.Uuid
+  starts_at          DateTime @db.Timestamptz(6)
+  ends_at            DateTime @db.Timestamptz(6)
+  reason             String?  @db.VarChar(255)
+  created_by_user_id String?  @db.Uuid
+  created_at         DateTime @default(now()) @db.Timestamptz(6)
+  updated_at         DateTime @default(now()) @updatedAt @db.Timestamptz(6)
+  station            Station  @relation("R_station_closures_station_id_stations", fields: [station_id], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_station_closures_station_id_stations")
+  created_by_user    User?    @relation("R_station_closures_created_by_user_id_users", fields: [created_by_user_id], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_station_closures_created_by_user_id_users")
+
+  @@index([station_id, starts_at, ends_at], map: "ix_station_closures_station_id_starts_at_ends_at")
+  @@index([created_by_user_id], map: "ix_station_closures_created_by_user_id")
+  @@map("station_closures")
+}
+
+model Amenity {
+  id                String           @id @default(uuid()) @db.Uuid
+  key               String           @db.VarChar(80)
+  name              String           @db.VarChar(120)
+  icon_key          String?          @db.VarChar(80)
+  created_at        DateTime         @default(now()) @db.Timestamptz(6)
+  updated_at        DateTime         @default(now()) @updatedAt @db.Timestamptz(6)
+  station_amenities StationAmenity[] @relation("R_station_amenities_amenity_id_amenities")
+
+  @@unique([key], map: "uq_amenities_key")
+  @@map("amenities")
+}
+
+model StationAmenity {
+  station_id  String  @db.Uuid
+  amenity_id  String  @db.Uuid
+  description String? @db.VarChar(255)
+  amenity     Amenity @relation("R_station_amenities_amenity_id_amenities", fields: [amenity_id], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_station_amenities_amenity_id_amenities")
+  station     Station @relation("R_station_amenities_station_id_stations", fields: [station_id], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_station_amenities_station_id_stations")
+
+  @@id([station_id, amenity_id])
+  @@index([amenity_id], map: "ix_station_amenities_amenity_id")
+  @@index([station_id], map: "ix_station_amenities_station_id")
+  @@map("station_amenities")
+}
+
+model StationMedia {
+  id         String   @id @default(uuid()) @db.Uuid
+  station_id String   @db.Uuid
+  media_url  String
+  media_type String   @db.VarChar(20)
+  caption    String?  @db.VarChar(255)
+  sort_order Int      @default(0) @db.Integer
+  created_at DateTime @default(now()) @db.Timestamptz(6)
+  updated_at DateTime @default(now()) @updatedAt @db.Timestamptz(6)
+  station    Station  @relation("R_station_media_station_id_stations", fields: [station_id], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_station_media_station_id_stations")
+
+  @@index([station_id, sort_order], map: "ix_station_media_station_id_sort_order")
+  @@map("station_media")
+}

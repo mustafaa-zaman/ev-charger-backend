@@ -1,0 +1,93 @@
+// Pricing domain models. SQL-only constraints live in prisma/migrations.
+
+model Tariff {
+  id                       String                  @id @default(uuid()) @db.Uuid
+  organization_id          String                  @db.Uuid
+  name                     String                  @db.VarChar(150)
+  description              String?
+  currency                 String                  @db.Char(3)
+  tariff_type              String                  @db.VarChar(30)
+  is_public                Boolean                 @default(true)
+  valid_from               DateTime?               @db.Timestamptz(6)
+  valid_to                 DateTime?               @db.Timestamptz(6)
+  status                   String                  @db.VarChar(20)
+  created_at               DateTime                @default(now()) @db.Timestamptz(6)
+  updated_at               DateTime                @default(now()) @updatedAt @db.Timestamptz(6)
+  session_tariff_snapshots SessionTariffSnapshot[] @relation("R_session_tariff_snapshots_tariff_id_organization_id_tariffs")
+  tariff_assignments       TariffAssignment[]      @relation("R_tariff_assignments_tariff_id_organization_id_tariffs")
+  tariff_elements          TariffElement[]         @relation("R_tariff_elements_tariff_id_tariffs")
+  organization             Organization            @relation("R_tariffs_organization_id_organizations", fields: [organization_id], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_tariffs_organization_id_organizations")
+
+  @@unique([id, organization_id], map: "uq_tariffs_id_organization_id")
+  @@index([organization_id, status, valid_from, valid_to], map: "ix_tariffs_organization_id_status_valid_from_valid_to")
+  @@map("tariffs")
+}
+
+model TariffElement {
+  id                      String                 @id @default(uuid()) @db.Uuid
+  tariff_id               String                 @db.Uuid
+  sequence                Int                    @db.Integer
+  restrictions            Json                   @default("{}") @db.JsonB
+  created_at              DateTime               @default(now()) @db.Timestamptz(6)
+  updated_at              DateTime               @default(now()) @updatedAt @db.Timestamptz(6)
+  tariff                  Tariff                 @relation("R_tariff_elements_tariff_id_tariffs", fields: [tariff_id], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_tariff_elements_tariff_id_tariffs")
+  tariff_price_components TariffPriceComponent[] @relation("R_tariff_price_components_tariff_element_id_tariff_elements")
+
+  @@unique([tariff_id, sequence], map: "uq_tariff_elements_tariff_id_sequence")
+  @@map("tariff_elements")
+}
+
+model TariffPriceComponent {
+  id                String        @id @default(uuid()) @db.Uuid
+  tariff_element_id String        @db.Uuid
+  component_type    String        @db.VarChar(20)
+  price_per_unit    Decimal       @db.Decimal(20, 6)
+  step_size         Int           @default(1) @db.Integer
+  tax_rate          Decimal?      @db.Decimal(7, 4)
+  unit              String        @db.VarChar(20)
+  created_at        DateTime      @default(now()) @db.Timestamptz(6)
+  updated_at        DateTime      @default(now()) @updatedAt @db.Timestamptz(6)
+  tariff_element    TariffElement @relation("R_tariff_price_components_tariff_element_id_tariff_elements", fields: [tariff_element_id], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_tariff_price_components_tariff_element_id_tariff_elements")
+
+  @@index([tariff_element_id], map: "ix_tariff_price_components_tariff_element_id")
+  @@map("tariff_price_components")
+}
+
+model TariffAssignment {
+  id              String     @id @default(uuid()) @db.Uuid
+  organization_id String     @db.Uuid
+  tariff_id       String     @db.Uuid
+  station_id      String?    @db.Uuid
+  evse_id         String?    @db.Uuid
+  connector_id    String?    @db.Uuid
+  priority        Int        @default(100) @db.SmallInt
+  valid_from      DateTime?  @db.Timestamptz(6)
+  valid_to        DateTime?  @db.Timestamptz(6)
+  created_at      DateTime   @default(now()) @db.Timestamptz(6)
+  updated_at      DateTime   @default(now()) @updatedAt @db.Timestamptz(6)
+  connector       Connector? @relation("R_tariff_assignments_connector_id_organization_id_connectors", fields: [connector_id, organization_id], references: [id, organization_id], onDelete: Restrict, onUpdate: NoAction, map: "fk_tariff_assignments_connector_id_organization_i_b97371e455")
+  evse            Evse?      @relation("R_tariff_assignments_evse_id_organization_id_evses", fields: [evse_id, organization_id], references: [id, organization_id], onDelete: Restrict, onUpdate: NoAction, map: "fk_tariff_assignments_evse_id_organization_id_evses")
+  station         Station?   @relation("R_tariff_assignments_station_id_organization_id_stations", fields: [station_id, organization_id], references: [id, organization_id], onDelete: Restrict, onUpdate: NoAction, map: "fk_tariff_assignments_station_id_organization_id_stations")
+  tariff          Tariff     @relation("R_tariff_assignments_tariff_id_organization_id_tariffs", fields: [tariff_id, organization_id], references: [id, organization_id], onDelete: Restrict, onUpdate: NoAction, map: "fk_tariff_assignments_tariff_id_organization_id_tariffs")
+
+  @@map("tariff_assignments")
+}
+
+model TaxRule {
+  id              String       @id @default(uuid()) @db.Uuid
+  organization_id String       @db.Uuid
+  country_code    String       @db.Char(2)
+  region_code     String?      @db.VarChar(30)
+  name            String       @db.VarChar(120)
+  tax_code        String?      @db.VarChar(50)
+  rate            Decimal      @db.Decimal(7, 4)
+  inclusive       Boolean      @default(false)
+  valid_from      DateTime?    @db.Timestamptz(6)
+  valid_to        DateTime?    @db.Timestamptz(6)
+  created_at      DateTime     @default(now()) @db.Timestamptz(6)
+  updated_at      DateTime     @default(now()) @updatedAt @db.Timestamptz(6)
+  organization    Organization @relation("R_tax_rules_organization_id_organizations", fields: [organization_id], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_tax_rules_organization_id_organizations")
+
+  @@index([organization_id], map: "ix_tax_rules_organization_id")
+  @@map("tax_rules")
+}

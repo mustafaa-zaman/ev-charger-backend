@@ -1,0 +1,217 @@
+// Charging domain models. SQL-only constraints live in prisma/migrations.
+
+model QrCode {
+  id               String     @id @default(uuid()) @db.Uuid
+  organization_id  String     @db.Uuid
+  station_id       String     @db.Uuid
+  evse_id          String?    @db.Uuid
+  connector_id     String?    @db.Uuid
+  public_code_hash String     @db.VarChar(255)
+  status           String     @db.VarChar(20)
+  issued_at        DateTime   @db.Timestamptz(6)
+  revoked_at       DateTime?  @db.Timestamptz(6)
+  created_at       DateTime   @default(now()) @db.Timestamptz(6)
+  updated_at       DateTime   @default(now()) @updatedAt @db.Timestamptz(6)
+  evse             Evse?      @relation("R_qr_codes_evse_id_station_id_organization_id_evses", fields: [evse_id, station_id, organization_id], references: [id, station_id, organization_id], onDelete: Restrict, onUpdate: NoAction, map: "fk_qr_codes_evse_id_station_id_organization_id_evses")
+  connector        Connector? @relation("R_qr_codes_connector_id_evse_id_connectors", fields: [connector_id, evse_id], references: [id, evse_id], onDelete: Restrict, onUpdate: NoAction, map: "fk_qr_codes_connector_id_evse_id_connectors")
+  station          Station    @relation("R_qr_codes_station_id_organization_id_stations", fields: [station_id, organization_id], references: [id, organization_id], onDelete: Restrict, onUpdate: NoAction, map: "fk_qr_codes_station_id_organization_id_stations")
+
+  @@unique([public_code_hash], map: "uq_qr_codes_public_code_hash")
+  @@map("qr_codes")
+}
+
+model ChargingToken {
+  id                      String                  @id @default(uuid()) @db.Uuid
+  user_id                 String                  @db.Uuid
+  token_uid_hash          String                  @db.VarChar(255)
+  token_type              String                  @db.VarChar(20)
+  issuer_organization_id  String?                 @db.Uuid
+  status                  String                  @db.VarChar(20)
+  valid_from              DateTime?               @db.Timestamptz(6)
+  valid_until             DateTime?               @db.Timestamptz(6)
+  last_used_at            DateTime?               @db.Timestamptz(6)
+  created_at              DateTime                @default(now()) @db.Timestamptz(6)
+  updated_at              DateTime                @default(now()) @updatedAt @db.Timestamptz(6)
+  charging_authorizations ChargingAuthorization[] @relation("R_charging_authorizations_charging_token_id_user_id_charging_tokens")
+  charging_sessions       ChargingSession[]       @relation("R_charging_sessions_charging_token_id_user_id_charging_tokens")
+  issuer_organization     Organization?           @relation("R_charging_tokens_issuer_organization_id_organizations", fields: [issuer_organization_id], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_charging_tokens_issuer_organization_id_organizations")
+  user                    User                    @relation("R_charging_tokens_user_id_users", fields: [user_id], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_charging_tokens_user_id_users")
+
+  @@unique([id, user_id], map: "uq_charging_tokens_id_user_id")
+  @@unique([token_uid_hash], map: "uq_charging_tokens_token_uid_hash")
+  @@index([issuer_organization_id], map: "ix_charging_tokens_issuer_organization_id")
+  @@index([user_id], map: "ix_charging_tokens_user_id")
+  @@map("charging_tokens")
+}
+
+model ChargingAuthorization {
+  id                   String            @id @default(uuid()) @db.Uuid
+  user_id              String            @db.Uuid
+  charging_token_id    String?           @db.Uuid
+  organization_id      String            @db.Uuid
+  station_id           String            @db.Uuid
+  charging_device_id   String            @db.Uuid
+  evse_id              String            @db.Uuid
+  connector_id         String            @db.Uuid
+  vehicle_id           String?           @db.Uuid
+  authorization_method String            @db.VarChar(30)
+  status               String            @db.VarChar(20)
+  reason_code          String?           @db.VarChar(100)
+  authorized_at        DateTime?         @db.Timestamptz(6)
+  expires_at           DateTime          @db.Timestamptz(6)
+  created_at           DateTime          @default(now()) @db.Timestamptz(6)
+  updated_at           DateTime          @default(now()) @updatedAt @db.Timestamptz(6)
+  charging_sessions    ChargingSession[] @relation("R_charging_sessions_authorization_id_user_id_station_id_evse_id_connector_id_organiza_56c3e2aba78e")
+  connector            Connector         @relation("R_charging_authorizations_connector_id_evse_id_charging_device_id_station_id_organization_id_connectors", fields: [connector_id, evse_id, charging_device_id, station_id, organization_id], references: [id, evse_id, charging_device_id, station_id, organization_id], onDelete: Restrict, onUpdate: NoAction, map: "fk_charging_authorizations_connector_id_evse_id_c_1844bdfa94")
+  charging_token       ChargingToken?    @relation("R_charging_authorizations_charging_token_id_user_id_charging_tokens", fields: [charging_token_id, user_id], references: [id, user_id], onDelete: Restrict, onUpdate: NoAction, map: "fk_charging_authorizations_charging_token_id_user_e3e3d93c43")
+  vehicle              Vehicle?          @relation("R_charging_authorizations_vehicle_id_user_id_vehicles", fields: [vehicle_id, user_id], references: [id, user_id], onDelete: Restrict, onUpdate: NoAction, map: "fk_charging_authorizations_vehicle_id_user_id_vehicles")
+  user                 User              @relation("R_charging_authorizations_user_id_users", fields: [user_id], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_charging_authorizations_user_id_users")
+
+  @@unique([id, user_id, station_id, evse_id, connector_id, organization_id], map: "uq_charging_authorizations_id_user_id_station_id__38c9cf9c0e")
+  @@index([user_id, created_at(sort: Desc)], map: "ix_charging_authorizations_user_id_created_at_DESC")
+  @@index([charging_token_id], map: "ix_charging_authorizations_charging_token_id")
+  @@index([vehicle_id], map: "ix_charging_authorizations_vehicle_id")
+  @@map("charging_authorizations")
+}
+
+model ChargingSession {
+  id                           String                      @id @default(uuid()) @db.Uuid
+  organization_id              String                      @db.Uuid
+  user_id                      String                      @db.Uuid
+  vehicle_id                   String?                     @db.Uuid
+  station_id                   String                      @db.Uuid
+  charging_device_id           String                      @db.Uuid
+  evse_id                      String                      @db.Uuid
+  connector_id                 String                      @db.Uuid
+  charging_token_id            String?                     @db.Uuid
+  reservation_id               String?                     @db.Uuid
+  authorization_id             String?                     @db.Uuid
+  protocol_transaction_id      String?                     @db.VarChar(150)
+  status                       String                      @db.VarChar(25)
+  start_source                 String                      @db.VarChar(30)
+  started_at                   DateTime?                   @db.Timestamptz(6)
+  stopped_at                   DateTime?                   @db.Timestamptz(6)
+  start_meter_wh               Decimal?                    @db.Decimal(20, 6)
+  end_meter_wh                 Decimal?                    @db.Decimal(20, 6)
+  energy_kwh                   Decimal?                    @db.Decimal(20, 6)
+  duration_seconds             BigInt?                     @db.BigInt
+  failure_code                 String?                     @db.VarChar(100)
+  failure_reason               String?
+  completed_at                 DateTime?                   @db.Timestamptz(6)
+  created_at                   DateTime                    @default(now()) @db.Timestamptz(6)
+  updated_at                   DateTime                    @default(now()) @updatedAt @db.Timestamptz(6)
+  authorization                ChargingAuthorization?      @relation("R_charging_sessions_authorization_id_user_id_station_id_evse_id_connector_id_organiza_56c3e2aba78e", fields: [authorization_id, user_id, station_id, evse_id, connector_id, organization_id], references: [id, user_id, station_id, evse_id, connector_id, organization_id], onDelete: Restrict, onUpdate: NoAction, map: "fk_charging_sessions_authorization_id_user_id_sta_b1c7d66703")
+  connector                    Connector                   @relation("R_charging_sessions_connector_id_evse_id_charging_device_id_station_id_organization_id_connectors", fields: [connector_id, evse_id, charging_device_id, station_id, organization_id], references: [id, evse_id, charging_device_id, station_id, organization_id], onDelete: Restrict, onUpdate: NoAction, map: "fk_charging_sessions_connector_id_evse_id_chargin_64ba838358")
+  reservation                  Reservation?                @relation("R_charging_sessions_reservation_id_user_id_station_id_evse_id_organization_id_reservations", fields: [reservation_id, user_id, station_id, evse_id, organization_id], references: [id, user_id, station_id, evse_id, organization_id], onDelete: Restrict, onUpdate: NoAction, map: "fk_charging_sessions_reservation_id_user_id_stati_e96a1d258c")
+  coupon_redemptions           CouponRedemption[]          @relation("R_coupon_redemptions_charging_session_id_user_id_organization_id_charging_sessions")
+  invoices                     Invoice[]                   @relation("R_invoices_charging_session_id_user_id_organization_id_charging_sessions")
+  payment_intents              PaymentIntent[]             @relation("R_payment_intents_charging_session_id_user_id_organization_id_charging_sessions")
+  station_reviews              StationReview[]             @relation("R_station_reviews_charging_session_id_user_id_station_id_charging_sessions")
+  support_tickets              SupportTicket[]             @relation("R_support_tickets_charging_session_id_station_id_organization_id_charging_sessions")
+  charger_commands             ChargerCommand[]            @relation("R_charger_commands_charging_session_id_organization_id_charging_sessions")
+  charging_session_events      ChargingSessionEvent[]      @relation("R_charging_session_events_charging_session_id_organization_id_charging_sessions")
+  charging_token               ChargingToken?              @relation("R_charging_sessions_charging_token_id_user_id_charging_tokens", fields: [charging_token_id, user_id], references: [id, user_id], onDelete: Restrict, onUpdate: NoAction, map: "fk_charging_sessions_charging_token_id_user_id_ch_43d81a2379")
+  vehicle                      Vehicle?                    @relation("R_charging_sessions_vehicle_id_user_id_vehicles", fields: [vehicle_id, user_id], references: [id, user_id], onDelete: Restrict, onUpdate: NoAction, map: "fk_charging_sessions_vehicle_id_user_id_vehicles")
+  meter_values                 MeterValue[]                @relation("R_meter_values_charging_session_id_organization_id_charging_sessions")
+  session_tariff_snapshots     SessionTariffSnapshot[]     @relation("R_session_tariff_snapshots_charging_session_id_organization_id_charging_sessions")
+  wallet_transactions          WalletTransaction[]         @relation("R_wallet_transactions_charging_session_id_user_id_charging_sessions")
+  charging_session_adjustments ChargingSessionAdjustment[] @relation("R_charging_session_adjustments_charging_session_id_charging_sessions")
+  user                         User                        @relation("R_charging_sessions_user_id_users", fields: [user_id], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_charging_sessions_user_id_users")
+
+  @@unique([id, organization_id], map: "uq_charging_sessions_id_organization_id")
+  @@unique([id, station_id, organization_id], map: "uq_charging_sessions_id_station_id_organization_id")
+  @@unique([id, user_id], map: "uq_charging_sessions_id_user_id")
+  @@unique([id, user_id, organization_id], map: "uq_charging_sessions_id_user_id_organization_id")
+  @@unique([id, user_id, station_id], map: "uq_charging_sessions_id_user_id_station_id")
+  @@unique([id, user_id, station_id, evse_id, connector_id, organization_id], map: "uq_charging_sessions_id_user_id_station_id_evse_i_6fd1a35d0d")
+  @@index([organization_id, created_at(sort: Desc)], map: "ix_charging_sessions_organization_id_created_at_DESC")
+  @@index([station_id, created_at(sort: Desc)], map: "ix_charging_sessions_station_id_created_at_DESC")
+  @@index([user_id, created_at(sort: Desc)], map: "ix_charging_sessions_user_id_created_at_DESC")
+  @@index([authorization_id], map: "ix_charging_sessions_authorization_id")
+  @@index([charging_token_id], map: "ix_charging_sessions_charging_token_id")
+  @@index([reservation_id], map: "ix_charging_sessions_reservation_id")
+  @@index([vehicle_id], map: "ix_charging_sessions_vehicle_id")
+  @@map("charging_sessions")
+}
+
+model SessionTariffSnapshot {
+  id                  String          @id @default(uuid()) @db.Uuid
+  organization_id     String          @db.Uuid
+  charging_session_id String          @db.Uuid
+  tariff_id           String?         @db.Uuid
+  currency            String          @db.Char(3)
+  snapshot            Json            @db.JsonB
+  calculated_at       DateTime        @db.Timestamptz(6)
+  created_at          DateTime        @default(now()) @db.Timestamptz(6)
+  updated_at          DateTime        @default(now()) @updatedAt @db.Timestamptz(6)
+  charging_session    ChargingSession @relation("R_session_tariff_snapshots_charging_session_id_organization_id_charging_sessions", fields: [charging_session_id, organization_id], references: [id, organization_id], onDelete: Restrict, onUpdate: NoAction, map: "fk_session_tariff_snapshots_charging_session_id_o_8db19da69e")
+  tariff              Tariff?         @relation("R_session_tariff_snapshots_tariff_id_organization_id_tariffs", fields: [tariff_id, organization_id], references: [id, organization_id], onDelete: Restrict, onUpdate: NoAction, map: "fk_session_tariff_snapshots_tariff_id_organizatio_09b1d456d1")
+  organization        Organization    @relation("R_session_tariff_snapshots_organization_id_organizations", fields: [organization_id], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_session_tariff_snapshots_organization_id_organizations")
+
+  @@unique([charging_session_id], map: "uq_session_tariff_snapshots_charging_session_id")
+  @@index([organization_id], map: "ix_session_tariff_snapshots_organization_id")
+  @@index([tariff_id], map: "ix_session_tariff_snapshots_tariff_id")
+  @@map("session_tariff_snapshots")
+}
+
+model MeterValue {
+  id                  String          @id @default(uuid()) @db.Uuid
+  organization_id     String          @db.Uuid
+  charging_session_id String          @db.Uuid
+  charging_device_id  String          @db.Uuid
+  station_id          String          @db.Uuid
+  evse_id             String          @db.Uuid
+  connector_id        String          @db.Uuid
+  measured_at         DateTime        @db.Timestamptz(6)
+  measurand           String          @db.VarChar(80)
+  value               Decimal         @db.Decimal(24, 8)
+  unit                String          @db.VarChar(20)
+  context             String?         @db.VarChar(50)
+  phase               String?         @db.VarChar(20)
+  source_protocol     String          @db.VarChar(20)
+  source_message_key  String?         @db.VarChar(255)
+  raw_event_id        String?         @db.Uuid
+  created_at          DateTime        @default(now()) @db.Timestamptz(6)
+  connector           Connector       @relation("R_meter_values_connector_id_evse_id_charging_device_id_station_id_organization_id_connectors", fields: [connector_id, evse_id, charging_device_id, station_id, organization_id], references: [id, evse_id, charging_device_id, station_id, organization_id], onDelete: Restrict, onUpdate: NoAction, map: "fk_meter_values_connector_id_evse_id_charging_dev_c06391eab1")
+  raw_event           ChargerEvent?   @relation("R_meter_values_raw_event_id_organization_id_charger_events", fields: [raw_event_id, organization_id], references: [id, organization_id], onDelete: Restrict, onUpdate: NoAction, map: "fk_meter_values_raw_event_id_organization_id_charger_events")
+  charging_session    ChargingSession @relation("R_meter_values_charging_session_id_organization_id_charging_sessions", fields: [charging_session_id, organization_id], references: [id, organization_id], onDelete: Restrict, onUpdate: NoAction, map: "fk_meter_values_charging_session_id_organization__4cd58e5789")
+
+  @@index([charging_device_id, measured_at(sort: Desc)], map: "ix_meter_values_charging_device_id_measured_at_DESC")
+  @@index([charging_session_id, measured_at], map: "ix_meter_values_charging_session_id_measured_at")
+  @@index([raw_event_id], map: "ix_meter_values_raw_event_id")
+  @@map("meter_values")
+}
+
+model ChargingSessionEvent {
+  id                  String          @id @default(uuid()) @db.Uuid
+  organization_id     String          @db.Uuid
+  charging_session_id String          @db.Uuid
+  event_type          String          @db.VarChar(80)
+  previous_status     String?         @db.VarChar(25)
+  new_status          String?         @db.VarChar(25)
+  event_data          Json            @default("{}") @db.JsonB
+  occurred_at         DateTime        @db.Timestamptz(6)
+  source              String          @db.VarChar(30)
+  created_at          DateTime        @default(now()) @db.Timestamptz(6)
+  charging_session    ChargingSession @relation("R_charging_session_events_charging_session_id_organization_id_charging_sessions", fields: [charging_session_id, organization_id], references: [id, organization_id], onDelete: Restrict, onUpdate: NoAction, map: "fk_charging_session_events_charging_session_id_or_9105100827")
+
+  @@index([charging_session_id, occurred_at], map: "ix_charging_session_events_charging_session_id_occurred_at")
+  @@map("charging_session_events")
+}
+
+model ChargingSessionAdjustment {
+  id                  String          @id @default(uuid()) @db.Uuid
+  charging_session_id String          @db.Uuid
+  adjustment_type     String          @db.VarChar(30)
+  amount              Decimal         @db.Decimal(20, 6)
+  currency            String          @db.Char(3)
+  reason              String
+  approved_by_user_id String?         @db.Uuid
+  created_at          DateTime        @default(now()) @db.Timestamptz(6)
+  charging_session    ChargingSession @relation("R_charging_session_adjustments_charging_session_id_charging_sessions", fields: [charging_session_id], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_charging_session_adjustments_charging_session__aa08d8a184")
+  approved_by_user    User?           @relation("R_charging_session_adjustments_approved_by_user_id_users", fields: [approved_by_user_id], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_charging_session_adjustments_approved_by_user_id_users")
+
+  @@index([approved_by_user_id], map: "ix_charging_session_adjustments_approved_by_user_id")
+  @@index([charging_session_id], map: "ix_charging_session_adjustments_charging_session_id")
+  @@map("charging_session_adjustments")
+}

@@ -1,0 +1,55 @@
+// Operations domain models. SQL-only constraints live in prisma/migrations.
+
+model AuditLog {
+  id              String        @id @default(uuid()) @db.Uuid
+  organization_id String?       @db.Uuid
+  actor_user_id   String?       @db.Uuid
+  action          String        @db.VarChar(120)
+  resource_type   String        @db.VarChar(100)
+  resource_id     String?       @db.Uuid
+  ip_address      String?       @db.Inet
+  user_agent      String?
+  before_data     Json?         @db.JsonB
+  after_data      Json?         @db.JsonB
+  occurred_at     DateTime      @db.Timestamptz(6)
+  created_at      DateTime      @default(now()) @db.Timestamptz(6)
+  organization    Organization? @relation("R_audit_logs_organization_id_organizations", fields: [organization_id], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_audit_logs_organization_id_organizations")
+  actor_user      User?         @relation("R_audit_logs_actor_user_id_users", fields: [actor_user_id], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_audit_logs_actor_user_id_users")
+
+  @@index([organization_id, occurred_at(sort: Desc)], map: "ix_audit_logs_organization_id_occurred_at_DESC")
+  @@index([actor_user_id], map: "ix_audit_logs_actor_user_id")
+  @@map("audit_logs")
+}
+
+model IdempotencyKey {
+  id              String   @id @default(uuid()) @db.Uuid
+  scope           String   @db.VarChar(100)
+  idempotency_key String   @db.VarChar(150)
+  request_hash    String   @db.VarChar(255)
+  response_code   Int?     @db.Integer
+  response_body   Json?    @db.JsonB
+  status          String   @db.VarChar(20)
+  expires_at      DateTime @db.Timestamptz(6)
+  created_at      DateTime @default(now()) @db.Timestamptz(6)
+  updated_at      DateTime @default(now()) @updatedAt @db.Timestamptz(6)
+
+  @@unique([scope, idempotency_key], map: "uq_idempotency_keys_scope_idempotency_key")
+  @@map("idempotency_keys")
+}
+
+model OutboxEvent {
+  id               String    @id @default(uuid()) @db.Uuid
+  aggregate_type   String    @db.VarChar(100)
+  aggregate_id     String    @db.Uuid
+  event_type       String    @db.VarChar(120)
+  payload          Json      @db.JsonB
+  occurred_at      DateTime  @db.Timestamptz(6)
+  published_at     DateTime? @db.Timestamptz(6)
+  publish_attempts Int       @default(0) @db.Integer
+  last_error       String?
+  created_at       DateTime  @default(now()) @db.Timestamptz(6)
+  updated_at       DateTime  @default(now()) @updatedAt @db.Timestamptz(6)
+
+  @@index([occurred_at], map: "ix_outbox_events_occurred_at")
+  @@map("outbox_events")
+}

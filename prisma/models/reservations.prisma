@@ -1,0 +1,76 @@
+// Reservations domain models. SQL-only constraints live in prisma/migrations.
+
+model ReservationPolicy {
+  id                          String       @id @default(uuid()) @db.Uuid
+  organization_id             String       @db.Uuid
+  enabled                     Boolean      @default(false)
+  max_duration_minutes        Int          @db.Integer
+  max_advance_days            Int          @db.Integer
+  grace_period_minutes        Int          @default(0) @db.Integer
+  cancellation_cutoff_minutes Int          @default(0) @db.Integer
+  no_show_behavior            String       @db.VarChar(30)
+  reservation_fee             Decimal      @default(0) @db.Decimal(20, 6)
+  currency                    String       @db.Char(3)
+  status                      String       @db.VarChar(20)
+  created_at                  DateTime     @default(now()) @db.Timestamptz(6)
+  updated_at                  DateTime     @default(now()) @updatedAt @db.Timestamptz(6)
+  organization                Organization @relation("R_reservation_policies_organization_id_organizations", fields: [organization_id], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_reservation_policies_organization_id_organizations")
+
+  @@unique([organization_id], map: "uq_reservation_policies_organization_id")
+  @@map("reservation_policies")
+}
+
+model Reservation {
+  id                  String              @id @default(uuid()) @db.Uuid
+  organization_id     String              @db.Uuid
+  user_id             String              @db.Uuid
+  vehicle_id          String?             @db.Uuid
+  station_id          String              @db.Uuid
+  charging_device_id  String              @db.Uuid
+  evse_id             String              @db.Uuid
+  connector_id        String?             @db.Uuid
+  reservation_code    String              @db.VarChar(40)
+  status              String              @db.VarChar(20)
+  starts_at           DateTime            @db.Timestamptz(6)
+  ends_at             DateTime            @db.Timestamptz(6)
+  policy_snapshot     Json                @db.JsonB
+  reservation_fee     Decimal             @default(0) @db.Decimal(20, 6)
+  currency            String              @db.Char(3)
+  cancelled_at        DateTime?           @db.Timestamptz(6)
+  cancellation_reason String?
+  created_at          DateTime            @default(now()) @db.Timestamptz(6)
+  updated_at          DateTime            @default(now()) @updatedAt @db.Timestamptz(6)
+  charging_sessions   ChargingSession[]   @relation("R_charging_sessions_reservation_id_user_id_station_id_evse_id_organization_id_reservations")
+  connector           Connector?          @relation("R_reservations_connector_id_evse_id_charging_device_id_station_id_organization_id_connectors", fields: [connector_id, evse_id, charging_device_id, station_id, organization_id], references: [id, evse_id, charging_device_id, station_id, organization_id], onDelete: Restrict, onUpdate: NoAction, map: "fk_reservations_connector_id_evse_id_charging_dev_969fdf5463")
+  evse                Evse                @relation("R_reservations_evse_id_charging_device_id_station_id_organization_id_evses", fields: [evse_id, charging_device_id, station_id, organization_id], references: [id, charging_device_id, station_id, organization_id], onDelete: Restrict, onUpdate: NoAction, map: "fk_reservations_evse_id_charging_device_id_statio_b3bf90f74a")
+  coupon_redemptions  CouponRedemption[]  @relation("R_coupon_redemptions_reservation_id_user_id_organization_id_reservations")
+  invoices            Invoice[]           @relation("R_invoices_reservation_id_user_id_organization_id_reservations")
+  payment_intents     PaymentIntent[]     @relation("R_payment_intents_reservation_id_user_id_organization_id_reservations")
+  vehicle             Vehicle?            @relation("R_reservations_vehicle_id_user_id_vehicles", fields: [vehicle_id, user_id], references: [id, user_id], onDelete: Restrict, onUpdate: NoAction, map: "fk_reservations_vehicle_id_user_id_vehicles")
+  wallet_transactions WalletTransaction[] @relation("R_wallet_transactions_reservation_id_user_id_reservations")
+  reservation_events  ReservationEvent[]  @relation("R_reservation_events_reservation_id_reservations")
+  user                User                @relation("R_reservations_user_id_users", fields: [user_id], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_reservations_user_id_users")
+
+  @@unique([id, user_id], map: "uq_reservations_id_user_id")
+  @@unique([id, user_id, organization_id], map: "uq_reservations_id_user_id_organization_id")
+  @@unique([id, user_id, station_id, evse_id, organization_id], map: "uq_reservations_id_user_id_station_id_evse_id_org_9fa8c4c08b")
+  @@unique([reservation_code], map: "uq_reservations_reservation_code")
+  @@index([user_id], map: "ix_reservations_user_id")
+  @@index([vehicle_id], map: "ix_reservations_vehicle_id")
+  @@map("reservations")
+}
+
+model ReservationEvent {
+  id              String      @id @default(uuid()) @db.Uuid
+  reservation_id  String      @db.Uuid
+  event_type      String      @db.VarChar(50)
+  previous_status String?     @db.VarChar(20)
+  new_status      String?     @db.VarChar(20)
+  event_data      Json        @default("{}") @db.JsonB
+  occurred_at     DateTime    @db.Timestamptz(6)
+  created_at      DateTime    @default(now()) @db.Timestamptz(6)
+  reservation     Reservation @relation("R_reservation_events_reservation_id_reservations", fields: [reservation_id], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_reservation_events_reservation_id_reservations")
+
+  @@index([reservation_id, occurred_at], map: "ix_reservation_events_reservation_id_occurred_at")
+  @@map("reservation_events")
+}
