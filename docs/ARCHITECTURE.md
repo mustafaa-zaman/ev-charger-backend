@@ -1,0 +1,96 @@
+# EV Charging Platform — Backend Architecture
+
+**Status:** Documentation design only. Backend implementation has not started.
+**Related:** [Project requirements](PROJECT-DETAILS.md), [database](DATABASE.md), [rules](RULES.md), [safety](SAFETY.md).
+
+## Product and ownership model
+
+The platform serves EV drivers globally through one React Native/Expo customer app, one Super Admin dashboard and organization dashboards. Direct charging companies, franchises and direct partners all use the same organizations model, dashboard, backend, OCPP integration and tenant boundaries. An employee can belong to several organizations, with separate access in each; station-limited employees can operate assigned stations only. Customers are global users and can charge across eligible public organizations.
+
+Independent external networks run their own backend. Their future OCPI or agreed integration is distinct from a direct organization and is not part of the initial database schema. UPI is available only in markets/providers that support it; cards and other payment methods are provider-dependent. Currency, tax, timezone and connector standards vary by location.
+
+## Initial architectural decisions
+
+| Concern | Decision |
+|---|---|
+| Backend | One Node.js, TypeScript, NestJS application with Fastify adapter |
+| Structure | Modular monolith; business domains are modules, not separate services |
+| Data | PostgreSQL + PostGIS; Prisma ORM plus reviewed native SQL for spatial, exclusion, partial-index and RLS features |
+| Charger connectivity | Internal isolated OCPP module with separate OCPP 1.6J and 2.0.1 adapters |
+| Async work | Durable database transactions/outbox for critical work; internal background processing initially |
+| Redis/BullMQ | Introduce only when workload/retry needs justify them; never money/session source of truth |
+| Realtime | Authenticated API WebSocket or SSE for live session updates |
+| Payments | Provider abstraction for region-appropriate UPI/cards, verified webhooks and reconciliation |
+| Files | External object storage through a provider-neutral interface |
+| Deployment | Stateless HTTP API, environment configuration, connection pooling and container-ready packaging; no selected cloud provider |
+
+Persistent OCPP WebSocket connections initially terminate in the same backend process. Its charger identity, command-routing and normalized-event interfaces must allow later extraction into an independent gateway without rewriting charging business rules. A DB connection_status field is a current-state projection; it cannot route commands across several gateway instances. If multi-instance gateway scaling is needed, introduce a fenced ephemeral connection registry and reconciliation then.
+
+OCPP is the first external integration priority. OCPP 1.6J and 2.0.1 have distinct message and transaction semantics; actual support may be staged against validated hardware and simulators. OCPI remains a planned future integration boundary, not an initial roaming implementation.
+
+## Logical boundaries
+
+- Identity: OTP, verified login, rotating sessions and user ownership.
+- Organization access: platform roles, organization membership, role permissions and station staff assignments. Global platform authority never follows automatically from organization membership.
+- Stations and hardware: geospatial search, station content, device/EVSE/connector identity, capability and fresh availability.
+- OCPP: authenticated charger connections, version-specific validation and adapters, heartbeats, status, commands, transactions, meter evidence and basic diagnostics.
+- Charging: authorization, QR resolution, physical session state machine, idempotency and reconciliation.
+- Reservations: operator policy, charger capability, EVSE-level booking and exclusion constraints.
+- Pricing and finance: tariffs and snapshots, region-aware tax, provider payments, wallet posting, invoice settlement and refunds.
+- Customer services: vehicles, favorites, reviews, promotions, notifications and support.
+- Future external networks: a clean OCPI/partner API interface for location, tariff, capability, session and CDR exchange once an agreement exists.
+
+Modules expose explicit business interfaces. Transactions enforce cross-module invariants for charging, reservation and money; a module cannot directly edit another domain's authoritative state.
+
+## Core flows
+
+### Nearby stations
+
+1. App sends current or manually chosen coordinates, bounded radius and filters. It need not save a live location in a user profile.
+2. API uses PostGIS ST_DWithin on stations.location with a GiST index; filters public/active stations and optional country/operator criteria.
+3. API derives availability from current connector and device states, considering heartbeat/status freshness; stale/offline connectors are UNKNOWN.
+4. API returns one marker per station with distance, connector/power summaries, availability counts and an applicable price indication when known.
+5. App requests station details and directions separately. Road distance/time require a routing provider.
+
+The station_availability read model is deferred until measured map-query cost justifies it.
+
+### Direct OCPP charging
+
+Scan QR or select resource -> validate user, station, connector, capability, tariff, reservation and funding rule -> create authorization, pending session and durable outbox event in one DB transaction -> route version-specific command to the authenticated charger -> record command acknowledgement -> wait for charger transaction evidence -> enter CHARGING -> ingest timestamped meter values -> receive final transaction/meter evidence -> enter COMPLETED -> calculate from immutable tariff snapshot -> capture/debit once -> allocate settled funds to invoice -> notify customer.
+
+Command acceptance never proves physical start or stop. Reconnects, timeouts, duplicate and delayed messages need idempotent processing and an explicit unresolved/reconciliation path. A completed physical session stays completed even when payment fails.
+
+### Reservations
+
+Use the organization's reusable policy, station availability and actual charger reservation capability. Lock/validate the EVSE and time interval; PostgreSQL exclusion constraint prevents overlapping confirmed/active bookings. Preserve applied policy snapshot on the booking. Mark confirmed only after required hardware acknowledgement; expiry/cancellation/no-show update status and any financial effects through traceable records.
+
+### Finance
+
+Provider payment intents and attempts are separate from wallet transactions. Verify incoming payment webhook signatures and deduplicate provider events. Wallet debits use transaction locks, nonnegative balance checks and immutable balanced postings. Invoice settlements explicitly reference either a captured provider payment or a posted wallet debit; multiple allocations may fund one invoice. Refunds and credit notes preserve original records. Payment, billing and physical charging statuses stay separate.
+
+## Data and reliability rules
+
+PostgreSQL is authoritative for charging, reservation and financial facts. The schema uses real composite FKs for organization/station/device/EVSE/connector ownership, RLS as defense in depth, unique active-resource constraints, reservation exclusion constraints, idempotency keys and audit logs. Transactional outbox rows are committed with critical state changes; internal processing must retry and expose failures durably. Fire-and-forget in-memory tasks are not suitable for payment-critical work.
+
+Meter readings, charging events and raw accepted OCPP evidence remain available according to agreed retention. High-volume tables start unpartitioned. Partitioning, read models, Redis/BullMQ, separate workers and a separate OCPP gateway are scaling decisions based on actual workload, not initial setup requirements. Backups require tested restores. Runtime DB credentials must not own tables or bypass RLS.
+
+## Security boundaries
+
+Customer APIs require ownership checks; organization actions require membership, permission and station scope; platform-wide actions require explicit platform roles. Chargers authenticate with device-specific credentials over WSS/TLS. QR content identifies a resource but does not authorize charging. Payment webhooks are verified before effects. Secrets and sensitive customer data are protected and redacted. See [SAFETY.md](SAFETY.md) for threat controls.
+
+## Future implementation priority (documentation only)
+
+1. Backend foundation and authentication.
+2. Organizations, access, stations, vehicles, chargers, EVSEs, connectors and tariffs.
+3. OCPP adapters with simulator/hardware validation, commands, sessions and meter evidence.
+4. QR charging, reservations, live state and history.
+5. Payments, wallet, reconciliation, tax and invoices.
+6. Customer notifications, favorites, reviews, promotions and support.
+7. Agreed external-network OCPI integration.
+8. Performance, security, recovery and scaling changes justified by evidence.
+
+This sequence does not authorize project setup or code generation.
+
+## Decisions needing confirmation
+
+Initial hardware and supported commands, first launch markets/payment providers, reservation fees and timing, wallet operating/legal model, local invoice/tax rules, external network agreements, SLA/traffic estimates and data-retention periods.
