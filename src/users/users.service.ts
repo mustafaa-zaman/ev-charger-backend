@@ -1,6 +1,7 @@
 import { BadRequestException, Inject, Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service.js';
 import type { UpdateProfileDto } from './users.dto.js';
+import { paginated } from '../api-response.js';
 
 const profileSelect = {
   id: true, first_name: true, last_name: true, email: true, phone_e164: true,
@@ -47,13 +48,20 @@ export class UsersService {
     });
   }
 
-  async sessions(userId: string) {
-    return this.prisma.withRlsContext({ userId }, (tx) => tx.userSession.findMany({
-      where: { user_id: userId, revoked_at: null, expires_at: { gt: new Date() } },
-      select: { id: true, device_id: true, device_name: true, platform: true,
-        created_at: true, last_used_at: true, expires_at: true },
-      orderBy: { created_at: 'desc' },
-    }));
+  async sessions(userId: string, page = 1, limit = 20) {
+    return this.prisma.withRlsContext({ userId }, async (tx) => {
+      const where = { user_id: userId, revoked_at: null, expires_at: { gt: new Date() } };
+      const [total, data] = await Promise.all([
+        tx.userSession.count({ where }),
+        tx.userSession.findMany({ where,
+          select: { id: true, device_id: true, device_name: true, platform: true,
+            created_at: true, last_used_at: true, expires_at: true },
+          orderBy: [{ created_at: 'desc' }, { id: 'desc' }],
+          skip: (page - 1) * limit, take: limit,
+        }),
+      ]);
+      return paginated(data, page, limit, total);
+    });
   }
 
   async revokeSession(userId: string, sessionId: string): Promise<void> {

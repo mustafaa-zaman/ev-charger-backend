@@ -8,6 +8,7 @@ import pg from 'pg';
 import { Test } from '@nestjs/testing';
 import { ValidationPipe, VersioningType } from '@nestjs/common';
 import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
+import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 
 if (process.env.DB_VERIFY_DATABASE !== 'ev_charger_auth_http_verify') {
   throw new Error('Use disposable ev_charger_auth_http_verify database');
@@ -57,13 +58,29 @@ const call = (method: 'GET' | 'POST' | 'PATCH' | 'DELETE', path: string, payload
   app.inject({ method, url: `/api/v1${path}`, payload,
     headers: token ? { authorization: `Bearer ${token}` } : undefined });
 try {
-  assert.equal((await call('GET', '/users/me')).statusCode, 401);
-  assert.equal((await call('POST', '/auth/otp/request', { channel: 'EMAIL' })).statusCode, 400);
+  const unauthenticated = await call('GET', '/users/me');
+  assert.equal(unauthenticated.statusCode, 401);
+  assert.deepEqual(Object.keys(unauthenticated.json()).sort(), ['data', 'error', 'message', 'success']);
+  assert.equal(unauthenticated.json().success, false);
+  assert.equal(unauthenticated.json().data, null);
+  const invalidRequest = await call('POST', '/auth/otp/request', { channel: 'EMAIL' });
+  assert.equal(invalidRequest.statusCode, 400);
+  assert.equal(invalidRequest.json().error.code, 'VALIDATION_ERROR');
+  const health = await call('GET', '/health/live');
+  assert.deepEqual(health.json(), { status: 'ok' });
+  const openApi = SwaggerModule.createDocument(app, new DocumentBuilder().setTitle('Test API')
+    .setVersion('1').addBearerAuth().build());
+  const loginResponse = openApi.paths['/api/v1/auth/otp/verify']?.post?.responses?.['200'];
+  assert.ok(loginResponse && 'content' in loginResponse);
+  assert.ok(openApi.paths['/api/v1/users/me/sessions']?.get?.responses?.['200']);
+  assert.ok(openApi.components?.schemas?.AuthTokensDto);
+  assert.ok(openApi.components?.schemas?.ApiErrorResponseDto);
   const requested = await call('POST', '/auth/otp/request', {
     channel: 'EMAIL', destination: 'http-test@example.com',
   });
   assert.equal(requested.statusCode, 202, requested.body);
-  const challengeId = requested.json().challengeId;
+  assert.equal(requested.json().success, true);
+  const challengeId = requested.json().data.challengeId;
   assert.match(deliveredCode, /^\d{6}$/);
   const wrong = deliveredCode === '000000' ? '000001' : '000000';
   assert.equal((await call('POST', '/auth/otp/verify', {
@@ -74,48 +91,66 @@ try {
     code: deliveredCode, firstName: 'HTTP', deviceId: 'test-phone',
   });
   assert.equal(verified.statusCode, 200, verified.body);
-  const { accessToken, refreshToken, userId } = verified.json();
-  assert.equal((await call('GET', '/users/me', undefined, accessToken)).json().email, 'http-test@example.com');
+  const { accessToken, refreshToken, userId } = verified.json().data;
+  assert.equal((await call('GET', '/users/me', undefined, accessToken)).json().data.email, 'http-test@example.com');
   const updated = await call('PATCH', '/users/me', { firstName: 'Updated' }, accessToken);
   assert.equal(updated.statusCode, 200, updated.body);
-  assert.equal(updated.json().first_name, 'Updated');
+  assert.equal(updated.json().data.first_name, 'Updated');
   const sessions = await call('GET', '/users/me/sessions', undefined, accessToken);
   assert.equal(sessions.statusCode, 200, sessions.body);
-  assert.equal(sessions.json().length, 1);
-  assert.equal(sessions.json()[0].device_id, 'test-phone');
+  assert.equal(sessions.json().data.length, 1);
+  assert.deepEqual(sessions.json().meta, { page: 1, limit: 20, total: 1, totalPages: 1 });
+  const emptyPage = await call('GET', '/users/me/sessions?page=2&limit=1', undefined, accessToken);
+  assert.equal(emptyPage.statusCode, 200, emptyPage.body);
+  assert.deepEqual(emptyPage.json().data, []);
+  assert.deepEqual(emptyPage.json().meta, { page: 2, limit: 1, total: 1, totalPages: 1 });
+  assert.equal((await call('GET', '/users/me/sessions?page=0', undefined, accessToken)).statusCode, 400);
+  assert.equal(sessions.json().data[0].device_id, 'test-phone');
   const rotated = await call('POST', '/auth/refresh', { refreshToken });
   assert.equal(rotated.statusCode, 200, rotated.body);
-  assert.notEqual(rotated.json().refreshToken, refreshToken);
-  assert.equal((await call('POST', '/auth/refresh', { refreshToken })).statusCode, 409);
+  assert.notEqual(rotated.json().data.refreshToken, refreshToken);
+  const concurrent = await call('POST', '/auth/refresh', { refreshToken });
+  assert.equal(concurrent.statusCode, 409);
+  assert.equal(concurrent.json().error.code, 'REFRESH_IN_PROGRESS');
+  let socialSessionId = '';
   for (const provider of ['GOOGLE', 'APPLE'] as const) {
     const socialNonce = await call('POST', '/auth/social/nonce');
     assert.equal(socialNonce.statusCode, 201, socialNonce.body);
-    const idToken = await signSocial(provider, socialNonce.json().nonce);
+    const idToken = await signSocial(provider, socialNonce.json().data.nonce);
     const socialLogin = await call('POST', '/auth/social', {
-      provider, idToken, nonce: socialNonce.json().nonce, firstName: provider,
+      provider, idToken, nonce: socialNonce.json().data.nonce, firstName: provider,
     });
     assert.equal(socialLogin.statusCode, 200, socialLogin.body);
-    assert.equal((await call('GET', '/users/me', undefined, socialLogin.json().accessToken)).json().email,
+    assert.equal((await call('GET', '/users/me', undefined, socialLogin.json().data.accessToken)).json().data.email,
       `${provider.toLowerCase()}-http@example.com`);
+    if (provider === 'GOOGLE') {
+      const socialSessions = await call('GET', '/users/me/sessions', undefined, socialLogin.json().data.accessToken);
+      socialSessionId = socialSessions.json().data[0].id;
+    }
     assert.equal((await call('POST', '/auth/social', {
-      provider, idToken, nonce: socialNonce.json().nonce, firstName: provider,
+      provider, idToken, nonce: socialNonce.json().data.nonce, firstName: provider,
     })).statusCode, 401);
   }
-  const logout = await call('POST', '/auth/logout', {}, rotated.json().accessToken);
-  assert.equal(logout.statusCode, 204, logout.body);
-  assert.equal((await call('GET', '/users/me', undefined, rotated.json().accessToken)).statusCode, 401);
+  const crossUserRevoke = await call('DELETE', `/users/me/sessions/${socialSessionId}`, undefined, accessToken);
+  assert.equal(crossUserRevoke.statusCode, 404);
+  assert.equal(crossUserRevoke.json().error.code, 'SESSION_NOT_FOUND');
+  const logout = await call('POST', '/auth/logout', {}, rotated.json().data.accessToken);
+  assert.equal(logout.statusCode, 200, logout.body);
+  assert.deepEqual(logout.json(), { success: true, message: 'Operation successful', data: null });
+  assert.equal((await call('GET', '/users/me', undefined, rotated.json().data.accessToken)).statusCode, 401);
 
   const requestedAgain = await call('POST', '/auth/otp/request', {
     channel: 'EMAIL', destination: 'http-test@example.com',
   });
   const verifiedAgain = await call('POST', '/auth/otp/verify', {
     channel: 'EMAIL', destination: 'http-test@example.com',
-    challengeId: requestedAgain.json().challengeId, code: deliveredCode,
+    challengeId: requestedAgain.json().data.challengeId, code: deliveredCode,
   });
   assert.equal(verifiedAgain.statusCode, 200, verifiedAgain.body);
-  const close = await call('DELETE', '/users/me', undefined, verifiedAgain.json().accessToken);
-  assert.equal(close.statusCode, 204, close.body);
-  assert.equal((await call('GET', '/users/me', undefined, verifiedAgain.json().accessToken)).statusCode, 401);
+  const close = await call('DELETE', '/users/me', undefined, verifiedAgain.json().data.accessToken);
+  assert.equal(close.statusCode, 202, close.body);
+  assert.equal(close.json().success, true);
+  assert.equal((await call('GET', '/users/me', undefined, verifiedAgain.json().data.accessToken)).statusCode, 401);
   const user = await owner.query('SELECT status FROM users WHERE id=$1', [userId]);
   assert.equal(user.rows[0]?.status, 'CLOSED');
   const phoneRequest = await call('POST', '/auth/otp/request', {
@@ -124,16 +159,17 @@ try {
   assert.equal(phoneRequest.statusCode, 202, phoneRequest.body);
   const phoneLogin = await call('POST', '/auth/otp/verify', {
     channel: 'SMS', destination: '+919876543210',
-    challengeId: phoneRequest.json().challengeId, code: deliveredCode, firstName: 'Phone',
+    challengeId: phoneRequest.json().data.challengeId, code: deliveredCode, firstName: 'Phone',
   });
   assert.equal(phoneLogin.statusCode, 200, phoneLogin.body);
-  const phoneToken = phoneLogin.json().accessToken;
+  const phoneToken = phoneLogin.json().data.accessToken;
   const phoneProfile = await call('GET', '/users/me', undefined, phoneToken);
-  assert.equal(phoneProfile.json().phone_e164, '+919876543210');
+  assert.equal(phoneProfile.json().data.phone_e164, '+919876543210');
   const phoneSessions = await call('GET', '/users/me/sessions', undefined, phoneToken);
-  assert.equal(phoneSessions.json().length, 1);
-  const revoke = await call('DELETE', `/users/me/sessions/${phoneSessions.json()[0].id}`, undefined, phoneToken);
-  assert.equal(revoke.statusCode, 204, revoke.body);
+  assert.equal(phoneSessions.json().data.length, 1);
+  const revoke = await call('DELETE', `/users/me/sessions/${phoneSessions.json().data[0].id}`, undefined, phoneToken);
+  assert.equal(revoke.statusCode, 200, revoke.body);
+  assert.equal(revoke.json().data, null);
   assert.equal((await call('GET', '/users/me', undefined, phoneToken)).statusCode, 401);
   for (let index = 0; index < 1; index++) {
     const limited = await call('POST', '/auth/otp/request', {
@@ -141,9 +177,11 @@ try {
     });
     assert.equal(limited.statusCode, 202, limited.body);
   }
-  assert.equal((await call('POST', '/auth/otp/request', {
+  const limitedFinal = await call('POST', '/auth/otp/request', {
     channel: 'EMAIL', destination: 'limit-final@example.com',
-  })).statusCode, 429);
+  });
+  assert.equal(limitedFinal.statusCode, 429);
+  assert.equal(limitedFinal.json().error.code, 'RATE_LIMITED');
 
   const unconfiguredModule = await Test.createTestingModule({ imports: [AppModule] }).compile();
   const unconfiguredApp = unconfiguredModule.createNestApplication<NestFastifyApplication>(new FastifyAdapter());

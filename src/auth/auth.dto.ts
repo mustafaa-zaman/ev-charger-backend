@@ -63,3 +63,20 @@ export class SocialLoginDto {
   @Length(1, 100)
   firstName?: string;
 }
+
+export class AuthTokensDto {
+  @ApiProperty({ format: 'uuid' }) userId!: string;
+  @ApiProperty() accessToken!: string;
+  @ApiProperty() refreshToken!: string;
+  @ApiProperty() accessExpiresInSeconds!: number;
+}
+
+export class OtpChallengeResponseDto {
+  @ApiProperty({ format: 'uuid' }) challengeId!: string;
+  @ApiProperty({ format: 'date-time' }) expiresAt!: Date;
+}
+
+export class SocialNonceResponseDto {
+  @ApiProperty() nonce!: string;
+  @ApiProperty({ format: 'date-time' }) expiresAt!: Date;
+}

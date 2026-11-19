@@ -18,6 +18,8 @@ Google and Apple mobile ID tokens are verified against provider JWKS, issuer, co
 
 HTTP endpoints under `/api/v1`:
 
+Auth and User responses have `success`, `message` and `data`; failures also have a stable `error.code` and preserve the HTTP status. The active sessions list is paginated with `page` (default 1), `limit` (default 20, maximum 100), `total` and `totalPages` metadata. Logout and session revocation return 200 with `data: null`; account closure returns 202 with `data: null`. Health responses remain unwrapped.
+
 | Method | Path | Access |
 | --- | --- | --- |
 | POST | `/auth/otp/request` | Public; configured delivery required |
