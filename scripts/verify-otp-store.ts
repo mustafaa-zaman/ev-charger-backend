@@ -3,7 +3,7 @@ import 'dotenv/config';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import pg from 'pg';
-import type { OtpDelivery } from '../src/auth/otp-delivery.js';
+import type { OtpDelivery } from '../src/modules/auth/otp-delivery.js';
 
 if (process.env.DB_VERIFY_DATABASE !== 'ev_charger_auth_verify') {
   throw new Error('Use the disposable ev_charger_auth_verify database');
@@ -17,9 +17,9 @@ await owner.query('GRANT USAGE ON SCHEMA public TO ev_charger_app');
 await owner.query('GRANT SELECT,INSERT,UPDATE ON otp_challenges TO ev_charger_app');
 
 process.env.DATABASE_URL = appUrl.toString();
-const { PrismaService } = await import('../src/prisma/prisma.service.js');
-const { PrismaOtpChallengeStore } = await import('../src/auth/prisma-otp-store.js');
-const { OtpChallengeService, OtpRateLimitError } = await import('../src/auth/otp-challenge.js');
+const { PrismaService } = await import('../src/database/prisma.service.js');
+const { PrismaOtpChallengeStore } = await import('../src/modules/auth/prisma-otp-store.js');
+const { OtpChallengeService, OtpRateLimitError } = await import('../src/modules/auth/otp-challenge.js');
 const prisma = new PrismaService();
 const store = new PrismaOtpChallengeStore(prisma);
 let sentCode = '';

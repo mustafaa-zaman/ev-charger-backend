@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT } from 'jose';
-import { SocialVerifier } from '../src/auth/social-verifier.js';
+import { SocialVerifier } from '../src/integrations/social/social-verifier.js';
 
 test('Google and Apple identity verification checks signature, issuer, audience and nonce', async () => {
   const { publicKey, privateKey } = await generateKeyPair('RS256');

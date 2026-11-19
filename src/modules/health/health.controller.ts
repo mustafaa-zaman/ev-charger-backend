@@ -1,7 +1,7 @@
 import { Controller, Get, HttpException, HttpStatus, Inject } from '@nestjs/common';
 import { ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
-import { PrismaService } from './prisma/prisma.service.js';
-import { SkipResponseWrap } from './api-response.js';
+import { PrismaService } from '../../database/prisma.service.js';
+import { SkipResponseWrap } from '../../common/api-response.js';
 
 @ApiTags('health')
 @SkipResponseWrap()

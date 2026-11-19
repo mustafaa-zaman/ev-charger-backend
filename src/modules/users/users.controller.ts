@@ -2,7 +2,7 @@ import { Body, Controller, Delete, Get, HttpCode, HttpStatus, Inject, Param, Par
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { AccessGuard, type AuthenticatedRequest } from '../auth/access.guard.js';
 import { SessionListQueryDto, UpdateProfileDto, UserProfileResponseDto, UserSessionResponseDto } from './users.dto.js';
-import { ApiDataResponse, ApiStandardResponse, ResponseMessage } from '../api-response.js';
+import { ApiDataResponse, ApiStandardResponse, ResponseMessage } from '../../common/api-response.js';
 import { UsersService } from './users.service.js';
 
 @ApiTags('users')

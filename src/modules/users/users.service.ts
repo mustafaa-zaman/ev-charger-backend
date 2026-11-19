@@ -1,7 +1,7 @@
 import { BadRequestException, Inject, Injectable, NotFoundException } from '@nestjs/common';
-import { PrismaService } from '../prisma/prisma.service.js';
+import { PrismaService } from '../../database/prisma.service.js';
 import type { UpdateProfileDto } from './users.dto.js';
-import { paginated } from '../api-response.js';
+import { paginated } from '../../common/api-response.js';
 
 const profileSelect = {
   id: true, first_name: true, last_name: true, email: true, phone_e164: true,

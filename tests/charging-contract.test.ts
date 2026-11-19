@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import type { ChargerEvidence, ChargingPort } from '../src/charging/contract.js';
-import { decideChargingTransition } from '../src/charging/lifecycle.js';
-import { SimulatorAdapter } from '../src/charging/simulator.adapter.js';
+import type { ChargerEvidence, ChargingPort } from '../src/modules/charging/contract.js';
+import { decideChargingTransition } from '../src/modules/charging/lifecycle.js';
+import { SimulatorAdapter } from '../src/modules/charging/simulator.adapter.js';
 
 const port: ChargingPort = {
   organizationId: 'org', stationId: 'station', deviceId: 'device',

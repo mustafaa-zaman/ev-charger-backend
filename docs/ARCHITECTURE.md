@@ -1,6 +1,6 @@
 # EV Charging Platform — Backend Architecture
 
-**Status:** Documentation design only. Backend implementation has not started.
+**Status:** Backend foundation, Auth/User HTTP APIs, database schema and charging contract/simulator are implemented. Other business APIs remain future work.
 **Related:** [Project requirements](PROJECT-DETAILS.md), [database](DATABASE.md), [rules](RULES.md), [safety](SAFETY.md).
 
 ## Product and ownership model
@@ -23,6 +23,25 @@ Independent external networks run their own backend. Their future OCPI or agreed
 | Payments | Provider abstraction for region-appropriate UPI/cards, verified webhooks and reconciliation |
 | Files | External object storage through a provider-neutral interface |
 | Deployment | Stateless HTTP API, environment configuration, connection pooling and container-ready packaging; no selected cloud provider |
+
+## Current source layout
+
+```text
+src/
+  config/              environment configuration
+  common/              shared response DTOs, interceptor and exception filter
+  database/            global Prisma module and service
+  integrations/social/ Google and Apple identity-token verifier
+  modules/
+    auth/               OTP, sessions, guards and Auth HTTP API
+    users/              profile and session-management HTTP API
+    health/             liveness and readiness HTTP API
+    charging/           protocol-neutral contract, lifecycle and simulator
+  app.module.ts
+  main.ts
+```
+
+Feature-specific guards, DTOs and stores remain with their owning module. Shared HTTP behavior lives in `common/`. Prisma models and migrations remain under the repository-level `prisma/` directory. The charging module currently has no HTTP controller; unimplemented business domains do not have placeholder directories.
 
 Persistent OCPP WebSocket connections initially terminate in the same backend process. Its charger identity, command-routing and normalized-event interfaces must allow later extraction into an independent gateway without rewriting charging business rules. A DB connection_status field is a current-state projection; it cannot route commands across several gateway instances. If multi-instance gateway scaling is needed, introduce a fenced ephemeral connection registry and reconciliation then.
 
@@ -82,18 +101,15 @@ Meter readings, charging events and raw accepted OCPP evidence remain available 
 
 Customer APIs require ownership checks; organization actions require membership, permission and station scope; platform-wide actions require explicit platform roles. Chargers authenticate with device-specific credentials over WSS/TLS. QR content identifies a resource but does not authorize charging. Payment webhooks are verified before effects. Secrets and sensitive customer data are protected and redacted. See [SAFETY.md](SAFETY.md) for threat controls.
 
-## Future implementation priority (documentation only)
+## Remaining implementation priority
 
-1. Backend foundation and authentication.
-2. Organizations, access, stations, vehicles, chargers, EVSEs, connectors and tariffs.
-3. OCPP adapters with simulator/hardware validation, commands, sessions and meter evidence.
-4. QR charging, reservations, live state and history.
-5. Payments, wallet, reconciliation, tax and invoices.
-6. Customer notifications, favorites, reviews, promotions and support.
-7. Agreed external-network OCPI integration.
-8. Performance, security, recovery and scaling changes justified by evidence.
-
-This sequence does not authorize project setup or code generation.
+1. Organizations, access, stations, vehicles, chargers, EVSEs, connectors and tariffs.
+2. OCPP adapters with simulator/hardware validation, commands, sessions and meter evidence.
+3. QR charging, reservations, live state and history.
+4. Payments, wallet, reconciliation, tax and invoices.
+5. Customer notifications, favorites, reviews, promotions and support.
+6. Agreed external-network OCPI integration.
+7. Performance, security, recovery and scaling changes justified by evidence.
 
 ## Decisions needing confirmation
 

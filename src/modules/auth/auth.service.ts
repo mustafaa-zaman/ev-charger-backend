@@ -3,13 +3,13 @@ import {
   BadRequestException, ConflictException, ForbiddenException, HttpException, HttpStatus, Inject, Injectable,
   ServiceUnavailableException, UnauthorizedException,
 } from '@nestjs/common';
-import { env } from '../config/env.js';
-import { PrismaService } from '../prisma/prisma.service.js';
+import { env } from '../../config/env.js';
+import { PrismaService } from '../../database/prisma.service.js';
 import { OtpChallengeService, OtpRateLimitError, normalizeDestination } from './otp-challenge.js';
 import type { OtpChannel, OtpDelivery } from './otp-delivery.js';
 import { PrismaOtpChallengeStore } from './prisma-otp-store.js';
 import { ConcurrentRefreshError, InvalidSessionError, SessionTokenService } from './session-tokens.js';
-import { SocialVerifier, type VerifiedSocialIdentity } from './social-verifier.js';
+import { SocialVerifier, type VerifiedSocialIdentity } from '../../integrations/social/social-verifier.js';
 
 export const OTP_DELIVERY = Symbol('OTP_DELIVERY');
 

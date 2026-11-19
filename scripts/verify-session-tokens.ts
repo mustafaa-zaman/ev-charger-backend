@@ -20,8 +20,8 @@ await owner.query('GRANT SELECT ON users TO ev_charger_app');
 await owner.query('GRANT SELECT,INSERT,UPDATE ON user_sessions TO ev_charger_app');
 
 process.env.DATABASE_URL = appUrl.toString();
-const { PrismaService } = await import('../src/prisma/prisma.service.js');
-const { SessionTokenService, ConcurrentRefreshError } = await import('../src/auth/session-tokens.js');
+const { PrismaService } = await import('../src/database/prisma.service.js');
+const { SessionTokenService, ConcurrentRefreshError } = await import('../src/modules/auth/session-tokens.js');
 const prisma = new PrismaService();
 let now = new Date();
 const sessions = new SessionTokenService(prisma, randomBytes(32), () => now);

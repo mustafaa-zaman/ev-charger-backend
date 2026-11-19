@@ -5,7 +5,7 @@ import { AccessGuard, type AuthenticatedRequest } from './access.guard.js';
 import { AuthService } from './auth.service.js';
 import { AuthTokensDto, OtpChallengeResponseDto, OtpRequestDto, OtpVerifyDto, RefreshDto,
   SocialLoginDto, SocialNonceResponseDto } from './auth.dto.js';
-import { ApiDataResponse, ApiStandardResponse } from '../api-response.js';
+import { ApiDataResponse, ApiStandardResponse } from '../../common/api-response.js';
 
 @ApiTags('auth')
 @Controller({ path: 'auth', version: '1' })

@@ -23,7 +23,7 @@ const userId = organizations.rows.find((row) => row.slug === 'review-a')?.user_i
 assert.ok(orgA && orgB && userId);
 
 process.env.DATABASE_URL = appUrl.toString();
-const { PrismaService } = await import('../src/prisma/prisma.service.js');
+const { PrismaService } = await import('../src/database/prisma.service.js');
 const service = new PrismaService();
 try {
   const count = (organizationId?: string) => service.withRlsContext(

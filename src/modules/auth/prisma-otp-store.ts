@@ -1,5 +1,5 @@
 import { Inject, Injectable } from '@nestjs/common';
-import { PrismaService } from '../prisma/prisma.service.js';
+import { PrismaService } from '../../database/prisma.service.js';
 import { otpHashMatches, type OtpChallengeStore, type StoredOtpChallenge } from './otp-challenge.js';
 
 @Injectable()
