@@ -35,6 +35,7 @@ jobs:
       - run: npm run generate
       - run: npm run typecheck
       - run: npm run build
+      - run: node scripts/verify-dev-startup.mjs
       - run: npm run test:auth
       - run: npm run test:charging
       - name: Create and migrate disposable databases

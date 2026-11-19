@@ -7,7 +7,7 @@
     "node": ">=20.19"
   },
   "scripts": {
-    "dev": "tsx watch src/main.ts",
+    "dev": "npm run build && node scripts/dev.mjs",
     "generate": "prisma generate",
     "typecheck": "tsc --noEmit",
     "test:charging": "node --import tsx --test tests/charging-contract.test.ts",

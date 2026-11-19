@@ -14,6 +14,8 @@ npm run generate
 npm run dev
 ```
 
+`npm run dev` builds with the TypeScript compiler, then watches source changes and restarts the compiled server. This preserves decorator metadata required by NestJS Swagger. The first startup includes a build; use Ctrl+C to stop both watchers.
+
 For a production-style local check:
 
 ```sh
