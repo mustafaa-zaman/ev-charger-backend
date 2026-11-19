@@ -1,6 +1,6 @@
 # Auth and User API contract
 
-The implemented HTTP API uses `/api/v1`. JWT authentication is required by default; only health, OTP request/verify, Google nonce/login and refresh routes use `@Public()`. Swagger is available at `/api/docs` when enabled. No operator, Stations, Charging, OCPP or Payments API is implemented yet.
+The implemented HTTP API uses `/api/v1`. JWT authentication is required by default; only health, OTP request/verify, Google nonce/login and refresh routes use `@Public()`. Swagger is available at `/api/docs` when enabled. Customer Station, Charging read/SSE and financial read APIs are documented in [CUSTOMER-API.md](CUSTOMER-API.md). Operator APIs, real charging control, payment collection and the OCPP WebSocket gateway remain pending.
 
 ## OTP and sessions
 

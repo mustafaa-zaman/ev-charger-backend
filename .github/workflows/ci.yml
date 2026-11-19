@@ -38,6 +38,7 @@ jobs:
       - run: node scripts/verify-dev-startup.mjs
       - run: npm run test:auth
       - run: npm run test:charging
+      - run: npm run test:ocpp-schema
       - name: Create and migrate disposable databases
         run: |
           node --input-type=module <<'JS'

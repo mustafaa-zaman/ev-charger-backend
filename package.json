@@ -11,6 +11,7 @@
     "generate": "prisma generate",
     "typecheck": "tsc --noEmit",
     "test:charging": "node --import tsx --test tests/charging-contract.test.ts",
+    "test:ocpp-schema": "node --import tsx --test tests/ocpp-schema.test.ts",
     "test:auth": "node --import tsx --test tests/social-verifier.test.ts",
     "build": "npm run generate && tsc -p tsconfig.build.json",
     "start": "node dist/main.js"
@@ -25,6 +26,9 @@
     "@nestjs/throttler": "^6.8.0",
     "@prisma/adapter-pg": "^7.0.0",
     "@prisma/client": "^7.0.0",
+    "ajv": "^8.20.0",
+    "ajv-draft-04": "^1.0.0",
+    "ajv-formats": "^3.0.1",
     "class-transformer": "^0.5.1",
     "class-validator": "^0.14.2",
     "dotenv": "^17.0.0",
