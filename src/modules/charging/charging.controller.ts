@@ -1,10 +1,11 @@
-import { Body, Controller, Get, HttpCode, HttpStatus, Inject, Param, ParseUUIDPipe, Post, Query, Req } from '@nestjs/common';
+import { Body, Controller, Get, HttpCode, HttpStatus, Inject, Param, ParseUUIDPipe, Post, Query, Req, Sse, SseSignal, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
-import { ApiDataResponse, ApiErrorResponseDto, ResponseMessage } from '../../common/api-response.js';
+import { ApiDataResponse, ApiErrorResponseDto, ResponseMessage, SkipResponseWrap } from '../../common/api-response.js';
 import type { AuthenticatedRequest } from '../auth/access.guard.js';
 import { ChargingEventResponseDto, ChargingListQueryDto, ChargingSessionResponseDto, ChargingStartDto, ChargingStopDto,
   ChargingSummaryResponseDto, MeterValueResponseDto, QrResolvedResponseDto, QrResolveDto } from './charging.dto.js';
 import { ChargingService } from './charging.service.js';
+import { ChargingSessionOwnershipGuard } from './charging-session-ownership.guard.js';
 
 @ApiTags('charging') @ApiBearerAuth() @Controller({ path: 'charging', version: '1' })
 export class ChargingController {
@@ -42,6 +43,17 @@ export class ChargingController {
   events(@Req() request: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string,
     @Query() query: ChargingListQueryDto) {
     return this.charging.events(request.auth!.userId, id, query);
+  }
+  @Sse('sessions/:id/live', { maxPendingDataLength: 64 * 1024 })
+  @UseGuards(ChargingSessionOwnershipGuard)
+  @SkipResponseWrap()
+  @ApiOperation({ summary: 'Authenticated, bounded SSE updates from persisted session and meter evidence' })
+  @ApiResponse({ status: 200, description: 'Session snapshots as text/event-stream',
+    content: { 'text/event-stream': { schema: { type: 'string' } } } })
+  live(@Req() request: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string,
+    @SseSignal() signal: AbortSignal) {
+    return this.charging.live(request.auth!.userId, id,
+      request.headers.authorization!.slice(7), signal);
   }
   @Get('sessions/:id/summary') @ApiOperation({ summary: 'Physical session summary and separate payment state' })
   @ApiDataResponse(ChargingSummaryResponseDto)

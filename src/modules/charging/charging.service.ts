@@ -1,9 +1,11 @@
 import { createHash } from 'node:crypto';
-import { Inject, Injectable } from '@nestjs/common';
+import { Inject, Injectable, Logger, type MessageEvent } from '@nestjs/common';
+import { Observable } from 'rxjs';
 import { ApiException } from '../../common/api-exception.js';
 import { paginated } from '../../common/api-response.js';
 import { PrismaService } from '../../database/prisma.service.js';
 import type { ChargingListQueryDto } from './charging.dto.js';
+import { AuthService } from '../auth/auth.service.js';
 
 const sessionSelect = { id: true, station_id: true, connector_id: true,
   vehicle_id: true, status: true, started_at: true, stopped_at: true,
@@ -19,7 +21,9 @@ function session(r: { id: string; station_id: string; connector_id: string;
 }
 @Injectable()
 export class ChargingService {
-  constructor(@Inject(PrismaService) private readonly prisma: PrismaService) {}
+  private readonly logger = new Logger(ChargingService.name);
+  constructor(@Inject(PrismaService) private readonly prisma: PrismaService,
+    @Inject(AuthService) private readonly auth: AuthService) {}
   async resolveQr(code: string) {
     const hash = createHash('sha256').update(code).digest('hex');
     const row = await this.prisma.withAnonymousTransaction((tx) => tx.qrCode.findFirst({
@@ -85,6 +89,66 @@ export class ChargingService {
       return paginated(rows.map((event) => ({ id: event.id, eventType: event.event_type,
         previousStatus: event.previous_status, newStatus: event.new_status,
         occurredAt: event.occurred_at, source: event.source })), query.page, query.limit, total);
+    });
+  }
+  private async liveSnapshot(userId: string, id: string) {
+    return this.prisma.withRlsContext({ userId }, async (tx) => {
+      const row = await tx.chargingSession.findFirst({ where: { id, user_id: userId }, select: sessionSelect });
+      if (!row) throw new ApiException('CHARGING_SESSION_NOT_FOUND', 'Charging session not found', 404);
+      const meter = await tx.meterValue.findFirst({ where: { charging_session_id: id },
+        select: { id: true, measured_at: true, measurand: true, value: true, unit: true,
+          source_protocol: true }, orderBy: [{ measured_at: 'desc' }, { id: 'desc' }] });
+      return { session: session(row), latestMeter: meter ? { id: meter.id,
+        measuredAt: meter.measured_at, measurand: meter.measurand,
+        value: meter.value.toString(), unit: meter.unit,
+        sourceProtocol: meter.source_protocol } : null };
+    });
+  }
+  async live(userId: string, id: string, accessToken: string,
+    signal: AbortSignal): Promise<Observable<MessageEvent>> {
+    await this.liveSnapshot(userId, id);
+    return new Observable<MessageEvent>((subscriber) => {
+      if (signal.aborted) { subscriber.complete(); return; }
+      let active = true;
+      let busy = false;
+      let previous = '';
+      const poll = async () => {
+        if (!active || busy) return;
+        busy = true;
+        try {
+          const auth = await this.auth.verifyAccess(accessToken);
+          if (auth.userId !== userId) { subscriber.complete(); return; }
+          const snapshot = await this.liveSnapshot(userId, id);
+          if (!active) return;
+          const encoded = JSON.stringify(snapshot);
+          if (encoded !== previous) {
+            previous = encoded;
+            subscriber.next({ type: 'session', data: snapshot });
+          }
+          if (['COMPLETED', 'FAILED', 'CANCELLED'].includes(snapshot.session.status)) {
+            subscriber.complete();
+          }
+        } catch (error) {
+          if (!(error instanceof ApiException)) {
+            this.logger.error({ message: 'Live charging stream poll failed',
+              errorType: error instanceof Error ? error.name : 'UnknownError' });
+          }
+          subscriber.complete();
+        } finally {
+          busy = false;
+        }
+      };
+      const stop = () => subscriber.complete();
+      signal.addEventListener('abort', stop, { once: true });
+      const interval = setInterval(() => void poll(), 2_000);
+      const expiry = setTimeout(stop, 60_000);
+      void poll();
+      return () => {
+        active = false;
+        clearInterval(interval);
+        clearTimeout(expiry);
+        signal.removeEventListener('abort', stop);
+      };
     });
   }
   async summary(userId: string, id: string) {

@@ -61,6 +61,7 @@ All paths below also use `/api/v1`. Bearer JWT is required except public station
 | GET | `/charging/sessions/:id` | Owned persisted physical state |
 | GET | `/charging/sessions/:id/meter-values` | Paginated persisted meter evidence |
 | GET | `/charging/sessions/:id/events` | Paginated owned lifecycle events; raw event payload is withheld |
+| GET | `/charging/sessions/:id/live` | Bearer-authenticated SSE snapshots from persisted session and latest meter evidence; polls every two seconds and closes at a terminal state or after one minute |
 | GET | `/charging/sessions/:id/summary` | Physical summary and separate payment status; settlement is `null` until proven |
 | GET | `/stations/:id/reservation-slots` | `reservable: false`, empty slots until hardware support is verified |
 | POST | `/reservations` | 503 `RESERVATION_INTEGRATION_UNAVAILABLE` |

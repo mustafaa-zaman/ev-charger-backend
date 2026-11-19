@@ -27,7 +27,7 @@ const expiredTariff=id(),expiredElement=id(),expiredAssignment=id();
 const wallet=id(),walletTx=id(),paymentMethod=id(),paymentIntent=id(),payment=id();
 const publicCoupon=id(),privateCoupon=id();
 const qrCode='fixture-qr-code-1234567890';
-const completedSession=id(),meterValue=id(),sessionEvent=id(),invoice=id(),invoiceItem=id(),reservation=id();
+const completedSession=id(),liveSession=id(),meterValue=id(),liveMeter=id(),sessionEvent=id(),invoice=id(),invoiceItem=id(),reservation=id();
 await owner.query(`INSERT INTO users(id,first_name,email,status) VALUES ($1,'Customer One','customer-one@example.test','ACTIVE'),($2,'Customer Two','customer-two@example.test','ACTIVE')`,[u1,u2]);
 for (const [oid,slug,status] of [[org,'customer-active','ACTIVE'],[blockedOrg,'customer-suspended','SUSPENDED'],[hiddenOrg,'customer-unlisted','ACTIVE']]) {
   await owner.query(`INSERT INTO organizations(id,name,slug,country_code,default_currency,default_timezone,status)
@@ -53,9 +53,15 @@ for (const [cid,did,eid] of [[c1,d1,e1],[c2,d2,e2]]) await owner.query(`INSERT I
 await owner.query(`INSERT INTO charging_sessions(id,organization_id,user_id,station_id,charging_device_id,evse_id,connector_id,status,start_source,started_at,stopped_at,energy_kwh,duration_seconds,completed_at)
   VALUES ($1,$2,$3,$4,$5,$6,$7,'COMPLETED','APP',now()-interval '1 hour',now()-interval '30 minutes',1.250000,1800,now()-interval '30 minutes')`,
   [completedSession,org,u1,near,d1,e1,c1]);
+await owner.query(`INSERT INTO charging_sessions(id,organization_id,user_id,station_id,charging_device_id,evse_id,connector_id,status,start_source,started_at,start_meter_wh)
+  VALUES ($1,$2,$3,$4,$5,$6,$7,'CHARGING','APP',now()-interval '2 minutes',0)`,
+  [liveSession,org,u1,near,d1,e1,c1]);
 await owner.query(`INSERT INTO meter_values(id,organization_id,charging_session_id,charging_device_id,station_id,evse_id,connector_id,measured_at,measurand,value,unit,source_protocol)
   VALUES ($1,$2,$3,$4,$5,$6,$7,now()-interval '30 minutes','ENERGY_ACTIVE_IMPORT_REGISTER',1250,'WH','SIMULATOR')`,
   [meterValue,org,completedSession,d1,near,e1,c1]);
+await owner.query(`INSERT INTO meter_values(id,organization_id,charging_session_id,charging_device_id,station_id,evse_id,connector_id,measured_at,measurand,value,unit,source_protocol)
+  VALUES ($1,$2,$3,$4,$5,$6,$7,now()-interval '1 minute','ENERGY_ACTIVE_IMPORT_REGISTER',100,'WH','SIMULATOR')`,
+  [liveMeter,org,liveSession,d1,near,e1,c1]);
 await owner.query(`INSERT INTO charging_session_events(id,organization_id,charging_session_id,event_type,previous_status,new_status,event_data,occurred_at,source)
   VALUES ($1,$2,$3,'TRANSACTION_ENDED','CHARGING','COMPLETED','{"privateEvidence":"fixture secret"}',now()-interval '30 minutes','SIMULATOR')`,
   [sessionEvent,org,completedSession]);
@@ -178,7 +184,7 @@ try {
   assert.equal((await call('GET',`/invoices/${invoice}`,undefined,t2)).statusCode,404);
   assert.equal((await call('GET',`/invoices/${invoice}/download`,undefined,t1)).statusCode,404);
   assert.equal((await call('GET','/charging/sessions')).statusCode,401);
-  assert.equal((await call('GET','/charging/sessions',undefined,t1)).json().meta.total,1);
+  assert.equal((await call('GET','/charging/sessions',undefined,t1)).json().meta.total,2);
   assert.equal((await call('GET',`/charging/sessions/${completedSession}`,undefined,t2)).statusCode,404);
   assert.equal((await call('GET',`/charging/sessions/${completedSession}/meter-values`,undefined,t1)).json().data[0].value,'1250');
   const events = await call('GET',`/charging/sessions/${completedSession}/events?page=1&limit=1`,undefined,t1);
@@ -188,6 +194,8 @@ try {
   assert.equal(events.body.includes('privateEvidence'),false);
   assert.equal((await call('GET',`/charging/sessions/${completedSession}/events`,undefined,t2)).statusCode,404);
   assert.equal((await call('GET',`/charging/sessions/${completedSession}/events?limit=101`,undefined,t1)).statusCode,400);
+  assert.equal((await call('GET',`/charging/sessions/${liveSession}/live`,undefined,t2)).statusCode,404);
+  assert.equal((await call('GET',`/charging/sessions/${liveSession}/live`)).statusCode,401);
   assert.equal((await call('GET',`/charging/sessions/${completedSession}/summary`,undefined,t1)).json().data.paymentSettled,null);
   assert.equal((await call('POST','/charging/qr/resolve',{code:qrCode},t1)).json().data.stationId,near);
   const unavailableStart = await call('POST','/charging/sessions/start',{
@@ -267,7 +275,53 @@ try {
   assert.ok(openApi.paths['/api/v1/vehicles']?.post);
   assert.ok(openApi.paths['/api/v1/charging/sessions']?.get);
   assert.ok(openApi.paths['/api/v1/charging/sessions/{id}/events']?.get);
+  assert.ok(openApi.paths['/api/v1/charging/sessions/{id}/live']?.get);
+  assert.ok(openApi.paths['/api/v1/charging/sessions/{id}/live']?.get?.responses?.['200']?.content?.['text/event-stream']);
   assert.ok(openApi.paths['/api/v1/support/tickets']?.post);
+  await app.listen(0, '127.0.0.1');
+  const liveUrl = await app.getUrl();
+  const liveAbort = new AbortController();
+  const liveResponse = await fetch(`${liveUrl}/api/v1/charging/sessions/${liveSession}/live`, {
+    headers: { authorization: `Bearer ${t1}` }, signal: liveAbort.signal,
+  });
+  assert.equal(liveResponse.status,200);
+  assert.match(liveResponse.headers.get('content-type') ?? '',/text\/event-stream/);
+  const reader = liveResponse.body!.getReader();
+  const decoder = new TextDecoder();
+  let streamBuffer = '';
+  async function nextLiveEvent(): Promise<{ session: { id: string }; latestMeter: { value: string } | null }> {
+    while (!streamBuffer.includes('\n\n')) {
+      const timer = setTimeout(() => liveAbort.abort(), 8_000);
+      try {
+        const next = await reader.read();
+        if (next.done) throw new Error('SSE closed before the next persisted update');
+        streamBuffer += decoder.decode(next.value, { stream: true });
+      } finally { clearTimeout(timer); }
+    }
+    const boundary = streamBuffer.indexOf('\n\n');
+    const frame = streamBuffer.slice(0,boundary);
+    streamBuffer = streamBuffer.slice(boundary+2);
+    const dataLine = frame.split('\n').find((line) => line.startsWith('data: '));
+    if (!dataLine) throw new Error(`Missing SSE data: ${frame}`);
+    return JSON.parse(dataLine.slice(6));
+  }
+  try {
+    const initial = await nextLiveEvent();
+    assert.equal(initial.session.id,liveSession);
+    assert.equal(initial.latestMeter?.value,'100');
+    await owner.query(`INSERT INTO meter_values(id,organization_id,charging_session_id,charging_device_id,station_id,evse_id,connector_id,measured_at,measurand,value,unit,source_protocol)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,now(),'ENERGY_ACTIVE_IMPORT_REGISTER',1300,'WH','SIMULATOR')`,
+      [id(),org,liveSession,d1,near,e1,c1]);
+    assert.equal((await nextLiveEvent()).latestMeter?.value,'1300');
+    const currentSession = await sessions.verifyAccess(t1);
+    await sessions.revoke(u1, currentSession.sessionId);
+    const closeTimer = setTimeout(() => liveAbort.abort(), 8_000);
+    try { assert.equal((await reader.read()).done, true); }
+    finally { clearTimeout(closeTimer); }
+  } finally {
+    liveAbort.abort();
+    await reader.cancel().catch(() => undefined);
+  }
   const appRole = new pg.Client({ connectionString: appUrl.toString() });
   await appRole.connect();
   try {
@@ -287,5 +341,5 @@ try {
     assert.equal(Number((await appRole.query('SELECT count(*) AS n FROM support_messages')).rows[0].n),0);
     await appRole.query('ROLLBACK');
   } finally { await appRole.end(); }
-  console.log('PASS: customer vehicle/station/finance/support/review/promotion/history APIs, ownership, RLS and disabled external actions');
+  console.log('PASS: customer vehicle/station/finance/support/review/promotion/history/SSE APIs, ownership, RLS and disabled external actions');
 } finally { await app.close(); await prisma.onModuleDestroy(); await owner.end(); }
