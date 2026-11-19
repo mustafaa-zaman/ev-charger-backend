@@ -10,6 +10,7 @@
     "dev": "tsx watch src/main.ts",
     "generate": "prisma generate",
     "typecheck": "tsc --noEmit",
+    "test:charging": "node --import tsx --test tests/charging-contract.test.ts",
     "build": "npm run generate && tsc -p tsconfig.build.json",
     "start": "node dist/main.js"
   },

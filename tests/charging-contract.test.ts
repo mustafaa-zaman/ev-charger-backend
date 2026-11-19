@@ -1,0 +1,76 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import type { ChargerEvidence, ChargingPort } from '../src/charging/contract.js';
+import { decideChargingTransition } from '../src/charging/lifecycle.js';
+import { SimulatorAdapter } from '../src/charging/simulator.adapter.js';
+
+const port: ChargingPort = {
+  organizationId: 'org', stationId: 'station', deviceId: 'device',
+  evseId: 'evse', connectorId: 'connector',
+};
+
+test('acknowledgements never prove a physical start or stop', () => {
+  assert.equal(decideChargingTransition('PENDING', { type: 'START_REQUESTED' }).status, 'START_REQUESTED');
+  assert.equal(decideChargingTransition('START_REQUESTED', { type: 'START_ACKNOWLEDGED' }).status, 'START_REQUESTED');
+  assert.equal(decideChargingTransition('START_REQUESTED', { type: 'TRANSACTION_STARTED' }).status, 'CHARGING');
+  assert.equal(decideChargingTransition('CHARGING', { type: 'STOP_REQUESTED' }).status, 'STOP_REQUESTED');
+  assert.equal(decideChargingTransition('STOP_REQUESTED', { type: 'STOP_ACKNOWLEDGED' }).status, 'STOP_REQUESTED');
+  assert.equal(decideChargingTransition('STOP_REQUESTED', { type: 'TRANSACTION_ENDED' }).status, 'COMPLETED');
+  assert.throws(() => decideChargingTransition('START_REQUESTED', { type: 'TRANSACTION_ENDED' }));
+});
+
+test('uncertain outcomes remain active for reconciliation', () => {
+  assert.deepEqual(decideChargingTransition('CHARGING', { type: 'TIMEOUT' }), {
+    status: 'CHARGING', changed: false, requiresReconciliation: true,
+  });
+  assert.deepEqual(decideChargingTransition('STOP_REQUESTED', {
+    type: 'PHYSICAL_FAILURE', physicalOutcomeConfirmed: false,
+  }), { status: 'STOP_REQUESTED', changed: false, requiresReconciliation: true });
+  assert.equal(decideChargingTransition('CHARGING', {
+    type: 'PHYSICAL_FAILURE', physicalOutcomeConfirmed: true,
+  }).status, 'FAILED');
+});
+
+test('simulator emits distinct physical evidence after command acknowledgements', async () => {
+  const evidence: ChargerEvidence[] = [];
+  const simulator = new SimulatorAdapter(async (event) => { evidence.push(event); });
+  const start = { commandId: 'start-1', sessionId: 'session-1', authorizationId: 'auth-1', idempotencyKey: 'tap-1', port };
+  assert.equal((await simulator.start(start)).outcome, 'ACCEPTED');
+  assert.deepEqual(await simulator.start(start), { commandId: 'start-1', outcome: 'ACCEPTED' });
+  assert.equal(evidence.length, 0);
+  const transactionId = await simulator.begin(port);
+  assert.equal(evidence[0]?.type, 'TRANSACTION_STARTED');
+  await simulator.meter(port, 1200n);
+  assert.equal(evidence[1]?.type, 'METER_READING');
+  await assert.rejects(simulator.meter(port, 1199n), /decrease/);
+  assert.equal((await simulator.stop({
+    commandId: 'stop-1', sessionId: 'session-1', protocolTransactionId: transactionId,
+    idempotencyKey: 'tap-1', port,
+  })).outcome, 'ACCEPTED');
+  assert.equal(evidence.length, 2);
+  await simulator.finish(port, 1500n);
+  assert.equal(evidence[2]?.type, 'TRANSACTION_ENDED');
+  assert.equal((evidence[2] as Extract<ChargerEvidence, { type: 'TRANSACTION_ENDED' }>).meterWh, '1500');
+});
+
+test('offline and busy ports reject commands; uncertain faults retain the transaction', async () => {
+  const events: ChargerEvidence[] = [];
+  const simulator = new SimulatorAdapter(async (event) => { events.push(event); });
+  simulator.setOnline(port.deviceId, false);
+  assert.equal((await simulator.start({
+    commandId: 'offline', sessionId: 's1', authorizationId: 'a1', idempotencyKey: 'offline', port,
+  })).reason, 'DEVICE_OFFLINE');
+  simulator.setOnline(port.deviceId, true);
+  assert.equal((await simulator.start({
+    commandId: 'start', sessionId: 's1', authorizationId: 'a1', idempotencyKey: 'start', port,
+  })).outcome, 'ACCEPTED');
+  assert.equal((await simulator.start({
+    commandId: 'busy', sessionId: 's2', authorizationId: 'a2', idempotencyKey: 'busy', port,
+  })).reason, 'PORT_BUSY');
+  await simulator.begin(port);
+  await simulator.fault(port, 'CONNECTOR_FAULT', false);
+  assert.equal(events.at(-1)?.type, 'PHYSICAL_FAILURE');
+  await simulator.meter(port, 10n);
+  await simulator.fault(port, 'DISCONNECTED', true);
+  await assert.rejects(simulator.meter(port, 11n), /No matching/);
+});

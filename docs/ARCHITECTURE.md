@@ -56,6 +56,8 @@ The station_availability read model is deferred until measured map-query cost ju
 
 ### Direct OCPP charging
 
+The protocol-neutral command/evidence boundary and state transitions are defined in [CHARGING-CONTRACT.md](CHARGING-CONTRACT.md). Customer charging APIs will call the charging service, which can dispatch to the simulator or a version-specific OCPP adapter without changing the customer route contract.
+
 Scan QR or select resource -> validate user, station, connector, capability, tariff, reservation and funding rule -> create authorization, pending session and durable outbox event in one DB transaction -> route version-specific command to the authenticated charger -> record command acknowledgement -> wait for charger transaction evidence -> enter CHARGING -> ingest timestamped meter values -> receive final transaction/meter evidence -> enter COMPLETED -> calculate from immutable tariff snapshot -> capture/debit once -> allocate settled funds to invoice -> notify customer.
 
 Command acceptance never proves physical start or stop. Reconnects, timeouts, duplicate and delayed messages need idempotent processing and an explicit unresolved/reconciliation path. A completed physical session stays completed even when payment fails.

@@ -1,0 +1,77 @@
+// Protocol-neutral boundary shared by the charging service, simulator and OCPP adapters.
+export interface ChargingPort {
+  organizationId: string;
+  stationId: string;
+  deviceId: string;
+  evseId: string;
+  connectorId: string;
+}
+
+export interface ChargerCapabilities {
+  remoteStart: boolean;
+  remoteStop: boolean;
+  reservation: boolean;
+  pauseResume: boolean;
+}
+
+export interface StartCommand {
+  commandId: string;
+  sessionId: string;
+  authorizationId: string;
+  idempotencyKey: string;
+  port: ChargingPort;
+}
+
+export interface StopCommand {
+  commandId: string;
+  sessionId: string;
+  protocolTransactionId: string;
+  idempotencyKey: string;
+  port: ChargingPort;
+}
+
+export type CommandAcknowledgement = {
+  commandId: string;
+  outcome: 'ACCEPTED' | 'REJECTED' | 'UNSUPPORTED';
+  reason?: string;
+};
+
+interface ChargerEvidenceBase {
+  eventKey: string;
+  sessionId: string;
+  port: ChargingPort;
+  occurredAt: Date;
+  source: 'SIMULATOR' | 'OCPP_1_6J' | 'OCPP_2_0_1';
+}
+
+export type ChargerEvidence =
+  | (ChargerEvidenceBase & {
+      type: 'TRANSACTION_STARTED';
+      protocolTransactionId: string;
+      meterWh: string;
+    })
+  | (ChargerEvidenceBase & {
+      type: 'METER_READING';
+      protocolTransactionId: string;
+      meterWh: string;
+    })
+  | (ChargerEvidenceBase & {
+      type: 'TRANSACTION_ENDED';
+      protocolTransactionId: string;
+      meterWh: string;
+      reason?: string;
+    })
+  | (ChargerEvidenceBase & {
+      type: 'PHYSICAL_FAILURE';
+      protocolTransactionId?: string;
+      reason: string;
+      physicalOutcomeConfirmed: boolean;
+    });
+
+export interface ChargerAdapter {
+  capabilities(port: ChargingPort): Promise<ChargerCapabilities>;
+  start(command: StartCommand): Promise<CommandAcknowledgement>;
+  stop(command: StopCommand): Promise<CommandAcknowledgement>;
+}
+
+export type ChargerEvidenceSink = (evidence: ChargerEvidence) => Promise<void>;
