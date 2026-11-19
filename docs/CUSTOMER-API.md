@@ -73,7 +73,7 @@ All paths below also use `/api/v1`. Bearer JWT is required except public station
 | GET | `/invoices/:id/download` | 404 if no PDF; 503 if storage is unavailable; no fabricated file |
 | GET | `/stations/:id/reviews` | Published reviews for an eligible public station |
 | POST | `/stations/:id/reviews` | Owned completed-session review, initially `PENDING` moderation |
-| PATCH, DELETE | `/reviews/:id` | Edit/resubmit or remove own review |
+| PATCH, DELETE | `/reviews/:id` | Edit/resubmit or remove own review; PATCH accepts rating, reviewText, or both and preserves omitted fields |
 | POST, GET | `/support/tickets` | Create and list owned support tickets |
 | GET | `/support/tickets/:id` | Own ticket and non-internal messages |
 | POST | `/support/tickets/:id/messages` | Reply to own open ticket |

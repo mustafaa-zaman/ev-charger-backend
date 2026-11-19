@@ -208,7 +208,13 @@ try {
   const reviewId = reviewCreate.json().data.id;
   assert.equal(reviewCreate.json().data.status,'PENDING');
   assert.equal((await call('PATCH',`/reviews/${reviewId}`,{rating:4},t2)).statusCode,404);
-  assert.equal((await call('PATCH',`/reviews/${reviewId}`,{rating:4},t1)).json().data.rating,4);
+  const rated = await call('PATCH',`/reviews/${reviewId}`,{rating:4},t1);
+  assert.equal(rated.json().data.rating,4);
+  assert.equal(rated.json().data.reviewText,'Nice');
+  assert.equal((await call('PATCH',`/reviews/${reviewId}`,{},t1)).statusCode,400);
+  const revised = await call('PATCH',`/reviews/${reviewId}`,{reviewText:'Updated'},t1);
+  assert.equal(revised.json().data.rating,4);
+  assert.equal(revised.json().data.reviewText,'Updated');
   assert.equal((await call('GET',`/stations/${near}/reviews`)).json().meta.total,0);
   assert.equal((await call('DELETE',`/reviews/${reviewId}`,undefined,t1)).statusCode,200);
   const ticketCreate = await call('POST','/support/tickets',{

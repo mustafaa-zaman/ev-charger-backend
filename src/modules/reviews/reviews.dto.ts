@@ -10,7 +10,10 @@ export class CreateReviewDto {
   @ApiProperty({ minimum: 1, maximum: 5 }) @IsInt() @Min(1) @Max(5) rating!: number;
   @ApiPropertyOptional() @IsOptional() @IsString() @Length(1, 2000) reviewText?: string;
 }
-export class UpdateReviewDto extends CreateReviewDto {}
+export class UpdateReviewDto {
+  @ApiPropertyOptional({ minimum: 1, maximum: 5 }) @IsOptional() @IsInt() @Min(1) @Max(5) rating?: number;
+  @ApiPropertyOptional({ nullable: true }) @IsOptional() @IsString() @Length(1, 2000) reviewText?: string | null;
+}
 export class ReviewResponseDto {
   @ApiProperty() id!: string;
   @ApiProperty() stationId!: string;

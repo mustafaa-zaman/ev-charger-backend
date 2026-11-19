@@ -43,11 +43,16 @@ export class ReviewsService {
     });
   }
   async update(userId: string, id: string, input: UpdateReviewDto) {
+    if (input.rating === undefined && input.reviewText === undefined) {
+      throw new ApiException('EMPTY_REVIEW_UPDATE', 'At least one review field is required', 400);
+    }
     return this.prisma.withRlsContext({ userId }, async (tx) => {
       const row = await tx.stationReview.findFirst({ where: { id, user_id: userId }, select: { id: true } });
       if (!row) throw new ApiException('REVIEW_NOT_FOUND', 'Review not found', 404);
       const updated = await tx.stationReview.update({ where: { id }, data: {
-        rating: input.rating, review_text: input.reviewText?.trim() ?? null, status: 'PENDING',
+        ...(input.rating !== undefined ? { rating: input.rating } : {}),
+        ...(input.reviewText !== undefined ? { review_text: input.reviewText?.trim() ?? null } : {}),
+        status: 'PENDING',
         reviewed_at: null }, select });
       return response(updated);
     });
