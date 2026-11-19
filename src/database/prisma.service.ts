@@ -1,10 +1,10 @@
-import { Injectable, OnModuleDestroy } from '@nestjs/common';
+import { Injectable, OnApplicationShutdown } from '@nestjs/common';
 import { PrismaPg } from '@prisma/adapter-pg';
 import { Prisma, PrismaClient } from '../generated/prisma/client.js';
 import { env } from '../config/env.js';
 
 @Injectable()
-export class PrismaService implements OnModuleDestroy {
+export class PrismaService implements OnApplicationShutdown {
   private readonly client?: PrismaClient;
 
   constructor() {
@@ -64,7 +64,18 @@ export class PrismaService implements OnModuleDestroy {
     });
   }
 
-  async onModuleDestroy(): Promise<void> {
+  // Internal charger and platform operations only. Never pass untrusted work into this callback.
+  async withPlatformTransaction<T>(work: (tx: Prisma.TransactionClient) => Promise<T>): Promise<T> {
+    if (!this.client) throw new Error('Database is not configured');
+    return this.client.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT set_config('app.user_id', '', true)`;
+      await tx.$queryRaw`SELECT set_config('app.organization_id', '', true)`;
+      await tx.$queryRaw`SELECT set_config('app.is_platform_admin', 'true', true)`;
+      return work(tx);
+    });
+  }
+
+  async onApplicationShutdown(): Promise<void> {
     await this.client?.$disconnect();
   }
 }

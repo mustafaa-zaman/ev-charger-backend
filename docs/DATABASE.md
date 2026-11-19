@@ -1,6 +1,6 @@
 # EV Charging Platform — Database Schema
 
-**Status:** Prisma models and reviewed SQL migrations implemented. Auth/User and customer discovery, finance read, review, support, promotion and history APIs use these tables. Physical charging control, payment collection, invoice issuance, OCPP and operator APIs remain pending.
+**Status:** Prisma models and reviewed SQL migrations implemented. Auth/User and customer discovery, finance read, review, support, promotion and history APIs use these tables. OCPP Boot, Heartbeat and connector StatusNotification evidence is now persisted. Physical charging control, payment collection, invoice issuance and operator APIs remain pending.
 **Database:** PostgreSQL with PostGIS. Prisma is the application ORM; reviewed native SQL is used for PostgreSQL features Prisma cannot express.
 **Current scope:** Global customer app, direct multi-organization charging through OCPP, reservations, wallet, provider payments, billing and customer services. External OCPI networks are a future integration stage.
 

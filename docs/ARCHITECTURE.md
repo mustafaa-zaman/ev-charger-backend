@@ -1,6 +1,6 @@
 # EV Charging Platform — Backend Architecture
 
-**Status:** Backend foundation, Auth/User, customer Vehicle, Station, financial read, support, review, promotion, history/SSE HTTP APIs, database schema and charging contract/simulator are implemented. Official OCPP 1.6J/2.0.1 frame and payload validation is present. Google is the only enabled social provider; Apple/Facebook, operator dashboards, real charging control, payment collection, OCPP WebSocket adapters and OCPI remain future work.
+**Status:** Backend foundation, Auth/User, customer Vehicle, Station, financial read, support, review, promotion, history/SSE HTTP APIs, database schema and charging contract/simulator are implemented. Authenticated OCPP 1.6J/2.0.1 WebSocket transport handles Boot, Heartbeat and connector StatusNotification with version-specific schema validation. Google is the only enabled social provider; Apple/Facebook, operator dashboards, real charging control, payment collection, remaining OCPP workflows and OCPI remain future work.
 **Related:** [Project requirements](PROJECT-DETAILS.md), [database](DATABASE.md), [rules](RULES.md), [safety](SAFETY.md).
 
 ## Product and ownership model

@@ -1,6 +1,6 @@
-# OCPP protocol validation contract
+# OCPP WebSocket gateway contract
 
-**Current status:** OCPP-J frame parsing and official, version-specific JSON payload validation are implemented and tested. The WebSocket gateway, charger authentication, message handlers, command routing and physical transaction persistence are not implemented yet. No charger can connect through this code, and customer start/stop remain unavailable.
+**Current status:** Authenticated OCPP-J WebSocket transport is implemented for both versions. BootNotification, Heartbeat and StatusNotification are handled and persisted. Command routing, Authorize, physical transactions, MeterValues and customer start/stop are not implemented; no real charging can start through this gateway yet.
 
 ## Official protocol material
 
@@ -8,6 +8,16 @@
 
 `src/modules/ocpp/schema-validator.ts` accepts only the three OCPP-J envelope forms: CALL, CALLRESULT and CALLERROR. It rejects malformed frame shapes and validates each CALL request or correlated CALLRESULT response against the schema for the negotiated protocol version and action. OCPP 1.6J and 2.0.1 use separate AJV validators, because their JSON Schema drafts and message semantics differ. Unknown actions and invalid payloads fail explicitly. No raw credentials or payloads appear in validation errors.
 
-The future gateway must reject unknown or unauthorized charger identities before accepting a WebSocket upgrade, negotiate exactly `ocpp1.6` or `ocpp2.0.1`, enforce TLS/WSS through an approved deployment configuration, cap frame size, correlate responses with pending commands, authenticate every reconnect and persist accepted evidence. Charger command acknowledgement must never mark a physical session as started or stopped. Security profile and credential provisioning must be verified against the hardware and [OCA security guidance](https://openchargealliance.org/ocpp-info-whitepapers/ocpp-1-6-security-whitepaper-4th-edition/).
+## Implemented gateway boundary
 
-Run `npm run test:ocpp-schema` to check frame and payload rejection and compile every vendored schema. Passing these tests does not establish charger interoperability or OCA certification.
+The URL is `/ocpp/{chargePointIdentity}` on the API server port. The registered device must be commissioned, its station and organization active, and its configured `security_profile` equal to 2. HTTP Basic username must exactly match the registered identity. A currently valid `BASIC_AUTH` credential must have `secret_reference` in the form `env:VARIABLE_NAME`; that variable must contain its actual device secret (at least 16 characters). The gateway never creates credentials or auto-registers a charger. Provision device records and per-device secrets through a controlled administrative process; do not reuse one secret across devices. Standard read responses must never expose secrets.
+
+The registered protocol version selects exactly `ocpp1.6` or `ocpp2.0.1`. Unknown devices, invalid credentials and wrong subprotocols are rejected before upgrade. Text frames are capped at 64 KiB; binary or malformed envelopes close the connection. Duplicate CALL IDs on one connection replay the prior response only when the raw request matches. A replacement connection closes the old one, and disconnection updates the stored connection projection. This is a single-process connection map; distributed command routing and ownership fencing are not implemented.
+
+In production, the socket must be directly encrypted. Set both `TLS_CERT_PATH` and `TLS_KEY_PATH` to readable certificate and key files to serve HTTPS/WSS directly. A TLS-terminating proxy that forwards plain HTTP to this process will be rejected for OCPP, even with `X-Forwarded-Proto`; no proxy trust shortcut is implemented. Deployment must restrict secret access and rotate credentials. Follow [OCA security guidance](https://openchargealliance.org/ocpp-info-whitepapers/ocpp-1-6-security-whitepaper-4th-edition/) and validate the selected hardware security profile before onboarding.
+
+BootNotification is accepted only after the connection is authenticated and the device is already registered. It does not auto-approve new hardware metadata. Heartbeat is accepted after BootNotification and updates `last_heartbeat_at`. StatusNotification maps a configured physical connector to stored connector status/history; unknown or ambiguous mappings are rejected. OCPP 1.6 connector 0 is not treated as a physical connector. OCPP 2.0.1 `Occupied` maps to `UNKNOWN` because status alone does not prove charging. Older status evidence stays in history and cannot roll the current projection backwards. Public availability also requires recent heartbeat and status evidence, so disconnected or stale chargers are not shown as available.
+
+Only these three inbound actions are implemented. Other schema-valid actions return `NotImplemented`; no command acknowledgement or socket status is interpreted as proof of a physical transaction. Real hardware interoperability and OCA certification have not been tested or obtained.
+
+Run `npm run test:ocpp-schema` to check frame and payload rejection and compile every vendored schema. CI also migrates the disposable `ev_charger_ocpp_verify` PostGIS database and runs `DB_VERIFY_DATABASE=ev_charger_ocpp_verify npx tsx scripts/verify-ocpp-websocket.ts` against real WebSocket frames and stored records. These tests do not establish charger interoperability or OCA certification.

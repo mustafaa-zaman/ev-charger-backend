@@ -5,7 +5,7 @@
 **Purpose:** A single reference document explaining what the product is, who will use it, how it works and which features it must offer.
 
 > **Scope of this document:** Product idea, user journeys, functional requirements, business rules and operational expectations only. This document intentionally does **not** contain database schemas, table fields, code, folder structures, framework selection, deployment servers, or implementation instructions.
-> Product journeys below describe intended capabilities, not current implementation status. The backend currently exposes Auth/User, customer discovery and service, financial read, charging history/SSE and health APIs. Real charging control, OCPP WebSocket handling and OCPI journeys remain unimplemented.
+> Product journeys below describe intended capabilities, not current implementation status. The backend currently exposes Auth/User, customer discovery and service, financial read, charging history/SSE and health APIs. OCPP WebSocket transport handles Boot, Heartbeat and connector StatusNotification. Real charging control, remaining OCPP workflows and OCPI journeys remain unimplemented.
 
 ---
 

@@ -87,4 +87,4 @@ No simulator allowlist or new environment variable is introduced. Charging start
 
 ## Verification
 
-Run `npx prisma validate`, `npm run typecheck`, `npm run build`, `npm run test:auth`, `npm run test:charging`, and `npm run test:ocpp-schema`. The CI workflow migrates a disposable PostGIS database and runs `DB_VERIFY_DATABASE=ev_charger_customer_verify npx tsx scripts/verify-customer-http.ts` with synthetic customer HTTP/RLS fixtures. The script must only target an isolated disposable database. Organization/Super Admin dashboards, live charger control, payment collection, the OCPP WebSocket gateway and OCPI remain future work.
+Run `npx prisma validate`, `npm run typecheck`, `npm run build`, `npm run test:auth`, `npm run test:charging`, and `npm run test:ocpp-schema`. The CI workflow migrates disposable PostGIS databases and runs customer HTTP/RLS and OCPP WebSocket fixtures. Each script must only target its isolated disposable database. Organization/Super Admin dashboards, live charger control, payment collection, additional OCPP handlers and OCPI remain future work.

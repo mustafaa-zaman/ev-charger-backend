@@ -11,6 +11,8 @@ const schema = z
     GOOGLE_CLIENT_IDS: z.string().default(''),
     CORS_ORIGINS: z.string().default(''),
     SWAGGER_ENABLED: z.enum(['true', 'false']).optional(),
+    TLS_CERT_PATH: z.string().min(1).optional(),
+    TLS_KEY_PATH: z.string().min(1).optional(),
   })
   .superRefine((value, context) => {
     if (value.NODE_ENV === 'production' && !value.DATABASE_URL) {
@@ -19,6 +21,10 @@ const schema = z
         path: ['DATABASE_URL'],
         message: 'DATABASE_URL is required in production',
       });
+    }
+    if (Boolean(value.TLS_CERT_PATH) !== Boolean(value.TLS_KEY_PATH)) {
+      context.addIssue({ code: 'custom', path: ['TLS_CERT_PATH'],
+        message: 'TLS_CERT_PATH and TLS_KEY_PATH must be configured together' });
     }
   });
 
