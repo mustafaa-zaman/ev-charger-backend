@@ -135,8 +135,13 @@ try {
   const devices = await owner.query(`SELECT connection_status,last_heartbeat_at FROM charging_devices WHERE id IN ($1,$2)`,
     [device16,device201]);
   assert.ok(devices.rows.every((row) => row.connection_status === 'CONNECTED' && row.last_heartbeat_at));
-  const closed = Promise.all([once(v16,'close'),once(v201,'close')]);
-  v16.close(); v201.close();
+  const displaced = once(v16,'close');
+  const replacement = await opened(connect(identity16,'ocpp1.6'));
+  await displaced;
+  assert.equal((await exchange(replacement,[2,'boot-reconnected','BootNotification',
+    {chargePointVendor:'Fixture',chargePointModel:'Model 16'}]))[0],3);
+  const closed = Promise.all([once(replacement,'close'),once(v201,'close')]);
+  replacement.close(); v201.close();
   await closed;
   await app.close();
   appClosed = true;

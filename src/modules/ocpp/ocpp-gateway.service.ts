@@ -31,6 +31,8 @@ class UnmappedConnectorError extends Error {}
 type UpgradeRequest = IncomingMessage & { ocppProtocol?: string };
 const MAX_FRAME_BYTES = 64 * 1024;
 const HEARTBEAT_INTERVAL_SECONDS = 60;
+const BOOT_TIMEOUT_MS = 30_000;
+const HEARTBEAT_TIMEOUT_MS = 3 * HEARTBEAT_INTERVAL_SECONDS * 1_000;
 
 @Injectable()
 export class OcppGatewayService implements OnModuleDestroy {
@@ -114,6 +116,16 @@ export class OcppGatewayService implements OnModuleDestroy {
     this.connections.set(identity.id, ws);
     if (previous && previous !== ws) previous.close(1012, 'Replaced by new connection');
     let booted = false;
+    const connectedAt = Date.now();
+    let lastHeartbeatAt = connectedAt;
+    const idleCheck = setInterval(() => {
+      if (ws.readyState !== WebSocket.OPEN) return;
+      if (!booted && Date.now() - connectedAt > BOOT_TIMEOUT_MS) ws.close(1008, 'Boot timeout');
+      else if (booted && Date.now() - lastHeartbeatAt > HEARTBEAT_TIMEOUT_MS) {
+        ws.close(1008, 'Heartbeat timeout');
+      }
+    }, 15_000);
+    idleCheck.unref();
     const seen = new Map<string, { fingerprint: string; response: string }>();
     let chain = this.prisma.withPlatformTransaction(async (tx) => {
       await tx.chargingDevice.update({ where: { id: identity.id }, data: {
@@ -122,6 +134,8 @@ export class OcppGatewayService implements OnModuleDestroy {
     });
     ws.on('message', (data: RawData, isBinary: boolean) => {
       chain = chain.then(async () => {
+        // A displaced socket must never commit evidence after its successor connects.
+        if (this.connections.get(identity.id) !== ws) return;
         if (isBinary) { ws.close(1003, 'Text frames required'); return; }
         const raw = data.toString();
         let frame;
@@ -144,6 +158,7 @@ export class OcppGatewayService implements OnModuleDestroy {
           if (frame.action === 'BootNotification') {
             await this.record(identity, frame.action, frame.messageId, frame.payload);
             booted = true;
+            lastHeartbeatAt = Date.now();
             const payload = { currentTime: new Date().toISOString(), interval: HEARTBEAT_INTERVAL_SECONDS,
               status: 'Accepted' };
             this.schemas.validate(identity.version, frame.action, 'Response', payload);
@@ -163,6 +178,7 @@ export class OcppGatewayService implements OnModuleDestroy {
                 await tx.chargingDevice.update({ where: { id: identity.id },
                   data: { last_heartbeat_at: new Date() } });
               });
+              lastHeartbeatAt = Date.now();
               const payload = { currentTime: new Date().toISOString() };
               this.schemas.validate(identity.version, frame.action, 'Response', payload);
               response = JSON.stringify([3, frame.messageId, payload]);
@@ -197,6 +213,7 @@ export class OcppGatewayService implements OnModuleDestroy {
       });
     });
     ws.on('close', () => {
+      clearInterval(idleCheck);
       if (this.connections.get(identity.id) !== ws) return;
       this.connections.delete(identity.id);
       const write = this.prisma.withPlatformTransaction(async (tx) => {
