@@ -33,3 +33,4 @@ Database models are grouped in `prisma/models/`; migrations are centralized in `
 The first charging implementation slice defines the protocol-neutral adapter and session lifecycle in `src/charging/`, with a deterministic simulator harness. See [charging contract](docs/CHARGING-CONTRACT.md). Run `npm run test:charging` for the contract checks. Customer charging endpoints and persistence orchestration are not wired yet.
 
 The [provider-neutral OTP boundary](docs/AUTH-CONTRACT.md) includes challenge hashing, expiry, rate limits and single-use verification. No auth HTTP endpoints are exposed until a delivery provider and session issuance are configured.
+The session core now includes signed access tokens and rotating database-backed refresh tokens; HTTP auth wiring remains pending provider and secret configuration.
