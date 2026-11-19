@@ -6,8 +6,12 @@ export class HttpExceptionFilter implements ExceptionFilter {
   catch(exception: unknown, host: ArgumentsHost): void {
     const response = host.switchToHttp().getResponse<FastifyReply>();
     const request = host.switchToHttp().getRequest<FastifyRequest>();
-    const status = exception instanceof HttpException ? exception.getStatus() : HttpStatus.INTERNAL_SERVER_ERROR;
-    const body = exception instanceof HttpException ? exception.getResponse() : 'Internal server error';
+    const httpError = exception instanceof HttpException ||
+      (typeof exception === 'object' && exception !== null &&
+        'getStatus' in exception && typeof exception.getStatus === 'function' &&
+        'getResponse' in exception && typeof exception.getResponse === 'function');
+    const status = httpError ? (exception as HttpException).getStatus() : HttpStatus.INTERNAL_SERVER_ERROR;
+    const body = httpError ? (exception as HttpException).getResponse() : 'Internal server error';
     const message =
       typeof body === 'string'
         ? body

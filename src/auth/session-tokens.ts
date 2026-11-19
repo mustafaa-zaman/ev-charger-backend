@@ -1,9 +1,10 @@
-import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { SignJWT, jwtVerify } from 'jose';
 import { PrismaService } from '../prisma/prisma.service.js';
 
 const ACCESS_TTL_SECONDS = 15 * 60;
 const REFRESH_TTL_MS = 30 * 24 * 60 * 60_000;
+const CONCURRENT_REFRESH_GRACE_MS = 10_000;
 const ISSUER = 'ev-charger-backend';
 const AUDIENCE = 'ev-charger-customer-api';
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -20,6 +21,7 @@ export interface AuthenticatedSession {
 }
 
 export class InvalidSessionError extends Error {}
+export class ConcurrentRefreshError extends Error {}
 
 export class SessionTokenService {
   constructor(
@@ -34,8 +36,7 @@ export class SessionTokenService {
   async issue(userId: string, device?: { id?: string; name?: string; platform?: string }): Promise<SessionTokens> {
     if (!uuid.test(userId)) throw new InvalidSessionError('Invalid user');
     const sessionId = randomUUID();
-    const secret = randomBytes(32).toString('base64url');
-    const refreshToken = `${sessionId}.${secret}`;
+    const refreshToken = this.createRefresh(sessionId);
     const now = this.clock();
     await this.prisma.withRlsContext({ userId }, async (tx) => {
       const user = await tx.user.findUnique({ where: { id: userId }, select: { status: true } });
@@ -82,28 +83,37 @@ export class SessionTokenService {
   }
 
   async rotate(refreshToken: string): Promise<SessionTokens> {
-    const parsed = parseRefresh(refreshToken);
+    const parsed = this.parseRefresh(refreshToken);
     if (!parsed) throw new InvalidSessionError('Invalid refresh token');
-    const now = this.clock();
-    const nextRefreshToken = `${parsed.sessionId}.${randomBytes(32).toString('base64url')}`;
-    const userId = await this.prisma.withAnonymousTransaction(async (tx) => {
+    const nextRefreshToken = this.createRefresh(parsed.sessionId);
+    const outcome = await this.prisma.withAnonymousTransaction(async (tx) => {
       const rows = await tx.$queryRaw<Array<{
-        id: string; user_id: string; refresh_token_hash: string; expires_at: Date; revoked_at: Date | null;
-      }>>`SELECT id,user_id,refresh_token_hash,expires_at,revoked_at FROM user_sessions
+        id: string; user_id: string; refresh_token_hash: string; expires_at: Date;
+        revoked_at: Date | null; last_used_at: Date | null;
+      }>>`SELECT id,user_id,refresh_token_hash,expires_at,revoked_at,last_used_at FROM user_sessions
           WHERE id=${parsed.sessionId}::uuid FOR UPDATE`;
       const session = rows[0];
-      if (!session || session.revoked_at || session.expires_at <= now ||
-          !hashMatches(session.refresh_token_hash, hash(refreshToken))) {
-        throw new InvalidSessionError('Invalid refresh token');
+      const now = this.clock();
+      if (!session || session.revoked_at || session.expires_at <= now) {
+        return { kind: 'invalid' as const };
+      }
+      if (!hashMatches(session.refresh_token_hash, hash(refreshToken))) {
+        if (session.last_used_at && now.getTime() - session.last_used_at.getTime() <= CONCURRENT_REFRESH_GRACE_MS) {
+          return { kind: 'concurrent' as const };
+        }
+        await tx.userSession.update({ where: { id: session.id }, data: { revoked_at: now } });
+        return { kind: 'replay' as const };
       }
       const user = await tx.user.findUnique({ where: { id: session.user_id }, select: { status: true } });
-      if (!user || user.status !== 'ACTIVE') throw new InvalidSessionError('User is not active');
+      if (!user || user.status !== 'ACTIVE') return { kind: 'invalid' as const };
       await tx.userSession.update({ where: { id: session.id }, data: {
         refresh_token_hash: hash(nextRefreshToken), last_used_at: now,
       } });
-      return session.user_id;
+      return { kind: 'rotated' as const, userId: session.user_id, now };
     });
-    return { accessToken: await this.signAccess(userId, parsed.sessionId, now),
+    if (outcome.kind === 'concurrent') throw new ConcurrentRefreshError('Refresh already in progress');
+    if (outcome.kind !== 'rotated') throw new InvalidSessionError('Invalid refresh token');
+    return { accessToken: await this.signAccess(outcome.userId, parsed.sessionId, outcome.now),
       refreshToken: nextRefreshToken, accessExpiresInSeconds: ACCESS_TTL_SECONDS };
   }
 
@@ -128,12 +138,23 @@ export class SessionTokenService {
       .setExpirationTime(issuedAt + ACCESS_TTL_SECONDS)
       .sign(this.signingKey);
   }
-}
 
-function parseRefresh(value: string): { sessionId: string } | null {
-  const parts = value.split('.');
-  return parts.length === 2 && uuid.test(parts[0]!) && /^[A-Za-z0-9_-]{43}$/.test(parts[1]!)
-    ? { sessionId: parts[0]! } : null;
+  private createRefresh(sessionId: string): string {
+    const nonce = randomBytes(32).toString('base64url');
+    const body = `${sessionId}.${nonce}`;
+    const mac = createHmac('sha256', this.signingKey).update(`refresh:${body}`).digest('base64url');
+    return `${body}.${mac}`;
+  }
+
+  private parseRefresh(value: string): { sessionId: string } | null {
+    const parts = value.split('.');
+    if (parts.length !== 3 || !uuid.test(parts[0]!) ||
+        !/^[A-Za-z0-9_-]{43}$/.test(parts[1]!) || !/^[A-Za-z0-9_-]{43}$/.test(parts[2]!)) return null;
+    const body = `${parts[0]}.${parts[1]}`;
+    const expected = createHmac('sha256', this.signingKey).update(`refresh:${body}`).digest('base64url');
+    if (!timingSafeEqual(Buffer.from(expected), Buffer.from(parts[2]!))) return null;
+    return { sessionId: parts[0]! };
+  }
 }
 
 function hash(value: string): string {

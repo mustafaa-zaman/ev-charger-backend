@@ -6,6 +6,10 @@ const schema = z
     HOST: z.string().default('127.0.0.1'),
     PORT: z.coerce.number().int().min(1).max(65535).default(3000),
     DATABASE_URL: z.url().startsWith('postgresql://').optional(),
+    AUTH_SIGNING_KEY_BASE64: z.string().optional(),
+    OTP_HASH_KEY_BASE64: z.string().optional(),
+    GOOGLE_CLIENT_IDS: z.string().default(''),
+    APPLE_CLIENT_IDS: z.string().default(''),
     CORS_ORIGINS: z.string().default(''),
     SWAGGER_ENABLED: z.enum(['true', 'false']).optional(),
   })
@@ -30,4 +34,6 @@ export const env = {
   swaggerEnabled:
     result.data.SWAGGER_ENABLED === 'true' ||
     (result.data.SWAGGER_ENABLED === undefined && result.data.NODE_ENV !== 'production'),
+  googleClientIds: result.data.GOOGLE_CLIENT_IDS.split(',').map((value) => value.trim()).filter(Boolean),
+  appleClientIds: result.data.APPLE_CLIENT_IDS.split(',').map((value) => value.trim()).filter(Boolean),
 };

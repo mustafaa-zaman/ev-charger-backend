@@ -1,0 +1,65 @@
+import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import { IsEnum, IsOptional, IsString, IsUUID, Length, MaxLength, Matches } from 'class-validator';
+import type { OtpChannel } from './otp-delivery.js';
+
+export class OtpRequestDto {
+  @ApiProperty({ enum: ['EMAIL', 'SMS'] })
+  @IsEnum(['EMAIL', 'SMS'])
+  channel!: OtpChannel;
+
+  @ApiProperty()
+  @IsString()
+  @MaxLength(255)
+  destination!: string;
+}
+
+export class OtpVerifyDto extends OtpRequestDto {
+  @ApiProperty({ format: 'uuid' })
+  @IsUUID()
+  challengeId!: string;
+
+  @ApiProperty({ minLength: 6, maxLength: 6 })
+  @Matches(/^\d{6}$/)
+  code!: string;
+
+  @ApiPropertyOptional({ description: 'Required when this contact has no existing user' })
+  @IsOptional()
+  @IsString()
+  @Length(1, 100)
+  firstName?: string;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsString()
+  @MaxLength(255)
+  deviceId?: string;
+}
+
+export class RefreshDto {
+  @ApiProperty()
+  @IsString()
+  @MaxLength(500)
+  refreshToken!: string;
+}
+
+export class SocialLoginDto {
+  @ApiProperty({ enum: ['GOOGLE', 'APPLE'] })
+  @IsEnum(['GOOGLE', 'APPLE'])
+  provider!: 'GOOGLE' | 'APPLE';
+
+  @ApiProperty({ description: 'Provider-issued identity JWT' })
+  @IsString()
+  @MaxLength(10000)
+  idToken!: string;
+
+  @ApiProperty({ description: 'Nonce from POST /auth/social/nonce' })
+  @IsString()
+  @MaxLength(100)
+  nonce!: string;
+
+  @ApiPropertyOptional({ description: 'Required for a new user when provider does not supply a name' })
+  @IsOptional()
+  @IsString()
+  @Length(1, 100)
+  firstName?: string;
+}

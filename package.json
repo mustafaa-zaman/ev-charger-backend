@@ -11,6 +11,7 @@
     "generate": "prisma generate",
     "typecheck": "tsc --noEmit",
     "test:charging": "node --import tsx --test tests/charging-contract.test.ts",
+    "test:auth": "node --import tsx --test tests/social-verifier.test.ts",
     "build": "npm run generate && tsc -p tsconfig.build.json",
     "start": "node dist/main.js"
   },
@@ -21,6 +22,7 @@
     "@nestjs/core": "^12.0.0",
     "@nestjs/platform-fastify": "^12.0.0",
     "@nestjs/swagger": "^12.0.0",
+    "@nestjs/throttler": "^6.8.0",
     "@prisma/adapter-pg": "^7.0.0",
     "@prisma/client": "^7.0.0",
     "class-transformer": "^0.5.1",
@@ -33,6 +35,7 @@
     "zod": "^4.0.0"
   },
   "devDependencies": {
+    "@nestjs/testing": "^12.5.1",
     "@types/node": "^24.0.0",
     "prisma": "^7.0.0",
     "tsx": "^4.0.0",

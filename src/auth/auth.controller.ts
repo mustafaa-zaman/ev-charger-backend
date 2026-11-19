@@ -1,0 +1,57 @@
+import { Body, Controller, HttpCode, HttpStatus, Inject, Post, Req, UseGuards } from '@nestjs/common';
+import { ApiBearerAuth, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
+import { Throttle } from '@nestjs/throttler';
+import { AccessGuard, type AuthenticatedRequest } from './access.guard.js';
+import { AuthService } from './auth.service.js';
+import { OtpRequestDto, OtpVerifyDto, RefreshDto, SocialLoginDto } from './auth.dto.js';
+
+@ApiTags('auth')
+@Controller({ path: 'auth', version: '1' })
+export class AuthController {
+  constructor(@Inject(AuthService) private readonly auth: AuthService) {}
+
+  @Post('otp/request')
+  @HttpCode(HttpStatus.ACCEPTED)
+  @Throttle({ default: { limit: 5, ttl: 15 * 60_000 } })
+  @ApiOperation({ summary: 'Request phone or email login OTP' })
+  @ApiResponse({ status: 202, description: 'Challenge created and sent' })
+  @ApiResponse({ status: 503, description: 'OTP delivery or hash key is not configured' })
+  requestOtp(@Body() body: OtpRequestDto) {
+    return this.auth.requestOtp(body.channel, body.destination);
+  }
+
+  @Post('otp/verify')
+  @HttpCode(HttpStatus.OK)
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
+  @ApiOperation({ summary: 'Verify OTP and create a session' })
+  verifyOtp(@Body() body: OtpVerifyDto) { return this.auth.verifyOtp(body); }
+
+  @Post('social/nonce')
+  @HttpCode(HttpStatus.CREATED)
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
+  @ApiOperation({ summary: 'Issue one-time nonce for Google or Apple login' })
+  socialNonce() { return this.auth.createSocialNonce(); }
+
+  @Post('social')
+  @HttpCode(HttpStatus.OK)
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
+  @ApiOperation({ summary: 'Verify Google or Apple identity token and create a session' })
+  @ApiResponse({ status: 503, description: 'Provider client IDs or signing key are not configured' })
+  social(@Body() body: SocialLoginDto) { return this.auth.loginSocial(body); }
+
+  @Post('refresh')
+  @HttpCode(HttpStatus.OK)
+  @Throttle({ default: { limit: 15, ttl: 60_000 } })
+  @ApiOperation({ summary: 'Rotate refresh token' })
+  refresh(@Body() body: RefreshDto) { return this.auth.refresh(body.refreshToken); }
+
+  @Post('logout')
+  @HttpCode(HttpStatus.NO_CONTENT)
+  @UseGuards(AccessGuard)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Revoke current session' })
+  async logout(@Req() request: AuthenticatedRequest): Promise<void> {
+    await this.auth.logout(request.auth!.userId, request.auth!.sessionId);
+  }
+
+}

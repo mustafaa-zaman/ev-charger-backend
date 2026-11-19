@@ -1,10 +1,10 @@
-import { Injectable } from '@nestjs/common';
+import { Inject, Injectable } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { otpHashMatches, type OtpChallengeStore, type StoredOtpChallenge } from './otp-challenge.js';
 
 @Injectable()
 export class PrismaOtpChallengeStore implements OtpChallengeStore {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(@Inject(PrismaService) private readonly prisma: PrismaService) {}
 
   async createRateLimited(challenge: StoredOtpChallenge, since: Date, maxRequests: number): Promise<boolean> {
     return this.prisma.withAnonymousTransaction(async (tx) => {

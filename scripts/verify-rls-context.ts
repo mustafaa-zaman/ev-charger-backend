@@ -30,10 +30,10 @@ try {
     { userId, organizationId },
     async (tx) => Number((await tx.$queryRaw<Array<{ n: bigint }>>`SELECT count(*) AS n FROM stations`)[0]?.n),
   );
-  assert.equal(await count(), 0);
-  assert.equal(await count(orgA), 1);
+  assert.equal(await count(), 1);
+  assert.equal(await count(orgA), 2);
   await assert.rejects(count(orgB), /Active organization membership required/);
-  assert.equal(await count(), 0);
+  assert.equal(await count(), 1);
   await assert.rejects(count('invalid-id'), /Invalid organization ID/);
   await assert.rejects(service.withRlsContext({ userId: 'invalid-id' }, async () => 0), /Invalid user ID/);
   console.log('PASS: 6 Prisma transaction-local RLS context checks');

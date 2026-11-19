@@ -21,23 +21,37 @@ await owner.query('GRANT SELECT,INSERT,UPDATE ON user_sessions TO ev_charger_app
 
 process.env.DATABASE_URL = appUrl.toString();
 const { PrismaService } = await import('../src/prisma/prisma.service.js');
-const { SessionTokenService } = await import('../src/auth/session-tokens.js');
+const { SessionTokenService, ConcurrentRefreshError } = await import('../src/auth/session-tokens.js');
 const prisma = new PrismaService();
-const sessions = new SessionTokenService(prisma, randomBytes(32));
+let now = new Date();
+const sessions = new SessionTokenService(prisma, randomBytes(32), () => now);
 try {
   const issued = await sessions.issue(userId, { id: 'test-device' });
   assert.equal((await sessions.verifyAccess(issued.accessToken)).userId, userId);
   const [header, payload, signature] = issued.accessToken.split('.');
   const tampered = `${header}.${payload}.${signature?.startsWith('a') ? 'b' : 'a'}${signature?.slice(1)}`;
   await assert.rejects(sessions.verifyAccess(tampered), /Invalid access token/);
-  const rotated = await sessions.rotate(issued.refreshToken);
-  assert.notEqual(rotated.refreshToken, issued.refreshToken);
+  const rotations = await Promise.allSettled([
+    sessions.rotate(issued.refreshToken), sessions.rotate(issued.refreshToken),
+  ]);
+  const successful = rotations.find((result) => result.status === 'fulfilled');
+  const concurrent = rotations.find((result) => result.status === 'rejected');
+  assert.ok(successful && successful.status === 'fulfilled');
+  assert.ok(concurrent && concurrent.status === 'rejected');
+  assert.ok(concurrent.reason instanceof ConcurrentRefreshError);
+  assert.notEqual(successful.value.refreshToken, issued.refreshToken);
+  const active = await sessions.verifyAccess(successful.value.accessToken);
+  const forged = `${active.sessionId}.${'A'.repeat(43)}.${'B'.repeat(43)}`;
+  await assert.rejects(sessions.rotate(forged), /Invalid refresh token/);
+  assert.equal((await sessions.verifyAccess(successful.value.accessToken)).userId, userId);
+  now = new Date(now.getTime() + 11_000);
   await assert.rejects(sessions.rotate(issued.refreshToken), /Invalid refresh token/);
-  const active = await sessions.verifyAccess(rotated.accessToken);
-  await sessions.revoke(userId, active.sessionId);
-  await assert.rejects(sessions.verifyAccess(rotated.accessToken), /revoked/);
-  await assert.rejects(sessions.rotate(rotated.refreshToken), /Invalid refresh token/);
-  console.log('PASS: access validation, refresh rotation, replay rejection and immediate revocation');
+  await assert.rejects(sessions.verifyAccess(successful.value.accessToken), /revoked/);
+  const secondSession = await sessions.issue(userId);
+  const secondActive = await sessions.verifyAccess(secondSession.accessToken);
+  await sessions.revoke(userId, secondActive.sessionId);
+  await assert.rejects(sessions.verifyAccess(secondSession.accessToken), /revoked/);
+  console.log('PASS: concurrent refresh, forged token, stale replay revocation and access checks');
 } finally {
   await prisma.onModuleDestroy();
   await owner.end();

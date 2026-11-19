@@ -74,7 +74,7 @@ export function otpHashMatches(storedHex: string, candidateHex: string): boolean
   return stored.length === 32 && candidate.length === 32 && timingSafeEqual(stored, candidate);
 }
 
-function normalizeDestination(channel: OtpChannel, value: string): string {
+export function normalizeDestination(channel: OtpChannel, value: string): string {
   const destination = value.trim();
   if (channel === 'EMAIL') {
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(destination) || destination.length > 255) {

@@ -30,7 +30,7 @@ async function rejects(sql, values = [], code) {
   }
 }
 
-const orgA = id(), orgB = id(), user = id(), role = id(), station = id(), device = id();
+const orgA = id(), orgB = id(), user = id(), role = id(), station = id(), publicStation = id(), inactiveStation = id(), device = id();
 const evse = id(), connector = id(), session = id(), invoice = id(), wallet = id();
 const intent = id(), payment = id(), topupIntent = id(), topupPayment = id(), refund = id(), walletDebit = id();
 try {
@@ -46,6 +46,10 @@ try {
   await passes(`INSERT INTO stations(id,organization_id,name,slug,address_line_1,city,country_code,latitude,longitude,timezone,status,opening_type)
     VALUES ($1,$2,'Test Station','test-station','Street','Delhi','IN',28.6,77.2,'Asia/Kolkata','ACTIVE','24_HOURS')`, [station, orgA]);
   await passes('UPDATE stations SET is_public=false WHERE id=$1', [station]);
+  await passes(`INSERT INTO stations(id,organization_id,name,slug,address_line_1,city,country_code,latitude,longitude,timezone,status,opening_type)
+    VALUES ($1,$2,'Public B','public-b','Street','Mumbai','IN',19.1,72.9,'Asia/Kolkata','ACTIVE','24_HOURS')`, [publicStation, orgB]);
+  await passes(`INSERT INTO stations(id,organization_id,name,slug,address_line_1,city,country_code,latitude,longitude,timezone,status,opening_type)
+    VALUES ($1,$2,'Inactive B','inactive-b','Street','Mumbai','IN',19.2,72.9,'Asia/Kolkata','INACTIVE','24_HOURS')`, [inactiveStation, orgB]);
   const loc = await query('SELECT ST_Y(location::geometry) AS lat, ST_X(location::geometry) AS lon FROM stations WHERE id=$1', [station]);
   assert.equal(Number(loc.rows[0].lat), 28.6); assert.equal(Number(loc.rows[0].lon), 77.2); checks++;
   await passes(`INSERT INTO charging_devices(id,organization_id,station_id,protocol_version,charge_point_identity,connection_status)
@@ -125,6 +129,7 @@ try {
   // The application role is deliberately not the table owner or BYPASSRLS.
   await query('GRANT USAGE ON SCHEMA public TO ev_charger_app');
   await query('GRANT SELECT ON ALL TABLES IN SCHEMA public TO ev_charger_app');
+  await query('GRANT INSERT ON stations TO ev_charger_app');
   const appUrl = new URL(process.env.DATABASE_URL);
   appUrl.pathname = `/${process.env.DB_VERIFY_DATABASE}`;
   const appClient = new pg.Client({ connectionString: appUrl.toString() });
@@ -132,17 +137,35 @@ try {
   try {
   await appClient.query('BEGIN');
   const empty = await appClient.query('SELECT count(*)::int AS n FROM stations');
-  assert.equal(empty.rows[0].n, 0); checks++;
+  assert.equal(empty.rows[0].n, 1); checks++;
+  const noOrg = await appClient.query('SELECT count(*)::int AS n FROM organizations');
+  assert.equal(noOrg.rows[0].n, 0); checks++;
   await appClient.query(`SELECT set_config('app.organization_id',$1,true)`, [orgA]);
   const own = await appClient.query('SELECT count(*)::int AS n FROM stations');
-  assert.equal(own.rows[0].n, 1); checks++;
+  assert.equal(own.rows[0].n, 2); checks++;
+  const ownOrg = await appClient.query('SELECT count(*)::int AS n FROM organizations');
+  assert.equal(ownOrg.rows[0].n, 1); checks++;
+  await appClient.query('SAVEPOINT cross_tenant_write');
+  try {
+    await appClient.query(`INSERT INTO stations(id,organization_id,name,slug,address_line_1,city,country_code,latitude,longitude,timezone,status,opening_type)
+      VALUES ($1,$2,'Illicit','illicit','Street','Mumbai','IN',19.3,72.9,'Asia/Kolkata','ACTIVE','24_HOURS')`, [id(), orgB]);
+    throw new Error('Expected RLS write rejection');
+  } catch (error) {
+    if (error.message === 'Expected RLS write rejection') throw error;
+    assert.equal(error.code, '42501'); checks++;
+  } finally {
+    await appClient.query('ROLLBACK TO SAVEPOINT cross_tenant_write');
+    await appClient.query('RELEASE SAVEPOINT cross_tenant_write');
+  }
   await appClient.query(`SELECT set_config('app.organization_id',$1,true)`, [orgB]);
   const other = await appClient.query('SELECT count(*)::int AS n FROM stations');
-  assert.equal(other.rows[0].n, 0); checks++;
+  assert.equal(other.rows[0].n, 2); checks++;
+  const privateRows = await appClient.query('SELECT count(*)::int AS n FROM stations WHERE id=$1', [station]);
+  assert.equal(privateRows.rows[0].n, 0); checks++;
   await appClient.query('COMMIT');
   await appClient.query('BEGIN');
   const cleared = await appClient.query('SELECT count(*)::int AS n FROM stations');
-  assert.equal(cleared.rows[0].n, 0); checks++;
+  assert.equal(cleared.rows[0].n, 1); checks++;
   await appClient.query('ROLLBACK');
   } finally { await appClient.end(); }
   console.log(`PASS: ${checks} database checks`);
