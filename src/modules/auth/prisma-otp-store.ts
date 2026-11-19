@@ -1,5 +1,6 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { PrismaService } from '../../database/prisma.service.js';
+import type { Prisma } from '../../generated/prisma/client.js';
 import { otpHashMatches, type OtpChallengeStore, type StoredOtpChallenge } from './otp-challenge.js';
 
 @Injectable()
@@ -33,6 +34,11 @@ export class PrismaOtpChallengeStore implements OtpChallengeStore {
   }
 
   async consume(id: string, destination: string, expectedHash: string, now: Date): Promise<boolean> {
+    return (await this.consumeAndRun(id, destination, expectedHash, now, async () => true)) === true;
+  }
+
+  async consumeAndRun<T>(id: string, destination: string, expectedHash: string, now: Date,
+    onVerified: (tx: Prisma.TransactionClient) => Promise<T>): Promise<T | null> {
     return this.prisma.withAnonymousTransaction(async (tx) => {
       const rows = await tx.$queryRaw<Array<{
         id: string; destination: string; otp_hash: string; expires_at: Date;
@@ -41,13 +47,14 @@ export class PrismaOtpChallengeStore implements OtpChallengeStore {
           FROM otp_challenges WHERE id=${id}::uuid AND purpose='LOGIN' FOR UPDATE`;
       const challenge = rows[0];
       if (!challenge || challenge.destination !== destination || challenge.verified_at ||
-          challenge.expires_at <= now || challenge.attempts >= challenge.max_attempts) return false;
+          challenge.expires_at <= now || challenge.attempts >= challenge.max_attempts) return null;
       const matches = otpHashMatches(challenge.otp_hash, expectedHash);
       await tx.otpChallenge.update({
         where: { id },
         data: { attempts: { increment: 1 }, ...(matches ? { verified_at: now } : {}) },
       });
-      return matches;
+      if (!matches) return null;
+      return onVerified(tx);
     });
   }
 }

@@ -1,6 +1,6 @@
 # EV Charging Platform — Backend Architecture
 
-**Status:** Backend foundation, Auth/User HTTP APIs, database schema and charging contract/simulator are implemented. Other business APIs remain future work.
+**Status:** Backend foundation, Auth/User HTTP APIs, database schema and charging contract/simulator are implemented. Google is the only enabled social provider; Apple/Facebook, operational business APIs, OCPP adapters and OCPI remain future work.
 **Related:** [Project requirements](PROJECT-DETAILS.md), [database](DATABASE.md), [rules](RULES.md), [safety](SAFETY.md).
 
 ## Product and ownership model
@@ -31,7 +31,7 @@ src/
   config/              environment configuration
   common/              shared response DTOs, interceptor and exception filter
   database/            global Prisma module and service
-  integrations/social/ Google and Apple identity-token verifier
+  integrations/social/ Google identity-token verifier
   modules/
     auth/               OTP, sessions, guards and Auth HTTP API
     users/              profile and session-management HTTP API
@@ -42,6 +42,8 @@ src/
 ```
 
 Feature-specific guards, DTOs and stores remain with their owning module. Shared HTTP behavior lives in `common/`. Prisma models and migrations remain under the repository-level `prisma/` directory. The charging module currently has no HTTP controller; unimplemented business domains do not have placeholder directories.
+
+Auth/User routes use global JWT protection with explicit public route metadata, stable business error codes and camelCase HTTP fields. Google account linking requires both an authenticated existing session and a verified Google ID token; email equality alone never links identities. OTP consumption and account creation commit together. The Auth/User API is the only implemented business HTTP surface.
 
 Persistent OCPP WebSocket connections initially terminate in the same backend process. Its charger identity, command-routing and normalized-event interfaces must allow later extraction into an independent gateway without rewriting charging business rules. A DB connection_status field is a current-state projection; it cannot route commands across several gateway instances. If multi-instance gateway scaling is needed, introduce a fenced ephemeral connection registry and reconciliation then.
 

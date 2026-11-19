@@ -5,6 +5,7 @@
 **Purpose:** A single reference document explaining what the product is, who will use it, how it works and which features it must offer.
 
 > **Scope of this document:** Product idea, user journeys, functional requirements, business rules and operational expectations only. This document intentionally does **not** contain database schemas, table fields, code, folder structures, framework selection, deployment servers, or implementation instructions.
+> Product journeys below describe intended capabilities, not current implementation status. The backend currently exposes Auth/User and health APIs; charging, OCPP and OCPI journeys remain unimplemented.
 
 ---
 
@@ -60,7 +61,7 @@ A company's team must not be able to manage another company's assets or business
 
 ### 2.2 eMSP — e-Mobility Service Provider
 
-As an eMSP, the platform can later give drivers access to independent external charging networks under agreed integrations. Direct partner/franchise stations already operate as ordinary organizations in the initial platform.
+As an eMSP, the platform can later give drivers access to independent external charging networks under agreed integrations. Direct partner/franchise stations are modeled as ordinary organizations in the planned direct-network platform.
 
 The eMSP experience should:
 
@@ -737,7 +738,7 @@ These are feature-level screen groups; they are **not** a UI design specificatio
 
 ## 12. Scope Boundaries and Future Opportunities
 
-The features documented in Sections 4–10 describe the product vision. Initial implementation covers direct organizations and their OCPP-connected chargers. All external-network/OCPI journeys in Section 7 and Journey D are a confirmed future integration capability, activated only after partner agreements and technical workflows are defined. Hardware, payment and tax-dependent features require validation before activation.
+The features documented in Sections 4–10 describe the product vision. The planned direct-network scope covers organizations and OCPP-connected chargers; these operational APIs are not yet implemented. All external-network/OCPI journeys in Section 7 and Journey D are a confirmed future integration capability, activated only after partner agreements and technical workflows are defined. Hardware, payment and tax-dependent features require validation before activation.
 
 The following are **future opportunities, not confirmed initial deliverables**:
 

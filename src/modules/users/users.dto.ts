@@ -1,6 +1,6 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
-import { IsInt, IsOptional, IsString, IsUrl, Length, Max, MaxLength, Min } from 'class-validator';
+import { IsIn, IsInt, IsOptional, IsString, IsUrl, Length, Max, MaxLength, Min } from 'class-validator';
 
 export class UpdateProfileDto {
   @ApiPropertyOptional()
@@ -43,28 +43,44 @@ export class SessionListQueryDto {
   @Min(1)
   @Max(100)
   limit = 20;
+
+  @ApiPropertyOptional({ enum: ['createdAt', 'lastUsedAt'], default: 'createdAt' })
+  @IsOptional()
+  @IsIn(['createdAt', 'lastUsedAt'])
+  sortBy: 'createdAt' | 'lastUsedAt' = 'createdAt';
+
+  @ApiPropertyOptional({ enum: ['asc', 'desc'], default: 'desc' })
+  @IsOptional()
+  @IsIn(['asc', 'desc'])
+  sortOrder: 'asc' | 'desc' = 'desc';
+
+  @ApiPropertyOptional({ maxLength: 30 })
+  @IsOptional()
+  @IsString()
+  @MaxLength(30)
+  platform?: string;
 }
 
 export class UserProfileResponseDto {
   @ApiProperty({ format: 'uuid' }) id!: string;
-  @ApiProperty() first_name!: string;
-  @ApiPropertyOptional({ nullable: true }) last_name?: string | null;
+  @ApiProperty() firstName!: string;
+  @ApiPropertyOptional({ nullable: true }) lastName?: string | null;
   @ApiPropertyOptional({ nullable: true }) email?: string | null;
-  @ApiPropertyOptional({ nullable: true }) phone_e164?: string | null;
-  @ApiPropertyOptional({ nullable: true }) profile_image_url?: string | null;
-  @ApiPropertyOptional({ nullable: true }) preferred_language?: string | null;
-  @ApiPropertyOptional({ nullable: true, format: 'date-time' }) email_verified_at?: Date | null;
-  @ApiPropertyOptional({ nullable: true, format: 'date-time' }) phone_verified_at?: Date | null;
+  @ApiPropertyOptional({ nullable: true }) phoneE164?: string | null;
+  @ApiPropertyOptional({ nullable: true }) profileImageUrl?: string | null;
+  @ApiPropertyOptional({ nullable: true }) preferredLanguage?: string | null;
+  @ApiPropertyOptional({ nullable: true, format: 'date-time' }) emailVerifiedAt?: Date | null;
+  @ApiPropertyOptional({ nullable: true, format: 'date-time' }) phoneVerifiedAt?: Date | null;
   @ApiProperty() status!: string;
-  @ApiProperty({ format: 'date-time' }) created_at!: Date;
+  @ApiProperty({ format: 'date-time' }) createdAt!: Date;
 }
 
 export class UserSessionResponseDto {
   @ApiProperty({ format: 'uuid' }) id!: string;
-  @ApiPropertyOptional({ nullable: true }) device_id?: string | null;
-  @ApiPropertyOptional({ nullable: true }) device_name?: string | null;
+  @ApiPropertyOptional({ nullable: true }) deviceId?: string | null;
+  @ApiPropertyOptional({ nullable: true }) deviceName?: string | null;
   @ApiPropertyOptional({ nullable: true }) platform?: string | null;
-  @ApiProperty({ format: 'date-time' }) created_at!: Date;
-  @ApiPropertyOptional({ nullable: true, format: 'date-time' }) last_used_at?: Date | null;
-  @ApiProperty({ format: 'date-time' }) expires_at!: Date;
+  @ApiProperty({ format: 'date-time' }) createdAt!: Date;
+  @ApiPropertyOptional({ nullable: true, format: 'date-time' }) lastUsedAt?: Date | null;
+  @ApiProperty({ format: 'date-time' }) expiresAt!: Date;
 }

@@ -4,10 +4,12 @@ NestJS/Fastify backend for the global EV charging platform. Auth and User HTTP A
 
 ## Local setup
 
-Requires Node.js 20.19+ and PostgreSQL with PostGIS. Copy `.env.example` to `.env` and set separate non-owner application (`DATABASE_URL`) and migration (`MIGRATION_DATABASE_URL`) credentials. The local development database uses a dedicated `ev-charger-db` container and persistent `ev-charger-pgdata` volume on port 55432. The initial migration creates PostGIS, citext, btree_gist and the approved domain schema.
+Requires Node.js 20.19+ and PostgreSQL with PostGIS. Copy `.env.example` to `.env`. Set `MIGRATION_DATABASE_URL` to a database owner and `DATABASE_URL` to a separate runtime role that does not own tables or bypass RLS. The local development setup uses an `ev-charger-db` container with persistent `ev-charger-pgdata` storage on port 55432; start or provide that database before migrations. The initial migration creates the PostGIS, citext and btree_gist extensions.
 
 ```sh
 npm install
+npx prisma migrate deploy
+npx prisma migrate status
 npm run generate
 npm run dev
 ```
@@ -26,16 +28,16 @@ Endpoints:
 - `GET /api/v1/health/ready` checks PostgreSQL and the PostGIS extension. It returns 503 without a configured or reachable database.
 - `/api/docs` and `/api/docs-json` expose Swagger UI/OpenAPI outside production, unless `SWAGGER_ENABLED` overrides it.
 
-`DATABASE_URL` is mandatory in production. `CORS_ORIGINS` is a comma-separated list of allowed browser origins. The default is no cross-origin browser access. Do not use the example password in any shared environment.
+After migrations, grant the runtime role `USAGE` on schema `public` and the required `SELECT`, `INSERT`, `UPDATE`, `DELETE` privileges on application tables. RLS still applies to tenant/user-scoped tables. `DATABASE_URL` is mandatory in production. `AUTH_SIGNING_KEY_BASE64` and `OTP_HASH_KEY_BASE64` need independent random 32-byte keys encoded as base64. `GOOGLE_CLIENT_IDS` is a comma-separated list of allowed Google token audiences. `CORS_ORIGINS` lists allowed browser origins; its default is empty. Never use example passwords in a shared environment.
 
-Database models are grouped in `prisma/models/`; migrations are centralized in `prisma/migrations/`. Apply pending migrations with `npx prisma migrate deploy` using the migration URL. Business APIs remain a later stage.
+Database models are grouped in `prisma/models/`; migrations are centralized in `prisma/migrations/`. The owner URL is used by Prisma migrations. Auth/User APIs exist; other business APIs remain later stages.
 
 The first charging implementation slice defines the protocol-neutral adapter and session lifecycle in `src/modules/charging/`, with a deterministic simulator harness. See [charging contract](docs/CHARGING-CONTRACT.md). Run `npm run test:charging` for the contract checks. Customer charging endpoints and persistence orchestration are not wired yet.
 
-Source layout: `src/config/` holds environment configuration; `src/common/` holds shared API responses, interceptors and filters; `src/database/` holds the global Prisma module/service; `src/modules/` holds Auth, Users, Health and the charging contract/simulator; `src/integrations/social/` verifies external identity tokens. `src/main.ts` and `src/app.module.ts` remain the entry points. Only implemented modules are present; charging has no HTTP controller yet.
+Source layout: `src/config/` holds environment configuration; `src/common/` holds shared API responses, the global guard metadata, interceptor and filter; `src/database/` holds the global Prisma module/service; `src/modules/` holds Auth, Users, Health and the charging contract/simulator; `src/integrations/social/` verifies Google tokens. `src/main.ts` and `src/app.module.ts` remain entry points. Charging has no HTTP controller yet.
 
-The [Auth and User API contract](docs/AUTH-CONTRACT.md) covers OTP, Google/Apple mobile identity tokens, rotating sessions and protected profile endpoints. OTP delivery stays unavailable until a real provider is configured; missing auth keys or social client IDs fail closed. The charging and station APIs remain future stages.
+The [Auth and User API contract](docs/AUTH-CONTRACT.md) lists implemented `/api/v1` endpoints. JWT protection is global with explicit `@Public()` routes. Google ID tokens are verified server-side; existing users must sign in before linking a Google identity. Apple and Facebook login are deferred. OTP delivery remains unavailable until a real SMS/email provider adapter and credentials are configured. Stations, Vehicles, Organizations, Charging, Payments, OCPP and OCPI APIs are not implemented.
 
-Auth and User REST responses use `{ "success": true, "message": "Operation successful", "data": ... }` on success. Errors use `{ "success": false, "message": "...", "data": null, "error": { "code": "..." } }` with the original HTTP status. `GET /api/v1/users/me/sessions?page=1&limit=20` adds `meta` with `page`, `limit`, `total` and `totalPages` (maximum limit 100). Logout and session revocation return HTTP 200 with `data: null`; account closure returns HTTP 202. Health endpoints retain their raw health payloads. See `/api/docs` for request and response DTOs.
+Auth and User REST responses use `{ "success": true, "message": "Operation successful", "data": ... }` on success. Errors use `{ "success": false, "message": "...", "data": null, "error": { "code": "..." } }` with the original HTTP status. Public fields use camelCase. `GET /api/v1/users/me/sessions?page=1&limit=20&sortBy=createdAt&sortOrder=desc` returns paginated `meta`; `platform` filters sessions. Logout and session revocation return HTTP 200 with `data: null`; account closure returns HTTP 202. Health endpoints retain raw health payloads. See `/api/docs` for DTOs.
 
-Verification commands: `npx prisma validate`, `npm run typecheck`, `npm run build`, `npm run test:auth`, and `npm run test:charging`. Database and HTTP integration scripts in `scripts/` require their named disposable databases; never point them at the main application database.
+Verification commands: `npx prisma validate`, `npm run typecheck`, `npm run build`, `npm run test:auth`, and `npm run test:charging`. GitHub Actions also migrates disposable PostGIS databases and runs every `scripts/verify-*.ts`/`.mjs` integration check. Each local integration script requires its named disposable database; never point it at the main application database.

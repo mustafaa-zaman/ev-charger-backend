@@ -1,13 +1,13 @@
 import { createHash } from 'node:crypto';
-import { Injectable, ServiceUnavailableException, UnauthorizedException } from '@nestjs/common';
+import { Injectable } from '@nestjs/common';
 import { createRemoteJWKSet, jwtVerify, type JWTVerifyGetKey } from 'jose';
 import { env } from '../../config/env.js';
+import { ApiException } from '../../common/api-exception.js';
 
 const googleKeys = createRemoteJWKSet(new URL('https://www.googleapis.com/oauth2/v3/certs'));
-const appleKeys = createRemoteJWKSet(new URL('https://appleid.apple.com/auth/keys'));
 
 export interface VerifiedSocialIdentity {
-  provider: 'GOOGLE' | 'APPLE';
+  provider: 'GOOGLE';
   subject: string;
   verifiedEmail?: string;
 }
@@ -15,31 +15,25 @@ export interface VerifiedSocialIdentity {
 @Injectable()
 export class SocialVerifier {
   constructor(
-    private readonly audiences: { google: string[]; apple: string[] } = {
-      google: env.googleClientIds, apple: env.appleClientIds,
-    },
-    private readonly keys: { google: JWTVerifyGetKey; apple: JWTVerifyGetKey } = {
-      google: googleKeys, apple: appleKeys,
-    },
+    private readonly audiences: { google: string[] } = { google: env.googleClientIds },
+    private readonly keys: { google: JWTVerifyGetKey } = { google: googleKeys },
   ) {}
 
   async verify(
-    provider: 'GOOGLE' | 'APPLE', idToken: string, expectedNonce: string,
+    provider: 'GOOGLE', idToken: string, expectedNonce: string,
   ): Promise<VerifiedSocialIdentity> {
-    const audiences = provider === 'GOOGLE' ? this.audiences.google : this.audiences.apple;
-    if (!audiences.length) throw new ServiceUnavailableException(`${provider} client IDs are not configured`);
+    if (!this.audiences.google.length) throw new ApiException('SOCIAL_PROVIDER_NOT_CONFIGURED',
+      'Google client IDs are not configured', 503);
     try {
-      const { payload } = await jwtVerify(idToken, provider === 'GOOGLE' ? this.keys.google : this.keys.apple, {
-        issuer: provider === 'GOOGLE'
-          ? ['accounts.google.com', 'https://accounts.google.com']
-          : 'https://appleid.apple.com',
-        audience: audiences,
+      const { payload } = await jwtVerify(idToken, this.keys.google, {
+        issuer: ['accounts.google.com', 'https://accounts.google.com'],
+        audience: this.audiences.google,
         algorithms: ['RS256'],
       });
       const hashedNonce = createHash('sha256').update(expectedNonce).digest('hex');
       if (!payload.sub || typeof payload.nonce !== 'string' ||
           (payload.nonce !== expectedNonce && payload.nonce !== hashedNonce)) {
-        throw new UnauthorizedException('Invalid social identity');
+        throw new ApiException('INVALID_SOCIAL_IDENTITY', 'Invalid social identity', 401);
       }
       const verified = payload.email_verified === true || payload.email_verified === 'true';
       return {
@@ -47,8 +41,8 @@ export class SocialVerifier {
         ...(verified && typeof payload.email === 'string' ? { verifiedEmail: payload.email.toLowerCase() } : {}),
       };
     } catch (error) {
-      if (error instanceof UnauthorizedException) throw error;
-      throw new UnauthorizedException('Invalid social identity');
+      if (error instanceof ApiException) throw error;
+      throw new ApiException('INVALID_SOCIAL_IDENTITY', 'Invalid social identity', 401);
     }
   }
 }

@@ -32,15 +32,13 @@ const { privateKey, publicKey } = await generateKeyPair('RS256');
 const publicJwk = { ...await exportJWK(publicKey), kid: 'http-test' };
 const localKeys = createLocalJWKSet({ keys: [publicJwk] });
 const socialVerifier = new SocialVerifier(
-  { google: ['http-google-client'], apple: ['http-apple-client'] },
-  { google: localKeys, apple: localKeys },
+  { google: ['http-google-client'] }, { google: localKeys },
 );
-const signSocial = (provider: 'GOOGLE' | 'APPLE', nonce: string) => new SignJWT({
-  nonce, email: `${provider.toLowerCase()}-http@example.com`, email_verified: true,
+const signGoogle = (nonce: string, email = 'google-http@example.com', subject = 'google-subject') => new SignJWT({
+  nonce, email, email_verified: true,
 }).setProtectedHeader({ alg: 'RS256', kid: 'http-test' })
-  .setIssuer(provider === 'GOOGLE' ? 'https://accounts.google.com' : 'https://appleid.apple.com')
-  .setAudience(provider === 'GOOGLE' ? 'http-google-client' : 'http-apple-client')
-  .setSubject(`${provider.toLowerCase()}-subject`).setIssuedAt().setExpirationTime('5m').sign(privateKey);
+  .setIssuer('https://accounts.google.com').setAudience('http-google-client')
+  .setSubject(subject).setIssuedAt().setExpirationTime('5m').sign(privateKey);
 let deliveredCode = '';
 const module = await Test.createTestingModule({ imports: [AppModule] })
   .overrideProvider(OTP_DELIVERY).useValue({ async send(input: { code: string }) { deliveredCode = input.code; } })
@@ -66,6 +64,7 @@ try {
   const invalidRequest = await call('POST', '/auth/otp/request', { channel: 'EMAIL' });
   assert.equal(invalidRequest.statusCode, 400);
   assert.equal(invalidRequest.json().error.code, 'VALIDATION_ERROR');
+  assert.equal((await call('POST', '/auth/social', { provider: 'APPLE', idToken: 'x', nonce: 'x' })).statusCode, 400);
   const health = await call('GET', '/health/live');
   assert.deepEqual(health.json(), { status: 'ok' });
   const openApi = SwaggerModule.createDocument(app, new DocumentBuilder().setTitle('Test API')
@@ -86,6 +85,11 @@ try {
   assert.equal((await call('POST', '/auth/otp/verify', {
     channel: 'EMAIL', destination: 'http-test@example.com', challengeId, code: wrong, firstName: 'HTTP',
   })).statusCode, 401);
+  const missingName = await call('POST', '/auth/otp/verify', {
+    channel: 'EMAIL', destination: 'http-test@example.com', challengeId, code: deliveredCode,
+  });
+  assert.equal(missingName.statusCode, 400, missingName.body);
+  assert.equal(missingName.json().error.code, 'FIRST_NAME_REQUIRED');
   const verified = await call('POST', '/auth/otp/verify', {
     channel: 'EMAIL', destination: 'http-test@example.com', challengeId,
     code: deliveredCode, firstName: 'HTTP', deviceId: 'test-phone',
@@ -95,7 +99,8 @@ try {
   assert.equal((await call('GET', '/users/me', undefined, accessToken)).json().data.email, 'http-test@example.com');
   const updated = await call('PATCH', '/users/me', { firstName: 'Updated' }, accessToken);
   assert.equal(updated.statusCode, 200, updated.body);
-  assert.equal(updated.json().data.first_name, 'Updated');
+  assert.equal(updated.json().data.firstName, 'Updated');
+  assert.equal(updated.json().data.first_name, undefined);
   const sessions = await call('GET', '/users/me/sessions', undefined, accessToken);
   assert.equal(sessions.statusCode, 200, sessions.body);
   assert.equal(sessions.json().data.length, 1);
@@ -105,32 +110,62 @@ try {
   assert.deepEqual(emptyPage.json().data, []);
   assert.deepEqual(emptyPage.json().meta, { page: 2, limit: 1, total: 1, totalPages: 1 });
   assert.equal((await call('GET', '/users/me/sessions?page=0', undefined, accessToken)).statusCode, 400);
-  assert.equal(sessions.json().data[0].device_id, 'test-phone');
+  assert.equal((await call('GET', '/users/me/sessions?sortBy=lastUsedAt&sortOrder=asc',
+    undefined, accessToken)).statusCode, 200);
+  assert.deepEqual((await call('GET', '/users/me/sessions?platform=other',
+    undefined, accessToken)).json().data, []);
+  assert.equal((await call('GET', '/users/me/sessions?sortBy=invalid', undefined, accessToken)).statusCode, 400);
+  assert.equal(sessions.json().data[0].deviceId, 'test-phone');
   const rotated = await call('POST', '/auth/refresh', { refreshToken });
   assert.equal(rotated.statusCode, 200, rotated.body);
   assert.notEqual(rotated.json().data.refreshToken, refreshToken);
   const concurrent = await call('POST', '/auth/refresh', { refreshToken });
   assert.equal(concurrent.statusCode, 409);
   assert.equal(concurrent.json().error.code, 'REFRESH_IN_PROGRESS');
-  let socialSessionId = '';
-  for (const provider of ['GOOGLE', 'APPLE'] as const) {
-    const socialNonce = await call('POST', '/auth/social/nonce');
-    assert.equal(socialNonce.statusCode, 201, socialNonce.body);
-    const idToken = await signSocial(provider, socialNonce.json().data.nonce);
-    const socialLogin = await call('POST', '/auth/social', {
-      provider, idToken, nonce: socialNonce.json().data.nonce, firstName: provider,
-    });
-    assert.equal(socialLogin.statusCode, 200, socialLogin.body);
-    assert.equal((await call('GET', '/users/me', undefined, socialLogin.json().data.accessToken)).json().data.email,
-      `${provider.toLowerCase()}-http@example.com`);
-    if (provider === 'GOOGLE') {
-      const socialSessions = await call('GET', '/users/me/sessions', undefined, socialLogin.json().data.accessToken);
-      socialSessionId = socialSessions.json().data[0].id;
-    }
-    assert.equal((await call('POST', '/auth/social', {
-      provider, idToken, nonce: socialNonce.json().data.nonce, firstName: provider,
-    })).statusCode, 401);
-  }
+  const socialNonce = await call('POST', '/auth/social/nonce');
+  assert.equal(socialNonce.statusCode, 201, socialNonce.body);
+  const idToken = await signGoogle(socialNonce.json().data.nonce);
+  const socialLogin = await call('POST', '/auth/social', {
+    provider: 'GOOGLE', idToken, nonce: socialNonce.json().data.nonce, firstName: 'Google',
+  });
+  assert.equal(socialLogin.statusCode, 200, socialLogin.body);
+  assert.equal((await call('GET', '/users/me', undefined, socialLogin.json().data.accessToken)).json().data.email,
+    'google-http@example.com');
+  const socialSessions = await call('GET', '/users/me/sessions', undefined, socialLogin.json().data.accessToken);
+  const socialSessionId = socialSessions.json().data[0].id;
+  const reused = await call('POST', '/auth/social', {
+    provider: 'GOOGLE', idToken, nonce: socialNonce.json().data.nonce, firstName: 'Google',
+  });
+  assert.equal(reused.statusCode, 401);
+  assert.equal(reused.json().error.code, 'INVALID_SOCIAL_NONCE');
+  const linkNonce = await call('POST', '/auth/social/nonce');
+  const linkIdToken = await signGoogle(linkNonce.json().data.nonce, 'http-test@example.com', 'link-subject');
+  const unsafeLogin = await call('POST', '/auth/social', {
+    provider: 'GOOGLE', idToken: linkIdToken, nonce: linkNonce.json().data.nonce,
+  });
+  assert.equal(unsafeLogin.statusCode, 409, unsafeLogin.body);
+  assert.equal(unsafeLogin.json().error.code, 'ACCOUNT_LINK_REQUIRED');
+  assert.equal((await call('POST', '/auth/social/link', {
+    idToken: linkIdToken, nonce: linkNonce.json().data.nonce,
+  })).statusCode, 401);
+  const linked = await call('POST', '/auth/social/link', {
+    idToken: linkIdToken, nonce: linkNonce.json().data.nonce,
+  }, accessToken);
+  assert.equal(linked.statusCode, 200, linked.body);
+  assert.deepEqual(linked.json().data, { provider: 'GOOGLE', linked: true });
+  const linkedLoginNonce = await call('POST', '/auth/social/nonce');
+  const linkedLogin = await call('POST', '/auth/social', {
+    provider: 'GOOGLE', idToken: await signGoogle(linkedLoginNonce.json().data.nonce,
+      'http-test@example.com', 'link-subject'), nonce: linkedLoginNonce.json().data.nonce,
+  });
+  assert.equal(linkedLogin.statusCode, 200, linkedLogin.body);
+  assert.equal(linkedLogin.json().data.userId, userId);
+  const inUseNonce = await call('POST', '/auth/social/nonce');
+  const inUseLink = await call('POST', '/auth/social/link', {
+    idToken: await signGoogle(inUseNonce.json().data.nonce), nonce: inUseNonce.json().data.nonce,
+  }, accessToken);
+  assert.equal(inUseLink.statusCode, 409);
+  assert.equal(inUseLink.json().error.code, 'GOOGLE_IDENTITY_IN_USE');
   const crossUserRevoke = await call('DELETE', `/users/me/sessions/${socialSessionId}`, undefined, accessToken);
   assert.equal(crossUserRevoke.statusCode, 404);
   assert.equal(crossUserRevoke.json().error.code, 'SESSION_NOT_FOUND');
@@ -164,7 +199,7 @@ try {
   assert.equal(phoneLogin.statusCode, 200, phoneLogin.body);
   const phoneToken = phoneLogin.json().data.accessToken;
   const phoneProfile = await call('GET', '/users/me', undefined, phoneToken);
-  assert.equal(phoneProfile.json().data.phone_e164, '+919876543210');
+  assert.equal(phoneProfile.json().data.phoneE164, '+919876543210');
   const phoneSessions = await call('GET', '/users/me/sessions', undefined, phoneToken);
   assert.equal(phoneSessions.json().data.length, 1);
   const revoke = await call('DELETE', `/users/me/sessions/${phoneSessions.json().data[0].id}`, undefined, phoneToken);
@@ -199,7 +234,7 @@ try {
       payload: { provider: 'GOOGLE', idToken: 'fake', nonce: 'test-nonce' } });
     assert.equal(unavailableSocial.statusCode, 503, unavailableSocial.body);
   } finally { await unconfiguredApp.close(); }
-  console.log('PASS: HTTP email/phone OTP, Google/Apple JWT login, profile, sessions, replay, rate limit, closure and unconfigured paths');
+  console.log('PASS: HTTP OTP rollback, Google login/linking, JWT protection, camelCase responses, sessions, replay, rate limit and closure');
 } finally {
   await app.close();
   await owner.end();

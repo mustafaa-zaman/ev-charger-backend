@@ -1,13 +1,12 @@
-import { Body, Controller, Delete, Get, HttpCode, HttpStatus, Inject, Param, ParseUUIDPipe, Patch, Query, Req, UseGuards } from '@nestjs/common';
+import { Body, Controller, Delete, Get, HttpCode, HttpStatus, Inject, Param, ParseUUIDPipe, Patch, Query, Req } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
-import { AccessGuard, type AuthenticatedRequest } from '../auth/access.guard.js';
+import type { AuthenticatedRequest } from '../auth/access.guard.js';
 import { SessionListQueryDto, UpdateProfileDto, UserProfileResponseDto, UserSessionResponseDto } from './users.dto.js';
 import { ApiDataResponse, ApiStandardResponse, ResponseMessage } from '../../common/api-response.js';
 import { UsersService } from './users.service.js';
 
 @ApiTags('users')
 @ApiBearerAuth()
-@UseGuards(AccessGuard)
 @Controller({ path: 'users/me', version: '1' })
 export class UsersController {
   constructor(@Inject(UsersService) private readonly users: UsersService) {}
@@ -37,7 +36,7 @@ export class UsersController {
   @ApiDataResponse(UserSessionResponseDto, { array: true, paginated: true })
   @ResponseMessage('Records fetched successfully')
   sessions(@Req() request: AuthenticatedRequest, @Query() query: SessionListQueryDto) {
-    return this.users.sessions(request.auth!.userId, query.page, query.limit);
+    return this.users.sessions(request.auth!.userId, query);
   }
 
   @Delete('sessions/:id')

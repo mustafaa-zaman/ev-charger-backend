@@ -43,9 +43,9 @@ export class RefreshDto {
 }
 
 export class SocialLoginDto {
-  @ApiProperty({ enum: ['GOOGLE', 'APPLE'] })
-  @IsEnum(['GOOGLE', 'APPLE'])
-  provider!: 'GOOGLE' | 'APPLE';
+  @ApiProperty({ enum: ['GOOGLE'] })
+  @IsEnum(['GOOGLE'])
+  provider!: 'GOOGLE';
 
   @ApiProperty({ description: 'Provider-issued identity JWT' })
   @IsString()
@@ -62,6 +62,23 @@ export class SocialLoginDto {
   @IsString()
   @Length(1, 100)
   firstName?: string;
+}
+
+export class GoogleLinkDto {
+  @ApiProperty({ description: 'Google-issued identity JWT' })
+  @IsString()
+  @MaxLength(10000)
+  idToken!: string;
+
+  @ApiProperty({ description: 'Nonce from POST /auth/social/nonce' })
+  @IsString()
+  @MaxLength(100)
+  nonce!: string;
+}
+
+export class GoogleLinkResponseDto {
+  @ApiProperty({ enum: ['GOOGLE'] }) provider!: 'GOOGLE';
+  @ApiProperty({ example: true }) linked!: true;
 }
 
 export class AuthTokensDto {

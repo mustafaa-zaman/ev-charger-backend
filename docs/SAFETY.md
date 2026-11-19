@@ -2,6 +2,7 @@
 
 **Purpose:** Defensive security requirements and threat model for the customer app, CPO/eMSP platform, hardware interfaces, partners and payments.  
 **Scope:** Global direct-organization/OCPP rollout: prevention, detection, containment, audit and recovery. Independent external OCPI networks are a future integration stage. This document is not a penetration-testing exploit guide.
+**Implementation note:** This is a threat model and checklist, not a claim that every control is active. Current code implements Auth/User JWT protection, Google token verification, OTP/session safeguards and database RLS; charger, organization and payment controls await their respective APIs.
 **Related:** `ARCHITECTURE.md`, `DATABASE.md`, `RULES.md`.
 
 ## 1. What must be protected

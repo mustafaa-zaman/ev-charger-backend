@@ -1,0 +1,67 @@
+name: Backend checks
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgis/postgis:16-3.7
+        env:
+          POSTGRES_PASSWORD: ci_owner
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      NODE_ENV: test
+      DATABASE_URL: postgresql://ev_charger_app:ci_app@127.0.0.1:5432/postgres
+      MIGRATION_DATABASE_URL: postgresql://postgres:ci_owner@127.0.0.1:5432/postgres
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - run: npx prisma validate
+      - run: npm run generate
+      - run: npm run typecheck
+      - run: npm run build
+      - run: npm run test:auth
+      - run: npm run test:charging
+      - name: Create and migrate disposable databases
+        run: |
+          node --input-type=module <<'JS'
+          import pg from 'pg';
+          import { spawnSync } from 'node:child_process';
+          const owner = new pg.Client({ connectionString: process.env.MIGRATION_DATABASE_URL });
+          await owner.connect();
+          await owner.query("CREATE ROLE ev_charger_app LOGIN PASSWORD 'ci_app'");
+          for (const name of ['ev_charger_auth_http_verify', 'ev_charger_auth_verify',
+            'ev_charger_session_verify', 'ev_charger_review_verify']) {
+            await owner.query(`CREATE DATABASE ${name}`);
+          }
+          await owner.end();
+          for (const name of ['ev_charger_auth_http_verify', 'ev_charger_auth_verify',
+            'ev_charger_session_verify', 'ev_charger_review_verify']) {
+            const url = new URL(process.env.MIGRATION_DATABASE_URL);
+            url.pathname = `/${name}`;
+            const result = spawnSync('npx', ['prisma', 'migrate', 'deploy'], {
+              stdio: 'inherit', env: { ...process.env, MIGRATION_DATABASE_URL: url.toString() },
+            });
+            if (result.status !== 0) process.exit(result.status ?? 1);
+          }
+          JS
+      - run: DB_VERIFY_DATABASE=ev_charger_auth_http_verify npx tsx scripts/verify-auth-http.ts
+      - run: DB_VERIFY_DATABASE=ev_charger_auth_verify npx tsx scripts/verify-otp-store.ts
+      - run: DB_VERIFY_DATABASE=ev_charger_session_verify npx tsx scripts/verify-session-tokens.ts
+      - run: DB_VERIFY_DATABASE=ev_charger_review_verify node scripts/verify-database.mjs
+      - run: DB_VERIFY_DATABASE=ev_charger_review_verify npx tsx scripts/verify-rls-context.ts

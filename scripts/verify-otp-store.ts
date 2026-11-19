@@ -46,6 +46,13 @@ try {
   assert.equal(await service.verify(second.challengeId, 'EMAIL', 'second@example.com', sentCode), true);
   assert.equal(await service.verify(second.challengeId, 'EMAIL', 'second@example.com', sentCode), false);
 
+  const retry = await service.request('EMAIL', 'transaction-retry@example.com');
+  const retryCode = sentCode;
+  const retryHash = service.verificationHash(retry.challengeId, retryCode)!;
+  await assert.rejects(store.consumeAndRun(retry.challengeId, 'transaction-retry@example.com',
+    retryHash, new Date(), async () => { throw new Error('user creation failed'); }), /user creation failed/);
+  assert.equal(await service.verify(retry.challengeId, 'EMAIL', 'transaction-retry@example.com', retryCode), true);
+
   for (let i = 0; i < 5; i++) await service.request('SMS', '+919876543210');
   await assert.rejects(service.request('SMS', '+919876543210'), OtpRateLimitError);
   failDelivery = true;
@@ -54,7 +61,7 @@ try {
     "SELECT expires_at FROM otp_challenges WHERE destination='failed@example.com'",
   );
   assert.ok(failed.rows[0]?.expires_at.getTime() < Date.now());
-  console.log('PASS: OTP hashing, normalization, attempts, one-time use, rate limit and delivery failure');
+  console.log('PASS: OTP hashing, normalization, transactional rollback, attempts, one-time use, rate limit and delivery failure');
 } finally {
   await prisma.onModuleDestroy();
   await owner.end();

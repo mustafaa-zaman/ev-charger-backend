@@ -1,6 +1,6 @@
 # Charging contract and session lifecycle
 
-This contract precedes charging REST APIs. The customer API calls the charging service; the service uses a `ChargerAdapter`. The simulator and OCPP 1.6J/2.0.1 adapters implement that boundary. The current code defines the protocol-neutral types, transition rules and a hardware-side simulator harness. Database orchestration and customer endpoints are the next implementation work; the simulator alone does not persist charging sessions.
+This contract precedes charging REST APIs. The planned customer API calls a charging service that uses a `ChargerAdapter`. The current simulator implements that boundary; OCPP 1.6J/2.0.1 adapters are not implemented. Current code defines protocol-neutral types, transition rules and a hardware-side simulator harness. Database orchestration and customer endpoints remain future work; the simulator alone does not persist charging sessions.
 
 ## Command versus physical evidence
 

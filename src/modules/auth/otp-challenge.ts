@@ -20,6 +20,7 @@ export interface OtpChallengeStore {
 }
 
 export class OtpRateLimitError extends Error {}
+export class InvalidDestinationError extends Error {}
 
 export class OtpChallengeService {
   constructor(
@@ -63,6 +64,12 @@ export class OtpChallengeService {
     return this.store.consume(challengeId, normalized, this.hash(challengeId, code), this.clock());
   }
 
+  verificationHash(challengeId: string, code: string): string | null {
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(challengeId) ||
+        !/^\d{6}$/.test(code)) return null;
+    return this.hash(challengeId, code);
+  }
+
   private hash(challengeId: string, code: string): string {
     return createHmac('sha256', this.hashKey).update(`${challengeId}:${code}`).digest('hex');
   }
@@ -78,10 +85,10 @@ export function normalizeDestination(channel: OtpChannel, value: string): string
   const destination = value.trim();
   if (channel === 'EMAIL') {
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(destination) || destination.length > 255) {
-      throw new Error('Invalid email destination');
+      throw new InvalidDestinationError('Invalid email destination');
     }
     return destination.toLowerCase();
   }
-  if (!/^\+[1-9]\d{7,14}$/.test(destination)) throw new Error('Invalid E.164 phone destination');
+  if (!/^\+[1-9]\d{7,14}$/.test(destination)) throw new InvalidDestinationError('Invalid E.164 phone destination');
   return destination;
 }

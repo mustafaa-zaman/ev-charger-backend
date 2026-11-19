@@ -1,13 +1,23 @@
-import { BadRequestException, Inject, Injectable, NotFoundException } from '@nestjs/common';
+import { Inject, Injectable } from '@nestjs/common';
 import { PrismaService } from '../../database/prisma.service.js';
-import type { UpdateProfileDto } from './users.dto.js';
+import type { SessionListQueryDto, UpdateProfileDto } from './users.dto.js';
 import { paginated } from '../../common/api-response.js';
+import { ApiException } from '../../common/api-exception.js';
+import type { Prisma } from '../../generated/prisma/client.js';
 
 const profileSelect = {
   id: true, first_name: true, last_name: true, email: true, phone_e164: true,
   profile_image_url: true, preferred_language: true, email_verified_at: true,
   phone_verified_at: true, status: true, created_at: true,
 } as const;
+type ProfileRecord = Prisma.UserGetPayload<{ select: typeof profileSelect }>;
+
+function profileResponse(user: ProfileRecord) {
+  return { id: user.id, firstName: user.first_name, lastName: user.last_name,
+    email: user.email, phoneE164: user.phone_e164, profileImageUrl: user.profile_image_url,
+    preferredLanguage: user.preferred_language, emailVerifiedAt: user.email_verified_at,
+    phoneVerifiedAt: user.phone_verified_at, status: user.status, createdAt: user.created_at };
+}
 
 @Injectable()
 export class UsersService {
@@ -16,15 +26,15 @@ export class UsersService {
   async me(userId: string) {
     const user = await this.prisma.withRlsContext({ userId }, (tx) =>
       tx.user.findUnique({ where: { id: userId }, select: profileSelect }));
-    if (!user) throw new NotFoundException('User not found');
-    return user;
+    if (!user) throw new ApiException('USER_NOT_FOUND', 'User not found', 404);
+    return profileResponse(user);
   }
 
   async update(userId: string, input: UpdateProfileDto) {
     if (input.firstName !== undefined && !input.firstName.trim()) {
-      throw new BadRequestException('firstName cannot be blank');
+      throw new ApiException('INVALID_FIRST_NAME', 'firstName cannot be blank', 400);
     }
-    return this.prisma.withRlsContext({ userId }, (tx) => tx.user.update({
+    const user = await this.prisma.withRlsContext({ userId }, (tx) => tx.user.update({
       where: { id: userId },
       data: {
         ...(input.firstName !== undefined ? { first_name: input.firstName.trim() } : {}),
@@ -34,6 +44,7 @@ export class UsersService {
       },
       select: profileSelect,
     }));
+    return profileResponse(user);
   }
 
   async requestClosure(userId: string): Promise<void> {
@@ -48,19 +59,25 @@ export class UsersService {
     });
   }
 
-  async sessions(userId: string, page = 1, limit = 20) {
+  async sessions(userId: string, query: SessionListQueryDto) {
     return this.prisma.withRlsContext({ userId }, async (tx) => {
-      const where = { user_id: userId, revoked_at: null, expires_at: { gt: new Date() } };
+      const { page, limit, sortBy, sortOrder, platform } = query;
+      const where = { user_id: userId, revoked_at: null, expires_at: { gt: new Date() },
+        ...(platform ? { platform } : {}) };
       const [total, data] = await Promise.all([
         tx.userSession.count({ where }),
         tx.userSession.findMany({ where,
           select: { id: true, device_id: true, device_name: true, platform: true,
             created_at: true, last_used_at: true, expires_at: true },
-          orderBy: [{ created_at: 'desc' }, { id: 'desc' }],
+          orderBy: [{ [sortBy === 'lastUsedAt' ? 'last_used_at' : 'created_at']: sortOrder }, { id: sortOrder }],
           skip: (page - 1) * limit, take: limit,
         }),
       ]);
-      return paginated(data, page, limit, total);
+      return paginated(data.map((session) => ({
+        id: session.id, deviceId: session.device_id, deviceName: session.device_name,
+        platform: session.platform, createdAt: session.created_at,
+        lastUsedAt: session.last_used_at, expiresAt: session.expires_at,
+      })), page, limit, total);
     });
   }
 
@@ -70,7 +87,7 @@ export class UsersService {
         where: { id: sessionId, user_id: userId, revoked_at: null },
         data: { revoked_at: new Date() },
       });
-      if (!result.count) throw new NotFoundException('Session not found');
+      if (!result.count) throw new ApiException('SESSION_NOT_FOUND', 'Session not found', 404);
     });
   }
 }

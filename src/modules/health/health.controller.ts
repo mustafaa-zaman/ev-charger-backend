@@ -2,9 +2,11 @@ import { Controller, Get, HttpException, HttpStatus, Inject } from '@nestjs/comm
 import { ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { PrismaService } from '../../database/prisma.service.js';
 import { SkipResponseWrap } from '../../common/api-response.js';
+import { Public } from '../../common/public.decorator.js';
 
 @ApiTags('health')
 @SkipResponseWrap()
+@Public()
 @Controller({ path: 'health', version: '1' })
 export class HealthController {
   constructor(@Inject(PrismaService) private readonly prisma: PrismaService) {}

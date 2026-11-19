@@ -1,18 +1,6 @@
 import { ArgumentsHost, Catch, ExceptionFilter, HttpException, HttpStatus } from '@nestjs/common';
 import type { FastifyReply, FastifyRequest } from 'fastify';
-
-const explicitCodes: Record<string, string> = {
-  'User not found': 'USER_NOT_FOUND',
-  'Session not found': 'SESSION_NOT_FOUND',
-  'Invalid refresh token': 'INVALID_REFRESH_TOKEN',
-  'Refresh already in progress': 'REFRESH_IN_PROGRESS',
-  'Invalid access token': 'INVALID_ACCESS_TOKEN',
-  'Invalid or expired OTP': 'INVALID_OTP',
-  'Invalid or reused social nonce': 'INVALID_SOCIAL_NONCE',
-  'Invalid social identity': 'INVALID_SOCIAL_IDENTITY',
-  'OTP delivery and hash key must be configured': 'OTP_NOT_CONFIGURED',
-  'OTP delivery provider is not configured': 'OTP_NOT_CONFIGURED',
-};
+import { ApiException } from './api-exception.js';
 
 const statusCodes: Record<number, string> = {
   400: 'BAD_REQUEST', 401: 'UNAUTHORIZED', 403: 'FORBIDDEN', 404: 'NOT_FOUND',
@@ -44,9 +32,8 @@ export class HttpExceptionFilter implements ExceptionFilter {
       response.status(status).send({ statusCode: status, error: HttpStatus[status] ?? 'Error', message });
       return;
     }
-    const code = validation ? 'VALIDATION_ERROR' : explicitCodes[message] ??
-      (status === 503 && message.endsWith('client IDs are not configured')
-        ? 'SOCIAL_PROVIDER_NOT_CONFIGURED' : statusCodes[status] ?? 'REQUEST_FAILED');
+    const code = exception instanceof ApiException ? exception.code :
+      validation ? 'VALIDATION_ERROR' : statusCodes[status] ?? 'REQUEST_FAILED';
     response.status(status).send({ success: false, message, data: null, error: { code } });
   }
 }

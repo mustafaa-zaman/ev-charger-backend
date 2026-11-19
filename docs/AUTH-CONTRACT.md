@@ -1,37 +1,37 @@
-# Provider-neutral OTP authentication boundary
+# Auth and User API contract
 
-`OtpDelivery`, `OtpChallengeService` and a Prisma-backed challenge store form the OTP core. The delivery provider has not been selected. Auth and User HTTP endpoints exist, but `POST /auth/otp/request` fails with 503 until a real SMS/email adapter and delivery credentials are configured. Tests replace the adapter only inside the test process; no OTP or fake login is exposed in the running application.
+The implemented HTTP API uses `/api/v1`. JWT authentication is required by default; only health, OTP request/verify, Google nonce/login and refresh routes use `@Public()`. Swagger is available at `/api/docs` when enabled. No operator, Stations, Charging, OCPP or Payments API is implemented yet.
 
-- The delivery adapter receives the channel, normalized destination, six-digit code and expiry. The service returns only challenge ID and expiry to its trusted caller; code and provider credentials must never enter an HTTP response or log.
-- Challenges contain an HMAC-SHA-256 code digest using a secret key of at least 32 bytes. The code expires after five minutes, allows at most five verification attempts, and can be consumed once. The secret must come from a secure environment/secret store when the module is wired.
-- Request limits allow at most five challenges per destination per 15 minutes. A transaction advisory lock serializes count and insert for that destination. Delivery failure invalidates the challenge.
-- The Prisma store uses an anonymous transaction with RLS context explicitly cleared. Verification locks the challenge row before checking and updating attempts/consumption. The Auth controller applies per-process request limits; production OTP delivery still requires a provider adapter and credentials.
-- Google and Apple social login uses provider-signed identity tokens. Facebook login is not enabled.
+## OTP and sessions
 
-## Session tokens
+`OtpDelivery` is a provider-neutral interface. No real SMS/email adapter or credentials are configured, so OTP requests return 503 in the running application. Tests inject a delivery adapter only in their own process. Challenges store an HMAC-SHA-256 digest, expire after five minutes, allow five attempts and have a per-destination limit of five requests per 15 minutes. A wrong code increments attempts. On a correct code, challenge consumption and user/identity creation share one transaction; a failed validation or write rolls back consumption so the valid code can be retried. Delivery failure invalidates the challenge.
 
-`SessionTokenService` issues 15-minute HS256 access JWTs through `jose` and 30-day opaque refresh tokens. Access verification checks issuer, audience, algorithm, signed subject/session ID, active user and a non-revoked database session. Refresh tokens carry an HMAC-authenticated session ID and random nonce; only their SHA-256 digests are stored. Rotation locks the session row. A simultaneous old-token retry within ten seconds returns 409 without issuing another token; authenticated old-token reuse after that window revokes the session. Forged tokens cannot revoke a session. Session revocation immediately invalidates access tokens because verification checks the database session. The signing key must have at least 32 random bytes and come from a secret store when the service is wired. Session issuance must only follow a trusted OTP or social identity verification; a caller-supplied user ID is never sufficient.
+Access JWTs expire after 15 minutes and are checked against an active database session. Opaque refresh tokens expire after 30 days, rotate under a row lock and store only a SHA-256 digest. A concurrent old-token retry within ten seconds returns 409; a later authenticated replay revokes the session. Forged tokens cannot revoke a session. Logout, session revocation and account closure immediately invalidate access through the session check.
 
-The Auth module binds the OTP core, signed sessions, bearer guard and User endpoints. `AUTH_SIGNING_KEY_BASE64` and `OTP_HASH_KEY_BASE64` each need an independent base64-encoded random key of at least 32 bytes. Without them, dependent endpoints fail with 503. Never reuse the example placeholders or log these values. The default OTP adapter is deliberately unconfigured; a real provider must implement `OtpDelivery.send`. The rate limiter uses per-process memory initially, while OTP destination limits use PostgreSQL; use shared rate-limit storage before running multiple API instances.
+Configure independent base64-encoded random keys of at least 32 bytes in `AUTH_SIGNING_KEY_BASE64` and `OTP_HASH_KEY_BASE64`. Missing dependent configuration returns 503. Request throttling currently uses per-process memory; OTP destination limits use PostgreSQL. Shared rate-limit storage is needed before multiple API instances are deployed.
 
-Google and Apple mobile ID tokens are verified against provider JWKS, issuer, configured client IDs, expiry and a one-time server-issued nonce. Configure `GOOGLE_CLIENT_IDS` and `APPLE_CLIENT_IDS` as comma-separated audience IDs. The client obtains a nonce from `POST /auth/social/nonce`, passes it to the provider flow, then sends the identity token and nonce to `POST /auth/social`. The nonce is consumed once in the existing idempotency table. A new account requires a verified provider email and `firstName`; subsequent Apple logins can use the linked provider subject if Apple omits email. Apple web authorization-code exchange requires separate Apple credentials and is not included in this mobile-token path. Facebook login is not enabled without an approved provider verification contract.
+## Google identity and explicit linking
 
-HTTP endpoints under `/api/v1`:
+Google ID tokens are verified server-side against Google's JWKS, issuer, `GOOGLE_CLIENT_IDS` audience, expiry and a one-time server-issued nonce. A new Google account needs a verified email and `firstName`. An existing Google provider subject can log in directly. Matching a Google email to an existing user **does not** link accounts: public login returns `ACCOUNT_LINK_REQUIRED`. The user must sign in to the existing account, obtain a nonce, then call protected `POST /auth/social/link` with a verified Google ID token. Provider subject uniqueness prevents linking one Google identity to multiple users. Apple and Facebook login are deferred; their providers are not accepted by this API.
 
-Auth and User responses have `success`, `message` and `data`; failures also have a stable `error.code` and preserve the HTTP status. The active sessions list is paginated with `page` (default 1), `limit` (default 20, maximum 100), `total` and `totalPages` metadata. Logout and session revocation return 200 with `data: null`; account closure returns 202 with `data: null`. Health responses remain unwrapped.
+## Response and routes
 
-| Method | Path | Access |
-| --- | --- | --- |
-| POST | `/auth/otp/request` | Public; configured delivery required |
-| POST | `/auth/otp/verify` | Public; verified challenge required |
-| POST | `/auth/social/nonce` | Public |
-| POST | `/auth/social` | Public; configured Google/Apple audience required |
-| POST | `/auth/refresh` | Public; valid refresh token required |
-| POST | `/auth/logout` | Bearer token |
-| GET, PATCH, DELETE | `/users/me` | Bearer token |
-| GET | `/users/me/sessions` | Bearer token |
-| DELETE | `/users/me/sessions/:id` | Bearer token; own session only |
+Success: `{ "success": true, "message": "Operation successful", "data": { ... } }`. Error: `{ "success": false, "message": "...", "data": null, "error": { "code": "ACCOUNT_LINK_REQUIRED" } }`. Business codes come from exception types, independent of message text. Public request/response fields use camelCase; database columns remain snake_case. Health payloads are unwrapped. DTO validation rejects unknown fields.
 
-Profile PATCH excludes email and phone changes because those require re-verification. DELETE marks the account `CLOSED`, revokes sessions and writes narrowly scoped audit evidence; it does not hard-delete financial or charging records. Scoped routes use the authenticated user ID, never a user ID from the request body.
+| Method | Path | Access | Success status |
+| --- | --- | --- | --- |
+| POST | `/auth/otp/request` | Public; configured delivery needed | 202 |
+| POST | `/auth/otp/verify` | Public; verified challenge needed | 200 |
+| POST | `/auth/social/nonce` | Public | 201 |
+| POST | `/auth/social` | Public; Google only | 200 |
+| POST | `/auth/social/link` | JWT; own account | 200 |
+| POST | `/auth/refresh` | Public; valid refresh token needed | 200 |
+| POST | `/auth/logout` | JWT | 200 |
+| GET, PATCH | `/users/me` | JWT; own profile | 200 |
+| DELETE | `/users/me` | JWT; closure request | 202 |
+| GET | `/users/me/sessions` | JWT; own sessions | 200 |
+| DELETE | `/users/me/sessions/:id` | JWT; own session | 200 |
 
-Run the integration check only on a disposable migrated `ev_charger_auth_verify` database with `DB_VERIFY_DATABASE=ev_charger_auth_verify npx tsx scripts/verify-otp-store.ts`.
+The sessions list uses `page` (default 1), `limit` (default 20, maximum 100), optional `platform`, `sortBy=createdAt|lastUsedAt` and `sortOrder=asc|desc`; it returns `meta.page`, `meta.limit`, `meta.total` and `meta.totalPages`. Profile PATCH excludes email and phone changes because they require re-verification. DELETE marks the account `CLOSED`, revokes sessions and writes audit evidence; it does not hard-delete financial or charging records.
+
+Run `npm run test:auth` for Google token verification. The disposable database scripts `verify-auth-http.ts`, `verify-otp-store.ts` and `verify-session-tokens.ts` check the end-to-end HTTP and storage behavior after migrations; GitHub Actions runs them on isolated PostGIS databases.

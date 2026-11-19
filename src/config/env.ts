@@ -9,7 +9,6 @@ const schema = z
     AUTH_SIGNING_KEY_BASE64: z.string().optional(),
     OTP_HASH_KEY_BASE64: z.string().optional(),
     GOOGLE_CLIENT_IDS: z.string().default(''),
-    APPLE_CLIENT_IDS: z.string().default(''),
     CORS_ORIGINS: z.string().default(''),
     SWAGGER_ENABLED: z.enum(['true', 'false']).optional(),
   })
@@ -35,5 +34,4 @@ export const env = {
     result.data.SWAGGER_ENABLED === 'true' ||
     (result.data.SWAGGER_ENABLED === undefined && result.data.NODE_ENV !== 'production'),
   googleClientIds: result.data.GOOGLE_CLIENT_IDS.split(',').map((value) => value.trim()).filter(Boolean),
-  appleClientIds: result.data.APPLE_CLIENT_IDS.split(',').map((value) => value.trim()).filter(Boolean),
 };

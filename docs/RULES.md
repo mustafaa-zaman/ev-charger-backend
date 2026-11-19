@@ -1,6 +1,6 @@
 # EV Charging Platform — Project and Engineering Rules
 
-**Status:** Documentation rules for the global multi-organization product. Implementation has not started.
+**Status:** Product and engineering rules. Database and Auth/User APIs are implemented; other business APIs remain future work.
 **Related:** [Project requirements](PROJECT-DETAILS.md), [architecture](ARCHITECTURE.md), [database](DATABASE.md), [safety](SAFETY.md).
 
 ## Scope and architecture
@@ -10,7 +10,7 @@
 3. OCPP-connected direct chargers are initial scope. Separate OCPP 1.6J and 2.0.1 adapters normalize events. OCPI external-network integration is a future stage tied to actual agreements.
 4. Use PostgreSQL/PostGIS with Prisma and reviewed native SQL for unsupported database features. No second ORM. Remain cloud-agnostic; no initially mandatory independent gateway, worker, Redis, BullMQ or Kubernetes.
 5. Confirmed customer features include map discovery, vehicle profiles, QR/app charging, live status, tariffs, reservations, wallet, supported provider payments, invoices, history, notifications, favorites, reviews, coupons and support. Do not add fleet, subscriptions, franchise commissions, Plug & Charge certificates, V2G or advanced load management without a new approved requirement.
-6. The React Native/Expo customer app is separate from the backend; this documentation task creates no implementation files. API contracts should be versioned before implementation.
+6. The React Native/Expo customer app is separate from the backend. Implemented Auth/User HTTP routes use `/api/v1`; future API contracts should be versioned before implementation.
 
 ## Database and ownership
 
@@ -58,4 +58,4 @@
 
 ## Review gate
 
-Before backend setup, review the five Markdown documents for matching scope, names and DB invariants. This document itself does not authorize scaffolding, migrations, dependencies or deployment.
+Before implementing another domain, review these documents for matching scope, names, API boundaries and database invariants. Do not treat a documented future workflow as implemented.

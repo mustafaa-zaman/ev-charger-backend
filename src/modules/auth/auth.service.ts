@@ -1,22 +1,23 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import {
-  BadRequestException, ConflictException, ForbiddenException, HttpException, HttpStatus, Inject, Injectable,
-  ServiceUnavailableException, UnauthorizedException,
+  HttpStatus, Inject, Injectable,
 } from '@nestjs/common';
+import { ApiException } from '../../common/api-exception.js';
 import { env } from '../../config/env.js';
 import { PrismaService } from '../../database/prisma.service.js';
-import { OtpChallengeService, OtpRateLimitError, normalizeDestination } from './otp-challenge.js';
+import { InvalidDestinationError, OtpChallengeService, OtpRateLimitError, normalizeDestination } from './otp-challenge.js';
 import type { OtpChannel, OtpDelivery } from './otp-delivery.js';
 import { PrismaOtpChallengeStore } from './prisma-otp-store.js';
 import { ConcurrentRefreshError, InvalidSessionError, SessionTokenService } from './session-tokens.js';
 import { SocialVerifier, type VerifiedSocialIdentity } from '../../integrations/social/social-verifier.js';
+import type { Prisma } from '../../generated/prisma/client.js';
 
 export const OTP_DELIVERY = Symbol('OTP_DELIVERY');
 
 @Injectable()
 export class UnconfiguredOtpDelivery implements OtpDelivery {
   async send(): Promise<void> {
-    throw new ServiceUnavailableException('OTP delivery provider is not configured');
+    throw new ApiException('OTP_NOT_CONFIGURED', 'OTP delivery provider is not configured', HttpStatus.SERVICE_UNAVAILABLE);
   }
 }
 
@@ -27,7 +28,7 @@ export class AuthService {
 
   constructor(
     @Inject(PrismaService) private readonly prisma: PrismaService,
-    @Inject(PrismaOtpChallengeStore) store: PrismaOtpChallengeStore,
+    @Inject(PrismaOtpChallengeStore) private readonly store: PrismaOtpChallengeStore,
     @Inject(OTP_DELIVERY) private readonly delivery: OtpDelivery,
     @Inject(SocialVerifier) private readonly social: SocialVerifier,
   ) {
@@ -39,13 +40,15 @@ export class AuthService {
 
   async requestOtp(channel: OtpChannel, destination: string) {
     if (!this.otp || this.delivery instanceof UnconfiguredOtpDelivery) {
-      throw new ServiceUnavailableException('OTP delivery and hash key must be configured');
+      throw new ApiException('OTP_NOT_CONFIGURED', 'OTP delivery and hash key must be configured', 503);
     }
     try {
       return await this.otp.request(channel, destination);
     } catch (error) {
-      if (error instanceof OtpRateLimitError) throw new HttpException('Too many OTP requests', HttpStatus.TOO_MANY_REQUESTS);
-      if (error instanceof Error && error.message.startsWith('Invalid ')) throw new BadRequestException(error.message);
+      if (error instanceof OtpRateLimitError) throw new ApiException('OTP_RATE_LIMITED', 'Too many OTP requests', 429);
+      if (error instanceof InvalidDestinationError) {
+        throw new ApiException('INVALID_DESTINATION', error.message, 400);
+      }
       throw error;
     }
   }
@@ -58,23 +61,26 @@ export class AuthService {
     const sessions = this.requireSessions();
     let destination: string;
     try { destination = normalizeDestination(input.channel, input.destination); }
-    catch { throw new BadRequestException('Invalid destination'); }
-    if (!await otp.verify(input.challengeId, input.channel, destination, input.code)) {
-      throw new UnauthorizedException('Invalid or expired OTP');
+    catch (error) {
+      if (error instanceof InvalidDestinationError) throw new ApiException('INVALID_DESTINATION', 'Invalid destination', 400);
+      throw error;
     }
-    const userId = await this.prisma.withAnonymousTransaction(async (tx) => {
+    const expectedHash = otp.verificationHash(input.challengeId, input.code);
+    if (!expectedHash) throw new ApiException('INVALID_OTP', 'Invalid or expired OTP', 401);
+    const userId = await this.store.consumeAndRun(input.challengeId, destination, expectedHash, new Date(), async (tx) => {
       await tx.$queryRaw`SELECT 1 AS locked FROM (SELECT pg_advisory_xact_lock(hashtextextended(${destination}, 1))) lock_row`;
       const where = input.channel === 'EMAIL' ? { email: destination } : { phone_e164: destination };
-      let user = await tx.user.findFirst({ where, select: { id: true } });
+      let user = await tx.user.findFirst({ where, select: { id: true, status: true } });
       if (!user) {
-        if (!input.firstName?.trim()) throw new BadRequestException('firstName is required for a new user');
+        if (!input.firstName?.trim()) throw new ApiException('FIRST_NAME_REQUIRED', 'firstName is required for a new user', 400);
         user = await tx.user.create({ data: {
           id: randomUUID(), first_name: input.firstName.trim(), status: 'ACTIVE',
           ...(input.channel === 'EMAIL'
             ? { email: destination, email_verified_at: new Date() }
             : { phone_e164: destination, phone_verified_at: new Date() }),
-        }, select: { id: true } });
+        }, select: { id: true, status: true } });
       }
+      if (user.status !== 'ACTIVE') throw new ApiException('USER_NOT_ACTIVE', 'User is not active', 403);
       await tx.authIdentity.upsert({
         where: { provider_provider_subject: {
           provider: input.channel === 'EMAIL' ? 'EMAIL_OTP' : 'PHONE_OTP', provider_subject: destination,
@@ -86,6 +92,7 @@ export class AuthService {
       });
       return user.id;
     });
+    if (!userId) throw new ApiException('INVALID_OTP', 'Invalid or expired OTP', 401);
     return { userId, ...await this.issueFor(sessions, userId, { id: input.deviceId }) };
   }
 
@@ -100,20 +107,39 @@ export class AuthService {
     return { nonce, expiresAt };
   }
 
-  async loginSocial(input: {
-    provider: 'GOOGLE' | 'APPLE'; idToken: string; nonce: string; firstName?: string;
-  }) {
+  async loginSocial(input: { provider: 'GOOGLE'; idToken: string; nonce: string; firstName?: string }) {
     const sessions = this.requireSessions();
     const identity = await this.social.verify(input.provider, input.idToken, input.nonce);
     const userId = await this.resolveSocialUser(identity, input.nonce, input.firstName);
     return { userId, ...await this.issueFor(sessions, userId) };
   }
 
+  async linkGoogle(userId: string, input: { idToken: string; nonce: string }) {
+    const identity = await this.social.verify('GOOGLE', input.idToken, input.nonce);
+    if (!identity.verifiedEmail) throw new ApiException('VERIFIED_EMAIL_REQUIRED',
+      'A verified Google email is required for linking', 401);
+    return this.prisma.withRlsContext({ userId }, async (tx) => {
+      await this.consumeSocialNonce(tx, input.nonce);
+      await tx.$queryRaw`SELECT 1 AS locked FROM (SELECT pg_advisory_xact_lock(hashtextextended(${identity.subject}, 2))) lock_row`;
+      const existing = await tx.authIdentity.findUnique({ where: { provider_provider_subject: {
+        provider: 'GOOGLE', provider_subject: identity.subject,
+      } }, select: { user_id: true } });
+      if (existing && existing.user_id !== userId) {
+        throw new ApiException('GOOGLE_IDENTITY_IN_USE', 'Google identity is linked to another account', 409);
+      }
+      if (!existing) await tx.authIdentity.create({ data: {
+        id: randomUUID(), user_id: userId, provider: 'GOOGLE', provider_subject: identity.subject,
+        provider_email: identity.verifiedEmail, verified_at: new Date(),
+      } });
+      return { provider: 'GOOGLE' as const, linked: true };
+    });
+  }
+
   async refresh(refreshToken: string) {
     try { return await this.requireSessions().rotate(refreshToken); }
     catch (error) {
-      if (error instanceof ConcurrentRefreshError) throw new ConflictException('Refresh already in progress');
-      if (error instanceof InvalidSessionError) throw new UnauthorizedException('Invalid refresh token');
+      if (error instanceof ConcurrentRefreshError) throw new ApiException('REFRESH_IN_PROGRESS', 'Refresh already in progress', 409);
+      if (error instanceof InvalidSessionError) throw new ApiException('INVALID_REFRESH_TOKEN', 'Invalid refresh token', 401);
       throw error;
     }
   }
@@ -121,7 +147,7 @@ export class AuthService {
   async verifyAccess(accessToken: string) {
     try { return await this.requireSessions().verifyAccess(accessToken); }
     catch (error) {
-      if (error instanceof InvalidSessionError) throw new UnauthorizedException('Invalid access token');
+      if (error instanceof InvalidSessionError) throw new ApiException('INVALID_ACCESS_TOKEN', 'Invalid access token', 401);
       throw error;
     }
   }
@@ -132,43 +158,47 @@ export class AuthService {
 
   private async resolveSocialUser(identity: VerifiedSocialIdentity, nonce: string, firstName?: string): Promise<string> {
     return this.prisma.withAnonymousTransaction(async (tx) => {
-      const consumed = await tx.idempotencyKey.updateMany({ where: {
-        scope: 'SOCIAL_NONCE', idempotency_key: nonce, status: 'PENDING', expires_at: { gt: new Date() },
-      }, data: { status: 'CONSUMED' } });
-      if (consumed.count !== 1) throw new UnauthorizedException('Invalid or reused social nonce');
+      await this.consumeSocialNonce(tx, nonce);
+      await tx.$queryRaw`SELECT 1 AS locked FROM (SELECT pg_advisory_xact_lock(hashtextextended(${identity.subject}, 2))) lock_row`;
       const existing = await tx.authIdentity.findUnique({ where: { provider_provider_subject: {
         provider: identity.provider, provider_subject: identity.subject,
       } }, select: { user_id: true } });
       if (existing) return existing.user_id;
-      if (!identity.verifiedEmail) throw new UnauthorizedException('A verified email is required for a new social user');
+      if (!identity.verifiedEmail) throw new ApiException('VERIFIED_EMAIL_REQUIRED', 'A verified email is required for a new Google user', 401);
       await tx.$queryRaw`SELECT 1 AS locked FROM (SELECT pg_advisory_xact_lock(hashtextextended(${identity.verifiedEmail}, 1))) lock_row`;
-      let user = await tx.user.findFirst({ where: { email: identity.verifiedEmail }, select: { id: true } });
-      if (!user) {
-        if (!firstName?.trim()) throw new BadRequestException('firstName is required for a new user');
-        user = await tx.user.create({ data: { id: randomUUID(), first_name: firstName.trim(),
-          email: identity.verifiedEmail, email_verified_at: new Date(), status: 'ACTIVE' }, select: { id: true } });
-      }
-      await tx.authIdentity.create({ data: { id: randomUUID(), user_id: user.id,
+      const user = await tx.user.findFirst({ where: { email: identity.verifiedEmail }, select: { id: true } });
+      if (user) throw new ApiException('ACCOUNT_LINK_REQUIRED', 'Sign in to link this Google account', 409);
+      if (!firstName?.trim()) throw new ApiException('FIRST_NAME_REQUIRED', 'firstName is required for a new user', 400);
+      const created = await tx.user.create({ data: { id: randomUUID(), first_name: firstName.trim(),
+        email: identity.verifiedEmail, email_verified_at: new Date(), status: 'ACTIVE' }, select: { id: true } });
+      await tx.authIdentity.create({ data: { id: randomUUID(), user_id: created.id,
         provider: identity.provider, provider_subject: identity.subject,
         provider_email: identity.verifiedEmail, verified_at: new Date(), } });
-      return user.id;
+      return created.id;
     });
   }
 
+  private async consumeSocialNonce(tx: Prisma.TransactionClient, nonce: string): Promise<void> {
+    const consumed = await tx.idempotencyKey.updateMany({ where: {
+      scope: 'SOCIAL_NONCE', idempotency_key: nonce, status: 'PENDING', expires_at: { gt: new Date() },
+    }, data: { status: 'CONSUMED' } });
+    if (consumed.count !== 1) throw new ApiException('INVALID_SOCIAL_NONCE', 'Invalid or reused social nonce', 401);
+  }
+
   private requireOtp(): OtpChallengeService {
-    if (!this.otp) throw new ServiceUnavailableException('OTP hash key is not configured');
+    if (!this.otp) throw new ApiException('OTP_NOT_CONFIGURED', 'OTP hash key is not configured', 503);
     return this.otp;
   }
 
   private requireSessions(): SessionTokenService {
-    if (!this.sessions) throw new ServiceUnavailableException('Auth signing key is not configured');
+    if (!this.sessions) throw new ApiException('AUTH_NOT_CONFIGURED', 'Auth signing key is not configured', 503);
     return this.sessions;
   }
 
   private async issueFor(sessions: SessionTokenService, userId: string, device?: { id?: string }) {
     try { return await sessions.issue(userId, device); }
     catch (error) {
-      if (error instanceof InvalidSessionError) throw new ForbiddenException('User is not active');
+      if (error instanceof InvalidSessionError) throw new ApiException('USER_NOT_ACTIVE', 'User is not active', 403);
       throw error;
     }
   }
