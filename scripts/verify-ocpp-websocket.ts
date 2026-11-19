@@ -143,12 +143,24 @@ try {
   const closed = Promise.all([once(replacement,'close'),once(v201,'close')]);
   replacement.close(); v201.close();
   await closed;
+  const binary = await opened(connect(identity16,'ocpp1.6'));
+  const binaryClosed = once(binary,'close');
+  binary.send(Buffer.from(JSON.stringify([2,'binary','Heartbeat',{}])));
+  assert.equal((await binaryClosed)[0],1003);
+  const malformed = await opened(connect(identity16,'ocpp1.6'));
+  const malformedClosed = once(malformed,'close');
+  malformed.send('{invalid');
+  assert.equal((await malformedClosed)[0],1002);
+  const oversized = await opened(connect(identity16,'ocpp1.6'));
+  const oversizedClosed = once(oversized,'close');
+  oversized.send('x'.repeat(65 * 1024));
+  assert.equal((await oversizedClosed)[0],1009);
   await app.close();
   appClosed = true;
   const disconnected = await owner.query(`SELECT connection_status FROM charging_devices WHERE id IN ($1,$2)`,
     [device16,device201]);
   assert.ok(disconnected.rows.every((row) => row.connection_status === 'DISCONNECTED'));
-  console.log('PASS: authenticated OCPP 1.6J/2.0.1 WebSocket boot, heartbeat, schemas, rejection and persisted evidence');
+  console.log('PASS: authenticated OCPP 1.6J/2.0.1 boot, heartbeat, connector status, reconnect, frame rejection and persisted evidence');
 } finally {
   if (!appClosed) await app.close();
   await owner.end();

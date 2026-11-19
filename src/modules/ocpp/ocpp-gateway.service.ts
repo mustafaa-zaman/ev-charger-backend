@@ -224,7 +224,11 @@ export class OcppGatewayService implements OnModuleDestroy {
       this.disconnectWrites.add(write);
       void write.finally(() => this.disconnectWrites.delete(write));
     });
-    ws.on('error', (error) => this.logger.error({ message: 'Charger socket error', errorType: error.name }));
+    ws.on('error', (error) => {
+      const detail = { message: 'Charger socket error', errorType: error.name };
+      if (error instanceof RangeError) this.logger.warn(detail);
+      else this.logger.error(detail);
+    });
   }
 
   private async record(identity: ChargerIdentity, action: string, messageId: string, payload: unknown): Promise<void> {
