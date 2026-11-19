@@ -1,0 +1,49 @@
+import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import { Type } from 'class-transformer';
+import { IsInt, IsOptional, IsString, IsUUID, Length, Max, Min } from 'class-validator';
+
+export class QrResolveDto {
+  @ApiProperty() @IsString() @Length(8, 512) code!: string;
+}
+export class ChargingStartDto {
+  @ApiProperty({ format: 'uuid' }) @IsUUID() connectorId!: string;
+  @ApiPropertyOptional({ format: 'uuid' }) @IsOptional() @IsUUID() vehicleId?: string;
+  @ApiProperty() @IsString() @Length(8, 150) idempotencyKey!: string;
+}
+export class ChargingStopDto {
+  @ApiProperty() @IsString() @Length(8, 150) idempotencyKey!: string;
+}
+export class ChargingListQueryDto {
+  @ApiPropertyOptional({ default: 1 }) @Type(() => Number) @IsInt() @Min(1) @Max(1000000) page = 1;
+  @ApiPropertyOptional({ default: 20 }) @Type(() => Number) @IsInt() @Min(1) @Max(100) limit = 20;
+}
+export class QrResolvedResponseDto {
+  @ApiProperty() stationId!: string;
+  @ApiPropertyOptional({ nullable: true }) evseId!: string | null;
+  @ApiPropertyOptional({ nullable: true }) connectorId!: string | null;
+  @ApiProperty() canStart!: false;
+}
+export class ChargingSessionResponseDto {
+  @ApiProperty() id!: string;
+  @ApiProperty() stationId!: string;
+  @ApiProperty() connectorId!: string;
+  @ApiPropertyOptional({ nullable: true }) vehicleId!: string | null;
+  @ApiProperty() status!: string;
+  @ApiPropertyOptional({ nullable: true }) startedAt!: Date | null;
+  @ApiPropertyOptional({ nullable: true }) stoppedAt!: Date | null;
+  @ApiPropertyOptional({ nullable: true }) energyKwh!: string | null;
+  @ApiPropertyOptional({ nullable: true }) durationSeconds!: string | null;
+  @ApiProperty() createdAt!: Date;
+}
+export class MeterValueResponseDto {
+  @ApiProperty() id!: string;
+  @ApiProperty() measuredAt!: Date;
+  @ApiProperty() measurand!: string;
+  @ApiProperty() value!: string;
+  @ApiProperty() unit!: string;
+  @ApiProperty() sourceProtocol!: string;
+}
+export class ChargingSummaryResponseDto extends ChargingSessionResponseDto {
+  @ApiPropertyOptional({ nullable: true }) paymentStatus!: string | null;
+  @ApiPropertyOptional({ nullable: true }) paymentSettled!: boolean | null;
+}

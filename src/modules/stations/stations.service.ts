@@ -25,10 +25,16 @@ export class StationsService {
       const conditions: Prisma.Sql[] = [Prisma.sql`s.is_public AND s.status='ACTIVE' AND ev_public_station_visible(s.id)`];
       if (query.q) conditions.push(Prisma.sql`(s.name ILIKE ${'%' + query.q.trim() + '%'} OR s.city ILIKE ${'%' + query.q.trim() + '%'})`);
       if (query.countryCode) conditions.push(Prisma.sql`s.country_code=${query.countryCode}`);
-      if (query.connectorStandard || query.minPowerKw !== undefined) conditions.push(Prisma.sql`EXISTS (
-        SELECT 1 FROM connectors c WHERE c.station_id=s.id
+      if (query.connectorStandard || query.minPowerKw !== undefined || query.availability) conditions.push(Prisma.sql`EXISTS (
+        SELECT 1 FROM connectors c JOIN charging_devices d ON d.id=c.charging_device_id
+        WHERE c.station_id=s.id
         ${query.connectorStandard ? Prisma.sql`AND c.connector_standard=${query.connectorStandard}` : Prisma.empty}
         ${query.minPowerKw !== undefined ? Prisma.sql`AND c.max_power_kw>=${query.minPowerKw}` : Prisma.empty}
+        ${query.availability ? Prisma.sql`AND c.current_status='AVAILABLE'
+          AND c.last_status_at>=now()-interval '5 minutes'
+          AND d.connection_status='CONNECTED' AND d.last_heartbeat_at>=now()-interval '5 minutes'
+          AND NOT EXISTS (SELECT 1 FROM station_closures sc WHERE sc.station_id=s.id
+            AND sc.starts_at<=now() AND sc.ends_at>now())` : Prisma.empty}
       )`);
       const point = nearby ? Prisma.sql`ST_SetSRID(ST_MakePoint(${nearby.longitude}, ${nearby.latitude}),4326)::geography` : null;
       if (nearby && point) conditions.push(Prisma.sql`ST_DWithin(s.location, ${point}, ${nearby.radiusMeters})`);
@@ -118,7 +124,7 @@ export class StationsService {
     const statuses = devices.flatMap((d) => d.evses.flatMap((e) => e.connectors.map((c) => c.status)));
     const closed = await this.prisma.withAnonymousTransaction(async (tx) =>
       await tx.stationClosure.count({ where: { station_id: id, starts_at: { lte: new Date() }, ends_at: { gt: new Date() } } }) > 0);
-    return { status: closed ? 'UNAVAILABLE' : statuses.length ? 'REPORTED' : 'UNKNOWN',
+    return { status: closed ? 'UNAVAILABLE' : statuses.some((s) => s !== 'UNKNOWN') ? 'REPORTED' : 'UNKNOWN',
       totalConnectors: statuses.length,
       available: closed ? 0 : statuses.filter((s) => s === 'AVAILABLE').length,
       unknown: statuses.filter((s) => s === 'UNKNOWN').length,
@@ -157,6 +163,51 @@ export class StationsService {
             componentType: c.component_type, pricePerUnit: c.price_per_unit.toString(),
             stepSize: c.step_size, taxRate: c.tax_rate?.toString() ?? null, unit: c.unit,
           })) })) } }));
+  }
+
+  async tariff(id: string) {
+    const stations = await this.prisma.withAnonymousTransaction((tx) => tx.$queryRaw<Array<{ id: string }>>`
+      SELECT s.id FROM tariff_assignments a
+      JOIN stations s ON s.organization_id=a.organization_id
+      LEFT JOIN evses e ON e.id=a.evse_id
+      LEFT JOIN connectors c ON c.id=a.connector_id
+      WHERE a.tariff_id=${id}::uuid AND ev_public_station_visible(s.id)
+        AND (a.station_id=s.id OR e.station_id=s.id OR c.station_id=s.id
+          OR (a.station_id IS NULL AND a.evse_id IS NULL AND a.connector_id IS NULL))
+      LIMIT 1
+    `);
+    if (stations[0]) {
+      const found = (await this.tariffs(stations[0].id)).find((t) => t.tariff.id === id);
+      if (found) return found;
+    }
+    throw new ApiException('TARIFF_NOT_FOUND', 'Tariff not found', 404);
+  }
+
+  async chargerStatus(id: string) {
+    const device = await this.prisma.withAnonymousTransaction((tx) => tx.chargingDevice.findUnique({
+      where: { id }, select: { id: true, station_id: true },
+    }));
+    if (!device) throw new ApiException('CHARGER_NOT_FOUND', 'Charger not found', 404);
+    const devices = await this.chargers(device.station_id);
+    const match = devices.find((d) => d.id === id);
+    if (!match) throw new ApiException('CHARGER_NOT_FOUND', 'Charger not found', 404);
+    return match;
+  }
+
+  async compatibility(userId: string, stationId: string, vehicleId: string) {
+    const vehicle = await this.prisma.withRlsContext({ userId }, (tx) => tx.vehicle.findFirst({
+      where: { id: vehicleId, user_id: userId, status: 'ACTIVE' },
+      select: { vehicle_connectors: { select: { connector_standard: true, charging_type: true } } },
+    }));
+    if (!vehicle) throw new ApiException('VEHICLE_NOT_FOUND', 'Vehicle not found', 404);
+    const devices = await this.chargers(stationId);
+    const declared = vehicle.vehicle_connectors;
+    return { vehicleId, stationId, basis: 'USER_DECLARED', verified: false,
+      matches: devices.flatMap((d) => d.evses.flatMap((e) => e.connectors.filter((c) =>
+        declared.some((v) => v.connector_standard === c.connectorStandard &&
+          (v.charging_type === 'DC' ? c.powerType === 'DC' : c.powerType.startsWith('AC'))))
+        .map((c) => ({ connectorId: c.id, evseId: e.id, chargingDeviceId: d.id,
+          connectorStandard: c.connectorStandard, status: c.status })))) };
   }
 
   async favorites(userId: string, page: number, limit: number) {

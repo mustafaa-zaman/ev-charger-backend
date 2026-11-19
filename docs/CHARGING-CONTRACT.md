@@ -1,6 +1,6 @@
 # Charging contract and session lifecycle
 
-This contract precedes charging REST APIs. The planned customer API calls a charging service that uses a `ChargerAdapter`. The current simulator implements that boundary; OCPP 1.6J/2.0.1 adapters are not implemented. Current code defines protocol-neutral types, transition rules and a hardware-side simulator harness. Database orchestration and customer endpoints remain future work; the simulator alone does not persist charging sessions.
+This contract governs future charging control. Customer QR resolution and owned persisted session/meter history REST reads now exist. Start/stop endpoints return 503 until approved charger targets and orchestration are available. The current simulator implements the protocol-neutral `ChargerAdapter` boundary; OCPP 1.6J/2.0.1 adapters are not implemented. Current code defines transition rules and a hardware-side simulator harness. The simulator alone does not persist charging sessions.
 
 ## Command versus physical evidence
 
@@ -22,6 +22,6 @@ This contract precedes charging REST APIs. The planned customer API calls a char
 | CHARGING or STOP_REQUESTED | transaction ended | COMPLETED |
 | Active state | timeout/unconfirmed fault | unchanged; reconcile |
 
-The simulator has explicit `begin`, `meter`, `finish`, `fault` and online/offline controls. A start or stop acknowledgement does not emit physical proof. Test mode must never call a real payment gateway or hardware. The charging service will persist simulator evidence through the same path as normalized OCPP evidence.
+The simulator has explicit `begin`, `meter`, `finish`, `fault` and online/offline controls. A start or stop acknowledgement does not emit physical proof. Test mode must never call a real payment gateway or hardware. Future charging orchestration must persist simulator evidence through the same path as normalized OCPP evidence. No simulator device allowlist or extra environment configuration was added in this stage.
 
 OCA's [OCPP 1.6/2.0.1 message mapping](https://openchargealliance.org/wp-content/uploads/2024/01/ocpp_and_filling_stations-v1_0.pdf) maps 1.6 `RemoteStartTransaction`, `StartTransaction`, `MeterValues`, `StopTransaction` to the corresponding 2.0.1 request and `TransactionEvent` flow. Adapters translate these wire messages into this contract; protocol message names never enter the customer API.

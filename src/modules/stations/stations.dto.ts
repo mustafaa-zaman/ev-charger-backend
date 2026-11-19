@@ -1,6 +1,6 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
-import { IsIn, IsInt, IsNumber, IsOptional, IsString, Length, Matches, Max, Min } from 'class-validator';
+import { IsIn, IsInt, IsNumber, IsOptional, IsString, IsUUID, Length, Matches, Max, Min } from 'class-validator';
 export class StationListQueryDto {
   @ApiPropertyOptional({ default: 1 }) @Type(() => Number) @IsInt() @Min(1) @Max(1000000) page = 1;
   @ApiPropertyOptional({ default: 20 }) @Type(() => Number) @IsInt() @Min(1) @Max(100) limit = 20;
@@ -8,10 +8,17 @@ export class StationListQueryDto {
   @ApiPropertyOptional({ example: 'IN' }) @IsOptional() @Matches(/^[A-Z]{2}$/) countryCode?: string;
   @ApiPropertyOptional() @IsOptional() @IsString() @Length(1, 40) connectorStandard?: string;
   @ApiPropertyOptional() @Type(() => Number) @IsOptional() @IsNumber() @Min(0) @Max(1000) minPowerKw?: number;
+  @ApiPropertyOptional({ enum: ['AVAILABLE'] }) @IsOptional() @IsIn(['AVAILABLE']) availability?: 'AVAILABLE';
   @ApiPropertyOptional({ enum: ['name', 'createdAt'], default: 'name' })
   @IsOptional() @IsIn(['name', 'createdAt']) sortBy: 'name' | 'createdAt' = 'name';
   @ApiPropertyOptional({ enum: ['asc', 'desc'], default: 'asc' })
   @IsOptional() @IsIn(['asc', 'desc']) sortOrder: 'asc' | 'desc' = 'asc';
+}
+export class CompatibilityQueryDto {
+  @ApiProperty({ format: 'uuid' }) @IsUUID() vehicleId!: string;
+}
+export class FavoriteStationDto {
+  @ApiProperty({ format: 'uuid' }) @IsUUID() stationId!: string;
 }
 export class FavoritesQueryDto {
   @ApiPropertyOptional({ default: 1 }) @Type(() => Number) @IsInt() @Min(1) @Max(1000000) page = 1;
@@ -56,6 +63,20 @@ export class ChargerResponseDto {
   @ApiPropertyOptional({ nullable: true }) model!: string | null;
   @ApiProperty() connectionStatus!: string;
   @ApiProperty({ type: 'array', items: { type: 'object' } }) evses!: object[];
+}
+export class EvseResponseDto {
+  @ApiProperty() id!: string;
+  @ApiProperty() evseUid!: string;
+  @ApiProperty() chargingDeviceId!: string;
+  @ApiProperty() connectionStatus!: string;
+  @ApiProperty({ type: [ConnectorResponseDto] }) connectors!: ConnectorResponseDto[];
+}
+export class CompatibilityResponseDto {
+  @ApiProperty({ format: 'uuid' }) vehicleId!: string;
+  @ApiProperty({ format: 'uuid' }) stationId!: string;
+  @ApiProperty() basis!: string;
+  @ApiProperty() verified!: boolean;
+  @ApiProperty({ type: 'array', items: { type: 'object' } }) matches!: object[];
 }
 export class AvailabilityResponseDto {
   @ApiProperty() status!: string;

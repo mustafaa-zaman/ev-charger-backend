@@ -2,7 +2,7 @@
 import 'dotenv/config';
 import 'reflect-metadata';
 import assert from 'node:assert/strict';
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import pg from 'pg';
 import { Test } from '@nestjs/testing';
 import { ValidationPipe, VersioningType } from '@nestjs/common';
@@ -21,6 +21,10 @@ const u1=id(),u2=id(),org=id(),blockedOrg=id(),hiddenOrg=id();
 const near=id(),far=id(),privateStation=id(),blockedStation=id(),hiddenStation=id();
 const d1=id(),d2=id(),e1=id(),e2=id(),c1=id(),c2=id(),tariff=id(),element=id(),assignment=id();
 const expiredTariff=id(),expiredElement=id(),expiredAssignment=id();
+const wallet=id(),walletTx=id(),paymentMethod=id(),paymentIntent=id(),payment=id();
+const publicCoupon=id(),privateCoupon=id();
+const qrCode='fixture-qr-code-1234567890';
+const completedSession=id(),meterValue=id(),invoice=id(),invoiceItem=id(),reservation=id();
 await owner.query(`INSERT INTO users(id,first_name,email,status) VALUES ($1,'Customer One','customer-one@example.test','ACTIVE'),($2,'Customer Two','customer-two@example.test','ACTIVE')`,[u1,u2]);
 for (const [oid,slug,status] of [[org,'customer-active','ACTIVE'],[blockedOrg,'customer-suspended','SUSPENDED'],[hiddenOrg,'customer-unlisted','ACTIVE']]) {
   await owner.query(`INSERT INTO organizations(id,name,slug,country_code,default_currency,default_timezone,status)
@@ -43,6 +47,20 @@ for (const [eid,did] of [[e1,d1],[e2,d2]]) await owner.query(`INSERT INTO evses(
   VALUES ($1,$2,$3,$4,$5,'AVAILABLE')`,[eid,org,near,did,eid]);
 for (const [cid,did,eid] of [[c1,d1,e1],[c2,d2,e2]]) await owner.query(`INSERT INTO connectors(id,organization_id,station_id,charging_device_id,evse_id,connector_number,connector_standard,power_type,max_power_kw,current_status,last_status_at)
   VALUES ($1,$2,$3,$4,$5,1,'CCS2','DC',50,'AVAILABLE',now())`,[cid,org,near,did,eid]);
+await owner.query(`INSERT INTO charging_sessions(id,organization_id,user_id,station_id,charging_device_id,evse_id,connector_id,status,start_source,started_at,stopped_at,energy_kwh,duration_seconds,completed_at)
+  VALUES ($1,$2,$3,$4,$5,$6,$7,'COMPLETED','APP',now()-interval '1 hour',now()-interval '30 minutes',1.250000,1800,now()-interval '30 minutes')`,
+  [completedSession,org,u1,near,d1,e1,c1]);
+await owner.query(`INSERT INTO meter_values(id,organization_id,charging_session_id,charging_device_id,station_id,evse_id,connector_id,measured_at,measurand,value,unit,source_protocol)
+  VALUES ($1,$2,$3,$4,$5,$6,$7,now()-interval '30 minutes','ENERGY_ACTIVE_IMPORT_REGISTER',1250,'WH','SIMULATOR')`,
+  [meterValue,org,completedSession,d1,near,e1,c1]);
+await owner.query(`INSERT INTO invoices(id,organization_id,user_id,charging_session_id,invoice_number,currency,subtotal,tax_total,grand_total,status,issued_at,billing_snapshot)
+  VALUES ($1,$2,$3,$4,'INV-FIXTURE','INR',7.123456,0,7.123456,'ISSUED',now(),'{}')`,
+  [invoice,org,u1,completedSession]);
+await owner.query(`INSERT INTO invoice_items(id,invoice_id,description,item_type,quantity,unit_price,tax_amount,line_total)
+  VALUES ($1,$2,'Fixture energy','ENERGY',1.25,5.6987648,0,7.123456)`,[invoiceItem,invoice]);
+await owner.query(`INSERT INTO reservations(id,organization_id,user_id,station_id,charging_device_id,evse_id,reservation_code,status,starts_at,ends_at,policy_snapshot,currency)
+  VALUES ($1,$2,$3,$4,$5,$6,'RES-FIXTURE','PENDING',now()+interval '1 day',now()+interval '1 day 1 hour','{}','INR')`,
+  [reservation,org,u1,near,d1,e1]);
 await owner.query(`INSERT INTO tariffs(id,organization_id,name,currency,tariff_type,is_public,status)
   VALUES ($1,$2,'Fixture energy tariff','INR','STANDARD',true,'ACTIVE')`,[tariff,org]);
 await owner.query(`INSERT INTO tariff_elements(id,tariff_id,sequence,restrictions) VALUES ($1,$2,1,'{}')`,[element,tariff]);
@@ -55,6 +73,21 @@ await owner.query(`INSERT INTO tariffs(id,organization_id,name,currency,tariff_t
 await owner.query(`INSERT INTO tariff_elements(id,tariff_id,sequence,restrictions) VALUES ($1,$2,1,'{}')`,[expiredElement,expiredTariff]);
 await owner.query(`INSERT INTO tariff_assignments(id,organization_id,tariff_id,station_id,priority)
   VALUES ($1,$2,$3,$4,2)`,[expiredAssignment,org,expiredTariff,near]);
+await owner.query(`INSERT INTO wallets(id,user_id,currency,status) VALUES ($1,$2,'INR','ACTIVE')`,[wallet,u1]);
+await owner.query(`INSERT INTO wallet_transactions(id,wallet_id,user_id,currency,transaction_type,direction,amount,idempotency_key,status)
+  VALUES ($1,$2,$3,'INR','TOPUP','CREDIT',7.123456,'fixture-pending','PENDING')`,[walletTx,wallet,u1]);
+await owner.query(`INSERT INTO payment_methods(id,user_id,provider,provider_method_id,method_type,display_label,last_four,status)
+  VALUES ($1,$2,'fixture','fixture-method','CARD','Test card','1234','ACTIVE')`,[paymentMethod,u1]);
+await owner.query(`INSERT INTO payment_intents(id,user_id,purpose,wallet_id,amount,currency,status,idempotency_key)
+  VALUES ($1,$2,'WALLET_TOPUP',$3,7.123456,'INR','PENDING','fixture-intent')`,[paymentIntent,u1,wallet]);
+await owner.query(`INSERT INTO payments(id,payment_intent_id,user_id,payment_method_id,provider,amount_captured,currency,status)
+  VALUES ($1,$2,$3,$4,'fixture',0,'INR','PENDING')`,[payment,paymentIntent,u1,paymentMethod]);
+await owner.query(`INSERT INTO coupons(id,organization_id,code,discount_type,discount_value,currency,valid_from,valid_until,status,is_public)
+  VALUES ($1,$3,'PUBLIC10','FIXED',10,'INR',now()-interval '1 day',now()+interval '1 day','ACTIVE',true),
+    ($2,$3,'PRIVATE20','FIXED',20,'INR',now()-interval '1 day',now()+interval '1 day','ACTIVE',false)`,
+  [publicCoupon,privateCoupon,org]);
+await owner.query(`INSERT INTO qr_codes(id,organization_id,station_id,public_code_hash,status,issued_at)
+  VALUES ($1,$2,$3,$4,'ACTIVE',now())`,[id(),org,near,createHash('sha256').update(qrCode).digest('hex')]);
 process.env.DATABASE_URL = appUrl.toString();
 process.env.AUTH_SIGNING_KEY_BASE64 = randomBytes(32).toString('base64');
 const { AppModule } = await import('../dist/app.module.js');
@@ -87,6 +120,8 @@ try {
   assert.ok(nearby.json().data[0].distanceMeters < 1);
   assert.equal((await call('GET','/stations/nearby?latitude=91&longitude=77.2')).statusCode,400);
   assert.equal((await call('GET','/stations?q=Delhi&connectorStandard=CCS2&minPowerKw=40')).json().meta.total,1);
+  assert.equal((await call('GET','/stations?availability=AVAILABLE')).json().meta.total,1);
+  assert.equal((await call('GET','/stations?availability=INVALID')).statusCode,400);
   assert.equal((await call('GET','/stations?countryCode=US')).json().meta.total,0);
   assert.equal((await call('GET','/stations?page=2&limit=1&sortBy=name&sortOrder=desc')).json().meta.totalPages,2);
   assert.equal((await call('GET','/stations?limit=999')).statusCode,400);
@@ -100,6 +135,10 @@ try {
   assert.equal(chargers.json().data.some((d:{connectionStatus:string})=>d.connectionStatus==='UNKNOWN'),true);
   assert.equal(chargers.json().data.flatMap((d:{evses:{connectors:{status:string}[]}[]})=>d.evses.flatMap(e=>e.connectors.map(c=>c.status))).includes('UNKNOWN'),true);
   assert.equal(chargers.body.includes('charge_point_identity'),false);
+  assert.equal((await call('GET',`/stations/${near}/evses`)).json().data.length,2);
+  assert.equal((await call('GET',`/chargers/${d1}/status`)).json().data.connectionStatus,'CONNECTED');
+  assert.equal((await call('GET',`/chargers/${d2}/status`)).json().data.connectionStatus,'UNKNOWN');
+  assert.equal((await call('GET',`/chargers/${id()}/status`)).statusCode,404);
   const availability = await call('GET',`/stations/${near}/availability`);
   assert.equal(availability.json().data.available,1);
   assert.equal(availability.json().data.unknown,1);
@@ -107,9 +146,69 @@ try {
   assert.equal(tariffRead.statusCode,200,tariffRead.body);
   assert.equal(tariffRead.json().data.length,1);
   assert.equal(tariffRead.json().data[0].tariff.currency,'INR');
+  assert.equal((await call('GET',`/tariffs/${tariff}`)).json().data.tariff.id,tariff);
+  assert.equal((await call('GET',`/tariffs/${expiredTariff}`)).statusCode,404);
   assert.equal(tariffRead.json().data[0].tariff.elements[0].components[0].pricePerUnit,'7.123456');
   assert.equal((await call('GET',`/stations/${privateStation}/tariffs`)).statusCode,404);
   assert.equal((await call('GET','/vehicles')).statusCode,401);
+  assert.equal((await call('GET','/wallet')).statusCode,401);
+  assert.equal((await call('GET','/payments/history')).statusCode,401);
+  assert.equal((await call('GET','/invoices')).statusCode,401);
+  assert.equal((await call('GET','/wallet',undefined,t1)).json().data.wallets[0].balance,'0');
+  assert.equal((await call('GET','/wallet/transactions',undefined,t1)).json().data[0].amount,'7.123456');
+  assert.equal((await call('GET',`/wallet/transactions/${walletTx}`,undefined,t2)).statusCode,404);
+  assert.equal((await call('GET','/wallet',undefined,t2)).json().data.wallets.length,0);
+  assert.equal((await call('GET','/wallet?currency=ZZZ',undefined,t1)).json().error.code,'INVALID_CURRENCY');
+  assert.equal((await call('GET','/payment-methods',undefined,t1)).json().data[0].lastFour,'1234');
+  assert.equal((await call('GET','/payment-methods',undefined,t1)).body.includes('fixture-method'),false);
+  assert.equal((await call('GET','/payment-methods',undefined,t2)).json().data.length,0);
+  assert.equal((await call('GET','/payments/history',undefined,t1)).json().data[0].status,'PENDING');
+  assert.equal((await call('GET',`/payments/${payment}`,undefined,t2)).statusCode,404);
+  const unavailablePayment = await call('POST','/payments/intents',{purpose:'WALLET_TOPUP',amount:'10.00',currency:'INR',idempotencyKey:'x'},t1);
+  assert.equal(unavailablePayment.statusCode,503);
+  assert.equal(unavailablePayment.json().error.code,'PAYMENT_PROVIDER_UNAVAILABLE');
+  assert.equal((await call('GET','/invoices',undefined,t1)).json().meta.total,1);
+  assert.equal((await call('GET',`/invoices/${invoice}`,undefined,t1)).json().data.outstandingAmount,'7.123456');
+  assert.equal((await call('GET',`/invoices/${invoice}`,undefined,t2)).statusCode,404);
+  assert.equal((await call('GET',`/invoices/${invoice}/download`,undefined,t1)).statusCode,404);
+  assert.equal((await call('GET','/charging/sessions')).statusCode,401);
+  assert.equal((await call('GET','/charging/sessions',undefined,t1)).json().meta.total,1);
+  assert.equal((await call('GET',`/charging/sessions/${completedSession}`,undefined,t2)).statusCode,404);
+  assert.equal((await call('GET',`/charging/sessions/${completedSession}/meter-values`,undefined,t1)).json().data[0].value,'1250');
+  assert.equal((await call('GET',`/charging/sessions/${completedSession}/summary`,undefined,t1)).json().data.paymentSettled,null);
+  assert.equal((await call('POST','/charging/qr/resolve',{code:qrCode},t1)).json().data.stationId,near);
+  const unavailableStart = await call('POST','/charging/sessions/start',{
+    connectorId:c1,idempotencyKey:'fixture-start-key' },t1);
+  assert.equal(unavailableStart.statusCode,503);
+  assert.equal(unavailableStart.json().error.code,'CHARGING_INTEGRATION_UNAVAILABLE');
+  assert.equal((await call('GET',`/stations/${near}/reservation-slots?date=2026-11-20`)).json().data.reservable,false);
+  assert.equal((await call('GET','/reservations',undefined,t1)).json().meta.total,1);
+  assert.equal((await call('GET',`/reservations/${reservation}`,undefined,t2)).statusCode,404);
+  assert.equal((await call('POST',`/reservations/${reservation}/cancel`,undefined,t1)).statusCode,503);
+  assert.equal((await call('POST','/reservations',{
+    evseId:e1,startsAt:'2026-11-20T10:00:00Z',endsAt:'2026-11-20T11:00:00Z' },t1)).statusCode,503);
+  assert.equal((await call('GET','/promotions')).json().meta.total,1);
+  assert.equal((await call('POST','/coupons/validate',{code:'PUBLIC10',stationId:near,currency:'INR'},t1)).json().data.valid,true);
+  assert.equal((await call('POST','/coupons/validate',{code:'PRIVATE20',stationId:near,currency:'INR'},t1)).json().data.valid,false);
+  const reviewCreate = await call('POST','/stations/'+near+'/reviews',{rating:5,reviewText:'Nice'},t1);
+  assert.equal(reviewCreate.statusCode,201,reviewCreate.body);
+  const reviewId = reviewCreate.json().data.id;
+  assert.equal(reviewCreate.json().data.status,'PENDING');
+  assert.equal((await call('PATCH',`/reviews/${reviewId}`,{rating:4},t2)).statusCode,404);
+  assert.equal((await call('PATCH',`/reviews/${reviewId}`,{rating:4},t1)).json().data.rating,4);
+  assert.equal((await call('GET',`/stations/${near}/reviews`)).json().meta.total,0);
+  assert.equal((await call('DELETE',`/reviews/${reviewId}`,undefined,t1)).statusCode,200);
+  const ticketCreate = await call('POST','/support/tickets',{
+    subject:'Connector question',category:'STATION',stationId:near,message:'Please help' },t1);
+  assert.equal(ticketCreate.statusCode,201,ticketCreate.body);
+  const ticketId = ticketCreate.json().data.id;
+  assert.equal((await call('GET','/support/tickets',undefined,t1)).json().meta.total,1);
+  assert.equal((await call('GET',`/support/tickets/${ticketId}`,undefined,t2)).statusCode,404);
+  assert.equal((await call('POST',`/support/tickets/${ticketId}/messages`,{message:'Follow up'},t2)).statusCode,404);
+  assert.equal((await call('POST',`/support/tickets/${ticketId}/messages`,{message:'Follow up'},t1)).statusCode,201);
+  await owner.query(`INSERT INTO support_messages(id,ticket_id,sender_user_id,message,is_internal)
+    VALUES ($1,$2,NULL,'Internal fixture note',true)`, [id(),ticketId]);
+  assert.equal((await call('GET',`/support/tickets/${ticketId}`,undefined,t1)).json().data.messages.length,2);
   assert.equal((await call('GET','/stations/favorites')).statusCode,401);
   assert.equal((await call('POST',`/stations/${near}/favorite`)).statusCode,401);
   const badVehicle = await call('POST','/vehicles',{ brand:'',model:'X' },t1);
@@ -120,6 +219,11 @@ try {
   const vehicleId = created.json().data.id;
   assert.equal(created.json().data.batteryCapacityKwh,'50.125');
   assert.equal(created.json().data.connectors[0].connectorStandard,'CCS2');
+  const match = await call('GET',`/stations/${near}/compatibility?vehicleId=${vehicleId}`,undefined,t1);
+  assert.equal(match.json().data.basis,'USER_DECLARED');
+  assert.equal(match.json().data.verified,false);
+  assert.equal(match.json().data.matches.length,2);
+  assert.equal((await call('GET',`/stations/${near}/compatibility?vehicleId=${vehicleId}`,undefined,t2)).statusCode,404);
   assert.equal((await call('GET',`/vehicles/${vehicleId}`,undefined,t2)).statusCode,404);
   assert.equal((await call('PATCH',`/vehicles/${vehicleId}`,{nickname:'Other'},t2)).statusCode,404);
   assert.equal((await call('DELETE',`/vehicles/${vehicleId}`,undefined,t2)).statusCode,404);
@@ -131,14 +235,19 @@ try {
   assert.equal((await call('POST',`/stations/${near}/favorite`,undefined,t1)).statusCode,201);
   assert.equal((await call('POST',`/stations/${near}/favorite`,undefined,t1)).statusCode,201);
   assert.equal((await call('GET','/stations/favorites',undefined,t1)).json().meta.total,1);
+  assert.equal((await call('GET','/users/me/favorites',undefined,t1)).json().meta.total,1);
+  assert.equal((await call('POST','/users/me/favorites',{stationId:near},t1)).statusCode,201);
   assert.equal((await call('GET',`/stations/${near}`,undefined,t1)).json().data.isFavorite,true);
   assert.equal((await call('GET','/stations/favorites',undefined,t2)).json().meta.total,0);
   assert.equal((await call('DELETE',`/stations/${near}/favorite`,undefined,t1)).json().data.isFavorite,false);
+  assert.equal((await call('DELETE',`/users/me/favorites/${near}`,undefined,t1)).statusCode,200);
   assert.equal((await call('DELETE',`/vehicles/${vehicleId}`,undefined,t1)).statusCode,200);
   assert.equal((await call('GET',`/vehicles/${vehicleId}`,undefined,t1)).statusCode,404);
   const openApi=SwaggerModule.createDocument(app,new DocumentBuilder().setTitle('Test').setVersion('1').addBearerAuth().build());
   assert.ok(openApi.paths['/api/v1/stations/nearby']?.get);
   assert.ok(openApi.paths['/api/v1/vehicles']?.post);
+  assert.ok(openApi.paths['/api/v1/charging/sessions']?.get);
+  assert.ok(openApi.paths['/api/v1/support/tickets']?.post);
   const appRole = new pg.Client({ connectionString: appUrl.toString() });
   await appRole.connect();
   try {
@@ -147,6 +256,16 @@ try {
     assert.equal(Number((await appRole.query('SELECT count(*) AS n FROM stations')).rows[0].n),2);
     assert.equal(Number((await appRole.query('SELECT count(*) AS n FROM organizations')).rows[0].n),0);
     assert.equal(Number((await appRole.query('SELECT count(*) AS n FROM tariff_assignments')).rows[0].n),1);
+    assert.equal(Number((await appRole.query('SELECT count(*) AS n FROM wallets')).rows[0].n),0);
+    assert.equal(Number((await appRole.query('SELECT count(*) AS n FROM payments')).rows[0].n),0);
+    assert.equal(Number((await appRole.query('SELECT count(*) AS n FROM support_messages')).rows[0].n),0);
+    assert.equal(Number((await appRole.query('SELECT count(*) AS n FROM coupons')).rows[0].n),1);
+    await appRole.query('BEGIN');
+    await appRole.query("SELECT set_config('app.user_id',$1,true)",[u2]);
+    assert.equal(Number((await appRole.query('SELECT count(*) AS n FROM invoices')).rows[0].n),0);
+    assert.equal(Number((await appRole.query('SELECT count(*) AS n FROM wallet_transactions')).rows[0].n),0);
+    assert.equal(Number((await appRole.query('SELECT count(*) AS n FROM support_messages')).rows[0].n),0);
+    await appRole.query('ROLLBACK');
   } finally { await appRole.end(); }
-  console.log('PASS: customer vehicles, public/private spatial discovery, freshness, tariffs, favorites, pagination and RLS');
+  console.log('PASS: customer vehicle/station/finance/support/review/promotion/history APIs, ownership, RLS and disabled external actions');
 } finally { await app.close(); await prisma.onModuleDestroy(); await owner.end(); }

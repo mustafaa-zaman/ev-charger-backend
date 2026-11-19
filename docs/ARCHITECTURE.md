@@ -1,6 +1,6 @@
 # EV Charging Platform — Backend Architecture
 
-**Status:** Backend foundation, Auth/User, customer Vehicle and public Station discovery HTTP APIs, database schema and charging contract/simulator are implemented. Google is the only enabled social provider; Apple/Facebook, operator dashboards, charging HTTP APIs, OCPP adapters and OCPI remain future work.
+**Status:** Backend foundation, Auth/User, customer Vehicle, Station, financial read, support, review, promotion and history HTTP APIs, database schema and charging contract/simulator are implemented. Google is the only enabled social provider; Apple/Facebook, operator dashboards, real charging control, payment collection, OCPP adapters and OCPI remain future work.
 **Related:** [Project requirements](PROJECT-DETAILS.md), [database](DATABASE.md), [rules](RULES.md), [safety](SAFETY.md).
 
 ## Product and ownership model
@@ -37,13 +37,20 @@ src/
     users/              profile and session-management HTTP API
     vehicles/           owned vehicle profiles and declared connectors
     stations/           public discovery, availability, tariffs and favorites
+    wallet/             owned balance and transaction reads
+    payments/           masked methods and payment history; intent unavailable
+    invoices/           owned invoice reads; PDF storage unavailable
+    reviews/            moderated station reviews
+    support/            customer tickets and messages
+    promotions/         published offers and coupon checks
+    reservations/       owned history; booking unavailable
     health/             liveness and readiness HTTP API
-    charging/           protocol-neutral contract, lifecycle and simulator
+    charging/           protocol-neutral contract, simulator and owned history reads
   app.module.ts
   main.ts
 ```
 
-Feature-specific guards, DTOs and stores remain with their owning module. Shared HTTP behavior lives in `common/`. Prisma models and migrations remain under the repository-level `prisma/` directory. The charging module currently has no HTTP controller; unimplemented business domains do not have placeholder directories.
+Feature-specific guards, DTOs and stores remain with their owning module. Shared HTTP behavior lives in `common/`. Prisma models and migrations remain under the repository-level `prisma/` directory. Charging start/stop and reservation booking/cancellation return 503 until approved charger integration is available.
 
 Auth/User and customer Vehicle/Station routes use global JWT protection with explicit public discovery route metadata, stable business error codes and camelCase HTTP fields. Google account linking requires both an authenticated existing session and a verified Google ID token; email equality alone never links identities. OTP consumption and account creation commit together. Public station RLS reads only eligible ACTIVE listings across organizations; organization settings and private rows stay scoped. See [customer API contract](CUSTOMER-API.md).
 

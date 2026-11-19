@@ -1,9 +1,9 @@
-import { Controller, Delete, Get, Headers, HttpCode, HttpStatus, Inject, Param, ParseUUIDPipe, Post, Query, Req } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Headers, HttpCode, HttpStatus, Inject, Param, ParseUUIDPipe, Post, Query, Req } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { ApiDataResponse, ResponseMessage } from '../../common/api-response.js';
 import { Public } from '../../common/public.decorator.js';
 import type { AuthenticatedRequest } from '../auth/access.guard.js';
-import { AvailabilityResponseDto, ChargerResponseDto, ConnectorResponseDto, FavoriteStatusDto, FavoritesQueryDto,
+import { AvailabilityResponseDto, ChargerResponseDto, CompatibilityQueryDto, CompatibilityResponseDto, ConnectorResponseDto, EvseResponseDto, FavoriteStationDto, FavoriteStatusDto, FavoritesQueryDto,
   NearbyQueryDto, StationDetailDto, StationListQueryDto, StationResponseDto, TariffReadResponseDto } from './stations.dto.js';
 import { StationsService } from './stations.service.js';
 
@@ -42,6 +42,23 @@ export class StationsController {
       evse.connectors.map((connector) => ({ ...connector, evseId: evse.id, chargingDeviceId: device.id }))));
   }
 
+  @Get(':id/evses') @Public() @ApiOperation({ summary: 'Public station EVSEs and recorded connectors' })
+  @ApiDataResponse(EvseResponseDto, { array: true })
+  async evses(@Param('id', ParseUUIDPipe) id: string) {
+    const chargers = await this.stations.chargers(id);
+    return chargers.flatMap((device) => device.evses.map((evse) => ({
+      ...evse, chargingDeviceId: device.id, connectionStatus: device.connectionStatus,
+    })));
+  }
+
+  @Get(':id/compatibility') @ApiBearerAuth()
+  @ApiOperation({ summary: 'Advisory match against user-declared vehicle connectors' })
+  @ApiDataResponse(CompatibilityResponseDto)
+  compatibility(@Req() request: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string,
+    @Query() query: CompatibilityQueryDto) {
+    return this.stations.compatibility(request.auth!.userId, id, query.vehicleId);
+  }
+
   @Get(':id/availability') @Public() @ApiOperation({ summary: 'Current recorded station availability' })
   @ApiDataResponse(AvailabilityResponseDto)
   availability(@Param('id', ParseUUIDPipe) id: string) { return this.stations.availability(id); }
@@ -60,5 +77,38 @@ export class StationsController {
   @ApiOperation({ summary: 'Remove a station from my favorites' }) @ApiDataResponse(FavoriteStatusDto)
   removeFavorite(@Req() request: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) {
     return this.stations.removeFavorite(request.auth!.userId, id);
+  }
+}
+
+@ApiTags('tariffs') @Controller({ path: 'tariffs', version: '1' })
+export class PublicTariffsController {
+  constructor(@Inject(StationsService) private readonly stations: StationsService) {}
+  @Get(':id') @Public() @ApiOperation({ summary: 'Currently applicable public tariff' })
+  @ApiDataResponse(TariffReadResponseDto)
+  tariff(@Param('id', ParseUUIDPipe) id: string) { return this.stations.tariff(id); }
+}
+
+@ApiTags('chargers') @Controller({ path: 'chargers', version: '1' })
+export class PublicChargersController {
+  constructor(@Inject(StationsService) private readonly stations: StationsService) {}
+  @Get(':id/status') @Public() @ApiOperation({ summary: 'Current recorded charger status' })
+  @ApiDataResponse(ChargerResponseDto)
+  status(@Param('id', ParseUUIDPipe) id: string) { return this.stations.chargerStatus(id); }
+}
+
+@ApiTags('favorites') @ApiBearerAuth() @Controller({ path: 'users/me/favorites', version: '1' })
+export class UserFavoritesController {
+  constructor(@Inject(StationsService) private readonly stations: StationsService) {}
+  @Get() @ApiDataResponse(StationResponseDto, { array: true, paginated: true })
+  list(@Req() request: AuthenticatedRequest, @Query() query: FavoritesQueryDto) {
+    return this.stations.favorites(request.auth!.userId, query.page, query.limit);
+  }
+  @Post() @ApiDataResponse(FavoriteStatusDto, { status: 201 })
+  add(@Req() request: AuthenticatedRequest, @Body() body: FavoriteStationDto) {
+    return this.stations.addFavorite(request.auth!.userId, body.stationId);
+  }
+  @Delete(':stationId') @HttpCode(HttpStatus.OK) @ApiDataResponse(FavoriteStatusDto)
+  remove(@Req() request: AuthenticatedRequest, @Param('stationId', ParseUUIDPipe) stationId: string) {
+    return this.stations.removeFavorite(request.auth!.userId, stationId);
   }
 }

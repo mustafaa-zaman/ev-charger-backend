@@ -149,6 +149,7 @@ model Coupon {
   valid_from             DateTime           @db.Timestamptz(6)
   valid_until            DateTime           @db.Timestamptz(6)
   status                 String             @db.VarChar(20)
+  is_public              Boolean            @default(false)
   created_at             DateTime           @default(now()) @db.Timestamptz(6)
   updated_at             DateTime           @default(now()) @updatedAt @db.Timestamptz(6)
   coupon_redemptions     CouponRedemption[] @relation("R_coupon_redemptions_coupon_id_organization_id_coupons")

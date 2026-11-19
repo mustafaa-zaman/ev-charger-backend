@@ -5,6 +5,14 @@ import { AuthModule } from './modules/auth/auth.module.js';
 import { UsersModule } from './modules/users/users.module.js';
 import { VehiclesModule } from './modules/vehicles/vehicles.module.js';
 import { StationsModule } from './modules/stations/stations.module.js';
+import { WalletModule } from './modules/wallet/wallet.module.js';
+import { PaymentsModule } from './modules/payments/payments.module.js';
+import { InvoicesModule } from './modules/invoices/invoices.module.js';
+import { ReviewsModule } from './modules/reviews/reviews.module.js';
+import { SupportModule } from './modules/support/support.module.js';
+import { PromotionsModule } from './modules/promotions/promotions.module.js';
+import { ChargingModule } from './modules/charging/charging.module.js';
+import { ReservationsModule } from './modules/reservations/reservations.module.js';
 import { ThrottlerGuard, ThrottlerModule, getOptionsToken, getStorageToken,
   type ThrottlerModuleOptions, type ThrottlerStorage } from '@nestjs/throttler';
 import { APP_GUARD, APP_INTERCEPTOR, Reflector } from '@nestjs/core';
@@ -14,7 +22,9 @@ import { AuthService } from './modules/auth/auth.service.js';
 
 @Module({
   imports: [PrismaModule, ThrottlerModule.forRoot([{ ttl: 60_000, limit: 60 }]),
-    HealthModule, AuthModule, UsersModule, VehiclesModule, StationsModule],
+    HealthModule, AuthModule, UsersModule, VehiclesModule, StationsModule,
+    WalletModule, PaymentsModule, InvoicesModule, ReviewsModule, SupportModule,
+    PromotionsModule, ChargingModule, ReservationsModule],
   providers: [Reflector, { provide: APP_GUARD,
     useFactory: (auth: AuthService, reflector: Reflector) => new AccessGuard(auth, reflector),
     inject: [AuthService, Reflector],

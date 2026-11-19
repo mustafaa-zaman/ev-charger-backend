@@ -23,11 +23,15 @@ Create requires `brand` and `model`; optional fields are `modelYear`, `registrat
 | GET | `/stations/nearby` | Geographic radius search, nearest first |
 | GET | `/stations/:id` | Details, address, hours, media and amenities |
 | GET | `/stations/:id/chargers` | Charger, EVSE and connector hierarchy |
+| GET | `/stations/:id/evses` | Flattened EVSEs with recorded connectors |
 | GET | `/stations/:id/connectors` | Flattened connectors with EVSE/device IDs |
 | GET | `/stations/:id/availability` | Recorded availability summary |
 | GET | `/stations/:id/tariffs` | Currently valid public tariff components |
+| GET | `/tariffs/:id` | Currently applicable public tariff detail |
+| GET | `/chargers/:id/status` | Recorded charger status with freshness |
+| GET | `/stations/:id/compatibility` | Authenticated advisory match with `vehicleId` |
 
-`/stations` supports `q` (station name or city), `countryCode` (two uppercase letters), `connectorStandard`, `minPowerKw`, `sortBy=name|createdAt`, `sortOrder=asc|desc`, `page` and `limit`. `/stations/nearby` also requires `latitude` and `longitude`, with optional `radiusMeters` (100–50,000; default 10,000); it always sorts by geographic distance. Pagination defaults to page 1, limit 20, max limit 100. `distanceMeters` is a PostGIS geographic distance, not road distance. Example: `GET /api/v1/stations/nearby?latitude=28.6139&longitude=77.2090&radiusMeters=10000&page=1`.
+`/stations` supports `q` (station name or city), `countryCode` (two uppercase letters), `connectorStandard`, `minPowerKw`, `availability=AVAILABLE`, `sortBy=name|createdAt`, `sortOrder=asc|desc`, `page` and `limit`. `/stations/nearby` also requires `latitude` and `longitude`, with optional `radiusMeters` (100–50,000; default 10,000); it always sorts by geographic distance. Pagination defaults to page 1, limit 20, max limit 100. `distanceMeters` is a PostGIS geographic distance, not road distance. Example: `GET /api/v1/stations/nearby?latitude=28.6139&longitude=77.2090&radiusMeters=10000&page=1`.
 
 Only public ACTIVE stations belonging to ACTIVE organizations with public listing enabled are visible. Private/ineligible IDs return `STATION_NOT_FOUND` (404). No organization settings, credentials or private tariff fields are serialized. Charger/connector state is `UNKNOWN` when the last heartbeat or connector status is older than five minutes or absent; this is a freshness rule over stored evidence, not a live charger probe. An active closure makes the availability summary `UNAVAILABLE`. No estimated price, driving time or battery state is fabricated. Pricing returns assignment scope and unit components as decimal strings, ISO currency and `priceKind: "UNIT_COMPONENTS"`, `estimate: false`; callers must interpret tariff restrictions and priority before a charge. Fixed/variable components are represented by their actual `componentType`, `unit`, `stepSize` and `pricePerUnit` fields.
 
@@ -38,9 +42,47 @@ Only public ACTIVE stations belonging to ACTIVE organizations with public listin
 | GET | `/stations/favorites` | My visible favorites; `page`, `limit` |
 | POST | `/stations/:id/favorite` | Idempotently add an eligible station (201) |
 | DELETE | `/stations/:id/favorite` | Idempotently remove my favorite (200) |
+| GET | `/users/me/favorites` | Same paginated favorite list |
+| POST | `/users/me/favorites` | Add via `{ "stationId": "uuid" }` |
+| DELETE | `/users/me/favorites/:stationId` | Remove my favorite |
 
 Station detail includes `isFavorite: true|false` when a valid bearer token is supplied and `null` for anonymous calls. Invalid supplied tokens fail with 401. Favorites are user scoped by service checks and PostgreSQL RLS; favorites for stations that later become private/inactive are not listed. Add/remove responses contain `{ "stationId": "...", "isFavorite": true|false }`.
 
+## Other customer endpoints
+
+All paths below also use `/api/v1`. Bearer JWT is required except public station reviews, reservation capability and promotions.
+
+| Method | Path | Current behavior |
+| --- | --- | --- |
+| POST | `/charging/qr/resolve` | Resolve SHA-256 hashed active QR code to a public resource; `canStart: false` |
+| POST | `/charging/sessions/start` | 503 `CHARGING_INTEGRATION_UNAVAILABLE` until a charger target is approved |
+| POST | `/charging/sessions/:id/stop` | 503 for an owned session; 404 for another user's session |
+| GET | `/charging/sessions` | Paginated owned session history |
+| GET | `/charging/sessions/:id` | Owned persisted physical state |
+| GET | `/charging/sessions/:id/meter-values` | Paginated persisted meter evidence |
+| GET | `/charging/sessions/:id/summary` | Physical summary and separate payment status; settlement is `null` until proven |
+| GET | `/stations/:id/reservation-slots` | `reservable: false`, empty slots until hardware support is verified |
+| POST | `/reservations` | 503 `RESERVATION_INTEGRATION_UNAVAILABLE` |
+| GET | `/reservations`, `/reservations/:id` | Paginated owned reservations and detail |
+| POST | `/reservations/:id/cancel` | 503 for owned reservations until hardware cancellation and fee effects are integrated |
+| GET | `/wallet`, `/wallet/transactions`, `/wallet/transactions/:id` | Owned balances and recorded transaction history; amounts are decimal strings |
+| GET | `/payment-methods`, `/payments/history`, `/payments/:id` | Masked methods and owned recorded payment attempts |
+| POST | `/payments/intents` | 503 `PAYMENT_PROVIDER_UNAVAILABLE`; no provider configured and no fake capture |
+| GET | `/invoices`, `/invoices/:id` | Owned recorded invoices, line items, applied settlements and outstanding amount |
+| GET | `/invoices/:id/download` | 404 if no PDF; 503 if storage is unavailable; no fabricated file |
+| GET | `/stations/:id/reviews` | Published reviews for an eligible public station |
+| POST | `/stations/:id/reviews` | Owned completed-session review, initially `PENDING` moderation |
+| PATCH, DELETE | `/reviews/:id` | Edit/resubmit or remove own review |
+| POST, GET | `/support/tickets` | Create and list owned support tickets |
+| GET | `/support/tickets/:id` | Own ticket and non-internal messages |
+| POST | `/support/tickets/:id/messages` | Reply to own open ticket |
+| GET | `/promotions` | Currently public, active offers only |
+| POST | `/coupons/validate` | Check a supplied public coupon; no redemption or final discount quote |
+
+Example: `GET /api/v1/wallet` returns `{"success":true,"message":"Operation successful","data":{"wallets":[{"id":"uuid","currency":"INR","balance":"0","status":"ACTIVE"}]}}`. `POST /api/v1/payments/intents` with a valid body currently returns HTTP 503 and `{ "success": false, "message": "Verified payment provider is not configured", "data": null, "error": { "code": "PAYMENT_PROVIDER_UNAVAILABLE" } }`.
+
+No simulator allowlist or new environment variable is introduced. Charging start/stop remain disabled by default until approved charger IDs and the integration rules are supplied. Reservation creation/cancellation likewise avoid unsupported hardware claims. Tax and rounding rules are not final, so new invoice issuance is deferred. Wallet postings and payment captures cannot be initiated by these customer endpoints. The `is_public` coupon flag defaults to false; an operator must explicitly publish an offer before public listing.
+
 ## Verification
 
-Run `npx prisma validate`, `npm run typecheck`, `npm run build`, `npm run test:auth`, `npm run test:charging`. The CI workflow migrates a disposable PostGIS database and runs `DB_VERIFY_DATABASE=ev_charger_customer_verify npx tsx scripts/verify-customer-http.ts` with customer HTTP/RLS fixtures. The script must only target an isolated disposable database. Organization dashboards, charger control, charging APIs, payment/reservation APIs, OCPP and OCPI remain future work.
+Run `npx prisma validate`, `npm run typecheck`, `npm run build`, `npm run test:auth`, `npm run test:charging`. The CI workflow migrates a disposable PostGIS database and runs `DB_VERIFY_DATABASE=ev_charger_customer_verify npx tsx scripts/verify-customer-http.ts` with synthetic customer HTTP/RLS fixtures. The script must only target an isolated disposable database. Organization/Super Admin dashboards, live charger control, payment collection, OCPP and OCPI remain future work.

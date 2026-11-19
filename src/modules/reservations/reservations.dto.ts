@@ -1,0 +1,34 @@
+import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import { Type } from 'class-transformer';
+import { IsDateString, IsInt, IsOptional, IsUUID, Max, Min } from 'class-validator';
+
+export class ReservationSlotsQueryDto {
+  @ApiProperty() @IsDateString() date!: string;
+}
+export class CreateReservationDto {
+  @ApiProperty({ format: 'uuid' }) @IsUUID() evseId!: string;
+  @ApiProperty() @IsDateString() startsAt!: string;
+  @ApiProperty() @IsDateString() endsAt!: string;
+  @ApiPropertyOptional({ format: 'uuid' }) @IsOptional() @IsUUID() vehicleId?: string;
+}
+export class ReservationListQueryDto {
+  @ApiPropertyOptional({ default: 1 }) @Type(() => Number) @IsInt() @Min(1) @Max(1000000) page = 1;
+  @ApiPropertyOptional({ default: 20 }) @Type(() => Number) @IsInt() @Min(1) @Max(100) limit = 20;
+}
+export class ReservationSlotsResponseDto {
+  @ApiProperty() stationId!: string;
+  @ApiProperty() reservable!: false;
+  @ApiProperty() reasonCode!: string;
+  @ApiProperty({ type: 'array', items: { type: 'object' } }) slots!: object[];
+}
+export class ReservationResponseDto {
+  @ApiProperty() id!: string;
+  @ApiProperty() stationId!: string;
+  @ApiProperty() evseId!: string;
+  @ApiProperty() status!: string;
+  @ApiProperty() startsAt!: Date;
+  @ApiProperty() endsAt!: Date;
+  @ApiProperty() reservationFee!: string;
+  @ApiProperty() currency!: string;
+  @ApiProperty() createdAt!: Date;
+}

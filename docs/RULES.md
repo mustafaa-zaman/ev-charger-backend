@@ -1,6 +1,6 @@
 # EV Charging Platform — Project and Engineering Rules
 
-**Status:** Product and engineering rules. Database, Auth/User and customer Vehicle/Station discovery APIs are implemented; other business APIs remain future work.
+**Status:** Product and engineering rules. Database, Auth/User and customer Vehicle/Station, finance read, review, support, promotion and history APIs are implemented; hardware control, money collection and dashboards remain future work.
 **Related:** [Project requirements](PROJECT-DETAILS.md), [architecture](ARCHITECTURE.md), [database](DATABASE.md), [safety](SAFETY.md).
 
 ## Scope and architecture

@@ -1,0 +1,38 @@
+import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import { Type } from 'class-transformer';
+import { IsIn, IsInt, IsOptional, IsString, Length, Matches, Max, Min } from 'class-validator';
+
+export class PaymentHistoryQueryDto {
+  @ApiPropertyOptional({ default: 1 }) @Type(() => Number) @IsInt() @Min(1) @Max(1000000) page = 1;
+  @ApiPropertyOptional({ default: 20 }) @Type(() => Number) @IsInt() @Min(1) @Max(100) limit = 20;
+  @ApiPropertyOptional({ enum: ['asc', 'desc'], default: 'desc' })
+  @IsOptional() @IsIn(['asc', 'desc']) sortOrder: 'asc'|'desc' = 'desc';
+}
+export class CreatePaymentIntentDto {
+  @ApiProperty({ enum: ['CHARGING', 'RESERVATION', 'WALLET_TOPUP'] })
+  @IsIn(['CHARGING', 'RESERVATION', 'WALLET_TOPUP']) purpose!: string;
+  @ApiProperty({ description: 'Positive decimal amount, in major currency units' })
+  @Matches(/^(?:[1-9]\d{0,13})(?:\.\d{1,6})?$/) amount!: string;
+  @ApiProperty({ example: 'INR' }) @Matches(/^[A-Z]{3}$/) currency!: string;
+  @ApiProperty() @IsString() @Length(1, 150) idempotencyKey!: string;
+}
+export class PaymentMethodResponseDto {
+  @ApiProperty() id!: string;
+  @ApiProperty() provider!: string;
+  @ApiProperty() methodType!: string;
+  @ApiPropertyOptional({ nullable: true }) displayLabel!: string | null;
+  @ApiPropertyOptional({ nullable: true }) lastFour!: string | null;
+  @ApiProperty() isDefault!: boolean;
+  @ApiProperty() status!: string;
+}
+export class PaymentResponseDto {
+  @ApiProperty() id!: string;
+  @ApiProperty() paymentIntentId!: string;
+  @ApiProperty() provider!: string;
+  @ApiProperty() currency!: string;
+  @ApiProperty() status!: string;
+  @ApiProperty() amountCaptured!: string;
+  @ApiPropertyOptional({ nullable: true }) amountAuthorized!: string | null;
+  @ApiPropertyOptional({ nullable: true }) capturedAt!: Date | null;
+  @ApiProperty() createdAt!: Date;
+}

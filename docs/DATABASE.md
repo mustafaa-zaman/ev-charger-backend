@@ -1,6 +1,6 @@
 # EV Charging Platform — Database Schema
 
-**Status:** Prisma models and reviewed SQL migrations implemented. Auth/User, customer Vehicle and public Station discovery APIs use these tables; Charging, Payments, OCPP and other business APIs are pending.
+**Status:** Prisma models and reviewed SQL migrations implemented. Auth/User and customer discovery, finance read, review, support, promotion and history APIs use these tables. Physical charging control, payment collection, invoice issuance, OCPP and operator APIs remain pending.
 **Database:** PostgreSQL with PostGIS. Prisma is the application ORM; reviewed native SQL is used for PostgreSQL features Prisma cannot express.
 **Current scope:** Global customer app, direct multi-organization charging through OCPP, reservations, wallet, provider payments, billing and customer services. External OCPI networks are a future integration stage.
 
@@ -218,7 +218,7 @@ user_id UUID FK users; organization_id UUID FK organizations NULL; charging_sess
 ticket_id UUID FK support_tickets; sender_user_id UUID FK users NULL; message TEXT; attachments JSONB DEFAULT '[]'; is_internal BOOLEAN DEFAULT false. Access follows ticket ownership and assigned support scope.
 
 ### coupons
-organization_id UUID FK organizations; code VARCHAR(50); description TEXT NULL; discount_type VARCHAR(20) CHECK IN ('FIXED','PERCENTAGE'); discount_value NUMERIC(20,6); max_discount_amount NUMERIC(20,6) NULL; minimum_order_amount NUMERIC(20,6) NULL; currency CHAR(3) NULL; total_redemption_limit INTEGER NULL; per_user_limit INTEGER NULL; valid_from TIMESTAMPTZ; valid_until TIMESTAMPTZ; status VARCHAR(20). UNIQUE(organization_id,code), UNIQUE(id,organization_id). Promotions are confirmed in project requirements; redemption limits are enforced transactionally.
+organization_id UUID FK organizations; code VARCHAR(50); description TEXT NULL; discount_type VARCHAR(20); discount_value NUMERIC(20,6); max_discount_amount NUMERIC(20,6) NULL; minimum_order_amount NUMERIC(20,6) NULL; currency CHAR(3) NULL; total_redemption_limit INTEGER NULL; per_user_limit INTEGER NULL; valid_from TIMESTAMPTZ; valid_until TIMESTAMPTZ; status VARCHAR(20); is_public BOOLEAN DEFAULT false. UNIQUE(organization_id,code), UNIQUE(id,organization_id). Public discovery requires explicit publication; current validation checks existing redemption counts but does not redeem. Future redemption must enforce limits atomically.
 
 ### coupon_redemptions
 coupon_id UUID; organization_id UUID; user_id UUID FK users; charging_session_id UUID FK charging_sessions NULL; reservation_id UUID FK reservations NULL; discount_amount NUMERIC(20,6); currency CHAR(3); redeemed_at TIMESTAMPTZ. CHECK num_nonnulls(charging_session_id,reservation_id)=1; FK(coupon_id,organization_id) -> coupons(id,organization_id); FK(charging_session_id,user_id,organization_id) -> charging_sessions(id,user_id,organization_id) when present; FK(reservation_id,user_id,organization_id) -> reservations(id,user_id,organization_id) when present; INDEX(coupon_id,user_id).
