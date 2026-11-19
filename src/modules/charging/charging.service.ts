@@ -71,6 +71,22 @@ export class ChargingService {
         sourceProtocol: m.source_protocol })), query.page, query.limit, total);
     });
   }
+  async events(userId: string, id: string, query: ChargingListQueryDto) {
+    return this.prisma.withRlsContext({ userId }, async (tx) => {
+      const own = await tx.chargingSession.findFirst({ where: { id, user_id: userId }, select: { id: true } });
+      if (!own) throw new ApiException('CHARGING_SESSION_NOT_FOUND', 'Charging session not found', 404);
+      const where = { charging_session_id: id };
+      const total = await tx.chargingSessionEvent.count({ where });
+      const rows = await tx.chargingSessionEvent.findMany({ where,
+        select: { id: true, event_type: true, previous_status: true, new_status: true,
+          occurred_at: true, source: true },
+        orderBy: [{ occurred_at: 'asc' }, { id: 'asc' }],
+        skip: (query.page - 1) * query.limit, take: query.limit });
+      return paginated(rows.map((event) => ({ id: event.id, eventType: event.event_type,
+        previousStatus: event.previous_status, newStatus: event.new_status,
+        occurredAt: event.occurred_at, source: event.source })), query.page, query.limit, total);
+    });
+  }
   async summary(userId: string, id: string) {
     const owned = await this.get(userId, id);
     const intent = await this.prisma.withRlsContext({ userId }, (tx) => tx.paymentIntent.findFirst({

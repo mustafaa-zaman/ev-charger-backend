@@ -2,7 +2,7 @@ import { Body, Controller, Get, HttpCode, HttpStatus, Inject, Param, ParseUUIDPi
 import { ApiBearerAuth, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { ApiDataResponse, ApiErrorResponseDto, ResponseMessage } from '../../common/api-response.js';
 import type { AuthenticatedRequest } from '../auth/access.guard.js';
-import { ChargingListQueryDto, ChargingSessionResponseDto, ChargingStartDto, ChargingStopDto,
+import { ChargingEventResponseDto, ChargingListQueryDto, ChargingSessionResponseDto, ChargingStartDto, ChargingStopDto,
   ChargingSummaryResponseDto, MeterValueResponseDto, QrResolvedResponseDto, QrResolveDto } from './charging.dto.js';
 import { ChargingService } from './charging.service.js';
 
@@ -35,6 +35,13 @@ export class ChargingController {
   meterValues(@Req() request: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string,
     @Query() query: ChargingListQueryDto) {
     return this.charging.meterValues(request.auth!.userId, id, query);
+  }
+  @Get('sessions/:id/events') @ApiOperation({ summary: 'Persisted lifecycle events for my session' })
+  @ApiDataResponse(ChargingEventResponseDto, { array: true, paginated: true })
+  @ResponseMessage('Records fetched successfully')
+  events(@Req() request: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string,
+    @Query() query: ChargingListQueryDto) {
+    return this.charging.events(request.auth!.userId, id, query);
   }
   @Get('sessions/:id/summary') @ApiOperation({ summary: 'Physical session summary and separate payment state' })
   @ApiDataResponse(ChargingSummaryResponseDto)

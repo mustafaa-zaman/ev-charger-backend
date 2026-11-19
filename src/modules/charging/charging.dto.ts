@@ -43,6 +43,14 @@ export class MeterValueResponseDto {
   @ApiProperty() unit!: string;
   @ApiProperty() sourceProtocol!: string;
 }
+export class ChargingEventResponseDto {
+  @ApiProperty() id!: string;
+  @ApiProperty() eventType!: string;
+  @ApiPropertyOptional({ nullable: true }) previousStatus!: string | null;
+  @ApiPropertyOptional({ nullable: true }) newStatus!: string | null;
+  @ApiProperty() occurredAt!: Date;
+  @ApiProperty() source!: string;
+}
 export class ChargingSummaryResponseDto extends ChargingSessionResponseDto {
   @ApiPropertyOptional({ nullable: true }) paymentStatus!: string | null;
   @ApiPropertyOptional({ nullable: true }) paymentSettled!: boolean | null;

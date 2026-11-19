@@ -8,10 +8,13 @@ import { Test } from '@nestjs/testing';
 import { ValidationPipe, VersioningType } from '@nestjs/common';
 import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
-if (process.env.DB_VERIFY_DATABASE !== 'ev_charger_customer_verify') throw new Error('Use disposable customer verification database');
+const verifyDatabase = process.env.DB_VERIFY_DATABASE;
+if (!verifyDatabase || !/^ev_charger_customer_verify(?:_[a-z0-9]+)?$/.test(verifyDatabase)) {
+  throw new Error('Use a disposable customer verification database');
+}
 const ownerUrl = new URL(process.env.MIGRATION_DATABASE_URL!);
 const appUrl = new URL(process.env.DATABASE_URL!);
-ownerUrl.pathname = appUrl.pathname = '/ev_charger_customer_verify';
+ownerUrl.pathname = appUrl.pathname = `/${verifyDatabase}`;
 const owner = new pg.Client({ connectionString: ownerUrl.toString() });
 await owner.connect();
 await owner.query('GRANT USAGE ON SCHEMA public TO ev_charger_app');
@@ -24,7 +27,7 @@ const expiredTariff=id(),expiredElement=id(),expiredAssignment=id();
 const wallet=id(),walletTx=id(),paymentMethod=id(),paymentIntent=id(),payment=id();
 const publicCoupon=id(),privateCoupon=id();
 const qrCode='fixture-qr-code-1234567890';
-const completedSession=id(),meterValue=id(),invoice=id(),invoiceItem=id(),reservation=id();
+const completedSession=id(),meterValue=id(),sessionEvent=id(),invoice=id(),invoiceItem=id(),reservation=id();
 await owner.query(`INSERT INTO users(id,first_name,email,status) VALUES ($1,'Customer One','customer-one@example.test','ACTIVE'),($2,'Customer Two','customer-two@example.test','ACTIVE')`,[u1,u2]);
 for (const [oid,slug,status] of [[org,'customer-active','ACTIVE'],[blockedOrg,'customer-suspended','SUSPENDED'],[hiddenOrg,'customer-unlisted','ACTIVE']]) {
   await owner.query(`INSERT INTO organizations(id,name,slug,country_code,default_currency,default_timezone,status)
@@ -53,6 +56,9 @@ await owner.query(`INSERT INTO charging_sessions(id,organization_id,user_id,stat
 await owner.query(`INSERT INTO meter_values(id,organization_id,charging_session_id,charging_device_id,station_id,evse_id,connector_id,measured_at,measurand,value,unit,source_protocol)
   VALUES ($1,$2,$3,$4,$5,$6,$7,now()-interval '30 minutes','ENERGY_ACTIVE_IMPORT_REGISTER',1250,'WH','SIMULATOR')`,
   [meterValue,org,completedSession,d1,near,e1,c1]);
+await owner.query(`INSERT INTO charging_session_events(id,organization_id,charging_session_id,event_type,previous_status,new_status,event_data,occurred_at,source)
+  VALUES ($1,$2,$3,'TRANSACTION_ENDED','CHARGING','COMPLETED','{"privateEvidence":"fixture secret"}',now()-interval '30 minutes','SIMULATOR')`,
+  [sessionEvent,org,completedSession]);
 await owner.query(`INSERT INTO invoices(id,organization_id,user_id,charging_session_id,invoice_number,currency,subtotal,tax_total,grand_total,status,issued_at,billing_snapshot)
   VALUES ($1,$2,$3,$4,'INV-FIXTURE','INR',7.123456,0,7.123456,'ISSUED',now(),'{}')`,
   [invoice,org,u1,completedSession]);
@@ -175,6 +181,13 @@ try {
   assert.equal((await call('GET','/charging/sessions',undefined,t1)).json().meta.total,1);
   assert.equal((await call('GET',`/charging/sessions/${completedSession}`,undefined,t2)).statusCode,404);
   assert.equal((await call('GET',`/charging/sessions/${completedSession}/meter-values`,undefined,t1)).json().data[0].value,'1250');
+  const events = await call('GET',`/charging/sessions/${completedSession}/events?page=1&limit=1`,undefined,t1);
+  assert.equal(events.statusCode,200,events.body);
+  assert.equal(events.json().meta.total,1);
+  assert.equal(events.json().data[0].eventType,'TRANSACTION_ENDED');
+  assert.equal(events.body.includes('privateEvidence'),false);
+  assert.equal((await call('GET',`/charging/sessions/${completedSession}/events`,undefined,t2)).statusCode,404);
+  assert.equal((await call('GET',`/charging/sessions/${completedSession}/events?limit=101`,undefined,t1)).statusCode,400);
   assert.equal((await call('GET',`/charging/sessions/${completedSession}/summary`,undefined,t1)).json().data.paymentSettled,null);
   assert.equal((await call('POST','/charging/qr/resolve',{code:qrCode},t1)).json().data.stationId,near);
   const unavailableStart = await call('POST','/charging/sessions/start',{
@@ -247,6 +260,7 @@ try {
   assert.ok(openApi.paths['/api/v1/stations/nearby']?.get);
   assert.ok(openApi.paths['/api/v1/vehicles']?.post);
   assert.ok(openApi.paths['/api/v1/charging/sessions']?.get);
+  assert.ok(openApi.paths['/api/v1/charging/sessions/{id}/events']?.get);
   assert.ok(openApi.paths['/api/v1/support/tickets']?.post);
   const appRole = new pg.Client({ connectionString: appUrl.toString() });
   await appRole.connect();

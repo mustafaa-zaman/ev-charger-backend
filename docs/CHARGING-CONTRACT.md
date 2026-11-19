@@ -1,6 +1,6 @@
 # Charging contract and session lifecycle
 
-This contract governs future charging control. Customer QR resolution and owned persisted session/meter history REST reads now exist. Start/stop endpoints return 503 until approved charger targets and orchestration are available. The current simulator implements the protocol-neutral `ChargerAdapter` boundary; OCPP 1.6J/2.0.1 adapters are not implemented. Current code defines transition rules and a hardware-side simulator harness. The simulator alone does not persist charging sessions.
+This contract governs future charging control. Customer QR resolution and owned persisted session, meter, and lifecycle event history REST reads now exist. Event history exposes status transitions and timestamps while raw event data stays private. Start/stop endpoints return 503 until approved charger targets and orchestration are available. The current simulator implements the protocol-neutral `ChargerAdapter` boundary; OCPP 1.6J/2.0.1 adapters are not implemented. Current code defines transition rules and a hardware-side simulator harness. The simulator alone does not persist charging sessions.
 
 ## Command versus physical evidence
 
