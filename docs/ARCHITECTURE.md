@@ -1,6 +1,6 @@
 # EV Charging Platform — Backend Architecture
 
-**Status:** Backend foundation, Auth/User HTTP APIs, database schema and charging contract/simulator are implemented. Google is the only enabled social provider; Apple/Facebook, operational business APIs, OCPP adapters and OCPI remain future work.
+**Status:** Backend foundation, Auth/User, customer Vehicle and public Station discovery HTTP APIs, database schema and charging contract/simulator are implemented. Google is the only enabled social provider; Apple/Facebook, operator dashboards, charging HTTP APIs, OCPP adapters and OCPI remain future work.
 **Related:** [Project requirements](PROJECT-DETAILS.md), [database](DATABASE.md), [rules](RULES.md), [safety](SAFETY.md).
 
 ## Product and ownership model
@@ -35,6 +35,8 @@ src/
   modules/
     auth/               OTP, sessions, guards and Auth HTTP API
     users/              profile and session-management HTTP API
+    vehicles/           owned vehicle profiles and declared connectors
+    stations/           public discovery, availability, tariffs and favorites
     health/             liveness and readiness HTTP API
     charging/           protocol-neutral contract, lifecycle and simulator
   app.module.ts
@@ -43,7 +45,7 @@ src/
 
 Feature-specific guards, DTOs and stores remain with their owning module. Shared HTTP behavior lives in `common/`. Prisma models and migrations remain under the repository-level `prisma/` directory. The charging module currently has no HTTP controller; unimplemented business domains do not have placeholder directories.
 
-Auth/User routes use global JWT protection with explicit public route metadata, stable business error codes and camelCase HTTP fields. Google account linking requires both an authenticated existing session and a verified Google ID token; email equality alone never links identities. OTP consumption and account creation commit together. The Auth/User API is the only implemented business HTTP surface.
+Auth/User and customer Vehicle/Station routes use global JWT protection with explicit public discovery route metadata, stable business error codes and camelCase HTTP fields. Google account linking requires both an authenticated existing session and a verified Google ID token; email equality alone never links identities. OTP consumption and account creation commit together. Public station RLS reads only eligible ACTIVE listings across organizations; organization settings and private rows stay scoped. See [customer API contract](CUSTOMER-API.md).
 
 Persistent OCPP WebSocket connections initially terminate in the same backend process. Its charger identity, command-routing and normalized-event interfaces must allow later extraction into an independent gateway without rewriting charging business rules. A DB connection_status field is a current-state projection; it cannot route commands across several gateway instances. If multi-instance gateway scaling is needed, introduce a fenced ephemeral connection registry and reconciliation then.
 
@@ -68,9 +70,9 @@ Modules expose explicit business interfaces. Transactions enforce cross-module i
 ### Nearby stations
 
 1. App sends current or manually chosen coordinates, bounded radius and filters. It need not save a live location in a user profile.
-2. API uses PostGIS ST_DWithin on stations.location with a GiST index; filters public/active stations and optional country/operator criteria.
-3. API derives availability from current connector and device states, considering heartbeat/status freshness; stale/offline connectors are UNKNOWN.
-4. API returns one marker per station with distance, connector/power summaries, availability counts and an applicable price indication when known.
+2. API uses PostGIS ST_DWithin on stations.location with a GiST index; filters eligible public/active stations and optional country, connector and power criteria.
+3. The station list returns one marker per station and geographic distance; separate details, connector, availability and tariff endpoints return their respective data.
+4. Availability uses stored connector/device state and five-minute heartbeat/status freshness; stale or unknown readings are UNKNOWN. The tariff endpoint returns actual currently valid public unit components without inventing a price estimate.
 5. App requests station details and directions separately. Road distance/time require a routing provider.
 
 The station_availability read model is deferred until measured map-query cost justifies it.

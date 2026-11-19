@@ -1,0 +1,78 @@
+import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import { Type } from 'class-transformer';
+import { IsIn, IsInt, IsNumber, IsOptional, IsString, Length, Matches, Max, Min } from 'class-validator';
+export class StationListQueryDto {
+  @ApiPropertyOptional({ default: 1 }) @Type(() => Number) @IsInt() @Min(1) @Max(1000000) page = 1;
+  @ApiPropertyOptional({ default: 20 }) @Type(() => Number) @IsInt() @Min(1) @Max(100) limit = 20;
+  @ApiPropertyOptional() @IsOptional() @IsString() @Length(1, 100) q?: string;
+  @ApiPropertyOptional({ example: 'IN' }) @IsOptional() @Matches(/^[A-Z]{2}$/) countryCode?: string;
+  @ApiPropertyOptional() @IsOptional() @IsString() @Length(1, 40) connectorStandard?: string;
+  @ApiPropertyOptional() @Type(() => Number) @IsOptional() @IsNumber() @Min(0) @Max(1000) minPowerKw?: number;
+  @ApiPropertyOptional({ enum: ['name', 'createdAt'], default: 'name' })
+  @IsOptional() @IsIn(['name', 'createdAt']) sortBy: 'name' | 'createdAt' = 'name';
+  @ApiPropertyOptional({ enum: ['asc', 'desc'], default: 'asc' })
+  @IsOptional() @IsIn(['asc', 'desc']) sortOrder: 'asc' | 'desc' = 'asc';
+}
+export class FavoritesQueryDto {
+  @ApiPropertyOptional({ default: 1 }) @Type(() => Number) @IsInt() @Min(1) @Max(1000000) page = 1;
+  @ApiPropertyOptional({ default: 20 }) @Type(() => Number) @IsInt() @Min(1) @Max(100) limit = 20;
+}
+export class NearbyQueryDto extends StationListQueryDto {
+  @ApiProperty({ minimum: -90, maximum: 90 }) @Type(() => Number) @IsNumber() @Min(-90) @Max(90) latitude!: number;
+  @ApiProperty({ minimum: -180, maximum: 180 }) @Type(() => Number) @IsNumber() @Min(-180) @Max(180) longitude!: number;
+  @ApiPropertyOptional({ default: 10000, maximum: 50000 }) @Type(() => Number) @IsOptional()
+  @IsInt() @Min(100) @Max(50000) radiusMeters = 10000;
+}
+export class StationResponseDto {
+  @ApiProperty({ format: 'uuid' }) id!: string;
+  @ApiProperty() name!: string;
+  @ApiProperty() city!: string;
+  @ApiProperty() countryCode!: string;
+  @ApiProperty() latitude!: number;
+  @ApiProperty() longitude!: number;
+  @ApiPropertyOptional({ nullable: true }) distanceMeters?: number | null;
+}
+export class StationDetailDto extends StationResponseDto {
+  @ApiPropertyOptional({ nullable: true }) description!: string | null;
+  @ApiProperty() addressLine1!: string;
+  @ApiPropertyOptional({ nullable: true }) addressLine2!: string | null;
+  @ApiProperty() timezone!: string;
+  @ApiProperty() openingType!: string;
+  @ApiProperty({ type: 'array', items: { type: 'object' } }) operatingHours!: object[];
+  @ApiProperty({ type: 'array', items: { type: 'object' } }) media!: object[];
+  @ApiProperty({ type: 'array', items: { type: 'object' } }) amenities!: object[];
+  @ApiPropertyOptional({ nullable: true }) isFavorite!: boolean | null;
+}
+export class ConnectorResponseDto {
+  @ApiProperty() id!: string;
+  @ApiProperty() connectorStandard!: string;
+  @ApiProperty() powerType!: string;
+  @ApiPropertyOptional({ nullable: true }) maxPowerKw!: string | null;
+  @ApiProperty() status!: string;
+}
+export class ChargerResponseDto {
+  @ApiProperty() id!: string;
+  @ApiPropertyOptional({ nullable: true }) manufacturer!: string | null;
+  @ApiPropertyOptional({ nullable: true }) model!: string | null;
+  @ApiProperty() connectionStatus!: string;
+  @ApiProperty({ type: 'array', items: { type: 'object' } }) evses!: object[];
+}
+export class AvailabilityResponseDto {
+  @ApiProperty() status!: string;
+  @ApiProperty() totalConnectors!: number;
+  @ApiProperty() available!: number;
+  @ApiProperty() unknown!: number;
+  @ApiProperty() charging!: number;
+  @ApiProperty() faulted!: number;
+}
+export class TariffReadResponseDto {
+  @ApiProperty() assignmentId!: string;
+  @ApiProperty() priority!: number;
+  @ApiProperty() scope!: string;
+  @ApiPropertyOptional({ nullable: true }) scopeId!: string | null;
+  @ApiProperty({ type: 'object', additionalProperties: true }) tariff!: object;
+}
+export class FavoriteStatusDto {
+  @ApiProperty({ format: 'uuid' }) stationId!: string;
+  @ApiProperty() isFavorite!: boolean;
+}

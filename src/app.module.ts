@@ -3,6 +3,8 @@ import { HealthModule } from './modules/health/health.module.js';
 import { PrismaModule } from './database/prisma.module.js';
 import { AuthModule } from './modules/auth/auth.module.js';
 import { UsersModule } from './modules/users/users.module.js';
+import { VehiclesModule } from './modules/vehicles/vehicles.module.js';
+import { StationsModule } from './modules/stations/stations.module.js';
 import { ThrottlerGuard, ThrottlerModule, getOptionsToken, getStorageToken,
   type ThrottlerModuleOptions, type ThrottlerStorage } from '@nestjs/throttler';
 import { APP_GUARD, APP_INTERCEPTOR, Reflector } from '@nestjs/core';
@@ -12,7 +14,7 @@ import { AuthService } from './modules/auth/auth.service.js';
 
 @Module({
   imports: [PrismaModule, ThrottlerModule.forRoot([{ ttl: 60_000, limit: 60 }]),
-    HealthModule, AuthModule, UsersModule],
+    HealthModule, AuthModule, UsersModule, VehiclesModule, StationsModule],
   providers: [Reflector, { provide: APP_GUARD,
     useFactory: (auth: AuthService, reflector: Reflector) => new AccessGuard(auth, reflector),
     inject: [AuthService, Reflector],

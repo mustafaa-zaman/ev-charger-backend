@@ -1,0 +1,186 @@
+import { Inject, Injectable } from '@nestjs/common';
+import { Prisma } from '../../generated/prisma/client.js';
+import { PrismaService } from '../../database/prisma.service.js';
+import { ApiException } from '../../common/api-exception.js';
+import { paginated } from '../../common/api-response.js';
+import { AuthService } from '../auth/auth.service.js';
+import type { NearbyQueryDto, StationListQueryDto } from './stations.dto.js';
+
+const stationSummary = { id: true, name: true, city: true, country_code: true,
+  latitude: true, longitude: true } as const;
+function summary(s: { id: string; name: string; city: string; country_code: string;
+  latitude: number; longitude: number }, distanceMeters: number | null = null) {
+  return { id: s.id, name: s.name, city: s.city, countryCode: s.country_code,
+    latitude: s.latitude, longitude: s.longitude, distanceMeters };
+}
+const visible = { is_public: true, status: 'ACTIVE' } as const;
+const FRESH_MS = 5 * 60_000;
+@Injectable()
+export class StationsService {
+  constructor(@Inject(PrismaService) private readonly prisma: PrismaService,
+    @Inject(AuthService) private readonly auth: AuthService) {}
+
+  async list(query: StationListQueryDto, nearby?: NearbyQueryDto) {
+    return this.prisma.withAnonymousTransaction(async (tx) => {
+      const conditions: Prisma.Sql[] = [Prisma.sql`s.is_public AND s.status='ACTIVE' AND ev_public_station_visible(s.id)`];
+      if (query.q) conditions.push(Prisma.sql`(s.name ILIKE ${'%' + query.q.trim() + '%'} OR s.city ILIKE ${'%' + query.q.trim() + '%'})`);
+      if (query.countryCode) conditions.push(Prisma.sql`s.country_code=${query.countryCode}`);
+      if (query.connectorStandard || query.minPowerKw !== undefined) conditions.push(Prisma.sql`EXISTS (
+        SELECT 1 FROM connectors c WHERE c.station_id=s.id
+        ${query.connectorStandard ? Prisma.sql`AND c.connector_standard=${query.connectorStandard}` : Prisma.empty}
+        ${query.minPowerKw !== undefined ? Prisma.sql`AND c.max_power_kw>=${query.minPowerKw}` : Prisma.empty}
+      )`);
+      const point = nearby ? Prisma.sql`ST_SetSRID(ST_MakePoint(${nearby.longitude}, ${nearby.latitude}),4326)::geography` : null;
+      if (nearby && point) conditions.push(Prisma.sql`ST_DWithin(s.location, ${point}, ${nearby.radiusMeters})`);
+      const where = Prisma.join(conditions, ' AND ');
+      const count = await tx.$queryRaw<Array<{ total: bigint }>>(Prisma.sql`SELECT count(*)::bigint AS total FROM stations s WHERE ${where}`);
+      const direction = query.sortOrder === 'desc' ? Prisma.sql`DESC` : Prisma.sql`ASC`;
+      const order = nearby && point ? Prisma.sql`distance_meters ASC, s.id ASC` :
+        query.sortBy === 'createdAt' ? Prisma.sql`s.created_at ${direction}, s.id ASC` :
+        Prisma.sql`s.name ${direction}, s.id ASC`;
+      const rows = await tx.$queryRaw<Array<{ id: string; name: string; city: string; country_code: string;
+        latitude: number; longitude: number; distance_meters: number | null }>>(Prisma.sql`
+        SELECT s.id,s.name,s.city,s.country_code,s.latitude,s.longitude,
+          ${point ? Prisma.sql`ST_Distance(s.location, ${point})` : Prisma.sql`NULL::double precision`} AS distance_meters
+        FROM stations s WHERE ${where} ORDER BY ${order}
+        LIMIT ${query.limit} OFFSET ${(query.page - 1) * query.limit}`);
+      return paginated(rows.map((r) => summary(r, r.distance_meters)), query.page, query.limit,
+        Number(count[0]?.total ?? 0));
+    });
+  }
+
+  async detail(id: string, authorization?: string) {
+    const station = await this.prisma.withAnonymousTransaction((tx) => tx.station.findFirst({
+      where: { id, ...visible }, select: { ...stationSummary, description: true,
+        address_line_1: true, address_line_2: true, landmark: true, state: true,
+        state_code: true, postal_code: true, timezone: true, opening_type: true,
+        station_operating_hours: { select: { day_of_week: true, opens_at: true, closes_at: true,
+          is_closed: true, valid_from: true, valid_until: true }, orderBy: { day_of_week: 'asc' } },
+        station_media: { select: { media_url: true, media_type: true, caption: true }, orderBy: { sort_order: 'asc' } },
+        station_amenities: { select: { description: true, amenity: { select: { key: true, name: true } } } },
+      },
+    }));
+    if (!station) throw new ApiException('STATION_NOT_FOUND', 'Station not found', 404);
+    let isFavorite: boolean | null = null;
+    if (authorization) {
+      if (!authorization.startsWith('Bearer ')) throw new ApiException('INVALID_ACCESS_TOKEN', 'Invalid bearer token', 401);
+      const { userId } = await this.auth.verifyAccess(authorization.slice(7));
+      isFavorite = await this.prisma.withRlsContext({ userId }, async (tx) =>
+        !!await tx.userFavoriteStation.findUnique({ where: { user_id_station_id: { user_id: userId, station_id: id } }, select: { user_id: true } }));
+    }
+    return { ...summary(station), description: station.description,
+      addressLine1: station.address_line_1, addressLine2: station.address_line_2,
+      landmark: station.landmark, state: station.state, stateCode: station.state_code,
+      postalCode: station.postal_code, timezone: station.timezone, openingType: station.opening_type,
+      operatingHours: station.station_operating_hours.map((h) => ({ dayOfWeek: h.day_of_week,
+        opensAt: h.opens_at?.toISOString().slice(11, 19) ?? null,
+        closesAt: h.closes_at?.toISOString().slice(11, 19) ?? null, isClosed: h.is_closed,
+        validFrom: h.valid_from?.toISOString().slice(0, 10) ?? null,
+        validUntil: h.valid_until?.toISOString().slice(0, 10) ?? null })),
+      media: station.station_media.map((m) => ({ url: m.media_url, type: m.media_type, caption: m.caption })),
+      amenities: station.station_amenities.map((a) => ({ key: a.amenity.key, name: a.amenity.name,
+        description: a.description })), isFavorite };
+  }
+
+  private async visibleStation(id: string) {
+    const station = await this.prisma.withAnonymousTransaction((tx) => tx.station.findFirst({
+      where: { id, ...visible }, select: { id: true, organization_id: true },
+    }));
+    if (!station) throw new ApiException('STATION_NOT_FOUND', 'Station not found', 404);
+    return station;
+  }
+
+  async chargers(id: string) {
+    await this.visibleStation(id);
+    const devices = await this.prisma.withAnonymousTransaction((tx) => tx.chargingDevice.findMany({
+      where: { station_id: id }, select: { id: true, manufacturer: true, model: true,
+        connection_status: true, last_heartbeat_at: true, evses: { select: { id: true, evse_uid: true,
+          connectors: { select: { id: true, connector_number: true, connector_standard: true,
+            power_type: true, max_power_kw: true, current_status: true, last_status_at: true } } } } },
+    }));
+    const now = Date.now();
+    return devices.map((d) => {
+      const fresh = d.last_heartbeat_at && now - d.last_heartbeat_at.getTime() <= FRESH_MS;
+      const connected = fresh && d.connection_status === 'CONNECTED';
+      return { id: d.id, manufacturer: d.manufacturer, model: d.model,
+        connectionStatus: fresh ? d.connection_status : 'UNKNOWN',
+        evses: d.evses.map((e) => ({ id: e.id, evseUid: e.evse_uid,
+          connectors: e.connectors.map((c) => ({ id: c.id, connectorNumber: c.connector_number,
+            connectorStandard: c.connector_standard, powerType: c.power_type,
+            maxPowerKw: c.max_power_kw?.toString() ?? null,
+            status: connected && c.last_status_at && now - c.last_status_at.getTime() <= FRESH_MS
+              ? c.current_status : 'UNKNOWN' })) })) };
+    });
+  }
+
+  async availability(id: string) {
+    const devices = await this.chargers(id);
+    const statuses = devices.flatMap((d) => d.evses.flatMap((e) => e.connectors.map((c) => c.status)));
+    const closed = await this.prisma.withAnonymousTransaction(async (tx) =>
+      await tx.stationClosure.count({ where: { station_id: id, starts_at: { lte: new Date() }, ends_at: { gt: new Date() } } }) > 0);
+    return { status: closed ? 'UNAVAILABLE' : statuses.length ? 'REPORTED' : 'UNKNOWN',
+      totalConnectors: statuses.length,
+      available: closed ? 0 : statuses.filter((s) => s === 'AVAILABLE').length,
+      unknown: statuses.filter((s) => s === 'UNKNOWN').length,
+      charging: statuses.filter((s) => s === 'CHARGING').length,
+      faulted: statuses.filter((s) => s === 'FAULTED').length };
+  }
+
+  async tariffs(id: string) {
+    const station = await this.visibleStation(id);
+    const now = new Date();
+    const rows = await this.prisma.withAnonymousTransaction((tx) => tx.tariffAssignment.findMany({
+      where: { organization_id: station.organization_id,
+        OR: [{ station_id: id }, { evse: { station_id: id } }, { connector: { station_id: id } },
+          { station_id: null, evse_id: null, connector_id: null }],
+        AND: [{ OR: [{ valid_from: null }, { valid_from: { lte: now } }] },
+          { OR: [{ valid_to: null }, { valid_to: { gt: now } }] }],
+        tariff: { is_public: true, status: 'ACTIVE',
+          AND: [{ OR: [{ valid_from: null }, { valid_from: { lte: now } }] },
+            { OR: [{ valid_to: null }, { valid_to: { gt: now } }] }] },
+      }, orderBy: [{ priority: 'asc' }, { id: 'asc' }],
+      select: { id: true, priority: true, station_id: true, evse_id: true, connector_id: true,
+        tariff: { select: { id: true, name: true, description: true, currency: true,
+          tariff_type: true, tariff_elements: { orderBy: { sequence: 'asc' }, select: {
+            sequence: true, restrictions: true, tariff_price_components: { select: { component_type: true,
+              price_per_unit: true, step_size: true, tax_rate: true, unit: true } },
+          } } } },
+      },
+    }));
+    return rows.map((a) => ({ assignmentId: a.id, priority: a.priority,
+      scope: a.connector_id ? 'CONNECTOR' : a.evse_id ? 'EVSE' : a.station_id ? 'STATION' : 'ORGANIZATION',
+      scopeId: a.connector_id ?? a.evse_id ?? a.station_id ?? null,
+      tariff: { id: a.tariff.id, name: a.tariff.name, description: a.tariff.description,
+        currency: a.tariff.currency, tariffType: a.tariff.tariff_type, priceKind: 'UNIT_COMPONENTS',
+        estimate: false, elements: a.tariff.tariff_elements.map((e) => ({ sequence: e.sequence,
+          restrictions: e.restrictions, components: e.tariff_price_components.map((c) => ({
+            componentType: c.component_type, pricePerUnit: c.price_per_unit.toString(),
+            stepSize: c.step_size, taxRate: c.tax_rate?.toString() ?? null, unit: c.unit,
+          })) })) } }));
+  }
+
+  async favorites(userId: string, page: number, limit: number) {
+    return this.prisma.withRlsContext({ userId }, async (tx) => {
+      const where = { user_id: userId, station: visible };
+      const total = await tx.userFavoriteStation.count({ where });
+      const rows = await tx.userFavoriteStation.findMany({ where,
+          select: { station: { select: stationSummary } }, orderBy: { created_at: 'desc' },
+          skip: (page - 1) * limit, take: limit });
+      return paginated(rows.map((r) => summary(r.station)), page, limit, total);
+    });
+  }
+  async addFavorite(userId: string, stationId: string) {
+    await this.visibleStation(stationId);
+    await this.prisma.withRlsContext({ userId }, (tx) => tx.userFavoriteStation.upsert({
+      where: { user_id_station_id: { user_id: userId, station_id: stationId } },
+      create: { user_id: userId, station_id: stationId }, update: {},
+    }));
+    return { stationId, isFavorite: true };
+  }
+  async removeFavorite(userId: string, stationId: string) {
+    await this.prisma.withRlsContext({ userId }, (tx) => tx.userFavoriteStation.deleteMany({
+      where: { user_id: userId, station_id: stationId },
+    }));
+    return { stationId, isFavorite: false };
+  }
+}
