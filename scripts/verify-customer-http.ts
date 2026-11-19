@@ -342,4 +342,4 @@ try {
     await appRole.query('ROLLBACK');
   } finally { await appRole.end(); }
   console.log('PASS: customer vehicle/station/finance/support/review/promotion/history/SSE APIs, ownership, RLS and disabled external actions');
-} finally { await app.close(); await prisma.onModuleDestroy(); await owner.end(); }
+} finally { await app.close(); await prisma.onApplicationShutdown(); await owner.end(); }

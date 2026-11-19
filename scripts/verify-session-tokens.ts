@@ -53,6 +53,6 @@ try {
   await assert.rejects(sessions.verifyAccess(secondSession.accessToken), /revoked/);
   console.log('PASS: concurrent refresh, forged token, stale replay revocation and access checks');
 } finally {
-  await prisma.onModuleDestroy();
+  await prisma.onApplicationShutdown();
   await owner.end();
 }

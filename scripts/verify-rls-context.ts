@@ -38,5 +38,5 @@ try {
   await assert.rejects(service.withRlsContext({ userId: 'invalid-id' }, async () => 0), /Invalid user ID/);
   console.log('PASS: 6 Prisma transaction-local RLS context checks');
 } finally {
-  await service.onModuleDestroy();
+  await service.onApplicationShutdown();
 }

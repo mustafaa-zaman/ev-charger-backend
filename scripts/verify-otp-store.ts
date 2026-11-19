@@ -63,6 +63,6 @@ try {
   assert.ok(failed.rows[0]?.expires_at.getTime() < Date.now());
   console.log('PASS: OTP hashing, normalization, transactional rollback, attempts, one-time use, rate limit and delivery failure');
 } finally {
-  await prisma.onModuleDestroy();
+  await prisma.onApplicationShutdown();
   await owner.end();
 }
