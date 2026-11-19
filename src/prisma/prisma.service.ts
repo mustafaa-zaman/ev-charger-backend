@@ -53,6 +53,17 @@ export class PrismaService implements OnModuleDestroy {
     });
   }
 
+  // Identity challenges have no authenticated user yet and touch only global auth tables.
+  async withAnonymousTransaction<T>(work: (tx: Prisma.TransactionClient) => Promise<T>): Promise<T> {
+    if (!this.client) throw new Error('Database is not configured');
+    return this.client.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT set_config('app.user_id', '', true)`;
+      await tx.$queryRaw`SELECT set_config('app.organization_id', '', true)`;
+      await tx.$queryRaw`SELECT set_config('app.is_platform_admin', 'false', true)`;
+      return work(tx);
+    });
+  }
+
   async onModuleDestroy(): Promise<void> {
     await this.client?.$disconnect();
   }
