@@ -46,6 +46,7 @@ src/
     reservations/       owned history; booking unavailable
     health/             liveness and readiness HTTP API
     charging/           protocol-neutral contract, simulator and owned history reads
+    ocpp/               WebSocket transport, device persistence, 1.6J/2.0.1 status adapters
   app.module.ts
   main.ts
 ```
@@ -55,6 +56,8 @@ Feature-specific guards, DTOs and stores remain with their owning module. Shared
 Auth/User and customer Vehicle/Station routes use global JWT protection with explicit public discovery route metadata, stable business error codes and camelCase HTTP fields. Google account linking requires both an authenticated existing session and a verified Google ID token; email equality alone never links identities. OTP consumption and account creation commit together. Public station RLS reads only eligible ACTIVE listings across organizations; organization settings and private rows stay scoped. See [customer API contract](CUSTOMER-API.md).
 
 Persistent OCPP WebSocket connections initially terminate in the same backend process. Its charger identity, command-routing and normalized-event interfaces must allow later extraction into an independent gateway without rewriting charging business rules. A DB connection_status field is a current-state projection; it cannot route commands across several gateway instances. If multi-instance gateway scaling is needed, introduce a fenced ephemeral connection registry and reconciliation then.
+
+The current OCPP gateway owns socket upgrades, authentication and frame dispatch. `ocpp16.adapter.ts` and `ocpp201.adapter.ts` map version-specific status payloads into common evidence. `ocpp-device.repository.ts` owns charger and connector database reads/writes. This separation does not imply that transaction or command handlers are implemented.
 
 OCPP is the first external integration priority. OCPP 1.6J and 2.0.1 have distinct message and transaction semantics; actual support may be staged against validated hardware and simulators. OCPI remains a planned future integration boundary, not an initial roaming implementation.
 

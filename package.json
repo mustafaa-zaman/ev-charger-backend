@@ -10,8 +10,11 @@
     "dev": "npm run build && node scripts/dev.mjs",
     "generate": "prisma generate",
     "typecheck": "tsc --noEmit",
+    "lint": "eslint src tests scripts",
+    "test:coverage": "node --import tsx --test --experimental-test-coverage --test-coverage-include=src/modules/ocpp/schema-validator.ts --test-coverage-include=src/modules/ocpp/ocpp16.adapter.ts --test-coverage-include=src/modules/ocpp/ocpp201.adapter.ts --test-coverage-include=src/modules/ocpp/status-evidence.ts --test-coverage-lines=95 --test-coverage-branches=85 --test-coverage-functions=95 tests/ocpp-schema.test.ts tests/ocpp-status-adapters.test.ts",
     "test:charging": "node --import tsx --test tests/charging-contract.test.ts",
     "test:ocpp-schema": "node --import tsx --test tests/ocpp-schema.test.ts",
+    "test:ocpp-adapters": "node --import tsx --test tests/ocpp-status-adapters.test.ts",
     "test:auth": "node --import tsx --test tests/social-verifier.test.ts",
     "build": "npm run generate && tsc -p tsconfig.build.json",
     "start": "node dist/main.js"
@@ -40,11 +43,14 @@
     "zod": "^4.0.0"
   },
   "devDependencies": {
+    "@eslint/js": "^10.0.1",
     "@nestjs/testing": "^12.5.1",
     "@types/node": "^24.0.0",
     "@types/ws": "^8.18.2",
+    "eslint": "^10.15.0",
     "prisma": "^7.0.0",
     "tsx": "^4.0.0",
-    "typescript": "^5.0.0"
+    "typescript": "^5.0.0",
+    "typescript-eslint": "^8.73.0"
   }
 }

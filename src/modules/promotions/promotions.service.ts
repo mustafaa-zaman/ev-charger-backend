@@ -44,13 +44,16 @@ export class PromotionsService {
       if (coupon.currency && input.currency !== coupon.currency) return fail('COUPON_CURRENCY_MISMATCH');
       if (coupon.minimum_order_amount && (!input.amount ||
         new Prisma.Decimal(input.amount).lt(coupon.minimum_order_amount))) return fail('COUPON_MINIMUM_NOT_MET');
-      if (coupon.total_redemption_limit !== null) {
-        const count = await tx.couponRedemption.count({ where: { coupon_id: coupon.id } });
-        if (count >= coupon.total_redemption_limit) return fail('COUPON_LIMIT_REACHED');
-      }
-      if (coupon.per_user_limit !== null) {
-        const count = await tx.couponRedemption.count({ where: { coupon_id: coupon.id, user_id: userId } });
-        if (count >= coupon.per_user_limit) return fail('COUPON_USER_LIMIT_REACHED');
+      if (coupon.total_redemption_limit !== null || coupon.per_user_limit !== null) {
+        const counts = await tx.$queryRaw<Array<{ total_count: bigint; user_count: bigint }>>`
+          SELECT total_count, user_count
+          FROM public.ev_public_coupon_redemption_counts(${coupon.id}::uuid, ${station.organization_id}::uuid)
+        `;
+        if (!counts[0]) return fail('COUPON_NOT_AVAILABLE');
+        if (coupon.total_redemption_limit !== null &&
+          counts[0].total_count >= BigInt(coupon.total_redemption_limit)) return fail('COUPON_LIMIT_REACHED');
+        if (coupon.per_user_limit !== null &&
+          counts[0].user_count >= BigInt(coupon.per_user_limit)) return fail('COUPON_USER_LIMIT_REACHED');
       }
       return { valid: true, reasonCode: null, coupon: response(coupon), estimate: false };
     });

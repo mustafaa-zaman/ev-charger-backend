@@ -1,6 +1,6 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
-import { IsArray, IsBoolean, IsIn, IsInt, IsOptional, IsString, IsUrl, Length, Matches, Max, MaxLength, Min, ValidateNested } from 'class-validator';
+import { IsArray, IsBoolean, IsIn, IsInt, IsOptional, IsString, IsUrl, Length, Matches, Max, MaxLength, Min, ValidateIf, ValidateNested } from 'class-validator';
 
 export class VehicleConnectorDto {
   @ApiProperty() @IsString() @Length(1, 40) connectorStandard!: string;
@@ -9,25 +9,30 @@ export class VehicleConnectorDto {
 export class CreateVehicleDto {
   @ApiProperty() @IsString() @Length(1, 120) brand!: string;
   @ApiProperty() @IsString() @Length(1, 150) model!: string;
-  @ApiPropertyOptional() @IsOptional() @IsInt() @Min(1886) @Max(2100) modelYear?: number;
-  @ApiPropertyOptional() @IsOptional() @IsString() @MaxLength(30) registrationNumber?: string;
-  @ApiPropertyOptional() @IsOptional() @IsString() @MaxLength(100) nickname?: string;
+  @ApiPropertyOptional() @ValidateIf((_object, value) => value !== undefined) @IsInt() @Min(1886) @Max(2100) modelYear?: number;
+  @ApiPropertyOptional() @ValidateIf((_object, value) => value !== undefined) @IsString() @MaxLength(30) registrationNumber?: string;
+  @ApiPropertyOptional() @ValidateIf((_object, value) => value !== undefined) @IsString() @MaxLength(100) nickname?: string;
   @ApiPropertyOptional({ description: 'User-entered kWh, not verified manufacturer data' })
-  @IsOptional() @Matches(/^(?:[1-9]\d{0,5}|0\.\d{1,3}|[1-9]\d{0,5}\.\d{1,3})$/) batteryCapacityKwh?: string;
-  @ApiPropertyOptional() @IsOptional() @IsUrl({ require_protocol: true }) vehicleImageUrl?: string;
+  @ValidateIf((_object, value) => value !== undefined) @Matches(/^(?:[1-9]\d{0,5}|0\.\d{1,3}|[1-9]\d{0,5}\.\d{1,3})$/) batteryCapacityKwh?: string;
+  @ApiPropertyOptional() @ValidateIf((_object, value) => value !== undefined) @IsUrl({ require_protocol: true }) vehicleImageUrl?: string;
   @ApiPropertyOptional({ type: [VehicleConnectorDto], description: 'User-declared compatibility, advisory only' })
-  @IsOptional() @IsArray() @ValidateNested({ each: true }) @Type(() => VehicleConnectorDto)
+  @ValidateIf((_object, value) => value !== undefined) @IsArray() @ValidateNested({ each: true }) @Type(() => VehicleConnectorDto)
   connectors?: VehicleConnectorDto[];
 }
 export class UpdateVehicleDto {
-  @ApiPropertyOptional() @IsOptional() @IsString() @Length(1, 120) brand?: string;
-  @ApiPropertyOptional() @IsOptional() @IsString() @Length(1, 150) model?: string;
-  @ApiPropertyOptional() @IsOptional() @IsInt() @Min(1886) @Max(2100) modelYear?: number;
-  @ApiPropertyOptional() @IsOptional() @IsString() @MaxLength(30) registrationNumber?: string;
-  @ApiPropertyOptional() @IsOptional() @IsString() @MaxLength(100) nickname?: string;
-  @ApiPropertyOptional() @IsOptional() @Matches(/^(?:[1-9]\d{0,5}|0\.\d{1,3}|[1-9]\d{0,5}\.\d{1,3})$/) batteryCapacityKwh?: string;
-  @ApiPropertyOptional() @IsOptional() @IsUrl({ require_protocol: true }) vehicleImageUrl?: string;
-  @ApiPropertyOptional({ type: [VehicleConnectorDto] }) @IsOptional() @IsArray()
+  @ApiPropertyOptional() @ValidateIf((_object, value) => value !== undefined) @IsString() @Length(1, 120) brand?: string;
+  @ApiPropertyOptional() @ValidateIf((_object, value) => value !== undefined) @IsString() @Length(1, 150) model?: string;
+  @ApiPropertyOptional({ nullable: true, type: Number }) @ValidateIf((_object, value) => value !== undefined && value !== null)
+  @IsInt() @Min(1886) @Max(2100) modelYear?: number | null;
+  @ApiPropertyOptional({ nullable: true, type: String }) @ValidateIf((_object, value) => value !== undefined && value !== null)
+  @IsString() @MaxLength(30) registrationNumber?: string | null;
+  @ApiPropertyOptional({ nullable: true, type: String }) @ValidateIf((_object, value) => value !== undefined && value !== null)
+  @IsString() @MaxLength(100) nickname?: string | null;
+  @ApiPropertyOptional({ nullable: true, type: String }) @ValidateIf((_object, value) => value !== undefined && value !== null)
+  @Matches(/^(?:[1-9]\d{0,5}|0\.\d{1,3}|[1-9]\d{0,5}\.\d{1,3})$/) batteryCapacityKwh?: string | null;
+  @ApiPropertyOptional({ nullable: true, type: String }) @ValidateIf((_object, value) => value !== undefined && value !== null)
+  @IsUrl({ require_protocol: true }) vehicleImageUrl?: string | null;
+  @ApiPropertyOptional({ type: [VehicleConnectorDto] }) @ValidateIf((_object, value) => value !== undefined) @IsArray()
   @ValidateNested({ each: true }) @Type(() => VehicleConnectorDto) connectors?: VehicleConnectorDto[];
 }
 export class VehicleDefaultDto {

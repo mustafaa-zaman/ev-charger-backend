@@ -1,0 +1,82 @@
+import { Injectable } from '@nestjs/common';
+import { Prisma } from '../../generated/prisma/client.js';
+import { PrismaService } from '../../database/prisma.service.js';
+import type { ChargerIdentity } from './ocpp.types.js';
+import type { StatusEvidence } from './status-evidence.js';
+import { InvalidStatusEvidenceError } from './status-evidence.js';
+
+@Injectable()
+export class OcppDeviceRepository {
+  constructor(private readonly prisma: PrismaService) {}
+
+  findRegistered(chargePointIdentity: string) {
+    return this.prisma.withPlatformTransaction((tx) => tx.chargingDevice.findUnique({
+      where: { charge_point_identity: chargePointIdentity },
+      select: { id: true, organization_id: true, protocol_version: true, security_profile: true,
+        commissioned_at: true, station: { select: { status: true,
+          organization: { select: { status: true } } } },
+        charger_credentials: { select: { credential_type: true, secret_reference: true,
+          valid_from: true, valid_until: true, revoked_at: true } },
+      },
+    }));
+  }
+
+  async markConnected(id: string): Promise<void> {
+    await this.prisma.withPlatformTransaction(async (tx) => {
+      await tx.chargingDevice.update({ where: { id }, data: {
+        connection_status: 'CONNECTED', last_connected_at: new Date(),
+      } });
+    });
+  }
+
+  async markDisconnected(ids: string[]): Promise<void> {
+    if (!ids.length) return;
+    await this.prisma.withPlatformTransaction(async (tx) => {
+      await tx.chargingDevice.updateMany({ where: { id: { in: ids } },
+        data: { connection_status: 'DISCONNECTED' } });
+    });
+  }
+
+  async recordBoot(identity: ChargerIdentity, messageId: string, payload: unknown): Promise<void> {
+    await this.prisma.withPlatformTransaction(async (tx) => {
+      await tx.chargerEvent.create({ data: this.event(identity, 'BootNotification', messageId, payload) });
+    });
+  }
+
+  async recordHeartbeat(identity: ChargerIdentity, messageId: string, payload: unknown): Promise<void> {
+    await this.prisma.withPlatformTransaction(async (tx) => {
+      await tx.chargerEvent.create({ data: this.event(identity, 'Heartbeat', messageId, payload) });
+      await tx.chargingDevice.update({ where: { id: identity.id },
+        data: { last_heartbeat_at: new Date() } });
+    });
+  }
+
+  async recordStatus(identity: ChargerIdentity, messageId: string, raw: unknown,
+    evidence: StatusEvidence): Promise<void> {
+    await this.prisma.withPlatformTransaction(async (tx) => {
+      const matching = await tx.connector.findMany({ where: {
+        charging_device_id: identity.id, connector_number: evidence.connectorNumber,
+        ...(evidence.evseNumericId === undefined ? {} : { evse: { evse_numeric_id: evidence.evseNumericId } }),
+      }, select: { id: true, organization_id: true, last_status_at: true }, take: 2 });
+      if (matching.length !== 1) throw new InvalidStatusEvidenceError('Unmapped connector');
+      const connector = matching[0]!;
+      await tx.chargerEvent.create({ data: this.event(identity, 'StatusNotification', messageId, raw) });
+      await tx.connectorStatusHistory.create({ data: {
+        organization_id: connector.organization_id, connector_id: connector.id,
+        status: evidence.status, error_code: evidence.errorCode, info: evidence.info,
+        source: 'OCPP', recorded_at: evidence.reportedAt,
+      } });
+      if (!connector.last_status_at || evidence.reportedAt > connector.last_status_at) {
+        await tx.connector.update({ where: { id: connector.id },
+          data: { current_status: evidence.status, last_status_at: evidence.reportedAt } });
+      }
+    });
+  }
+
+  private event(identity: ChargerIdentity, action: string, messageId: string, payload: unknown) {
+    return { organization_id: identity.organizationId, charging_device_id: identity.id,
+      protocol_version: identity.version, action, message_id: messageId, direction: 'IN',
+      payload: payload as Prisma.InputJsonValue,
+      received_at: new Date(), processed_at: new Date(), processing_status: 'PROCESSED' };
+  }
+}

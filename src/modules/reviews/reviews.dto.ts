@@ -1,6 +1,6 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
-import { IsInt, IsOptional, IsString, Length, Max, Min } from 'class-validator';
+import { IsInt, IsOptional, IsString, Length, Max, Min, ValidateIf } from 'class-validator';
 
 export class ReviewListQueryDto {
   @ApiPropertyOptional({ default: 1 }) @Type(() => Number) @IsInt() @Min(1) @Max(1000000) page = 1;
@@ -11,7 +11,8 @@ export class CreateReviewDto {
   @ApiPropertyOptional() @IsOptional() @IsString() @Length(1, 2000) reviewText?: string;
 }
 export class UpdateReviewDto {
-  @ApiPropertyOptional({ minimum: 1, maximum: 5 }) @IsOptional() @IsInt() @Min(1) @Max(5) rating?: number;
+  @ApiPropertyOptional({ minimum: 1, maximum: 5 }) @ValidateIf((_object, value) => value !== undefined)
+  @IsInt() @Min(1) @Max(5) rating?: number;
   @ApiPropertyOptional({ nullable: true }) @IsOptional() @IsString() @Length(1, 2000) reviewText?: string | null;
 }
 export class ReviewResponseDto {

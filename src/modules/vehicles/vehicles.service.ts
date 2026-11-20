@@ -25,7 +25,10 @@ function response(vehicle: {
       chargingType: c.charging_type })), createdAt: vehicle.created_at };
 }
 function uniqueConnectors(connectors: VehicleConnectorDto[] | undefined) {
-  if (!connectors) return undefined;
+  if (connectors === undefined) return undefined;
+  if (!Array.isArray(connectors) || connectors.some((c) => !c || typeof c.connectorStandard !== 'string')) {
+    throw new ApiException('INVALID_VEHICLE_CONNECTORS', 'Invalid connector declaration', 400);
+  }
   const values = connectors.map((c) => ({ connector_standard: c.connectorStandard.trim(), charging_type: c.chargingType }));
   if (values.some((c) => !c.connector_standard) ||
       new Set(values.map((c) => `${c.connector_standard}:${c.charging_type}`)).size !== values.length) {

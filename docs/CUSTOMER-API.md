@@ -13,7 +13,7 @@
 | DELETE | `/vehicles/:id` | Remove from active list (200, `data: null`) |
 | PATCH | `/vehicles/:id/default` | Set or unset default via `{ "isDefault": true\|false }` |
 
-Create requires `brand` and `model`; optional fields are `modelYear`, `registrationNumber`, `nickname`, `batteryCapacityKwh` (decimal string), `vehicleImageUrl` and `connectors: [{ connectorStandard, chargingType: "AC"|"DC" }]`. These connectors are user-declared preferences, not verified manufacturer specifications or a guarantee of compatibility. Updates replace connectors only when `connectors` is supplied. Removal marks a vehicle inactive so related history can remain. Cross-user or inactive lookups return `VEHICLE_NOT_FOUND` (404). Duplicate connector declarations return `INVALID_VEHICLE_CONNECTORS` (400). Only one active default vehicle can exist per user.
+Create requires `brand` and `model`; optional fields are `modelYear`, `registrationNumber`, `nickname`, `batteryCapacityKwh` (decimal string), `vehicleImageUrl` and `connectors: [{ connectorStandard, chargingType: "AC"|"DC" }]`. These connectors are user-declared preferences, not verified manufacturer specifications or a guarantee of compatibility. PATCH omits unchanged fields. Explicit `null` clears `modelYear`, `registrationNumber`, `nickname`, `batteryCapacityKwh` or `vehicleImageUrl`; `null` is invalid for `brand`, `model` and `connectors`. Send `connectors: []` to clear declarations. Updates replace connectors only when `connectors` is supplied. Removal marks a vehicle inactive so related history can remain. Cross-user or inactive lookups return `VEHICLE_NOT_FOUND` (404). Duplicate connector declarations return `INVALID_VEHICLE_CONNECTORS` (400). Only one active default vehicle can exist per user.
 
 ## Public station discovery (no login required)
 
@@ -74,12 +74,12 @@ All paths below also use `/api/v1`. Bearer JWT is required except public station
 | GET | `/invoices/:id/download` | 404 if no PDF; 503 if storage is unavailable; no fabricated file |
 | GET | `/stations/:id/reviews` | Published reviews for an eligible public station |
 | POST | `/stations/:id/reviews` | Owned completed-session review, initially `PENDING` moderation |
-| PATCH, DELETE | `/reviews/:id` | Edit/resubmit or remove own review; PATCH accepts rating, reviewText, or both and preserves omitted fields |
+| PATCH, DELETE | `/reviews/:id` | Edit/resubmit or remove own review; PATCH preserves omitted fields, accepts `reviewText: null` to clear text, and rejects `rating: null` |
 | POST, GET | `/support/tickets` | Create and list owned support tickets |
 | GET | `/support/tickets/:id` | Own ticket and non-internal messages |
 | POST | `/support/tickets/:id/messages` | Reply to own open ticket |
 | GET | `/promotions` | Currently public, active offers only |
-| POST | `/coupons/validate` | Check a supplied public coupon; no redemption or final discount quote |
+| POST | `/coupons/validate` | Check a supplied public coupon and current global/per-user redemption limits; no redemption or final discount quote |
 
 Example: `GET /api/v1/wallet` returns `{"success":true,"message":"Operation successful","data":{"wallets":[{"id":"uuid","currency":"INR","balance":"0","status":"ACTIVE"}]}}`. `POST /api/v1/payments/intents` with a valid body currently returns HTTP 503 and `{ "success": false, "message": "Verified payment provider is not configured", "data": null, "error": { "code": "PAYMENT_PROVIDER_UNAVAILABLE" } }`.
 

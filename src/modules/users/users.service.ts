@@ -34,11 +34,14 @@ export class UsersService {
     if (input.firstName !== undefined && !input.firstName.trim()) {
       throw new ApiException('INVALID_FIRST_NAME', 'firstName cannot be blank', 400);
     }
+    if (input.preferredLanguage !== undefined && !input.preferredLanguage.trim()) {
+      throw new ApiException('INVALID_PREFERRED_LANGUAGE', 'preferredLanguage cannot be blank', 400);
+    }
     const user = await this.prisma.withRlsContext({ userId }, (tx) => tx.user.update({
       where: { id: userId },
       data: {
         ...(input.firstName !== undefined ? { first_name: input.firstName.trim() } : {}),
-        ...(input.lastName !== undefined ? { last_name: input.lastName.trim() } : {}),
+        ...(input.lastName !== undefined ? { last_name: input.lastName?.trim() ?? null } : {}),
         ...(input.preferredLanguage !== undefined ? { preferred_language: input.preferredLanguage.trim() } : {}),
         ...(input.profileImageUrl !== undefined ? { profile_image_url: input.profileImageUrl } : {}),
       },
@@ -64,15 +67,13 @@ export class UsersService {
       const { page, limit, sortBy, sortOrder, platform } = query;
       const where = { user_id: userId, revoked_at: null, expires_at: { gt: new Date() },
         ...(platform ? { platform } : {}) };
-      const [total, data] = await Promise.all([
-        tx.userSession.count({ where }),
-        tx.userSession.findMany({ where,
-          select: { id: true, device_id: true, device_name: true, platform: true,
-            created_at: true, last_used_at: true, expires_at: true },
-          orderBy: [{ [sortBy === 'lastUsedAt' ? 'last_used_at' : 'created_at']: sortOrder }, { id: sortOrder }],
-          skip: (page - 1) * limit, take: limit,
-        }),
-      ]);
+      const total = await tx.userSession.count({ where });
+      const data = await tx.userSession.findMany({ where,
+        select: { id: true, device_id: true, device_name: true, platform: true,
+          created_at: true, last_used_at: true, expires_at: true },
+        orderBy: [{ [sortBy === 'lastUsedAt' ? 'last_used_at' : 'created_at']: sortOrder }, { id: sortOrder }],
+        skip: (page - 1) * limit, take: limit,
+      });
       return paginated(data.map((session) => ({
         id: session.id, deviceId: session.device_id, deviceName: session.device_name,
         platform: session.platform, createdAt: session.created_at,

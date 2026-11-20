@@ -32,6 +32,6 @@ Success: `{ "success": true, "message": "Operation successful", "data": { ... } 
 | GET | `/users/me/sessions` | JWT; own sessions | 200 |
 | DELETE | `/users/me/sessions/:id` | JWT; own session | 200 |
 
-The sessions list uses `page` (default 1), `limit` (default 20, maximum 100), optional `platform`, `sortBy=createdAt|lastUsedAt` and `sortOrder=asc|desc`; it returns `meta.page`, `meta.limit`, `meta.total` and `meta.totalPages`. Profile PATCH excludes email and phone changes because they require re-verification. DELETE marks the account `CLOSED`, revokes sessions and writes audit evidence; it does not hard-delete financial or charging records.
+The sessions list uses `page` (default 1), `limit` (default 20, maximum 100), optional `platform`, `sortBy=createdAt|lastUsedAt` and `sortOrder=asc|desc`; it returns `meta.page`, `meta.limit`, `meta.total` and `meta.totalPages`. Profile PATCH excludes email and phone changes because they require re-verification. Omitted fields remain unchanged; `lastName: null` and `profileImageUrl: null` clear those nullable fields. `firstName: null` and `preferredLanguage: null` are invalid. DELETE marks the account `CLOSED`, revokes sessions and writes audit evidence; it does not hard-delete financial or charging records.
 
 Run `npm run test:auth` for Google token verification. The disposable database scripts `verify-auth-http.ts`, `verify-otp-store.ts` and `verify-session-tokens.ts` check the end-to-end HTTP and storage behavior after migrations; GitHub Actions runs them on isolated PostGIS databases.

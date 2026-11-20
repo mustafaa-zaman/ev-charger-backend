@@ -34,11 +34,14 @@ jobs:
       - run: npx prisma validate
       - run: npm run generate
       - run: npm run typecheck
+      - run: npm run lint
       - run: npm run build
       - run: node scripts/verify-dev-startup.mjs
       - run: npm run test:auth
       - run: npm run test:charging
       - run: npm run test:ocpp-schema
+      - run: npm run test:ocpp-adapters
+      - run: npm run test:coverage
       - name: Create and migrate disposable databases
         run: |
           node --input-type=module <<'JS'

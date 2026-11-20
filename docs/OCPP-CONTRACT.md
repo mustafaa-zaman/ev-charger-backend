@@ -20,4 +20,6 @@ BootNotification is accepted only after the connection is authenticated and the 
 
 Only these three inbound actions are implemented. Other schema-valid actions return `NotImplemented`; no command acknowledgement or socket status is interpreted as proof of a physical transaction. Real hardware interoperability and OCA certification have not been tested or obtained.
 
+The gateway handles WebSocket transport and dispatch. The 1.6J and 2.0.1 status adapters use separate payload types and mappings; the device repository persists accepted events and connector history. This preserves version-specific EVSE semantics without duplicating the transport.
+
 Run `npm run test:ocpp-schema` to check frame and payload rejection and compile every vendored schema. CI also migrates the disposable `ev_charger_ocpp_verify` PostGIS database and runs `DB_VERIFY_DATABASE=ev_charger_ocpp_verify npx tsx scripts/verify-ocpp-websocket.ts` against real WebSocket frames and stored records. These tests do not establish charger interoperability or OCA certification.

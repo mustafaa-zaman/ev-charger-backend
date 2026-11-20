@@ -4,30 +4,14 @@ import type { Duplex } from 'node:stream';
 import type { TLSSocket } from 'node:tls';
 import { Injectable, Logger, OnModuleDestroy } from '@nestjs/common';
 import WebSocket, { WebSocketServer, type RawData } from 'ws';
-import { Prisma } from '../../generated/prisma/client.js';
 import { env } from '../../config/env.js';
-import { PrismaService } from '../../database/prisma.service.js';
 import { OcppFrameError, OcppPayloadError, OcppSchemaValidator,
   OcppUnsupportedActionError, parseOcppFrame, type OcppVersion } from './schema-validator.js';
-
-interface ChargerIdentity {
-  id: string;
-  organizationId: string;
-  version: OcppVersion;
-  protocol: 'ocpp1.6' | 'ocpp2.0.1';
-}
-interface Status16 { connectorId: number; status: string; errorCode: string; info?: string; timestamp?: string }
-interface Status201 { evseId: number; connectorId: number; connectorStatus: string; timestamp: string }
-const STATUS_16: Record<string, string> = {
-  Available: 'AVAILABLE', Preparing: 'PREPARING', Charging: 'CHARGING',
-  SuspendedEVSE: 'SUSPENDED_EVSE', SuspendedEV: 'SUSPENDED_EV', Finishing: 'FINISHING',
-  Reserved: 'RESERVED', Unavailable: 'UNAVAILABLE', Faulted: 'FAULTED',
-};
-const STATUS_201: Record<string, string> = {
-  Available: 'AVAILABLE', Occupied: 'UNKNOWN', Reserved: 'RESERVED',
-  Unavailable: 'UNAVAILABLE', Faulted: 'FAULTED',
-};
-class UnmappedConnectorError extends Error {}
+import { OcppDeviceRepository } from './ocpp-device.repository.js';
+import type { ChargerIdentity } from './ocpp.types.js';
+import { normalizeStatus16 } from './ocpp16.adapter.js';
+import { normalizeStatus201 } from './ocpp201.adapter.js';
+import { InvalidStatusEvidenceError } from './status-evidence.js';
 type UpgradeRequest = IncomingMessage & { ocppProtocol?: string };
 const MAX_FRAME_BYTES = 64 * 1024;
 const HEARTBEAT_INTERVAL_SECONDS = 60;
@@ -52,7 +36,7 @@ export class OcppGatewayService implements OnModuleDestroy {
     });
   };
 
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(private readonly devices: OcppDeviceRepository) {}
 
   attach(server: HttpServer): void {
     if (this.server) throw new Error('OCPP gateway already attached');
@@ -84,15 +68,7 @@ export class OcppGatewayService implements OnModuleDestroy {
   private async authenticate(chargePointIdentity: string, authorization?: string): Promise<ChargerIdentity | null> {
     const basic = parseBasic(authorization);
     if (!basic || basic.username !== chargePointIdentity) return null;
-    const device = await this.prisma.withPlatformTransaction((tx) => tx.chargingDevice.findUnique({
-      where: { charge_point_identity: chargePointIdentity },
-      select: { id: true, organization_id: true, protocol_version: true, security_profile: true,
-        commissioned_at: true, station: { select: { status: true,
-          organization: { select: { status: true } } } },
-        charger_credentials: { select: { credential_type: true, secret_reference: true,
-          valid_from: true, valid_until: true, revoked_at: true } },
-      },
-    }));
+    const device = await this.devices.findRegistered(chargePointIdentity);
     if (!device || !device.commissioned_at || device.station.status !== 'ACTIVE' ||
         device.station.organization.status !== 'ACTIVE' || device.security_profile !== 2 ||
         !['1.6J', '2.0.1'].includes(device.protocol_version)) return null;
@@ -127,11 +103,7 @@ export class OcppGatewayService implements OnModuleDestroy {
     }, 15_000);
     idleCheck.unref();
     const seen = new Map<string, { fingerprint: string; response: string }>();
-    let chain = this.prisma.withPlatformTransaction(async (tx) => {
-      await tx.chargingDevice.update({ where: { id: identity.id }, data: {
-        connection_status: 'CONNECTED', last_connected_at: new Date(),
-      } });
-    });
+    let chain = this.devices.markConnected(identity.id);
     ws.on('message', (data: RawData, isBinary: boolean) => {
       chain = chain.then(async () => {
         // A displaced socket must never commit evidence after its successor connects.
@@ -156,7 +128,7 @@ export class OcppGatewayService implements OnModuleDestroy {
         try {
           this.schemas.validate(identity.version, frame.action, 'Request', frame.payload);
           if (frame.action === 'BootNotification') {
-            await this.record(identity, frame.action, frame.messageId, frame.payload);
+            await this.devices.recordBoot(identity, frame.messageId, frame.payload);
             booted = true;
             lastHeartbeatAt = Date.now();
             const payload = { currentTime: new Date().toISOString(), interval: HEARTBEAT_INTERVAL_SECONDS,
@@ -167,17 +139,7 @@ export class OcppGatewayService implements OnModuleDestroy {
             if (!booted) {
               response = JSON.stringify([4, frame.messageId, 'ProtocolError', 'BootNotification required', {}]);
             } else {
-              await this.prisma.withPlatformTransaction(async (tx) => {
-                await tx.chargerEvent.create({ data: {
-                  organization_id: identity.organizationId, charging_device_id: identity.id,
-                  protocol_version: identity.version, action: frame.action,
-                  message_id: frame.messageId, direction: 'IN',
-                  payload: frame.payload as Prisma.InputJsonValue,
-                  received_at: new Date(), processed_at: new Date(), processing_status: 'PROCESSED',
-                } });
-                await tx.chargingDevice.update({ where: { id: identity.id },
-                  data: { last_heartbeat_at: new Date() } });
-              });
+              await this.devices.recordHeartbeat(identity, frame.messageId, frame.payload);
               lastHeartbeatAt = Date.now();
               const payload = { currentTime: new Date().toISOString() };
               this.schemas.validate(identity.version, frame.action, 'Response', payload);
@@ -187,7 +149,9 @@ export class OcppGatewayService implements OnModuleDestroy {
             if (!booted) {
               response = JSON.stringify([4, frame.messageId, 'ProtocolError', 'BootNotification required', {}]);
             } else {
-              await this.recordStatus(identity, frame.messageId, frame.payload);
+              const evidence = identity.version === '1.6J'
+                ? normalizeStatus16(frame.payload) : normalizeStatus201(frame.payload);
+              await this.devices.recordStatus(identity, frame.messageId, frame.payload, evidence);
               const payload = {};
               this.schemas.validate(identity.version, frame.action, 'Response', payload);
               response = JSON.stringify([3, frame.messageId, payload]);
@@ -198,7 +162,7 @@ export class OcppGatewayService implements OnModuleDestroy {
         } catch (error) {
           const code = error instanceof OcppPayloadError ? 'FormationViolation' :
             error instanceof OcppUnsupportedActionError ? 'NotImplemented' :
-              error instanceof UnmappedConnectorError ? 'PropertyConstraintViolation' : 'InternalError';
+              error instanceof InvalidStatusEvidenceError ? 'PropertyConstraintViolation' : 'InternalError';
           if (code === 'InternalError') this.logger.error({ message: 'OCPP action failed',
             action: frame.action, errorType: error instanceof Error ? error.name : 'UnknownError' });
           response = JSON.stringify([4, frame.messageId, code, 'Request could not be processed', {}]);
@@ -216,10 +180,7 @@ export class OcppGatewayService implements OnModuleDestroy {
       clearInterval(idleCheck);
       if (this.connections.get(identity.id) !== ws) return;
       this.connections.delete(identity.id);
-      const write = this.prisma.withPlatformTransaction(async (tx) => {
-        await tx.chargingDevice.update({ where: { id: identity.id },
-          data: { connection_status: 'DISCONNECTED' } });
-      }).catch((error: unknown) => this.logger.error({ message: 'Charger disconnect update failed',
+      const write = this.devices.markDisconnected([identity.id]).catch((error: unknown) => this.logger.error({ message: 'Charger disconnect update failed',
         errorType: error instanceof Error ? error.name : 'UnknownError' }));
       this.disconnectWrites.add(write);
       void write.finally(() => this.disconnectWrites.delete(write));
@@ -228,52 +189,6 @@ export class OcppGatewayService implements OnModuleDestroy {
       const detail = { message: 'Charger socket error', errorType: error.name };
       if (error instanceof RangeError) this.logger.warn(detail);
       else this.logger.error(detail);
-    });
-  }
-
-  private async record(identity: ChargerIdentity, action: string, messageId: string, payload: unknown): Promise<void> {
-    await this.prisma.withPlatformTransaction(async (tx) => {
-      await tx.chargerEvent.create({ data: {
-        organization_id: identity.organizationId, charging_device_id: identity.id,
-        protocol_version: identity.version, action, message_id: messageId, direction: 'IN',
-        payload: payload as Prisma.InputJsonValue, received_at: new Date(),
-        processed_at: new Date(), processing_status: 'PROCESSED',
-      } });
-    });
-  }
-
-  private async recordStatus(identity: ChargerIdentity, messageId: string, raw: unknown): Promise<void> {
-    const is16 = identity.version === '1.6J';
-    const payload = raw as Status16 & Status201;
-    const status = (is16 ? STATUS_16[payload.status] : STATUS_201[payload.connectorStatus])!;
-    const reportedAt = payload.timestamp ? new Date(payload.timestamp) : new Date();
-    if (Number.isNaN(reportedAt.getTime()) || reportedAt.getTime() > Date.now() + 60_000) {
-      throw new UnmappedConnectorError('Invalid status timestamp');
-    }
-    await this.prisma.withPlatformTransaction(async (tx) => {
-      const matching = await tx.connector.findMany({ where: {
-        charging_device_id: identity.id, connector_number: payload.connectorId,
-        ...(is16 ? {} : { evse: { evse_numeric_id: payload.evseId } }),
-      }, select: { id: true, organization_id: true, last_status_at: true }, take: 2 });
-      // OCPP 1.6 connector 0 describes the entire charger; it is not a physical connector.
-      if (payload.connectorId < 1 || matching.length !== 1) throw new UnmappedConnectorError();
-      const connector = matching[0]!;
-      await tx.chargerEvent.create({ data: {
-        organization_id: identity.organizationId, charging_device_id: identity.id,
-        protocol_version: identity.version, action: 'StatusNotification', message_id: messageId,
-        direction: 'IN', payload: raw as Prisma.InputJsonValue,
-        received_at: new Date(), processed_at: new Date(), processing_status: 'PROCESSED',
-      } });
-      await tx.connectorStatusHistory.create({ data: {
-        organization_id: connector.organization_id, connector_id: connector.id,
-        status, error_code: is16 && payload.errorCode !== 'NoError' ? payload.errorCode : null,
-        info: is16 ? payload.info : null, source: 'OCPP', recorded_at: reportedAt,
-      } });
-      // Delayed evidence is retained, but never rolls the live projection backwards.
-      if (!connector.last_status_at || reportedAt > connector.last_status_at) {
-        await tx.connector.update({ where: { id: connector.id },
-          data: { current_status: status, last_status_at: reportedAt } });
-      }
     });
   }
 
@@ -292,10 +207,7 @@ export class OcppGatewayService implements OnModuleDestroy {
     this.connections.clear();
     for (const ws of sockets) ws.terminate();
     if (remainingIds.length) {
-      await this.prisma.withPlatformTransaction(async (tx) => {
-        await tx.chargingDevice.updateMany({ where: { id: { in: remainingIds } },
-          data: { connection_status: 'DISCONNECTED' } });
-      });
+      await this.devices.markDisconnected(remainingIds);
     }
     await Promise.allSettled([...this.disconnectWrites]);
     await new Promise<void>((resolve) => this.wss.close(() => resolve()));

@@ -19,13 +19,14 @@ const owner = new pg.Client({ connectionString: ownerUrl.toString() });
 await owner.connect();
 await owner.query('GRANT USAGE ON SCHEMA public TO ev_charger_app');
 await owner.query('GRANT SELECT,INSERT,UPDATE,DELETE ON ALL TABLES IN SCHEMA public TO ev_charger_app');
+await owner.query('GRANT EXECUTE ON FUNCTION public.ev_public_coupon_redemption_counts(uuid,uuid) TO ev_charger_app');
 const id = () => randomUUID();
 const u1=id(),u2=id(),org=id(),blockedOrg=id(),hiddenOrg=id();
 const near=id(),far=id(),privateStation=id(),blockedStation=id(),hiddenStation=id();
 const d1=id(),d2=id(),e1=id(),e2=id(),c1=id(),c2=id(),tariff=id(),element=id(),assignment=id();
 const expiredTariff=id(),expiredElement=id(),expiredAssignment=id();
 const wallet=id(),walletTx=id(),paymentMethod=id(),paymentIntent=id(),payment=id();
-const publicCoupon=id(),privateCoupon=id();
+const publicCoupon=id(),privateCoupon=id(),perUserCoupon=id(),otherReservation=id();
 const qrCode='fixture-qr-code-1234567890';
 const completedSession=id(),liveSession=id(),meterValue=id(),liveMeter=id(),sessionEvent=id(),invoice=id(),invoiceItem=id(),reservation=id();
 await owner.query(`INSERT INTO users(id,first_name,email,status) VALUES ($1,'Customer One','customer-one@example.test','ACTIVE'),($2,'Customer Two','customer-two@example.test','ACTIVE')`,[u1,u2]);
@@ -94,10 +95,11 @@ await owner.query(`INSERT INTO payment_intents(id,user_id,purpose,wallet_id,amou
   VALUES ($1,$2,'WALLET_TOPUP',$3,7.123456,'INR','PENDING','fixture-intent')`,[paymentIntent,u1,wallet]);
 await owner.query(`INSERT INTO payments(id,payment_intent_id,user_id,payment_method_id,provider,amount_captured,currency,status)
   VALUES ($1,$2,$3,$4,'fixture',0,'INR','PENDING')`,[payment,paymentIntent,u1,paymentMethod]);
-await owner.query(`INSERT INTO coupons(id,organization_id,code,discount_type,discount_value,currency,valid_from,valid_until,status,is_public)
-  VALUES ($1,$3,'PUBLIC10','FIXED',10,'INR',now()-interval '1 day',now()+interval '1 day','ACTIVE',true),
-    ($2,$3,'PRIVATE20','FIXED',20,'INR',now()-interval '1 day',now()+interval '1 day','ACTIVE',false)`,
-  [publicCoupon,privateCoupon,org]);
+await owner.query(`INSERT INTO coupons(id,organization_id,code,discount_type,discount_value,currency,valid_from,valid_until,status,is_public,total_redemption_limit,per_user_limit)
+  VALUES ($1,$3,'PUBLIC10','FIXED',10,'INR',now()-interval '1 day',now()+interval '1 day','ACTIVE',true,1,NULL),
+    ($2,$3,'PRIVATE20','FIXED',20,'INR',now()-interval '1 day',now()+interval '1 day','ACTIVE',false,NULL,NULL),
+    ($4,$3,'USER10','FIXED',10,'INR',now()-interval '1 day',now()+interval '1 day','ACTIVE',true,NULL,1)`,
+  [publicCoupon,privateCoupon,org,perUserCoupon]);
 await owner.query(`INSERT INTO qr_codes(id,organization_id,station_id,public_code_hash,status,issued_at)
   VALUES ($1,$2,$3,$4,'ACTIVE',now())`,[id(),org,near,createHash('sha256').update(qrCode).digest('hex')]);
 process.env.DATABASE_URL = appUrl.toString();
@@ -208,9 +210,35 @@ try {
   assert.equal((await call('POST',`/reservations/${reservation}/cancel`,undefined,t1)).statusCode,503);
   assert.equal((await call('POST','/reservations',{
     evseId:e1,startsAt:'2026-11-20T10:00:00Z',endsAt:'2026-11-20T11:00:00Z' },t1)).statusCode,503);
-  assert.equal((await call('GET','/promotions')).json().meta.total,1);
+  assert.equal((await call('GET','/promotions')).json().meta.total,2);
   assert.equal((await call('POST','/coupons/validate',{code:'PUBLIC10',stationId:near,currency:'INR'},t1)).json().data.valid,true);
   assert.equal((await call('POST','/coupons/validate',{code:'PRIVATE20',stationId:near,currency:'INR'},t1)).json().data.valid,false);
+  assert.equal((await call('POST','/coupons/validate',{code:'PUBLIC10',stationId:near,currency:null},t1)).statusCode,400);
+  assert.equal((await call('POST','/coupons/validate',{code:'PUBLIC10',stationId:near,amount:null},t1)).statusCode,400);
+  assert.equal((await call('POST','/coupons/validate',{code:'   ',stationId:near},t1)).statusCode,400);
+  await owner.query(`INSERT INTO reservations(id,organization_id,user_id,station_id,charging_device_id,evse_id,reservation_code,status,starts_at,ends_at,policy_snapshot,currency)
+    VALUES ($1,$2,$3,$4,$5,$6,'RES-OTHER','PENDING',now()+interval '2 days',now()+interval '2 days 1 hour','{}','INR')`,
+    [otherReservation,org,u2,near,d1,e1]);
+  await owner.query(`INSERT INTO coupon_redemptions(id,coupon_id,organization_id,user_id,reservation_id,discount_amount,currency,redeemed_at)
+    VALUES ($1,$2,$3,$4,$5,1,'INR',now())`,[id(),publicCoupon,org,u2,otherReservation]);
+  const ownVisibleRedemptions = await prisma.withRlsContext({ userId: u1 },
+    (tx) => tx.couponRedemption.count({ where: { coupon_id: publicCoupon } }));
+  assert.equal(ownVisibleRedemptions,0);
+  const hiddenAggregate = await prisma.withRlsContext({ userId: u1 },
+    (tx) => tx.$queryRaw<Array<{total_count:bigint}>>`
+      SELECT total_count FROM public.ev_public_coupon_redemption_counts(${privateCoupon}::uuid, ${org}::uuid)`);
+  assert.deepEqual(hiddenAggregate,[]);
+  const anonymousAggregate = await prisma.withAnonymousTransaction((tx) =>
+    tx.$queryRaw<Array<{total_count:bigint}>>`
+      SELECT total_count FROM public.ev_public_coupon_redemption_counts(${publicCoupon}::uuid, ${org}::uuid)`);
+  assert.deepEqual(anonymousAggregate,[]);
+  const exhausted = await call('POST','/coupons/validate',{code:'PUBLIC10',stationId:near,currency:'INR'},t1);
+  assert.equal(exhausted.json().data.reasonCode,'COUPON_LIMIT_REACHED',exhausted.body);
+  await owner.query(`INSERT INTO coupon_redemptions(id,coupon_id,organization_id,user_id,reservation_id,discount_amount,currency,redeemed_at)
+    VALUES ($1,$2,$3,$4,$5,1,'INR',now())`,[id(),perUserCoupon,org,u1,reservation]);
+  assert.equal((await call('POST','/coupons/validate',{code:'USER10',stationId:near,currency:'INR'},t1)).json().data.reasonCode,
+    'COUPON_USER_LIMIT_REACHED');
+  assert.equal((await call('POST','/coupons/validate',{code:'USER10',stationId:near,currency:'INR'},t2)).json().data.valid,true);
   const reviewCreate = await call('POST','/stations/'+near+'/reviews',{rating:5,reviewText:'Nice'},t1);
   assert.equal(reviewCreate.statusCode,201,reviewCreate.body);
   const reviewId = reviewCreate.json().data.id;
@@ -220,9 +248,13 @@ try {
   assert.equal(rated.json().data.rating,4);
   assert.equal(rated.json().data.reviewText,'Nice');
   assert.equal((await call('PATCH',`/reviews/${reviewId}`,{},t1)).statusCode,400);
+  assert.equal((await call('PATCH',`/reviews/${reviewId}`,{rating:null},t1)).statusCode,400);
   const revised = await call('PATCH',`/reviews/${reviewId}`,{reviewText:'Updated'},t1);
   assert.equal(revised.json().data.rating,4);
   assert.equal(revised.json().data.reviewText,'Updated');
+  const clearedReview = await call('PATCH',`/reviews/${reviewId}`,{reviewText:null},t1);
+  assert.equal(clearedReview.statusCode,200,clearedReview.body);
+  assert.equal(clearedReview.json().data.reviewText,null);
   assert.equal((await call('GET',`/stations/${near}/reviews`)).json().meta.total,0);
   assert.equal((await call('DELETE',`/reviews/${reviewId}`,undefined,t1)).statusCode,200);
   const ticketCreate = await call('POST','/support/tickets',{
@@ -240,6 +272,7 @@ try {
   assert.equal((await call('POST',`/stations/${near}/favorite`)).statusCode,401);
   const badVehicle = await call('POST','/vehicles',{ brand:'',model:'X' },t1);
   assert.equal(badVehicle.statusCode,400);
+  assert.equal((await call('POST','/vehicles',{brand:'Fixture',model:'Car',connectors:[null]},t1)).statusCode,400);
   const created = await call('POST','/vehicles',{ brand:'Fixture',model:'Car',batteryCapacityKwh:'50.125',
     connectors:[{connectorStandard:'CCS2',chargingType:'DC'}] },t1);
   assert.equal(created.statusCode,201,created.body);
@@ -256,6 +289,22 @@ try {
   assert.equal((await call('DELETE',`/vehicles/${vehicleId}`,undefined,t2)).statusCode,404);
   const update = await call('PATCH',`/vehicles/${vehicleId}`,{nickname:'My EV'},t1);
   assert.equal(update.json().data.nickname,'My EV');
+  assert.equal((await call('PATCH',`/vehicles/${vehicleId}`,{brand:null},t1)).statusCode,400);
+  assert.equal((await call('PATCH',`/vehicles/${vehicleId}`,{connectors:null},t1)).statusCode,400);
+  const clearedVehicle = await call('PATCH',`/vehicles/${vehicleId}`,{
+    modelYear:null,registrationNumber:null,nickname:null,batteryCapacityKwh:null,vehicleImageUrl:null },t1);
+  assert.equal(clearedVehicle.statusCode,200,clearedVehicle.body);
+  assert.equal(clearedVehicle.json().data.nickname,null);
+  assert.equal(clearedVehicle.json().data.batteryCapacityKwh,null);
+  assert.equal((await call('PATCH','/users/me',{firstName:null},t1)).statusCode,400);
+  assert.equal((await call('PATCH','/users/me',{preferredLanguage:null},t1)).statusCode,400);
+  assert.equal((await call('PATCH','/users/me',{preferredLanguage:'  '},t1)).statusCode,400);
+  assert.equal((await call('PATCH','/users/me',{
+    lastName:'Fixture',profileImageUrl:'https://example.com/avatar.png' },t1)).statusCode,200);
+  const clearedProfile = await call('PATCH','/users/me',{lastName:null,profileImageUrl:null},t1);
+  assert.equal(clearedProfile.statusCode,200,clearedProfile.body);
+  assert.equal(clearedProfile.json().data.lastName,null);
+  assert.equal(clearedProfile.json().data.profileImageUrl,null);
   assert.equal((await call('PATCH',`/vehicles/${vehicleId}/default`,{isDefault:true},t1)).json().data.isDefault,true);
   assert.equal((await call('GET','/vehicles?page=1&limit=10',undefined,t1)).json().meta.total,1);
   assert.equal((await call('POST',`/stations/${privateStation}/favorite`,undefined,t1)).statusCode,404);
@@ -333,7 +382,7 @@ try {
     assert.equal(Number((await appRole.query('SELECT count(*) AS n FROM wallets')).rows[0].n),0);
     assert.equal(Number((await appRole.query('SELECT count(*) AS n FROM payments')).rows[0].n),0);
     assert.equal(Number((await appRole.query('SELECT count(*) AS n FROM support_messages')).rows[0].n),0);
-    assert.equal(Number((await appRole.query('SELECT count(*) AS n FROM coupons')).rows[0].n),1);
+    assert.equal(Number((await appRole.query('SELECT count(*) AS n FROM coupons')).rows[0].n),2);
     await appRole.query('BEGIN');
     await appRole.query("SELECT set_config('app.user_id',$1,true)",[u2]);
     assert.equal(Number((await appRole.query('SELECT count(*) AS n FROM invoices')).rows[0].n),0);
