@@ -9,6 +9,7 @@ import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import { AppModule } from './app.module.js';
 import { env } from './config/env.js';
 import { HttpExceptionFilter } from './common/http-exception.filter.js';
+import { RejectNulPipe } from './common/reject-nul.pipe.js';
 import { OcppGatewayService } from './modules/ocpp/ocpp-gateway.service.js';
 
 async function bootstrap(): Promise<void> {
@@ -24,7 +25,8 @@ async function bootstrap(): Promise<void> {
   app.enableCors({ origin: env.corsOrigins, credentials: false });
   app.setGlobalPrefix('api');
   app.enableVersioning({ type: VersioningType.URI, defaultVersion: '1' });
-  app.useGlobalPipes(new ValidationPipe({ whitelist: true, forbidNonWhitelisted: true, transform: true }));
+  app.useGlobalPipes(new RejectNulPipe(),
+    new ValidationPipe({ whitelist: true, forbidNonWhitelisted: true, transform: true }));
   app.useGlobalFilters(new HttpExceptionFilter());
   app.enableShutdownHooks();
   app.get(OcppGatewayService).attach(app.getHttpServer());

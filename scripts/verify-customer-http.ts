@@ -119,6 +119,7 @@ const { AppModule } = await import('../dist/app.module.js');
 const { PrismaService } = await import('../dist/database/prisma.service.js');
 const { SessionTokenService } = await import('../dist/modules/auth/session-tokens.js');
 const { HttpExceptionFilter } = await import('../dist/common/http-exception.filter.js');
+const { RejectNulPipe } = await import('../dist/common/reject-nul.pipe.js');
 const prisma = new PrismaService();
 const sessions = new SessionTokenService(prisma, Buffer.from(process.env.AUTH_SIGNING_KEY_BASE64, 'base64'));
 const t1 = (await sessions.issue(u1)).accessToken;
@@ -128,7 +129,7 @@ const module = await Test.createTestingModule({ imports: [AppModule] }).compile(
 const app = module.createNestApplication<NestFastifyApplication>(new FastifyAdapter());
 app.setGlobalPrefix('api');
 app.enableVersioning({ type: VersioningType.URI, defaultVersion: '1' });
-app.useGlobalPipes(new ValidationPipe({ whitelist: true, forbidNonWhitelisted: true, transform: true }));
+app.useGlobalPipes(new RejectNulPipe(), new ValidationPipe({ whitelist: true, forbidNonWhitelisted: true, transform: true }));
 app.useGlobalFilters(new HttpExceptionFilter());
 await app.init(); await app.getHttpAdapter().getInstance().ready();
 const call = (method: 'GET'|'POST'|'PATCH'|'DELETE', path: string, payload?: object, token?: string) =>
@@ -177,6 +178,10 @@ try {
   assert.equal((await call('GET','/stations?q=Delhi&connectorStandard=CCS2&minPowerKw=40')).json().meta.total,1);
   assert.equal((await call('GET','/stations?availability=AVAILABLE')).json().meta.total,1);
   assert.equal((await call('GET','/stations?availability=INVALID')).statusCode,400);
+  const nulSearch = await call('GET','/stations?q=%00',undefined,t1);
+  assert.equal(nulSearch.statusCode,400,nulSearch.body);
+  assert.equal(nulSearch.json().error.code,'INVALID_INPUT_CHARACTERS');
+  assert.equal((await call('GET','/stations')).json().meta.total,2);
   assert.equal((await call('GET','/stations?countryCode=US')).json().meta.total,0);
   assert.equal((await call('GET','/stations?page=2&limit=1&sortBy=name&sortOrder=desc')).json().meta.totalPages,2);
   assert.equal((await call('GET','/stations?limit=999')).statusCode,400);

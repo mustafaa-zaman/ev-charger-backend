@@ -28,6 +28,7 @@ const { AppModule } = await import('../dist/app.module.js');
 const { OTP_DELIVERY } = await import('../dist/modules/auth/auth.service.js');
 const { SocialVerifier } = await import('../dist/integrations/social/social-verifier.js');
 const { HttpExceptionFilter } = await import('../dist/common/http-exception.filter.js');
+const { RejectNulPipe } = await import('../dist/common/reject-nul.pipe.js');
 const { privateKey, publicKey } = await generateKeyPair('RS256');
 const publicJwk = { ...await exportJWK(publicKey), kid: 'http-test' };
 const localKeys = createLocalJWKSet({ keys: [publicJwk] });
@@ -47,7 +48,7 @@ const module = await Test.createTestingModule({ imports: [AppModule] })
 const app = module.createNestApplication<NestFastifyApplication>(new FastifyAdapter());
 app.setGlobalPrefix('api');
 app.enableVersioning({ type: VersioningType.URI, defaultVersion: '1' });
-app.useGlobalPipes(new ValidationPipe({ whitelist: true, forbidNonWhitelisted: true, transform: true }));
+app.useGlobalPipes(new RejectNulPipe(), new ValidationPipe({ whitelist: true, forbidNonWhitelisted: true, transform: true }));
 app.useGlobalFilters(new HttpExceptionFilter());
 await app.init();
 await app.getHttpAdapter().getInstance().ready();
@@ -222,7 +223,7 @@ try {
   const unconfiguredApp = unconfiguredModule.createNestApplication<NestFastifyApplication>(new FastifyAdapter());
   unconfiguredApp.setGlobalPrefix('api');
   unconfiguredApp.enableVersioning({ type: VersioningType.URI, defaultVersion: '1' });
-  unconfiguredApp.useGlobalPipes(new ValidationPipe({ whitelist: true, forbidNonWhitelisted: true, transform: true }));
+  unconfiguredApp.useGlobalPipes(new RejectNulPipe(), new ValidationPipe({ whitelist: true, forbidNonWhitelisted: true, transform: true }));
   unconfiguredApp.useGlobalFilters(new HttpExceptionFilter());
   await unconfiguredApp.init();
   await unconfiguredApp.getHttpAdapter().getInstance().ready();
