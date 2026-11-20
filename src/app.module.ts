@@ -14,6 +14,7 @@ import { PromotionsModule } from './modules/promotions/promotions.module.js';
 import { ChargingModule } from './modules/charging/charging.module.js';
 import { ReservationsModule } from './modules/reservations/reservations.module.js';
 import { OcppModule } from './modules/ocpp/ocpp.module.js';
+import { AdminModule } from './modules/admin/admin.module.js';
 import { ThrottlerGuard, ThrottlerModule, getOptionsToken, getStorageToken,
   type ThrottlerModuleOptions, type ThrottlerStorage } from '@nestjs/throttler';
 import { APP_GUARD, APP_INTERCEPTOR, Reflector } from '@nestjs/core';
@@ -25,7 +26,7 @@ import { AuthService } from './modules/auth/auth.service.js';
   imports: [PrismaModule, ThrottlerModule.forRoot([{ ttl: 60_000, limit: 60 }]),
     HealthModule, AuthModule, UsersModule, VehiclesModule, StationsModule,
     WalletModule, PaymentsModule, InvoicesModule, ReviewsModule, SupportModule,
-    PromotionsModule, ChargingModule, ReservationsModule, OcppModule],
+    PromotionsModule, ChargingModule, ReservationsModule, OcppModule, AdminModule],
   providers: [Reflector, { provide: APP_GUARD,
     useFactory: (auth: AuthService, reflector: Reflector) => new AccessGuard(auth, reflector),
     inject: [AuthService, Reflector],

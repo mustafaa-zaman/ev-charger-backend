@@ -1,6 +1,6 @@
 # EV Charging Platform — Backend Architecture
 
-**Status:** Backend foundation, Auth/User, customer Vehicle, Station, financial read, support, review, promotion, history/SSE HTTP APIs, database schema and charging contract/simulator are implemented. Authenticated OCPP 1.6J/2.0.1 WebSocket transport handles Boot, Heartbeat and connector StatusNotification with version-specific schema validation. Google is the only enabled social provider; Apple/Facebook, operator dashboards, real charging control, payment collection, remaining OCPP workflows and OCPI remain future work.
+**Status:** Backend foundation, Auth/User, customer Vehicle, Station, financial read, support, review, promotion, history/SSE and platform Super Admin oversight HTTP APIs, database schema and charging contract/simulator are implemented. Authenticated OCPP 1.6J/2.0.1 WebSocket transport handles Boot, Heartbeat and connector StatusNotification with version-specific schema validation. Google is the only enabled social provider; Apple/Facebook, operator dashboards, real charging control, payment collection, remaining OCPP workflows and OCPI remain future work.
 **Related:** [Project requirements](PROJECT-DETAILS.md), [database](DATABASE.md), [rules](RULES.md), [safety](SAFETY.md).
 
 ## Product and ownership model
@@ -44,6 +44,7 @@ src/
     support/            customer tickets and messages
     promotions/         published offers and coupon checks
     reservations/       owned history; booking unavailable
+    admin/              explicit platform-role oversight, moderation and reports
     health/             liveness and readiness HTTP API
     charging/           protocol-neutral contract, simulator and owned history reads
     ocpp/               WebSocket transport, device persistence, 1.6J/2.0.1 status adapters
@@ -53,7 +54,7 @@ src/
 
 Feature-specific guards, DTOs and stores remain with their owning module. Shared HTTP behavior lives in `common/`. Prisma models and migrations remain under the repository-level `prisma/` directory. Charging start/stop and reservation booking/cancellation return 503 until approved charger integration is available.
 
-Auth/User and customer Vehicle/Station routes use global JWT protection with explicit public discovery route metadata, stable business error codes and camelCase HTTP fields. Google account linking requires both an authenticated existing session and a verified Google ID token; email equality alone never links identities. OTP consumption and account creation commit together. Public station RLS reads only eligible ACTIVE listings across organizations; organization settings and private rows stay scoped. See [customer API contract](CUSTOMER-API.md).
+Auth/User, customer and admin routes use global JWT protection with explicit public discovery route metadata, stable business error codes and camelCase HTTP fields. Admin routes require an active explicit system SUPER_ADMIN platform role, verified in the same transaction as the platform RLS context. Google account linking requires both an authenticated existing session and a verified Google ID token; email equality alone never links identities. OTP consumption and account creation commit together. Public station RLS reads only eligible ACTIVE listings across organizations; organization settings and private rows stay scoped. See [customer API contract](CUSTOMER-API.md) and [Admin API](ADMIN-API.md).
 
 Persistent OCPP WebSocket connections initially terminate in the same backend process. Its charger identity, command-routing and normalized-event interfaces must allow later extraction into an independent gateway without rewriting charging business rules. A DB connection_status field is a current-state projection; it cannot route commands across several gateway instances. If multi-instance gateway scaling is needed, introduce a fenced ephemeral connection registry and reconciliation then.
 

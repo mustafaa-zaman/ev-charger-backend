@@ -1,0 +1,130 @@
+import { Injectable } from '@nestjs/common';
+import { ApiException } from '../../common/api-exception.js';
+import { Prisma, type Prisma as PrismaType } from '../../generated/prisma/client.js';
+import { PrismaService } from '../../database/prisma.service.js';
+
+type Tx = PrismaType.TransactionClient;
+const notFound = (name: string) => new ApiException(`${name}_NOT_FOUND`, 'Record not found', 404);
+const conflict = (name: string) => new ApiException(`${name}_STATUS_CONFLICT`, 'Status transition not allowed', 409);
+
+@Injectable()
+export class AdminActionsService {
+  constructor(private readonly prisma: PrismaService) {}
+
+  private async audit(tx: Tx, actor: string, action: string, resourceType: string,
+    resourceId: string, before: object, after: object, organizationId?: string | null) {
+    await tx.auditLog.create({ data: { actor_user_id: actor,
+      organization_id: organizationId ?? null, action, resource_type: resourceType,
+      resource_id: resourceId, before_data: before as Prisma.InputJsonValue,
+      after_data: after as Prisma.InputJsonValue, occurred_at: new Date() } });
+  }
+
+  userStatus(actor: string, id: string, status: 'ACTIVE' | 'SUSPENDED') {
+    return this.prisma.withVerifiedPlatformTransaction(actor, async (tx) => {
+      const current = await tx.user.findUnique({ where: { id }, select: { id: true, status: true } });
+      if (!current) throw notFound('USER');
+      if (actor === id || current.status === 'CLOSED') throw conflict('USER');
+      const privileged = await tx.userPlatformRole.findFirst({ where: { user_id: id,
+        role: { scope: 'PLATFORM', key: 'SUPER_ADMIN', is_system: true } }, select: { user_id: true } });
+      if (privileged) throw new ApiException('PRIVILEGED_USER_PROTECTED', 'Privileged account is protected', 403);
+      if (current.status === status) return { id, status };
+      if (!['ACTIVE','SUSPENDED'].includes(current.status)) throw conflict('USER');
+      const changed = await tx.user.updateMany({ where: { id, status: current.status }, data: { status } });
+      if (changed.count !== 1) throw conflict('USER');
+      if (status === 'SUSPENDED') await tx.userSession.updateMany({ where: { user_id: id, revoked_at: null },
+        data: { revoked_at: new Date() } });
+      await this.audit(tx, actor, 'ADMIN_USER_STATUS_CHANGED', 'USER', id,
+        { status: current.status }, { status });
+      return { id, status };
+    });
+  }
+
+  organizationStatus(actor: string, id: string, status: 'ACTIVE' | 'SUSPENDED') {
+    return this.prisma.withVerifiedPlatformTransaction(actor, async (tx) => {
+      const current = await tx.organization.findUnique({ where: { id }, select: { id: true, status: true } });
+      if (!current) throw notFound('ORGANIZATION');
+      if (current.status === status) return { id, status };
+      if (!['ACTIVE','SUSPENDED'].includes(current.status)) throw conflict('ORGANIZATION');
+      const changed = await tx.organization.updateMany({ where: { id, status: current.status }, data: { status } });
+      if (changed.count !== 1) throw conflict('ORGANIZATION');
+      await this.audit(tx, actor, 'ADMIN_ORGANIZATION_STATUS_CHANGED', 'ORGANIZATION', id,
+        { status: current.status }, { status }, id);
+      return { id, status };
+    });
+  }
+
+  stationStatus(actor: string, id: string, status: 'ACTIVE' | 'INACTIVE' | 'MAINTENANCE') {
+    return this.prisma.withVerifiedPlatformTransaction(actor, async (tx) => {
+      const current = await tx.station.findUnique({ where: { id }, select: {
+        id: true, organization_id: true, status: true,
+        organization: { select: { status: true } },
+      } });
+      if (!current) throw notFound('STATION');
+      if (current.status === status) return { id, status };
+      if (current.status === 'DRAFT' || status === 'ACTIVE' && current.organization.status !== 'ACTIVE') {
+        throw conflict('STATION');
+      }
+      const changed = await tx.station.updateMany({ where: { id, status: current.status }, data: { status } });
+      if (changed.count !== 1) throw conflict('STATION');
+      await this.audit(tx, actor, 'ADMIN_STATION_STATUS_CHANGED', 'STATION', id,
+        { status: current.status }, { status }, current.organization_id);
+      return { id, status };
+    });
+  }
+
+  reviewStatus(actor: string, id: string, status: 'PUBLISHED' | 'REJECTED') {
+    return this.prisma.withVerifiedPlatformTransaction(actor, async (tx) => {
+      const current = await tx.stationReview.findUnique({ where: { id }, select: {
+        id: true, status: true, station: { select: { organization_id: true } },
+      } });
+      if (!current) throw notFound('REVIEW');
+      if (current.status === status) return { id, status };
+      if (!['PENDING','PUBLISHED','REJECTED'].includes(current.status)) throw conflict('REVIEW');
+      const changed = await tx.stationReview.updateMany({ where: { id, status: current.status },
+        data: { status, reviewed_at: new Date() } });
+      if (changed.count !== 1) throw conflict('REVIEW');
+      await this.audit(tx, actor, 'ADMIN_REVIEW_STATUS_CHANGED', 'REVIEW', id,
+        { status: current.status }, { status }, current.station.organization_id);
+      return { id, status };
+    });
+  }
+
+  ticketStatus(actor: string, id: string, status: 'OPEN'|'IN_PROGRESS'|'RESOLVED'|'CLOSED') {
+    return this.prisma.withVerifiedPlatformTransaction(actor, async (tx) => {
+      const current = await tx.supportTicket.findUnique({ where: { id }, select: {
+        id: true, status: true, organization_id: true,
+      } });
+      if (!current) throw notFound('SUPPORT_TICKET');
+      if (current.status === status) return { id, status };
+      const next: Record<string, string[]> = {
+        OPEN: ['IN_PROGRESS','RESOLVED','CLOSED'],
+        IN_PROGRESS: ['RESOLVED','CLOSED'], RESOLVED: ['CLOSED'], CLOSED: [],
+      };
+      if (!next[current.status]?.includes(status)) throw conflict('SUPPORT_TICKET');
+      const changed = await tx.supportTicket.updateMany({ where: { id, status: current.status }, data: {
+        status, resolved_at: status === 'RESOLVED' || status === 'CLOSED' ? new Date() : null,
+      } });
+      if (changed.count !== 1) throw conflict('SUPPORT_TICKET');
+      await this.audit(tx, actor, 'ADMIN_SUPPORT_TICKET_STATUS_CHANGED', 'SUPPORT_TICKET', id,
+        { status: current.status }, { status }, current.organization_id);
+      return { id, status };
+    });
+  }
+
+  ticketMessage(actor: string, id: string, message: string) {
+    if (!message.trim()) throw new ApiException('INVALID_SUPPORT_MESSAGE', 'Message cannot be blank', 400);
+    return this.prisma.withVerifiedPlatformTransaction(actor, async (tx) => {
+      const ticket = await tx.supportTicket.findUnique({ where: { id }, select: {
+        id: true, status: true, organization_id: true,
+      } });
+      if (!ticket) throw notFound('SUPPORT_TICKET');
+      if (!['OPEN','IN_PROGRESS'].includes(ticket.status)) throw conflict('SUPPORT_TICKET');
+      const row = await tx.supportMessage.create({ data: { ticket_id: id,
+        sender_user_id: actor, message: message.trim(), is_internal: false },
+        select: { id: true, message: true, created_at: true } });
+      await this.audit(tx, actor, 'ADMIN_SUPPORT_MESSAGE_SENT', 'SUPPORT_TICKET', id,
+        {}, { messageId: row.id }, ticket.organization_id);
+      return { id: row.id, message: row.message, createdAt: row.created_at };
+    });
+  }
+}

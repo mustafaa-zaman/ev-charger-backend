@@ -18,9 +18,21 @@ export class ReservationsService {
   constructor(@Inject(PrismaService) private readonly prisma: PrismaService) {}
   async slots(stationId: string) {
     const station = await this.prisma.withAnonymousTransaction((tx) => tx.station.findFirst({
-      where: { id: stationId, status: 'ACTIVE', is_public: true }, select: { id: true } }));
+      where: { id: stationId, status: 'ACTIVE', is_public: true }, select: { id: true, organization_id: true } }));
     if (!station) throw new ApiException('STATION_NOT_FOUND', 'Station not found', 404);
-    return { stationId, reservable: false, reasonCode: 'HARDWARE_RESERVATION_UNAVAILABLE', slots: [] };
+    // Only a fixed capability query runs with platform context. No policy or
+    // private organization fields are exposed to the anonymous caller.
+    const enabled = await this.prisma.withPlatformTransaction(async (tx) => {
+      const [setting, policy] = await Promise.all([
+        tx.organizationSetting.findUnique({ where: { organization_id: station.organization_id },
+          select: { reservation_enabled: true } }),
+        tx.reservationPolicy.findUnique({ where: { organization_id: station.organization_id },
+          select: { enabled: true, status: true } }),
+      ]);
+      return setting?.reservation_enabled === true && policy?.enabled === true && policy.status === 'ACTIVE';
+    });
+    return { stationId, reservable: false,
+      reasonCode: enabled ? 'HARDWARE_RESERVATION_UNAVAILABLE' : 'RESERVATIONS_DISABLED', slots: [] };
   }
   create(): never {
     throw new ApiException('RESERVATION_INTEGRATION_UNAVAILABLE',

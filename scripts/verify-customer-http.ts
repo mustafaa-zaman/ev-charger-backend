@@ -21,7 +21,8 @@ await owner.query('GRANT USAGE ON SCHEMA public TO ev_charger_app');
 await owner.query('GRANT SELECT,INSERT,UPDATE,DELETE ON ALL TABLES IN SCHEMA public TO ev_charger_app');
 await owner.query('GRANT EXECUTE ON FUNCTION public.ev_public_coupon_redemption_counts(uuid,uuid) TO ev_charger_app');
 const id = () => randomUUID();
-const u1=id(),u2=id(),org=id(),blockedOrg=id(),hiddenOrg=id();
+const u1=id(),u2=id(),admin=id(),org=id(),blockedOrg=id(),hiddenOrg=id();
+const platformRole=id(), organizationRole=id(), organizationMembership=id();
 const near=id(),far=id(),privateStation=id(),blockedStation=id(),hiddenStation=id();
 const d1=id(),d2=id(),e1=id(),e2=id(),c1=id(),c2=id(),tariff=id(),element=id(),assignment=id();
 const expiredTariff=id(),expiredElement=id(),expiredAssignment=id();
@@ -29,12 +30,21 @@ const wallet=id(),walletTx=id(),paymentMethod=id(),paymentIntent=id(),payment=id
 const publicCoupon=id(),privateCoupon=id(),perUserCoupon=id(),otherReservation=id();
 const qrCode='fixture-qr-code-1234567890';
 const completedSession=id(),liveSession=id(),meterValue=id(),liveMeter=id(),sessionEvent=id(),invoice=id(),invoiceItem=id(),reservation=id();
-await owner.query(`INSERT INTO users(id,first_name,email,status) VALUES ($1,'Customer One','customer-one@example.test','ACTIVE'),($2,'Customer Two','customer-two@example.test','ACTIVE')`,[u1,u2]);
+await owner.query(`INSERT INTO users(id,first_name,email,status) VALUES
+  ($1,'Customer One','customer-one@example.test','ACTIVE'),
+  ($2,'Customer Two','customer-two@example.test','ACTIVE'),
+  ($3,'Platform Admin','platform-admin@example.test','ACTIVE')`,[u1,u2,admin]);
 for (const [oid,slug,status] of [[org,'customer-active','ACTIVE'],[blockedOrg,'customer-suspended','SUSPENDED'],[hiddenOrg,'customer-unlisted','ACTIVE']]) {
   await owner.query(`INSERT INTO organizations(id,name,slug,country_code,default_currency,default_timezone,status)
     VALUES ($1,$2,$2,'IN','INR','Asia/Kolkata',$3)`,[oid,slug,status]);
 }
 await owner.query('INSERT INTO organization_settings(id,organization_id,public_station_listing) VALUES ($1,$2,false)',[id(),hiddenOrg]);
+await owner.query(`INSERT INTO roles(id,organization_id,key,name,scope,is_system)
+  VALUES ($1,NULL,'SUPER_ADMIN','Super Admin','PLATFORM',true),
+    ($2,$3,'OWNER','Owner','ORGANIZATION',true)`,[platformRole,organizationRole,org]);
+await owner.query('INSERT INTO user_platform_roles(user_id,role_id) VALUES ($1,$2)',[admin,platformRole]);
+await owner.query(`INSERT INTO organization_members(id,organization_id,user_id,role_id,status,access_scope)
+  VALUES ($1,$2,$3,$4,'ACTIVE','ALL_STATIONS')`,[organizationMembership,org,u2,organizationRole]);
 for (const [sid,oid,name,city,lat,lon,isPublic] of [
   [near,org,'Delhi Public','Delhi',28.6,77.2,true],[far,org,'Mumbai Public','Mumbai',19.1,72.9,true],
   [privateStation,org,'Delhi Private','Delhi',28.61,77.21,false],
@@ -110,7 +120,9 @@ const { SessionTokenService } = await import('../dist/modules/auth/session-token
 const { HttpExceptionFilter } = await import('../dist/common/http-exception.filter.js');
 const prisma = new PrismaService();
 const sessions = new SessionTokenService(prisma, Buffer.from(process.env.AUTH_SIGNING_KEY_BASE64, 'base64'));
-const t1 = (await sessions.issue(u1)).accessToken, t2 = (await sessions.issue(u2)).accessToken;
+const t1 = (await sessions.issue(u1)).accessToken;
+let t2 = (await sessions.issue(u2)).accessToken;
+const adminToken = (await sessions.issue(admin)).accessToken;
 const module = await Test.createTestingModule({ imports: [AppModule] }).compile();
 const app = module.createNestApplication<NestFastifyApplication>(new FastifyAdapter());
 app.setGlobalPrefix('api');
@@ -121,6 +133,34 @@ await app.init(); await app.getHttpAdapter().getInstance().ready();
 const call = (method: 'GET'|'POST'|'PATCH'|'DELETE', path: string, payload?: object, token?: string) =>
   app.inject({ method, url: `/api/v1${path}`, payload, headers: token ? { authorization: `Bearer ${token}` } : undefined });
 try {
+  assert.equal((await call('GET','/admin/stats')).statusCode,401);
+  assert.equal((await call('GET','/admin/stats',undefined,t1)).statusCode,403);
+  assert.equal((await call('GET','/admin/stats',undefined,t2)).statusCode,403);
+  const stats = await call('GET','/admin/stats',undefined,adminToken);
+  assert.equal(stats.statusCode,200,stats.body);
+  assert.equal(stats.json().data.users,3);
+  assert.equal(stats.json().data.organizations,3);
+  assert.equal((await call('GET','/admin/dashboard',undefined,adminToken)).statusCode,200);
+  assert.equal((await call('GET','/admin/reports/revenue',undefined,adminToken)).json().data.length,0);
+  const adminUsers = await call('GET','/admin/users?limit=1&page=1',undefined,adminToken);
+  assert.equal(adminUsers.statusCode,200,adminUsers.body);
+  assert.equal(adminUsers.json().meta.total,3);
+  assert.equal(adminUsers.json().data.length,1);
+  assert.equal((await call('GET','/admin/users?limit=101',undefined,adminToken)).statusCode,400);
+  assert.equal((await call('GET','/admin/users?status=CAPTURED',undefined,adminToken)).statusCode,400);
+  assert.equal((await call('GET','/admin/chargers?status=CONNECTED',undefined,adminToken)).statusCode,400);
+  assert.equal((await call('GET','/admin/stations?organizationId='+org,undefined,adminToken)).json().meta.total,3);
+  assert.equal((await call('GET','/admin/chargers/'+d2+'/status',undefined,adminToken)).json().data.connectionStatus,'UNKNOWN');
+  assert.equal((await call('GET','/admin/chargers/'+d1,undefined,adminToken)).body.includes('charge_point_identity'),false);
+  assert.equal((await call('GET','/admin/invoices',undefined,adminToken)).json().meta.total,1);
+  assert.equal((await call('GET','/admin/wallet/transactions',undefined,adminToken)).json().meta.total,1);
+  assert.equal((await call('GET','/admin/audit-logs',undefined,adminToken)).json().meta.total,0);
+  assert.equal((await call('PATCH','/admin/users/'+admin+'/status',{status:'SUSPENDED'},adminToken)).statusCode,409);
+  assert.equal((await call('PATCH','/admin/users/'+u2+'/status',{status:'SUSPENDED'},adminToken)).statusCode,200);
+  assert.equal((await call('GET','/admin/audit-logs',undefined,adminToken)).json().meta.total,1);
+  assert.equal((await call('GET','/admin/stats',undefined,t2)).statusCode,401);
+  assert.equal((await call('PATCH','/admin/users/'+u2+'/status',{status:'ACTIVE'},adminToken)).statusCode,200);
+  t2 = (await sessions.issue(u2)).accessToken;
   const list = await call('GET','/stations');
   assert.equal(list.statusCode,200,list.body);
   assert.deepEqual(list.json().data.map((s: {id:string})=>s.id).sort(),[near,far].sort());
@@ -204,7 +244,15 @@ try {
     connectorId:c1,idempotencyKey:'fixture-start-key' },t1);
   assert.equal(unavailableStart.statusCode,503);
   assert.equal(unavailableStart.json().error.code,'CHARGING_INTEGRATION_UNAVAILABLE');
-  assert.equal((await call('GET',`/stations/${near}/reservation-slots?date=2026-11-20`)).json().data.reservable,false);
+  const disabledSlots = await call('GET',`/stations/${near}/reservation-slots?date=2026-11-20`);
+  assert.equal(disabledSlots.json().data.reservable,false);
+  assert.equal(disabledSlots.json().data.reasonCode,'RESERVATIONS_DISABLED');
+  await owner.query('INSERT INTO organization_settings(id,organization_id,reservation_enabled) VALUES ($1,$2,true)',[id(),org]);
+  await owner.query(`INSERT INTO reservation_policies(id,organization_id,enabled,max_duration_minutes,max_advance_days,no_show_behavior,currency,status)
+    VALUES ($1,$2,true,60,7,'EXPIRE','INR','ACTIVE')`,[id(),org]);
+  const hardwareSlots = await call('GET',`/stations/${near}/reservation-slots?date=2026-11-20`);
+  assert.equal(hardwareSlots.json().data.reasonCode,'HARDWARE_RESERVATION_UNAVAILABLE');
+  assert.deepEqual(hardwareSlots.json().data.slots,[]);
   assert.equal((await call('GET','/reservations',undefined,t1)).json().meta.total,1);
   assert.equal((await call('GET',`/reservations/${reservation}`,undefined,t2)).statusCode,404);
   assert.equal((await call('POST',`/reservations/${reservation}/cancel`,undefined,t1)).statusCode,503);
@@ -256,6 +304,10 @@ try {
   assert.equal(clearedReview.statusCode,200,clearedReview.body);
   assert.equal(clearedReview.json().data.reviewText,null);
   assert.equal((await call('GET',`/stations/${near}/reviews`)).json().meta.total,0);
+  assert.equal((await call('GET','/admin/reviews',undefined,adminToken)).json().meta.total,1);
+  assert.equal((await call('PATCH',`/admin/reviews/${reviewId}/status`,{status:'PUBLISHED'},t1)).statusCode,403);
+  assert.equal((await call('PATCH',`/admin/reviews/${reviewId}/status`,{status:'PUBLISHED'},adminToken)).statusCode,200);
+  assert.equal((await call('GET',`/stations/${near}/reviews`)).json().meta.total,1);
   assert.equal((await call('DELETE',`/reviews/${reviewId}`,undefined,t1)).statusCode,200);
   const ticketCreate = await call('POST','/support/tickets',{
     subject:'Connector question',category:'STATION',stationId:near,message:'Please help' },t1);
@@ -268,6 +320,18 @@ try {
   await owner.query(`INSERT INTO support_messages(id,ticket_id,sender_user_id,message,is_internal)
     VALUES ($1,$2,NULL,'Internal fixture note',true)`, [id(),ticketId]);
   assert.equal((await call('GET',`/support/tickets/${ticketId}`,undefined,t1)).json().data.messages.length,2);
+  assert.equal((await call('GET','/admin/support/tickets',undefined,adminToken)).json().meta.total,1);
+  assert.equal((await call('GET',`/admin/support/tickets/${ticketId}`,undefined,adminToken)).json().data.messages.length,3);
+  assert.equal((await call('POST',`/admin/support/tickets/${ticketId}/messages`,{message:'Admin reply'},adminToken)).statusCode,201);
+  assert.equal((await call('GET',`/support/tickets/${ticketId}`,undefined,t1)).json().data.messages.length,3);
+  assert.equal((await call('PATCH',`/admin/support/tickets/${ticketId}`,{status:'RESOLVED'},adminToken)).statusCode,200);
+  assert.equal((await call('POST',`/admin/support/tickets/${ticketId}/messages`,{message:'Late'},adminToken)).statusCode,409);
+  assert.equal((await call('PATCH',`/admin/organizations/${org}/status`,{status:'SUSPENDED'},adminToken)).statusCode,200);
+  assert.equal((await call('PATCH',`/admin/stations/${near}/status`,{status:'ACTIVE'},adminToken)).statusCode,200);
+  assert.equal((await call('PATCH',`/admin/stations/${near}/status`,{status:'INACTIVE'},adminToken)).statusCode,200);
+  assert.equal((await call('PATCH',`/admin/stations/${near}/status`,{status:'ACTIVE'},adminToken)).statusCode,409);
+  assert.equal((await call('PATCH',`/admin/organizations/${org}/status`,{status:'ACTIVE'},adminToken)).statusCode,200);
+  assert.equal((await call('PATCH',`/admin/stations/${near}/status`,{status:'ACTIVE'},adminToken)).statusCode,200);
   assert.equal((await call('GET','/stations/favorites')).statusCode,401);
   assert.equal((await call('POST',`/stations/${near}/favorite`)).statusCode,401);
   const badVehicle = await call('POST','/vehicles',{ brand:'',model:'X' },t1);
@@ -327,6 +391,11 @@ try {
   assert.ok(openApi.paths['/api/v1/charging/sessions/{id}/live']?.get);
   assert.ok(openApi.paths['/api/v1/charging/sessions/{id}/live']?.get?.responses?.['200']?.content?.['text/event-stream']);
   assert.ok(openApi.paths['/api/v1/support/tickets']?.post);
+  assert.ok(openApi.paths['/api/v1/admin/dashboard']?.get);
+  assert.ok(openApi.paths['/api/v1/admin/users/{id}/status']?.patch);
+  assert.ok(openApi.paths['/api/v1/admin/reports/revenue']?.get);
+  await owner.query('DELETE FROM user_platform_roles WHERE user_id=$1 AND role_id=$2',[admin,platformRole]);
+  assert.equal((await call('GET','/admin/stats',undefined,adminToken)).statusCode,403);
   await app.listen(0, '127.0.0.1');
   const liveUrl = await app.getUrl();
   const liveAbort = new AbortController();

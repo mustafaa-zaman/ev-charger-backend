@@ -2,6 +2,7 @@ import { Injectable, OnApplicationShutdown } from '@nestjs/common';
 import { PrismaPg } from '@prisma/adapter-pg';
 import { Prisma, PrismaClient } from '../generated/prisma/client.js';
 import { env } from '../config/env.js';
+import { ApiException } from '../common/api-exception.js';
 
 @Injectable()
 export class PrismaService implements OnApplicationShutdown {
@@ -71,6 +72,36 @@ export class PrismaService implements OnApplicationShutdown {
       await tx.$queryRaw`SELECT set_config('app.user_id', '', true)`;
       await tx.$queryRaw`SELECT set_config('app.organization_id', '', true)`;
       await tx.$queryRaw`SELECT set_config('app.is_platform_admin', 'true', true)`;
+      return work(tx);
+    });
+  }
+
+  // Platform API entry point: verify an explicit active SUPER_ADMIN assignment
+  // before invoking any caller-supplied query under platform-wide RLS context.
+  async withVerifiedPlatformTransaction<T>(userId: string,
+    work: (tx: Prisma.TransactionClient) => Promise<T>): Promise<T> {
+    if (!this.client) throw new Error('Database is not configured');
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(userId)) {
+      throw new ApiException('PLATFORM_ADMIN_REQUIRED', 'Platform admin role required', 403);
+    }
+    return this.client.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT set_config('app.user_id', ${userId}, true)`;
+      await tx.$queryRaw`SELECT set_config('app.organization_id', '', true)`;
+      // Only the fixed verification query runs with this temporary privilege.
+      await tx.$queryRaw`SELECT set_config('app.is_platform_admin', 'true', true)`;
+      const rows = await tx.$queryRaw<Array<{ allowed: boolean }>>`
+        SELECT EXISTS (
+          SELECT 1 FROM users u
+          JOIN user_platform_roles upr ON upr.user_id = u.id
+          JOIN roles r ON r.id = upr.role_id AND r.scope = upr.role_scope
+          WHERE u.id = ${userId}::uuid AND u.status = 'ACTIVE'
+            AND r.scope = 'PLATFORM' AND r.key = 'SUPER_ADMIN' AND r.is_system
+          FOR SHARE OF u, upr, r
+        ) AS allowed
+      `;
+      if (!rows[0]?.allowed) {
+        throw new ApiException('PLATFORM_ADMIN_REQUIRED', 'Platform admin role required', 403);
+      }
       return work(tx);
     });
   }

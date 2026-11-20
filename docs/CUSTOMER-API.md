@@ -63,7 +63,7 @@ All paths below also use `/api/v1`. Bearer JWT is required except public station
 | GET | `/charging/sessions/:id/events` | Paginated owned lifecycle events; raw event payload is withheld |
 | GET | `/charging/sessions/:id/live` | Bearer-authenticated SSE snapshots from persisted session and latest meter evidence; polls every two seconds and closes at a terminal state or after one minute |
 | GET | `/charging/sessions/:id/summary` | Physical summary and separate payment status; settlement is `null` until proven |
-| GET | `/stations/:id/reservation-slots` | `reservable: false`, empty slots until hardware support is verified |
+| GET | `/stations/:id/reservation-slots` | `reservable: false`, empty slots; reason is `RESERVATIONS_DISABLED` when operator settings/policy are off, otherwise `HARDWARE_RESERVATION_UNAVAILABLE` until hardware support is verified |
 | POST | `/reservations` | 503 `RESERVATION_INTEGRATION_UNAVAILABLE` |
 | GET | `/reservations`, `/reservations/:id` | Paginated owned reservations and detail |
 | POST | `/reservations/:id/cancel` | 503 for owned reservations until hardware cancellation and fee effects are integrated |
@@ -87,4 +87,4 @@ No simulator allowlist or new environment variable is introduced. Charging start
 
 ## Verification
 
-Run `npx prisma validate`, `npm run typecheck`, `npm run build`, `npm run test:auth`, `npm run test:charging`, and `npm run test:ocpp-schema`. The CI workflow migrates disposable PostGIS databases and runs customer HTTP/RLS and OCPP WebSocket fixtures. Each script must only target its isolated disposable database. Organization/Super Admin dashboards, live charger control, payment collection, additional OCPP handlers and OCPI remain future work.
+Run `npx prisma validate`, `npm run typecheck`, `npm run lint`, `npm run build`, `npm run test:auth`, `npm run test:charging`, `npm run test:ocpp-schema`, `npm run test:ocpp-adapters` and `npm run test:coverage`. The CI workflow migrates disposable PostGIS databases and runs customer/Admin HTTP, RLS, financial and OCPP WebSocket fixtures. Each script must only target its isolated disposable database. Platform Super Admin oversight is documented in [Admin API](ADMIN-API.md); Organization/CPO dashboard management, live charger control, payment collection, additional OCPP handlers and OCPI remain future work.
