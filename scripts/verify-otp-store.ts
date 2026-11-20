@@ -5,12 +5,12 @@ import { randomBytes } from 'node:crypto';
 import pg from 'pg';
 import type { OtpDelivery } from '../src/modules/auth/otp-delivery.js';
 
-if (process.env.DB_VERIFY_DATABASE !== 'ev_charger_auth_verify') {
+if (!/^ev_charger_auth_verify(?:_[a-z0-9]+)?$/.test(process.env.DB_VERIFY_DATABASE ?? '')) {
   throw new Error('Use the disposable ev_charger_auth_verify database');
 }
 const ownerUrl = new URL(process.env.MIGRATION_DATABASE_URL!);
 const appUrl = new URL(process.env.DATABASE_URL!);
-ownerUrl.pathname = appUrl.pathname = '/ev_charger_auth_verify';
+ownerUrl.pathname = appUrl.pathname = `/${process.env.DB_VERIFY_DATABASE}`;
 const owner = new pg.Client({ connectionString: ownerUrl.toString() });
 await owner.connect();
 await owner.query('GRANT USAGE ON SCHEMA public TO ev_charger_app');

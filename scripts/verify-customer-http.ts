@@ -3,6 +3,7 @@ import 'dotenv/config';
 import 'reflect-metadata';
 import assert from 'node:assert/strict';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { writeFileSync } from 'node:fs';
 import pg from 'pg';
 import { Test } from '@nestjs/testing';
 import { ValidationPipe, VersioningType } from '@nestjs/common';
@@ -384,6 +385,69 @@ try {
   assert.equal((await call('DELETE',`/vehicles/${vehicleId}`,undefined,t1)).statusCode,200);
   assert.equal((await call('GET',`/vehicles/${vehicleId}`,undefined,t1)).statusCode,404);
   const openApi=SwaggerModule.createDocument(app,new DocumentBuilder().setTitle('Test').setVersion('1').addBearerAuth().build());
+  // Keep the anonymous boundary tied to the routes Nest actually registers.
+  // A new route fails this check until its public/protected decision is explicit.
+  const publicRoutes = new Set([
+    'POST /api/v1/auth/otp/request', 'POST /api/v1/auth/otp/verify',
+    'POST /api/v1/auth/social/nonce', 'POST /api/v1/auth/social',
+    'POST /api/v1/auth/refresh',
+    'GET /api/v1/health/live', 'GET /api/v1/health/ready',
+    'GET /api/v1/promotions',
+    'GET /api/v1/stations', 'GET /api/v1/stations/nearby',
+    'GET /api/v1/stations/{id}', 'GET /api/v1/stations/{id}/chargers',
+    'GET /api/v1/stations/{id}/connectors', 'GET /api/v1/stations/{id}/evses',
+    'GET /api/v1/stations/{id}/availability', 'GET /api/v1/stations/{id}/tariffs',
+    'GET /api/v1/stations/{stationId}/reviews',
+    'GET /api/v1/stations/{stationId}/reservation-slots',
+    'GET /api/v1/tariffs/{id}', 'GET /api/v1/chargers/{id}/status',
+  ]);
+  let routeCount = 0;
+  let protectedRouteCount = 0;
+  let adminRoleChecks = 0;
+  const foundPublic = new Set<string>();
+  const routeRows: string[] = [];
+  for (const [path, methods] of Object.entries(openApi.paths)) {
+    for (const method of ['get', 'post', 'patch', 'put', 'delete'] as const) {
+      if (!methods?.[method]) continue;
+      routeCount++;
+      const key = `${method.toUpperCase()} ${path}`;
+      if (publicRoutes.has(key)) {
+        foundPublic.add(key);
+        routeRows.push(`| ${method.toUpperCase()} | \`${path}\` | Public | — | — | — | — | BLOCKED |`);
+        continue;
+      }
+      const url = path.replace(/\{[^}]+\}/g, id());
+      const anonymous = await app.inject({ method: method.toUpperCase() as 'GET'|'POST'|'PATCH'|'PUT'|'DELETE',
+        url, payload: ['post', 'patch', 'put'].includes(method) ? {} : undefined });
+      assert.equal(anonymous.statusCode, 401, `${key} anonymous: ${anonymous.body}`);
+      protectedRouteCount++;
+      let roleResult = '—';
+      if (path.startsWith('/api/v1/admin/')) {
+        const customer = await app.inject({ method: method.toUpperCase() as 'GET'|'POST'|'PATCH'|'PUT'|'DELETE',
+          url, payload: ['post', 'patch', 'put'].includes(method) ? {} : undefined,
+          headers: { authorization: `Bearer ${t1}` } });
+        assert.equal(customer.statusCode, 403, `${key} customer: ${customer.body}`);
+        adminRoleChecks++;
+        roleResult = 'PASS: customer 403';
+      }
+      routeRows.push(`| ${method.toUpperCase()} | \`${path}\` | JWT | ${path.startsWith('/api/v1/admin/') ? 'SUPER_ADMIN' : 'Authenticated'} | PASS: 401 | ${roleResult} | Not assessed here | BLOCKED |`);
+    }
+  }
+  assert.deepEqual(foundPublic, publicRoutes, 'Public route inventory differs from the approved list');
+  if (process.env.SECURITY_MATRIX_OUTPUT) {
+    writeFileSync(process.env.SECURITY_MATRIX_OUTPUT, [
+      '# Route Security Test Matrix', '',
+      'Generated from the actual NestJS OpenAPI document by `scripts/verify-customer-http.ts`.',
+      'PASS records only the asserted anonymous or platform-role boundary. Ownership,',
+      'cross-tenant, negative-input, concurrency, and side-effect coverage require',
+      'separate route-specific proof; BLOCKED means the full security gate is incomplete.', '',
+      `Routes: ${routeCount}; anonymous denials: ${protectedRouteCount}; admin role denials: ${adminRoleChecks}.`, '',
+      '| Method | Route | Auth | Role | Anonymous test | Role test | Ownership | Full gate |',
+      '| --- | --- | --- | --- | --- | --- | --- | --- |',
+      ...routeRows, '',
+    ].join('\n'));
+  }
+  console.log(`Route security: ${routeCount} routes, ${protectedRouteCount} anonymous denials, ${adminRoleChecks} admin role denials`);
   assert.ok(openApi.paths['/api/v1/stations/nearby']?.get);
   assert.ok(openApi.paths['/api/v1/vehicles']?.post);
   assert.ok(openApi.paths['/api/v1/charging/sessions']?.get);

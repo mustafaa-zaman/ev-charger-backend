@@ -31,6 +31,7 @@ jobs:
           node-version: '22'
           cache: npm
       - run: npm ci
+      - run: npm audit --omit=dev --audit-level=high
       - run: npx prisma validate
       - run: npm run generate
       - run: npm run typecheck
@@ -70,5 +71,6 @@ jobs:
       - run: DB_VERIFY_DATABASE=ev_charger_session_verify npx tsx scripts/verify-session-tokens.ts
       - run: DB_VERIFY_DATABASE=ev_charger_review_verify node scripts/verify-database.mjs
       - run: DB_VERIFY_DATABASE=ev_charger_review_verify npx tsx scripts/verify-rls-context.ts
-      - run: DB_VERIFY_DATABASE=ev_charger_customer_verify npx tsx scripts/verify-customer-http.ts
+      - run: DB_VERIFY_DATABASE=ev_charger_customer_verify SECURITY_MATRIX_OUTPUT=docs/SECURITY-TEST-MATRIX.md npx tsx scripts/verify-customer-http.ts
+      - run: git diff --exit-code -- docs/SECURITY-TEST-MATRIX.md
       - run: DB_VERIFY_DATABASE=ev_charger_ocpp_verify node --import tsx scripts/verify-ocpp-websocket.ts

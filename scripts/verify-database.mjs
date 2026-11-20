@@ -4,8 +4,8 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import pg from 'pg';
 
-if (process.env.DB_VERIFY_DATABASE !== 'ev_charger_review_verify') {
-  throw new Error('Set DB_VERIFY_DATABASE=ev_charger_review_verify for the disposable database');
+if (!/^ev_charger_review_verify(?:_[a-z0-9]+)?$/.test(process.env.DB_VERIFY_DATABASE ?? '')) {
+  throw new Error('Set DB_VERIFY_DATABASE to a disposable ev_charger_review_verify database');
 }
 const url = new URL(process.env.MIGRATION_DATABASE_URL);
 url.pathname = `/${process.env.DB_VERIFY_DATABASE}`;
@@ -72,6 +72,12 @@ try {
     VALUES ($1,$2,$3,'CHARGING',$4,100,'INR','CAPTURED','charge-1')`, [intent, user, orgA, session]);
   await passes(`INSERT INTO payments(id,payment_intent_id,user_id,provider,amount_captured,currency,status)
     VALUES ($1,$2,$3,'test',100,'INR','CAPTURED')`, [payment, intent, user]);
+  // A second provider attempt cannot capture the same intent amount again.
+  await rejects(`INSERT INTO payments(id,payment_intent_id,user_id,provider,amount_captured,currency,status)
+    VALUES ($1,$2,$3,'test',1,'INR','CAPTURED')`, [id(), intent, user], 'P0001');
+  await passes(`INSERT INTO payments(id,payment_intent_id,user_id,provider,amount_captured,currency,status)
+    VALUES ($1,$2,$3,'test',0,'INR','FAILED')`, [id(), intent, user]);
+  await rejects(`UPDATE payment_intents SET amount=99 WHERE id=$1`, [intent], 'P0001');
   await passes(`INSERT INTO refunds(id,payment_id,provider,amount,currency,status,idempotency_key)
     VALUES ($1,$2,'test',40,'INR','PROCESSING','refund-1')`, [refund, payment]);
   await passes(`INSERT INTO invoice_settlements(id,invoice_id,user_id,payment_id,amount_applied,currency,applied_at,idempotency_key)
@@ -125,6 +131,28 @@ try {
     await query('RELEASE SAVEPOINT wallet_tamper');
   }
   await query('COMMIT');
+
+  // Two concurrent provider attempts must serialize on their shared intent.
+  const concurrentIntent = id();
+  await passes(`INSERT INTO payment_intents(id,user_id,organization_id,purpose,charging_session_id,amount,currency,status,idempotency_key)
+    VALUES ($1,$2,$3,'CHARGING',$4,100,'INR','PENDING','concurrent-capture')`,
+  [concurrentIntent, user, orgA, session]);
+  const otherClient = new pg.Client({ connectionString: url.toString() });
+  await otherClient.connect();
+  try {
+    const insertAttempt = (connection, paymentId) => connection.query(
+      `INSERT INTO payments(id,payment_intent_id,user_id,provider,amount_captured,currency,status)
+       VALUES ($1,$2,$3,'test',60,'INR','CAPTURED')`, [paymentId, concurrentIntent, user]);
+    const outcomes = await Promise.allSettled([
+      insertAttempt(client, id()), insertAttempt(otherClient, id()),
+    ]);
+    assert.equal(outcomes.filter((outcome) => outcome.status === 'fulfilled').length, 1);
+    const rejected = outcomes.find((outcome) => outcome.status === 'rejected');
+    assert.equal(rejected?.reason?.code, 'P0001'); checks++;
+    const total = await query('SELECT count(*)::int AS attempts, sum(amount_captured) AS captured FROM payments WHERE payment_intent_id=$1', [concurrentIntent]);
+    assert.equal(total.rows[0].attempts, 1);
+    assert.equal(Number(total.rows[0].captured), 60); checks++;
+  } finally { await otherClient.end(); }
 
   // The application role is deliberately not the table owner or BYPASSRLS.
   await query('GRANT USAGE ON SCHEMA public TO ev_charger_app');

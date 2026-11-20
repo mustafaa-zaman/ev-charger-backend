@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, ParseUUIDPipe, Patch, Post, Query, Req } from '@nestjs/common';
+import { Body, Controller, Get, Param, ParseUUIDPipe, Patch, Post, Query, Req, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { ApiStandardResponse, ResponseMessage } from '../../common/api-response.js';
 import type { AuthenticatedRequest } from '../auth/access.guard.js';
@@ -7,10 +7,12 @@ import { AdminListQueryDto, AdminOrganizationStatusDto, AdminReviewStatusDto,
   AdminUserStatusDto } from './admin.dto.js';
 import { AdminReadService } from './admin-read.service.js';
 import { AdminActionsService } from './admin-actions.service.js';
+import { AdminAccessGuard } from './admin-access.guard.js';
 
 @ApiTags('platform-admin')
 @ApiBearerAuth()
 @ApiStandardResponse()
+@UseGuards(AdminAccessGuard)
 @Controller({ path: 'admin', version: '1' })
 export class AdminController {
   constructor(private readonly reads: AdminReadService, private readonly actions: AdminActionsService) {}

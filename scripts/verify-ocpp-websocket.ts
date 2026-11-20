@@ -9,12 +9,12 @@ import WebSocket from 'ws';
 import { Test } from '@nestjs/testing';
 import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
 
-if (process.env.DB_VERIFY_DATABASE !== 'ev_charger_ocpp_verify') {
+if (!/^ev_charger_ocpp_verify(?:_[a-z0-9]+)?$/.test(process.env.DB_VERIFY_DATABASE ?? '')) {
   throw new Error('Use the disposable OCPP verification database');
 }
 const ownerUrl = new URL(process.env.MIGRATION_DATABASE_URL!);
 const appUrl = new URL(process.env.DATABASE_URL!);
-ownerUrl.pathname = appUrl.pathname = '/ev_charger_ocpp_verify';
+ownerUrl.pathname = appUrl.pathname = `/${process.env.DB_VERIFY_DATABASE}`;
 const owner = new pg.Client({ connectionString: ownerUrl.toString() });
 await owner.connect();
 await owner.query('GRANT USAGE ON SCHEMA public TO ev_charger_app');

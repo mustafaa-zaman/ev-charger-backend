@@ -10,12 +10,12 @@ import { ValidationPipe, VersioningType } from '@nestjs/common';
 import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 
-if (process.env.DB_VERIFY_DATABASE !== 'ev_charger_auth_http_verify') {
+if (!/^ev_charger_auth_http_verify(?:_[a-z0-9]+)?$/.test(process.env.DB_VERIFY_DATABASE ?? '')) {
   throw new Error('Use disposable ev_charger_auth_http_verify database');
 }
 const ownerUrl = new URL(process.env.MIGRATION_DATABASE_URL!);
 const appUrl = new URL(process.env.DATABASE_URL!);
-ownerUrl.pathname = appUrl.pathname = '/ev_charger_auth_http_verify';
+ownerUrl.pathname = appUrl.pathname = `/${process.env.DB_VERIFY_DATABASE}`;
 const owner = new pg.Client({ connectionString: ownerUrl.toString() });
 await owner.connect();
 await owner.query('GRANT USAGE ON SCHEMA public TO ev_charger_app');

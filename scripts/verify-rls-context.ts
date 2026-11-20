@@ -3,12 +3,12 @@ import 'dotenv/config';
 import assert from 'node:assert/strict';
 import pg from 'pg';
 
-if (process.env.DB_VERIFY_DATABASE !== 'ev_charger_review_verify') {
+if (!/^ev_charger_review_verify(?:_[a-z0-9]+)?$/.test(process.env.DB_VERIFY_DATABASE ?? '')) {
   throw new Error('Use the disposable verification database');
 }
 const migrationUrl = new URL(process.env.MIGRATION_DATABASE_URL!);
 const appUrl = new URL(process.env.DATABASE_URL!);
-migrationUrl.pathname = appUrl.pathname = '/ev_charger_review_verify';
+migrationUrl.pathname = appUrl.pathname = `/${process.env.DB_VERIFY_DATABASE}`;
 const owner = new pg.Client({ connectionString: migrationUrl.toString() });
 await owner.connect();
 const organizations = await owner.query<{ id: string; slug: string; user_id: string }>(
