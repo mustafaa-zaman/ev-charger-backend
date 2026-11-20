@@ -15,7 +15,7 @@ This is an interim report, not a release sign-off. The full adversarial security
 | Disposable migration run | 13 migrations applied successfully |
 | Customer/admin HTTP integration suite | Passed on a separate clean database |
 | Full per-route adversarial, stateful and property-based gate | BLOCKED |
-| GitHub Actions status for this change | Not yet observed |
+| GitHub Actions status for `4c8a1ac` | [Run #16 passed](https://github.com/mustafaa-zaman/ev-charger-backend/actions/runs/44687629863) |
 
 Confirmed and fixed in this slice:
 
