@@ -1,0 +1,32 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "redirects": [
+    {
+      "source": "/api/docs",
+      "destination": "/api/docs/",
+      "permanent": false
+    }
+  ],
+  "rewrites": [
+    {
+      "source": "/api/docs/swagger-ui.css",
+      "destination": "https://cdn.jsdelivr.net/npm/swagger-ui-dist@5.34.1/swagger-ui.css"
+    },
+    {
+      "source": "/api/docs/swagger-ui-bundle.js",
+      "destination": "https://cdn.jsdelivr.net/npm/swagger-ui-dist@5.34.1/swagger-ui-bundle.js"
+    },
+    {
+      "source": "/api/docs/swagger-ui-standalone-preset.js",
+      "destination": "https://cdn.jsdelivr.net/npm/swagger-ui-dist@5.34.1/swagger-ui-standalone-preset.js"
+    },
+    {
+      "source": "/api/docs/favicon-16x16.png",
+      "destination": "https://cdn.jsdelivr.net/npm/swagger-ui-dist@5.34.1/favicon-16x16.png"
+    },
+    {
+      "source": "/api/docs/favicon-32x32.png",
+      "destination": "https://cdn.jsdelivr.net/npm/swagger-ui-dist@5.34.1/favicon-32x32.png"
+    }
+  ]
+}
