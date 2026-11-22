@@ -42,7 +42,7 @@ const signGoogle = (nonce: string, email = 'google-http@example.com', subject = 
   .setIssuer('https://accounts.google.com').setAudience('http-google-client')
   .setSubject(subject).setIssuedAt().setExpirationTime('5m').sign(privateKey);
 let deliveredCode = '';
-const emailDelivery = new ResendOtpDelivery('test-only-key', 'example.test',
+const emailDelivery = new ResendOtpDelivery('test-only-key', 'no-reply@example.test',
   (async (_url: string, init?: RequestInit) => {
     const message = JSON.parse(String(init?.body));
     assert.equal(message.from, 'no-reply@example.test');
