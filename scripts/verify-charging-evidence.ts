@@ -184,6 +184,21 @@ try {
     assert.equal((await owner.query(`SELECT count(*)::int AS count FROM outbox_events
       WHERE aggregate_id=$1`,[commandId])).rows[0].count,1);
     console.log('PASS encrypted durable remote start outbox and ACK/physical separation');
+    const { ChargingReconciliationService } =
+      await import('../dist/modules/charging/charging-reconciliation.service.js');
+    const reconciliation=new ChargingReconciliationService(prisma);
+    await owner.query(`UPDATE charging_sessions SET updated_at=now()-interval '3 minutes'
+      WHERE id=$1`,[commandSession]);
+    assert.equal(await reconciliation.scan(),1);
+    assert.equal(await reconciliation.scan(),0); // operator signal is idempotent.
+    const notices=await owner.query(`SELECT event_type,payload FROM outbox_events
+      WHERE aggregate_type='CHARGING_SESSION' AND aggregate_id=$1`,[commandSession]);
+    assert.equal(notices.rows.length,1);
+    assert.equal(notices.rows[0].payload.reason,'COMMAND_OUTCOME_UNCONFIRMED');
+    assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
+      [commandSession])).rows[0].status,'START_REQUESTED');
+    console.log('PASS stalled physical outcome detection without state mutation');
+
 
   } finally {
     await prisma.onApplicationShutdown();
