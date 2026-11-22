@@ -10,8 +10,9 @@ import { env } from '../../config/env.js';
   controllers: [AuthController],
   providers: [AuthService, PrismaOtpChallengeStore,
     { provide: SocialVerifier, useFactory: () => new SocialVerifier() },
-    { provide: OTP_DELIVERY, useFactory: () => env.RESEND_API_KEY && env.RESEND_VERIFIED_DOMAIN
-      ? new ResendOtpDelivery(env.RESEND_API_KEY, env.RESEND_VERIFIED_DOMAIN)
+    { provide: OTP_DELIVERY, useFactory: () => env.RESEND_API_KEY && (env.RESEND_FROM_EMAIL || env.RESEND_VERIFIED_DOMAIN)
+      ? new ResendOtpDelivery(env.RESEND_API_KEY,
+        env.RESEND_FROM_EMAIL ?? `no-reply@${env.RESEND_VERIFIED_DOMAIN}`)
       : new UnconfiguredOtpDelivery() }],
   exports: [AuthService],
 })
