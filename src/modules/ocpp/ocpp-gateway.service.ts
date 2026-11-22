@@ -15,6 +15,7 @@ import { normalizeStatus201 } from './ocpp201.adapter.js';
 import { InvalidStatusEvidenceError } from './status-evidence.js';
 import { InvalidMeterEvidenceError, normalizeMeterValues16, normalizeTransactionEvent201 } from './transaction-evidence.js';
 import { OcppTransactionRepository, UnmatchedTransactionEvidenceError } from './ocpp-transaction.repository.js';
+import { OcppLifecycleService, OcppLifecycleRejectedError } from './ocpp-lifecycle.service.js';
 type UpgradeRequest = IncomingMessage & { ocppProtocol?: string };
 const MAX_FRAME_BYTES = 64 * 1024;
 const HEARTBEAT_INTERVAL_SECONDS = 60;
@@ -42,7 +43,8 @@ export class OcppGatewayService implements OnModuleDestroy {
   };
 
   constructor(private readonly devices: OcppDeviceRepository,
-    private readonly transactions: OcppTransactionRepository) {}
+    private readonly transactions: OcppTransactionRepository,
+    private readonly lifecycle: OcppLifecycleService) {}
 
   // Internal boundary only: authorization, capability checks and durable command
   // creation belong to the charging/orchestration layer added in a later stage.
@@ -186,6 +188,27 @@ export class OcppGatewayService implements OnModuleDestroy {
               this.schemas.validate(identity.version, frame.action, 'Response', payload);
               response = JSON.stringify([3, frame.messageId, payload]);
             }
+          } else if (booted && frame.action === 'Authorize') {
+            const p = frame.payload as { idTag?: string; idToken?: {idToken:string;type:string} };
+            const token = identity.version === '1.6J'
+              ? { value: p.idTag ?? '', type: 'APP' }
+              : { value: p.idToken?.idToken ?? '', type: p.idToken?.type ?? '' };
+            const accepted = await this.lifecycle.authorize(identity, token);
+            const payload = identity.version === '1.6J'
+              ? { idTagInfo: { status: accepted ? 'Accepted' : 'Invalid' } }
+              : { idTokenInfo: { status: accepted ? 'Accepted' : 'Invalid' } };
+            this.schemas.validate(identity.version, frame.action, 'Response', payload);
+            response = JSON.stringify([3, frame.messageId, payload]);
+          } else if (booted && identity.version === '1.6J' && frame.action === 'StartTransaction') {
+            const payload = await this.lifecycle.start16(identity, frame.messageId,
+              frame.payload as Parameters<OcppLifecycleService['start16']>[2]);
+            this.schemas.validate(identity.version, frame.action, 'Response', payload);
+            response = JSON.stringify([3, frame.messageId, payload]);
+          } else if (booted && identity.version === '1.6J' && frame.action === 'StopTransaction') {
+            const payload = await this.lifecycle.stop16(identity, frame.messageId,
+              frame.payload as Parameters<OcppLifecycleService['stop16']>[2]);
+            this.schemas.validate(identity.version, frame.action, 'Response', payload);
+            response = JSON.stringify([3, frame.messageId, payload]);
           } else if (booted && identity.version === '1.6J' && frame.action === 'MeterValues') {
             const evidence = normalizeMeterValues16(frame.payload as Parameters<typeof normalizeMeterValues16>[0]);
             if (!evidence.transactionId) {
@@ -201,11 +224,14 @@ export class OcppGatewayService implements OnModuleDestroy {
           } else if (booted && identity.version === '2.0.1' && frame.action === 'TransactionEvent') {
             const evidence = normalizeTransactionEvent201(
               frame.payload as Parameters<typeof normalizeTransactionEvent201>[0]);
-            // Started/Ended change authoritative session state and require a separate,
-            // durable lifecycle handler. Do not ACK unpersisted physical outcomes.
-            if (evidence.eventType !== 'Updated' || !evidence.connectorNumber || !evidence.evseNumericId) {
-              response = JSON.stringify([4, frame.messageId, 'NotImplemented',
-                'Transaction lifecycle handling is not enabled', {}]);
+            if (evidence.eventType !== 'Updated') {
+              const payload = await this.lifecycle.event201(identity, frame.messageId,
+                frame.payload as Parameters<OcppLifecycleService['event201']>[2]);
+              this.schemas.validate(identity.version, frame.action, 'Response', payload);
+              response = JSON.stringify([3, frame.messageId, payload]);
+            } else if (!evidence.connectorNumber || !evidence.evseNumericId) {
+              response = JSON.stringify([4, frame.messageId, 'PropertyConstraintViolation',
+                'Physical port identity is required', {}]);
             } else {
               await this.transactions.recordMeterEvidence(identity, frame.messageId, frame.action, frame.payload, {
                 protocolTransactionId: evidence.transactionId,
@@ -224,7 +250,8 @@ export class OcppGatewayService implements OnModuleDestroy {
           const code = error instanceof OcppPayloadError ? 'FormationViolation' :
             error instanceof OcppUnsupportedActionError ? 'NotImplemented' :
               error instanceof InvalidStatusEvidenceError || error instanceof InvalidMeterEvidenceError ||
-                error instanceof UnmatchedTransactionEvidenceError ? 'PropertyConstraintViolation' : 'InternalError';
+                error instanceof UnmatchedTransactionEvidenceError ||
+                error instanceof OcppLifecycleRejectedError ? 'PropertyConstraintViolation' : 'InternalError';
           if (code === 'InternalError') this.logger.error({ message: 'OCPP action failed',
             action: frame.action, errorType: error instanceof Error ? error.name : 'UnknownError' });
           response = JSON.stringify([4, frame.messageId, code, 'Request could not be processed', {}]);
