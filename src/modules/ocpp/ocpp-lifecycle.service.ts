@@ -168,7 +168,7 @@ export class OcppLifecycleService {
 
   async stop16(identity: ChargerIdentity, messageId: string, payload: {
     transactionId: number; meterStop: number; timestamp: string;
-  }): Promise<{}> {
+  }): Promise<Record<string, never>> {
     const endedAt = timestamp(payload.timestamp);
     const meterWh = safeMeter(payload.meterStop);
     if (!Number.isSafeInteger(payload.transactionId) || payload.transactionId < 1) {
@@ -193,7 +193,7 @@ export class OcppLifecycleService {
   async event201(identity: ChargerIdentity, messageId: string, payload:
     Parameters<typeof normalizeTransactionEvent201>[0] & {
       idToken?: { idToken: string; type: string };
-    }): Promise<{}> {
+    }): Promise<Record<string, never>> {
     const normalized = normalizeTransactionEvent201(payload);
     if (normalized.eventType === 'Updated') {
       throw new OcppLifecycleRejectedError('Updated handled by metering ingestion');
