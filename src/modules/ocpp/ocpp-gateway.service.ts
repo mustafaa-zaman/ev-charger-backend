@@ -48,6 +48,10 @@ export class OcppGatewayService implements OnModuleDestroy {
 
   // Internal boundary only: authorization, capability checks and durable command
   // creation belong to the charging/orchestration layer added in a later stage.
+  isLocalChargerReady(deviceId: string, version: OcppVersion): boolean {
+    return this.commands.ready(deviceId, version);
+  }
+
   sendCommand(deviceId: string, version: OcppVersion, action: string,
     payload: Record<string, unknown>, timeoutMs?: number): Promise<Record<string, unknown>> {
     return this.commands.sendCommand(deviceId, version, action, payload, timeoutMs);
