@@ -1,15 +1,15 @@
 # OCPP transaction evidence normalization — in progress
 
-This branch adds a **pure, side-effect-free normalization foundation** for OCPP 1.6J MeterValues and OCPP 2.0.1 TransactionEvent.
+This branch adds normalization and a **restricted database-backed metering path** for OCPP 1.6J MeterValues and OCPP 2.0.1 TransactionEvent Updated messages.
 
 - Extracts cumulative `Energy.Active.Import.Register` values into integral Wh without floating-point rounding.
 - Preserves protocol transaction identity, EVSE/connector references (where available), OCPP 2.0.1 sequence number, and reported sample timestamps.
 - Rejects invalid connector IDs, unsupported energy units/multipliers, malformed readings, and ambiguous cumulative samples.
 - Must be used **after** the existing protocol-specific AJV frame validation, not instead of it.
 - Requires authenticated device-to-connector mapping, durable session correlation, deduplication, ordering, transactional persistence, physical outcome proof and reconciliation before connecting it to customer APIs.
-- This code does **not** enable charging, persist events, send commands, or settle payments. Existing 503 safety gates are unchanged.
+- After authenticated boot, valid 1.6J MeterValues and 2.0.1 TransactionEvent Updated frames with cumulative readings may be persisted **only** for a uniquely matching pre-existing active charging session and protocol transaction ID. Writes are atomic and reject orphan, stale or decreasing meter evidence; repeated message IDs are deduplicated under an advisory transaction lock.\n- StartTransaction/StopTransaction/TransactionEvent Started/Ended transitions, authorization, remote control, reconciliation and settlement **are not implemented**. Existing customer 503 safety gates are unchanged.
 
-For now run the isolated regression check using `node --import tsx --test tests/ocpp-transaction-evidence.test.ts`. Full gateway/database integration tests and CI are required before merge.
+For now run the isolated regression check using `node --import tsx --test tests/ocpp-transaction-evidence.test.ts`. Real WebSocket negative tests cover orphaned readings and unhandled starts. A positive persisted-session test, full transaction lifecycle tests, and CI verification are still required before merge.
 
 ## Safe continuation order
 
