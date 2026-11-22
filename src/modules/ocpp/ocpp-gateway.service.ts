@@ -1,4 +1,5 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
+import { OcppCommandRouter } from './ocpp-command-router.js';
 import type { Server as HttpServer, IncomingMessage } from 'node:http';
 import type { Duplex } from 'node:stream';
 import type { TLSSocket } from 'node:tls';
@@ -22,6 +23,7 @@ const HEARTBEAT_TIMEOUT_MS = 3 * HEARTBEAT_INTERVAL_SECONDS * 1_000;
 export class OcppGatewayService implements OnModuleDestroy {
   private readonly logger = new Logger(OcppGatewayService.name);
   private readonly schemas = new OcppSchemaValidator();
+  private readonly commands = new OcppCommandRouter(this.schemas);
   private readonly connections = new Map<string, WebSocket>();
   private readonly disconnectWrites = new Set<Promise<void>>();
   private readonly wss = new WebSocketServer({ noServer: true, maxPayload: MAX_FRAME_BYTES,
@@ -37,6 +39,13 @@ export class OcppGatewayService implements OnModuleDestroy {
   };
 
   constructor(private readonly devices: OcppDeviceRepository) {}
+
+  // Internal boundary only: authorization, capability checks and durable command
+  // creation belong to the charging/orchestration layer added in a later stage.
+  sendCommand(deviceId: string, version: OcppVersion, action: string,
+    payload: Record<string, unknown>, timeoutMs?: number): Promise<Record<string, unknown>> {
+    return this.commands.sendCommand(deviceId, version, action, payload, timeoutMs);
+  }
 
   attach(server: HttpServer): void {
     if (this.server) throw new Error('OCPP gateway already attached');
@@ -90,6 +99,7 @@ export class OcppGatewayService implements OnModuleDestroy {
   private connected(identity: ChargerIdentity, ws: WebSocket): void {
     const previous = this.connections.get(identity.id);
     this.connections.set(identity.id, ws);
+    this.commands.connected(identity.id, identity.version, ws);
     if (previous && previous !== ws) previous.close(1012, 'Replaced by new connection');
     let booted = false;
     const connectedAt = Date.now();
@@ -116,7 +126,12 @@ export class OcppGatewayService implements OnModuleDestroy {
           if (error instanceof OcppFrameError) { ws.close(1002, 'Invalid OCPP frame'); return; }
           throw error;
         }
-        if (frame.type !== 'CALL') { ws.close(1002, 'Unexpected response frame'); return; }
+        if (frame.type !== 'CALL') {
+          if (!this.commands.receiveResponse(identity.id, ws, frame)) {
+            ws.close(1002, 'Unsolicited command response');
+          }
+          return;
+        }
         const fingerprint = createHash('sha256').update(raw).digest('hex');
         const prior = seen.get(frame.messageId);
         if (prior) {
@@ -130,6 +145,7 @@ export class OcppGatewayService implements OnModuleDestroy {
           if (frame.action === 'BootNotification') {
             await this.devices.recordBoot(identity, frame.messageId, frame.payload);
             booted = true;
+            this.commands.bootAccepted(identity.id, ws);
             lastHeartbeatAt = Date.now();
             const payload = { currentTime: new Date().toISOString(), interval: HEARTBEAT_INTERVAL_SECONDS,
               status: 'Accepted' };
@@ -178,6 +194,7 @@ export class OcppGatewayService implements OnModuleDestroy {
     });
     ws.on('close', () => {
       clearInterval(idleCheck);
+      this.commands.disconnected(identity.id, ws);
       if (this.connections.get(identity.id) !== ws) return;
       this.connections.delete(identity.id);
       const write = this.devices.markDisconnected([identity.id]).catch((error: unknown) => this.logger.error({ message: 'Charger disconnect update failed',
@@ -205,6 +222,7 @@ export class OcppGatewayService implements OnModuleDestroy {
     const remainingIds = [...this.connections.keys()];
     const sockets = [...this.connections.values()];
     this.connections.clear();
+    this.commands.shutdown();
     for (const ws of sockets) ws.terminate();
     if (remainingIds.length) {
       await this.devices.markDisconnected(remainingIds);
