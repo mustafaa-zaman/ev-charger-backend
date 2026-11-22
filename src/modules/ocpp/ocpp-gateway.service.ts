@@ -28,6 +28,7 @@ export class OcppGatewayService implements OnModuleDestroy {
   private readonly commands = new OcppCommandRouter(this.schemas);
   private readonly connections = new Map<string, WebSocket>();
   private readonly disconnectWrites = new Set<Promise<void>>();
+  private readonly connectWrites = new Set<Promise<void>>();
   private readonly wss = new WebSocketServer({ noServer: true, maxPayload: MAX_FRAME_BYTES,
     perMessageDeflate: false,
     handleProtocols: (_protocols, request) => (request as UpgradeRequest).ocppProtocol ?? false });
@@ -116,11 +117,21 @@ export class OcppGatewayService implements OnModuleDestroy {
     }, 15_000);
     idleCheck.unref();
     const seen = new Map<string, { fingerprint: string; response: string }>();
-    let chain = this.devices.markConnected(identity.id);
+    let connectionReady = false;
+    const connectWrite = this.devices.markConnected(identity.id).then(() => {
+      connectionReady = true;
+    }).catch((error: unknown) => {
+      this.logger.error({ message: 'Charger connection update failed',
+        errorType: error instanceof Error ? error.name : 'UnknownError' });
+      ws.close(1011, 'Connection state unavailable');
+    });
+    this.connectWrites.add(connectWrite);
+    void connectWrite.finally(() => this.connectWrites.delete(connectWrite));
+    let chain = connectWrite;
     ws.on('message', (data: RawData, isBinary: boolean) => {
       chain = chain.then(async () => {
         // A displaced socket must never commit evidence after its successor connects.
-        if (this.connections.get(identity.id) !== ws) return;
+        if (this.connections.get(identity.id) !== ws || !connectionReady) return;
         if (isBinary) { ws.close(1003, 'Text frames required'); return; }
         const raw = data.toString();
         let frame;
@@ -259,6 +270,9 @@ export class OcppGatewayService implements OnModuleDestroy {
     this.connections.clear();
     this.commands.shutdown();
     for (const ws of sockets) ws.terminate();
+    // Drain in-flight connection writes before final disconnection so a late
+    // connect cannot overwrite the disconnected projection during shutdown.
+    await Promise.allSettled([...this.connectWrites]);
     if (remainingIds.length) {
       await this.devices.markDisconnected(remainingIds);
     }
