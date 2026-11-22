@@ -102,6 +102,11 @@ try {
   assert.equal((await exchange(v16,[2,'status-0','StatusNotification',
     {connectorId:0,errorCode:'NoError',status:'Available'}]))[2],'PropertyConstraintViolation');
   assert.equal((await exchange(v16,[2,'unsupported-16','Reset',{type:'Soft'}]))[2],'NotImplemented');
+  // Valid meter frames must not be accepted without a matching funded/authorized active session.
+  assert.equal((await exchange(v16,[2,'orphan-meter-16','MeterValues',{
+    connectorId:1, transactionId:123456,
+    meterValue:[{timestamp:new Date().toISOString(),sampledValue:[{value:'500',unit:'Wh'}]}],
+  }]))[2],'PropertyConstraintViolation');
 
   // Central system sends a CALL; the charger responds with correlated CALLRESULT.
   const outbound16 = once(v16, 'message');
@@ -146,6 +151,17 @@ try {
   assert.equal((await exchange(v201,[2,'missing-201','StatusNotification',
     {evseId:99,connectorId:1,connectorStatus:'Available',timestamp:new Date().toISOString()}]))[2],
     'PropertyConstraintViolation');
+  // Transaction lifecycle is deliberately held until session state persistence is implemented.
+  assert.equal((await exchange(v201,[2,'orphan-meter-201','TransactionEvent',{
+    eventType:'Updated', timestamp:new Date().toISOString(), triggerReason:'MeterValuePeriodic',
+    seqNo:1, transactionInfo:{transactionId:'orphan-transaction'},
+    evse:{id:1,connectorId:1},
+    meterValue:[{timestamp:new Date().toISOString(),sampledValue:[{value:500}]}],
+  }]))[2],'PropertyConstraintViolation');
+  assert.equal((await exchange(v201,[2,'unhandled-start-201','TransactionEvent',{
+    eventType:'Started', timestamp:new Date().toISOString(), triggerReason:'CablePluggedIn',
+    seqNo:0, transactionInfo:{transactionId:'unhandled-transaction'}, evse:{id:1,connectorId:1},
+  }]))[2],'NotImplemented');
   assert.equal((await exchange(v201,[2,'bad-201','BootNotification',{
     chargePointVendor:'Fixture',chargePointModel:'Wrong Version',
   }]))[2],'FormationViolation');
