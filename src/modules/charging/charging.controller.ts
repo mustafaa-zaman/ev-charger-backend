@@ -2,7 +2,7 @@ import { Body, Controller, Get, HttpCode, HttpStatus, Inject, Param, ParseUUIDPi
 import { ApiBearerAuth, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { ApiDataResponse, ApiErrorResponseDto, ResponseMessage, SkipResponseWrap } from '../../common/api-response.js';
 import type { AuthenticatedRequest } from '../auth/access.guard.js';
-import { ChargingEventResponseDto, ChargingListQueryDto, ChargingSessionResponseDto, ChargingStartDto, ChargingStopDto,
+import { ChargingEventResponseDto, ChargingListQueryDto, ChargingSessionResponseDto, ChargingStartDto,
   ChargingSummaryResponseDto, MeterValueResponseDto, QrResolvedResponseDto, QrResolveDto } from './charging.dto.js';
 import { ChargingService } from './charging.service.js';
 import { ChargingSessionOwnershipGuard } from './charging-session-ownership.guard.js';
@@ -18,11 +18,6 @@ export class ChargingController {
   @Post('sessions/start') @ApiOperation({ summary: 'Disabled until an approved charger target is available' })
   @ApiResponse({ status: 503, type: ApiErrorResponseDto })
   start(@Body() _body: ChargingStartDto) { return this.charging.start(); }
-
-  @Post('sessions/:id/stop') @ApiOperation({ summary: 'Disabled until an approved charger target is available' })
-  @ApiResponse({ status: 503, type: ApiErrorResponseDto })
-  stop(@Req() request: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string,
-    @Body() _body: ChargingStopDto) { return this.charging.stop(request.auth!.userId, id); }
 
   @Get('sessions') @ApiOperation({ summary: 'My persisted charging sessions' })
   @ApiDataResponse(ChargingSessionResponseDto, { array: true, paginated: true })
