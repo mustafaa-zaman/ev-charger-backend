@@ -141,10 +141,24 @@ try {
       charging_token_id,authorization_id,status,start_source)
       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'START_REQUESTED','APP')`,
       [commandSession,ids.org,ids.user,ids.station,ids.device,ids.evse,ids.connector,tokenId,authId]);
+    // A valid charger token alone is NOT enough to energize hardware:
+    // remote start additionally requires a verified provider authorization.
+    const fundingIntent=randomUUID(),fundingPayment=randomUUID();
+    await owner.query(`INSERT INTO payment_intents(
+      id,user_id,organization_id,purpose,charging_session_id,amount,currency,status,
+      idempotency_key,expires_at)
+      VALUES ($1,$2,$3,'CHARGING',$4,100,'INR','AUTHORIZED','funding-test-123',now()+interval '1 hour')`,
+      [fundingIntent,ids.user,ids.org,commandSession]);
+    await owner.query(`INSERT INTO payments(
+      id,payment_intent_id,user_id,provider,amount_authorized,amount_captured,
+      currency,status,authorized_at)
+      VALUES ($1,$2,$3,'test',100,0,'INR','AUTHORIZED',now())`,
+      [fundingPayment,fundingIntent,ids.user]);
     process.env.OCPP_COMMAND_KEY_BASE64=randomBytes(32).toString('base64');
     const { OcppCommandOutbox } = await import('../dist/modules/ocpp/ocpp-command-outbox.service.js');
     const calls:{action:string;payload:unknown}[]=[];
-    const gateway={sendCommand:async (_device:string,_version:string,action:string,payload:unknown)=>{
+    const gateway={isLocalChargerReady:(_device:string,_version:string)=>true,
+      sendCommand:async (_device:string,_version:string,action:string,payload:unknown)=>{
       calls.push({action,payload});return {status:'Accepted'};
     }};
     const outbox=new OcppCommandOutbox(prisma,gateway as never);
