@@ -1,0 +1,144 @@
+import { Injectable } from '@nestjs/common';
+import { Prisma } from '../../generated/prisma/client.js';
+import { PrismaService } from '../../database/prisma.service.js';
+import type { ChargerEvidence } from './contract.js';
+import { decideChargingTransition, type LifecycleInput, type ChargingStatus } from './lifecycle.js';
+
+export class UnmatchedChargingEvidenceError extends Error {}
+
+// Internal hardware evidence persistence. Must be called only from a trusted,
+// authenticated OCPP adapter or the explicitly selected synthetic simulator.
+@Injectable()
+export class ChargingEvidenceStore {
+  constructor(private readonly prisma: PrismaService) {}
+
+  async ingest(evidence: ChargerEvidence): Promise<void> {
+    if (!evidence.eventKey || evidence.eventKey.length > 200 ||
+        !Number.isFinite(evidence.occurredAt.getTime())) {
+      throw new UnmatchedChargingEvidenceError('Invalid evidence key or timestamp');
+    }
+    const meter = 'meterWh' in evidence ? this.parseWh(evidence.meterWh) : undefined;
+    await this.prisma.withPlatformTransaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM charging_sessions WHERE id = ${evidence.sessionId}::uuid FOR UPDATE`;
+      const session = await tx.chargingSession.findUnique({
+        where: { id: evidence.sessionId },
+        select: { id: true, status: true, organization_id: true, station_id: true,
+          charging_device_id: true, evse_id: true, connector_id: true, authorization_id: true,
+          protocol_transaction_id: true, started_at: true, start_meter_wh: true },
+      });
+      if (!session || session.organization_id !== evidence.port.organizationId ||
+          session.station_id !== evidence.port.stationId ||
+          session.charging_device_id !== evidence.port.deviceId ||
+          session.evse_id !== evidence.port.evseId ||
+          session.connector_id !== evidence.port.connectorId) {
+        throw new UnmatchedChargingEvidenceError('Session or physical port does not match');
+      }
+      const prior = await tx.chargingSessionEvent.findMany({
+        where: { charging_session_id: session.id, event_data: {
+          path: ['eventKey'], equals: evidence.eventKey,
+        } }, select: { event_data: true }, take: 2,
+      });
+      if (prior.length) {
+        if (prior.length > 1) throw new UnmatchedChargingEvidenceError('Ambiguous evidence replay');
+        const data = prior[0]!.event_data as Record<string, unknown>;
+        if (data.type !== evidence.type || data.protocolTransactionId !==
+          ('protocolTransactionId' in evidence ? evidence.protocolTransactionId ?? null : null) ||
+          data.meterWh !== (meter?.toString() ?? null)) {
+          throw new UnmatchedChargingEvidenceError('Evidence key reused with changed data');
+        }
+        return;
+      }
+      const transactionId = 'protocolTransactionId' in evidence ?
+        evidence.protocolTransactionId : undefined;
+      if (evidence.type === 'TRANSACTION_STARTED') {
+        if (!session.authorization_id) {
+          throw new UnmatchedChargingEvidenceError('No approved session authorization');
+        }
+        const authorization = await tx.chargingAuthorization.findUnique({
+          where: { id: session.authorization_id },
+          select: { status: true, authorized_at: true, expires_at: true },
+        });
+        if (!authorization || authorization.status !== 'AUTHORIZED' ||
+            !authorization.authorized_at || authorization.expires_at <= evidence.occurredAt) {
+          throw new UnmatchedChargingEvidenceError('Session authorization is invalid');
+        }
+        if (session.protocol_transaction_id && session.protocol_transaction_id !== transactionId) {
+          throw new UnmatchedChargingEvidenceError('Transaction identity conflict');
+        }
+      } else if (transactionId && session.protocol_transaction_id !== transactionId) {
+        throw new UnmatchedChargingEvidenceError('Transaction identity conflict');
+      }
+      const input: LifecycleInput = evidence.type === 'PHYSICAL_FAILURE' ?
+        { type: 'PHYSICAL_FAILURE', physicalOutcomeConfirmed: evidence.physicalOutcomeConfirmed } :
+        { type: evidence.type };
+      const decision = decideChargingTransition(session.status as ChargingStatus, input);
+      const prev = await tx.meterValue.findFirst({
+        where: { charging_session_id: session.id,
+          measurand: 'Energy.Active.Import.Register' },
+        select: { measured_at: true, value: true },
+        orderBy: [{ measured_at: 'desc' }, { id: 'desc' }],
+      });
+      if (meter !== undefined && (meter < 0n ||
+          (prev && (meter < BigInt(prev.value.toFixed(0)) ||
+            evidence.occurredAt < prev.measured_at)) ||
+          (session.start_meter_wh && meter < BigInt(session.start_meter_wh.toFixed(0))))) {
+        throw new UnmatchedChargingEvidenceError('Stale or decreasing energy reading');
+      }
+      if (evidence.type === 'TRANSACTION_ENDED' && (!session.start_meter_wh || meter === undefined)) {
+        // Initial meter 0 is valid, but null means the baseline was never recorded.
+        if (session.start_meter_wh === null || meter === undefined) {
+          throw new UnmatchedChargingEvidenceError('Final and initial meters are required');
+        }
+      }
+      const updates: Prisma.ChargingSessionUpdateInput = { status: decision.status };
+      if (evidence.type === 'TRANSACTION_STARTED') {
+        updates.protocol_transaction_id = evidence.protocolTransactionId;
+        updates.started_at = evidence.occurredAt;
+        updates.start_meter_wh = meter!.toString();
+      } else if (evidence.type === 'TRANSACTION_ENDED') {
+        const baseline = BigInt(session.start_meter_wh!.toFixed(0));
+        const energyWh = meter! - baseline;
+        if (energyWh < 0n) throw new UnmatchedChargingEvidenceError('Negative delivered energy');
+        updates.stopped_at = evidence.occurredAt;
+        updates.completed_at = evidence.occurredAt;
+        updates.end_meter_wh = meter!.toString();
+        updates.energy_kwh = new Prisma.Decimal(energyWh.toString()).div(1000);
+        if (session.started_at) {
+          const duration = evidence.occurredAt.getTime() - session.started_at.getTime();
+          if (duration < 0) throw new UnmatchedChargingEvidenceError('End predates start');
+          updates.duration_seconds = BigInt(Math.floor(duration / 1000));
+        }
+      } else if (evidence.type === 'PHYSICAL_FAILURE' && evidence.physicalOutcomeConfirmed) {
+        updates.failure_code = 'CONFIRMED_PHYSICAL_FAILURE';
+        updates.failure_reason = evidence.reason;
+      }
+      await tx.chargingSession.update({ where: { id: session.id }, data: updates });
+      await tx.chargingSessionEvent.create({ data: {
+        charging_session_id: session.id, organization_id: session.organization_id,
+        event_type: evidence.type, previous_status: session.status,
+        new_status: decision.status,
+        event_data: { eventKey: evidence.eventKey, type: evidence.type,
+          protocolTransactionId: transactionId ?? null, meterWh: meter?.toString() ?? null,
+          requiresReconciliation: decision.requiresReconciliation } as Prisma.InputJsonValue,
+        occurred_at: evidence.occurredAt, source: evidence.source,
+      } });
+      if (meter !== undefined) {
+        await tx.meterValue.create({ data: {
+          organization_id: session.organization_id, charging_session_id: session.id,
+          charging_device_id: session.charging_device_id, station_id: session.station_id,
+          evse_id: session.evse_id, connector_id: session.connector_id,
+          measured_at: evidence.occurredAt, measurand: 'Energy.Active.Import.Register',
+          value: meter.toString(), unit: 'Wh', source_protocol: evidence.source,
+          source_message_key: evidence.eventKey,
+        } });
+      }
+    });
+  }
+
+  private parseWh(value: string): bigint {
+    if (!/^(0|[1-9]\\d*)$/.test(value)) {
+      throw new UnmatchedChargingEvidenceError('Cumulative meter must be whole nonnegative Wh');
+    }
+    return BigInt(value);
+  }
+}
