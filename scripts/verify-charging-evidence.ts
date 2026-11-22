@@ -165,6 +165,11 @@ try {
     const idempotencyKey='verified-outbox-123';
     const outboxInput={sessionId:commandSession,action:'REMOTE_START' as const,
       idempotencyKey,requestedByUserId:ids.user,token};
+    await owner.query("UPDATE payment_intents SET status='PENDING' WHERE id=$1",
+      [fundingIntent]);
+    await assert.rejects(outbox.enqueue(outboxInput),/payment hold/i);
+    await owner.query("UPDATE payment_intents SET status='AUTHORIZED' WHERE id=$1",
+      [fundingIntent]);
     const commandId=await outbox.enqueue(outboxInput);
     assert.equal(await outbox.enqueue(outboxInput),commandId);
     const queued=(await owner.query(`SELECT status,command_payload FROM charger_commands
@@ -198,6 +203,25 @@ try {
     assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
       [commandSession])).rows[0].status,'START_REQUESTED');
     console.log('PASS stalled physical outcome detection without state mutation');
+    // A pending command that aged out is never sent again by a reconnecting worker.
+    const staleCommand=randomUUID();
+    await owner.query(`INSERT INTO charger_commands(
+      id,organization_id,charging_device_id,charging_session_id,command_type,
+      protocol_version,command_payload,status,idempotency_key,requested_by_user_id,
+      requested_at,expires_at)
+      VALUES($1,$2,$3,$4,'REMOTE_START','1.6J','{}'::jsonb,'PENDING',
+        'expired-fixture-123',$5,now()-interval '4 minutes',now()-interval '2 minutes')`,
+      [staleCommand,ids.org,ids.device,commandSession,ids.user]);
+    assert.equal(await outbox.reconcileExpired(),1);
+    assert.equal((await owner.query('SELECT status FROM charger_commands WHERE id=$1',
+      [staleCommand])).rows[0].status,'UNKNOWN');
+    assert.equal(await outbox.reconcileExpired(),0);
+    assert.equal((await owner.query(`SELECT count(*)::int AS count FROM outbox_events
+      WHERE aggregate_id=$1 AND event_type='OCPP_COMMAND_RECONCILIATION_REQUIRED'`,
+      [staleCommand])).rows[0].count,1);
+    assert.equal(calls.length,1);
+    console.log('PASS expired pending commands become UNKNOWN without replay');
+
 
 
   } finally {
