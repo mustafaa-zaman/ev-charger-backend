@@ -96,7 +96,7 @@ export class OcppLifecycleService {
   }
 
   private authorized(session: SessionMatch, token: TokenIdentity, at: Date): boolean {
-    if (!token.value || (token.type !== 'RFID' && token.type !== 'APP' && token.type !== 'OTHER') ||
+    if (!token.value || !['RFID','APP','OTHER','Central','ISO14443','ISO15693','KeyCode'].includes(token.type) ||
         !session.charging_token || !session.authorization) return false;
     const hash = createHash('sha256').update(token.value).digest('hex');
     return session.charging_token.token_uid_hash === hash &&
