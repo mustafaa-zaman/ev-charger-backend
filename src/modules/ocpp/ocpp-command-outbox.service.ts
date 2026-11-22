@@ -1,0 +1,273 @@
+import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from 'node:crypto';
+import { Injectable, Logger } from '@nestjs/common';
+import { Prisma } from '../../generated/prisma/client.js';
+import { PrismaService } from '../../database/prisma.service.js';
+import { OcppGatewayService } from './ocpp-gateway.service.js';
+import type { OcppVersion } from './schema-validator.js';
+
+export class UnsafeOcppCommandError extends Error {}
+
+type CommandKind = 'REMOTE_START' | 'REMOTE_STOP';
+type EncryptionEnvelope = {
+  nonce: string; ciphertext: string; tag: string;
+};
+type PreparedCommand = {
+  action: string;
+  connectorNumber?: number;
+  evseNumericId?: number;
+  protocolTransactionId?: string;
+  encryptedToken?: EncryptionEnvelope;
+  tokenFingerprint?: string;
+  remoteStartId?: number;
+};
+
+function commandKey(): Buffer {
+  const raw = process.env.OCPP_COMMAND_KEY_BASE64;
+  const key = raw && /^[A-Za-z0-9+/]+={0,2}$/.test(raw) ? Buffer.from(raw, 'base64') : Buffer.alloc(0);
+  if (key.length !== 32) {
+    throw new UnsafeOcppCommandError('OCPP command encryption key must be a 32-byte base64 secret');
+  }
+  return key;
+}
+function encryptToken(token: string, aad: string): EncryptionEnvelope {
+  if (!token || token.length > 36) throw new UnsafeOcppCommandError('Invalid short-lived remote token');
+  const iv = randomBytes(12);
+  const cipher = createCipheriv('aes-256-gcm', commandKey(), iv);
+  cipher.setAAD(Buffer.from(aad));
+  const ciphertext = Buffer.concat([cipher.update(token, 'utf8'), cipher.final()]);
+  return {
+    nonce: iv.toString('base64'), ciphertext: ciphertext.toString('base64'),
+    tag: cipher.getAuthTag().toString('base64'),
+  };
+}
+function decryptToken(envelope: EncryptionEnvelope, aad: string): string {
+  const decipher = createDecipheriv('aes-256-gcm', commandKey(), Buffer.from(envelope.nonce, 'base64'));
+  decipher.setAAD(Buffer.from(aad));
+  decipher.setAuthTag(Buffer.from(envelope.tag, 'base64'));
+  return Buffer.concat([decipher.update(Buffer.from(envelope.ciphertext, 'base64')),
+    decipher.final()]).toString('utf8');
+}
+
+@Injectable()
+export class OcppCommandOutbox {
+  private readonly logger = new Logger(OcppCommandOutbox.name);
+  constructor(private readonly prisma: PrismaService,
+    private readonly gateway: OcppGatewayService) {}
+
+  // Internal orchestration only. A public caller must never be permitted to
+  // send arbitrary commands or supply arbitrary charger IDs.
+  async enqueue(input: {
+    sessionId: string;
+    action: CommandKind;
+    idempotencyKey: string;
+    requestedByUserId: string;
+    token?: string;
+  }): Promise<string> {
+    if (!/^[a-zA-Z0-9:_-]{8,120}$/.test(input.idempotencyKey)) {
+      throw new UnsafeOcppCommandError('Invalid scoped idempotency key');
+    }
+    // Fail closed if the encryption key is missing (even for stop), so all
+    // command envelopes use an unambiguous deployment security contract.
+    commandKey();
+    const now = new Date();
+    return this.prisma.withPlatformTransaction(async (tx) => {
+      const session = await tx.chargingSession.findUnique({ where: { id: input.sessionId },
+        select: { id: true, organization_id: true, user_id: true, charging_device_id: true,
+          connector_id: true, protocol_transaction_id: true, status: true,
+          charging_token: {select:{ token_uid_hash:true, status:true }},
+          authorization: {select:{ status:true, authorized_at:true, expires_at:true }},
+          connector: {select:{connector_number:true, evse:{select:{evse_numeric_id:true}}}},
+          },
+      });
+      if (!session || session.user_id !== input.requestedByUserId ||
+          (input.action === 'REMOTE_START' ? session.status !== 'START_REQUESTED' :
+            session.status !== 'STOP_REQUESTED')) {
+        throw new UnsafeOcppCommandError('No owned session in the required command state');
+      }
+      const device = await tx.chargingDevice.findUnique({
+        where: { id: session.charging_device_id },
+        select: { protocol_version: true, commissioned_at: true, connection_status: true,
+          security_profile: true, last_heartbeat_at: true,
+          station: {select:{status:true,organization:{select:{status:true}}}},
+        },
+      });
+      if (!device || !device.commissioned_at || device.security_profile !== 2 ||
+          device.station.status !== 'ACTIVE' || device.station.organization.status !== 'ACTIVE' ||
+          device.connection_status !== 'CONNECTED' || !device.last_heartbeat_at ||
+          now.getTime() - device.last_heartbeat_at.getTime() > 180_000 ||
+          (device.protocol_version !== '1.6J' && device.protocol_version !== '2.0.1')) {
+        throw new UnsafeOcppCommandError('Charger not verified and ready');
+      }
+      const capability = await tx.chargerCapability.findFirst({ where: {
+        charging_device_id: session.charging_device_id,
+        capability_key: input.action === 'REMOTE_START' ? 'remoteStart' : 'remoteStop',
+        is_supported: true, verified_at: { not: null },
+      }, select: { id: true } });
+      if (!capability) throw new UnsafeOcppCommandError('Remote command capability is not verified');
+      if (input.action === 'REMOTE_START') {
+        const auth = session.authorization, token = session.charging_token;
+        const tokenFingerprint = input.token ?
+          createHash('sha256').update(input.token).digest('hex') : '';
+        if (!auth || auth.status !== 'AUTHORIZED' || !auth.authorized_at ||
+            auth.authorized_at > now || auth.expires_at <= now ||
+            !token || token.status !== 'ACTIVE' || token.token_uid_hash !== tokenFingerprint) {
+          throw new UnsafeOcppCommandError('Funding/authorization or registered token missing');
+        }
+      } else if (!session.protocol_transaction_id) {
+        throw new UnsafeOcppCommandError('Physical transaction ID required before stop');
+      }
+      const idempotency = `${input.action}:${input.idempotencyKey}`;
+      const existing = await tx.chargerCommand.findFirst({ where: {
+        charging_device_id: session.charging_device_id, idempotency_key: idempotency,
+      }, select: { id:true,charging_session_id:true,command_type:true,command_payload:true } });
+      if (existing) {
+        const previous = existing.command_payload as Record<string, unknown>;
+        const hash = input.token ? createHash('sha256').update(input.token).digest('hex') : undefined;
+        if (existing.charging_session_id !== session.id || existing.command_type !== input.action ||
+            (hash !== undefined && previous.tokenFingerprint !== hash)) {
+          throw new UnsafeOcppCommandError('Idempotency key reused for different action or session');
+        }
+        return existing.id;
+      }
+      const commandId = randomUUID();
+      const version = device.protocol_version as OcppVersion;
+      const payload: PreparedCommand = {
+        action: version === '1.6J'
+          ? (input.action === 'REMOTE_START' ? 'RemoteStartTransaction' : 'RemoteStopTransaction')
+          : (input.action === 'REMOTE_START' ? 'RequestStartTransaction' : 'RequestStopTransaction'),
+      };
+      if (input.action === 'REMOTE_START') {
+        payload.connectorNumber = session.connector.connector_number;
+        payload.evseNumericId = session.connector.evse.evse_numeric_id ?? undefined;
+        payload.tokenFingerprint = createHash('sha256').update(input.token!).digest('hex');
+        payload.encryptedToken = encryptToken(input.token!, `${commandId}:${session.id}`);
+        if (version === '2.0.1') {
+          const number = await tx.$queryRaw<Array<{ id: number }>>`
+            SELECT nextval('ocpp201_remote_start_id_seq')::integer AS id`;
+          if (!number[0]?.id) throw new UnsafeOcppCommandError('Remote start identifier exhausted');
+          payload.remoteStartId = number[0].id;
+        }
+      } else {
+        payload.protocolTransactionId = session.protocol_transaction_id!;
+        if (version === '1.6J' &&
+            (!/^[1-9]\\d*$/.test(session.protocol_transaction_id!) ||
+              !Number.isSafeInteger(Number(session.protocol_transaction_id)))) {
+          throw new UnsafeOcppCommandError('Invalid 1.6 physical transaction ID');
+        }
+      }
+      await tx.chargerCommand.create({ data: {
+        id: commandId, organization_id: session.organization_id,
+        charging_device_id: session.charging_device_id,
+        charging_session_id: session.id, command_type: input.action, protocol_version: version,
+        command_payload: payload as unknown as Prisma.InputJsonValue,
+        status: 'PENDING', idempotency_key: idempotency,
+        requested_by_user_id: session.user_id, requested_at: now,
+        expires_at: new Date(now.getTime() + 30_000),
+      } });
+      await tx.outboxEvent.create({ data: {
+        aggregate_type: 'CHARGER_COMMAND', aggregate_id: commandId,
+        event_type: 'CHARGER_COMMAND_QUEUED',
+        payload: { commandId }, occurred_at: now,
+      } });
+      return commandId;
+    });
+  }
+
+  /**
+   * Claims a command *before* the network write. A crash between claim and
+   * response leaves it in SENDING until reconcileExpired(), never auto-resends.
+   */
+  async dispatch(commandId: string): Promise<void> {
+    const command = await this.prisma.withPlatformTransaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM charger_commands
+        WHERE id = ${commandId}::uuid FOR UPDATE`;
+      const row = await tx.chargerCommand.findUnique({where:{id:commandId}});
+      if (!row || row.status !== 'PENDING') return null;
+      const now = new Date();
+      if (row.expires_at && row.expires_at <= now) {
+        await tx.chargerCommand.update({where:{id:row.id},data:{
+          status:'UNKNOWN', error_code:'EXPIRED_BEFORE_SEND',
+        }});
+        await tx.outboxEvent.create({data:{
+          aggregate_type:'CHARGER_COMMAND',aggregate_id:row.id,
+          event_type:'OCPP_COMMAND_RECONCILIATION_REQUIRED',
+          payload:{commandId:row.id,reason:'EXPIRED_BEFORE_SEND'},occurred_at:now,
+        }});
+        return null;
+      }
+      await tx.chargerCommand.update({where:{id:row.id},data:{
+        status:'SENDING', sent_at:now,
+      }});
+      return row;
+    });
+    if (!command) return;
+    const payload = command.command_payload as PreparedCommand;
+    const version = command.protocol_version as OcppVersion;
+    try {
+      let outbound: Record<string, unknown>;
+      if (command.command_type === 'REMOTE_START') {
+        if (!payload.encryptedToken || !command.charging_session_id) {
+          throw new UnsafeOcppCommandError('Missing encrypted token');
+        }
+        const token = decryptToken(payload.encryptedToken,
+          `${command.id}:${command.charging_session_id}`);
+        outbound = version === '1.6J'
+          ? {idTag:token,connectorId:payload.connectorNumber}
+          : {idToken:{idToken:token,type:'Central'},remoteStartId:payload.remoteStartId,
+              evseId:payload.evseNumericId};
+      } else {
+        outbound = version === '1.6J'
+          ? {transactionId:Number(payload.protocolTransactionId)}
+          : {transactionId:payload.protocolTransactionId};
+      }
+      const result = await this.gateway.sendCommand(
+        command.charging_device_id, version, payload.action, outbound, 15_000);
+      const accepted = result.status === 'Accepted';
+      await this.prisma.withPlatformTransaction(async (tx) => {
+        await tx.chargerCommand.updateMany({where:{id:command.id,status:'SENDING'},data:{
+          status:accepted?'ACKNOWLEDGED':'REJECTED',
+          acknowledged_at:new Date(),
+          ...(accepted?{}:{error_code:'CHARGER_REJECTED'}),
+        }});
+      });
+    } catch (error) {
+      this.logger.warn({message:'Remote charger command requires reconciliation',
+        errorType:error instanceof Error?error.name:'UnknownError'});
+      await this.prisma.withPlatformTransaction(async (tx) => {
+        const updated = await tx.chargerCommand.updateMany({
+          where:{id:command.id,status:'SENDING'},data:{
+            status:'UNKNOWN', error_code:'COMMAND_OUTCOME_UNKNOWN',
+          },
+        });
+        if (updated.count) {
+          await tx.outboxEvent.create({data:{
+            aggregate_type:'CHARGER_COMMAND',aggregate_id:command.id,
+            event_type:'OCPP_COMMAND_RECONCILIATION_REQUIRED',
+            payload:{commandId:command.id,reason:'COMMAND_OUTCOME_UNKNOWN'},
+            occurred_at:new Date(),
+          }});
+        }
+      });
+    }
+  }
+
+  async reconcileExpired(): Promise<number> {
+    return this.prisma.withPlatformTransaction(async (tx) => {
+      const stale = await tx.chargerCommand.findMany({
+        where:{status:'SENDING',sent_at:{lt:new Date(Date.now()-60_000)}},
+        take:100,select:{id:true},
+      });
+      for (const row of stale) {
+        const updated = await tx.chargerCommand.updateMany({
+          where:{id:row.id,status:'SENDING'},data:{status:'UNKNOWN',error_code:'SENDING_STALE'},
+        });
+        if (updated.count) await tx.outboxEvent.create({data:{
+          aggregate_type:'CHARGER_COMMAND',aggregate_id:row.id,
+          event_type:'OCPP_COMMAND_RECONCILIATION_REQUIRED',
+          payload:{commandId:row.id,reason:'SENDING_STALE'},occurred_at:new Date(),
+        }});
+      }
+      return stale.length;
+    });
+  }
+}
