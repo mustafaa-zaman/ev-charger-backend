@@ -34,13 +34,19 @@ test('2.0.1 TransactionEvent extracts stable transaction, sequence and meter evi
     eventType: 'Updated', timestamp: '2026-11-23T00:00:00Z', triggerReason: 'MeterValuePeriodic',
     seqNo: 3, transactionInfo: { transactionId: 'tx-17' }, evse: { id: 2, connectorId: 1 },
     meterValue: [{ timestamp: '2026-11-23T00:00:01Z',
-      sampledValue: [{ value: '12.345', measurand: 'Energy.Active.Import.Register',
+      sampledValue: [{ value: 12.345, measurand: 'Energy.Active.Import.Register',
         unitOfMeasure: { unit: 'kWh' } }] }],
   });
   assert.equal(event.transactionId, 'tx-17');
   assert.equal(event.sequenceNumber, 3);
   assert.equal(event.evseNumericId, 2);
   assert.equal(event.samples[0]!.meterWh, 12345n);
+  assert.throws(() => normalizeTransactionEvent201({
+    eventType: 'Updated', timestamp: '2026-11-23T00:00:00Z', triggerReason: 'MeterValuePeriodic',
+    seqNo: 4, transactionInfo: { transactionId: 'tx-17' },
+    meterValue: [{ timestamp: '2026-11-23T00:00:01Z',
+      sampledValue: [{ value: '12.345', measurand: 'Energy.Active.Import.Register' }] }],
+  }), InvalidMeterEvidenceError);
   assert.throws(() => normalizeTransactionEvent201({
     eventType: 'Started', timestamp: 'bad', triggerReason: 'Authorized',
     seqNo: 0, transactionInfo: { transactionId: 'tx' },
