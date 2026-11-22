@@ -1,0 +1,45 @@
+import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import { OcppCommandOutbox } from './ocpp-command-outbox.service.js';
+
+// Opt-in to avoid multiple instances sending on a shared queue before
+// production-grade per-charger ownership and worker coordination is configured.
+@Injectable()
+export class OcppCommandWorker implements OnModuleInit, OnModuleDestroy {
+  private readonly logger = new Logger(OcppCommandWorker.name);
+  private timer?: ReturnType<typeof setInterval>;
+  private busy = false;
+  private closed = false;
+
+  constructor(private readonly outbox: OcppCommandOutbox) {}
+
+  onModuleInit(): void {
+    if (process.env.OCPP_COMMAND_WORKER_ENABLED !== 'true') return;
+    this.logger.warn('OCPP command worker enabled: single-instance connection affinity required');
+    this.timer = setInterval(() => {
+      void this.tick().catch((error: unknown) => {
+        this.logger.error({message:'OCPP command worker tick failed',
+          errorType:error instanceof Error?error.name:'UnknownError'});
+      });
+    }, 5_000);
+    this.timer.unref();
+  }
+
+  async tick(): Promise<void> {
+    if (this.closed || this.busy) return;
+    this.busy = true;
+    try {
+      // Mark stale or expired commands UNKNOWN before inspecting pending ones.
+      await this.outbox.reconcileExpired();
+      await this.outbox.drainLocalPending(16);
+    } finally {
+      this.busy = false;
+    }
+  }
+
+  async onModuleDestroy(): Promise<void> {
+    this.closed = true;
+    if (this.timer) clearInterval(this.timer);
+    // Any SENDING command after termination remains fenced; next process
+    // marks it UNKNOWN and does not reissue a potentially physical action.
+  }
+}
