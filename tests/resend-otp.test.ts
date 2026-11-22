@@ -4,12 +4,12 @@ import { ResendOtpDelivery } from '../src/integrations/email/resend-otp.delivery
 
 test('Resend receives a five-minute email OTP without exposing credentials', async () => {
   let request: RequestInit | undefined;
-  const sender = new ResendOtpDelivery('secret-test-key','example.test',
+  const sender = new ResendOtpDelivery('secret-test-key','onboarding@resend.dev',
     (async (_url, init) => { request = init; return new Response('{"id":"sent"}',{status:200}); }) as typeof fetch);
   await sender.send({channel:'EMAIL',destination:'customer@example.test',code:'123456',
     expiresAt:new Date(Date.now()+300000)});
   const body = JSON.parse(String(request?.body));
-  assert.equal(body.from,'no-reply@example.test');
+  assert.equal(body.from,'onboarding@resend.dev');
   assert.deepEqual(body.to,['customer@example.test']);
   assert.match(body.html,/123456/);
   assert.match(body.html,/5 minutes/);

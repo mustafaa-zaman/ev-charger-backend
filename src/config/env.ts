@@ -9,6 +9,7 @@ const schema = z
     AUTH_SIGNING_KEY_BASE64: z.string().optional(),
     OTP_HASH_KEY_BASE64: z.string().optional(),
     RESEND_API_KEY: z.string().optional(),
+    RESEND_FROM_EMAIL: z.preprocess((value) => value === '' ? undefined : value, z.email().optional()),
     RESEND_VERIFIED_DOMAIN: z.preprocess((value) => value === '' ? undefined : value,
       z.string().regex(/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/i).optional()),
     GOOGLE_CLIENT_IDS: z.string().default(''),
