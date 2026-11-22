@@ -21,11 +21,11 @@ export class ChargingReconciliationService {
           { status: { in: ['START_REQUESTED','STOP_REQUESTED'] },
             updated_at: { lt: new Date(now - 120_000) } },
           { status: 'CHARGING', updated_at: { lt: new Date(now - 180_000) },
-            charging_device: { OR: [
+            connector: { evse: { charging_device: { OR: [
               { connection_status: { not: 'CONNECTED' } },
               { last_heartbeat_at: { lt: new Date(now - 180_000) } },
               { last_heartbeat_at: null },
-            ] } },
+            ] } } } },
         ] },
         select: { id:true },
         orderBy: [{updated_at:'asc'},{id:'asc'}],take:limit,
@@ -36,14 +36,17 @@ export class ChargingReconciliationService {
         await tx.$queryRaw`SELECT id FROM charging_sessions WHERE id = ${row.id}::uuid FOR UPDATE`;
         const session = await tx.chargingSession.findUnique({
           where: { id:row.id },
-          select: { id:true,status:true,updated_at:true,charging_device:{
-            select:{connection_status:true,last_heartbeat_at:true} } },
+          select: { id:true,status:true,updated_at:true,charging_device_id:true },
         });
         if (!session) return false;
         const time = Date.now();
         const requestStalled = ['START_REQUESTED','STOP_REQUESTED'].includes(session.status) &&
           session.updated_at.getTime() < time - 120_000;
-        const device = session.charging_device;
+        const device = await tx.chargingDevice.findUnique({
+          where:{id:session.charging_device_id},
+          select:{connection_status:true,last_heartbeat_at:true},
+        });
+        if (!device) return false;
         const offline = device.connection_status !== 'CONNECTED' ||
           !device.last_heartbeat_at ||
           device.last_heartbeat_at.getTime() < time - 180_000;
