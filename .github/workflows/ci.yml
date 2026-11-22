@@ -40,6 +40,7 @@ jobs:
       - run: node scripts/verify-dev-startup.mjs
       - run: npm run test:auth
       - run: npm run test:charging
+      - run: node --import tsx --test tests/charging-billing.test.ts
       - run: npm run test:ocpp-schema
       - run: npm run test:ocpp-adapters
       - run: node --import tsx --test tests/ocpp-transaction-evidence.test.ts
