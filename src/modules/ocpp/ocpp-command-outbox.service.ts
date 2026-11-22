@@ -77,7 +77,8 @@ export class OcppCommandOutbox {
       const session = await tx.chargingSession.findUnique({ where: { id: input.sessionId },
         select: { id: true, organization_id: true, user_id: true, charging_device_id: true,
           connector_id: true, protocol_transaction_id: true, status: true,
-          charging_token: {select:{ token_uid_hash:true, status:true }},
+          charging_token: {select:{ token_uid_hash:true, status:true,
+            valid_from:true, valid_until:true }},
           authorization: {select:{ status:true, authorized_at:true, expires_at:true }},
           connector: {select:{connector_number:true, evse:{select:{evse_numeric_id:true}}}},
           },
@@ -113,7 +114,9 @@ export class OcppCommandOutbox {
           createHash('sha256').update(input.token).digest('hex') : '';
         if (!auth || auth.status !== 'AUTHORIZED' || !auth.authorized_at ||
             auth.authorized_at > now || auth.expires_at <= now ||
-            !token || token.status !== 'ACTIVE' || token.token_uid_hash !== tokenFingerprint) {
+            !token || token.status !== 'ACTIVE' || token.token_uid_hash !== tokenFingerprint ||
+            (token.valid_from && token.valid_from > now) ||
+            (token.valid_until && token.valid_until <= now)) {
           throw new UnsafeOcppCommandError('Funding/authorization or registered token missing');
         }
         // An authorization token is not a payment authorization. Fail closed
@@ -262,7 +265,10 @@ export class OcppCommandOutbox {
       }
       const session = row.charging_session_id ? await tx.chargingSession.findUnique({
         where:{id:row.charging_session_id},
-        select:{status:true,protocol_transaction_id:true,organization_id:true},
+        select:{status:true,protocol_transaction_id:true,organization_id:true,
+          charging_token:{select:{token_uid_hash:true,status:true,valid_from:true,valid_until:true}},
+          authorization:{select:{status:true,authorized_at:true,expires_at:true}},
+        },
       }) : null;
       const payload = row.command_payload as PreparedCommand;
       const active = !!session &&
@@ -279,6 +285,19 @@ export class OcppCommandOutbox {
         return null;
       }
       if (row.command_type === 'REMOTE_START') {
+        const token=session?.charging_token, auth=session?.authorization;
+        const tokenFingerprint=payload.tokenFingerprint;
+        if (!token || token.status !== 'ACTIVE' ||
+            token.token_uid_hash !== tokenFingerprint ||
+            (token.valid_from && token.valid_from > now) ||
+            (token.valid_until && token.valid_until <= now) ||
+            !auth || auth.status !== 'AUTHORIZED' ||
+            !auth.authorized_at || auth.authorized_at > now || auth.expires_at <= now) {
+          await tx.chargerCommand.update({where:{id:row.id},data:{
+            status:'REJECTED',error_code:'AUTHORIZATION_NO_LONGER_VALID',
+          }});
+          return null;
+        }
         const intent = await tx.paymentIntent.findFirst({
           where:{charging_session_id:row.charging_session_id!,purpose:'CHARGING',
             organization_id:row.organization_id,status:'AUTHORIZED',
