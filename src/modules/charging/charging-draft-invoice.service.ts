@@ -73,7 +73,7 @@ export class ChargingDraftInvoiceService {
         currency:applied.currency,
         subtotal:quote.subtotal,tax_total:quote.taxTotal,
         grand_total:quote.grandTotal,status:'DRAFT',
-        billing_snapshot:{tariff:parsed.data,quote} as Prisma.InputJsonValue,
+        billing_snapshot:{tariff:parsed.data,quote} as unknown as Prisma.InputJsonValue,
       }});
       for(let i=0;i<quote.lines.length;i++){
         const line=quote.lines[i]!,component=parsed.data.components[i]!;
