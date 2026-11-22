@@ -92,6 +92,30 @@ try {
     assert.equal((await owner.query('SELECT count(*)::int AS count FROM charging_session_events WHERE charging_session_id=$1',
       [ids.session])).rows[0].count,3);
     assert.equal((await owner.query('SELECT count(*)::int AS count FROM payments')).rows[0].count,0);
+    // The physical outcome can be quoted and invoiced as a DRAFT without
+    // representing any provider payment as captured or legally issued.
+    const approvedSnapshot={version:1,legal:{supplierName:'Synthetic Test Operator'},
+      components:[{type:'ENERGY',unit:'KWH',stepSizeWh:1,pricePerUnit:'7.000000',
+        taxRateFraction:'0',taxInclusive:false}]};
+    await owner.query(`INSERT INTO session_tariff_snapshots(
+      id,organization_id,charging_session_id,currency,snapshot,calculated_at)
+      VALUES ($1,$2,$3,'INR',$4::jsonb,now())`,
+      [randomUUID(),ids.org,ids.session,JSON.stringify(approvedSnapshot)]);
+    const { ChargingDraftInvoiceService }=await import('../dist/modules/charging/charging-draft-invoice.service.js');
+    const invoices=new ChargingDraftInvoiceService(prisma);
+    const draft=await invoices.prepare(ids.session);
+    assert.equal(draft.amount,'15.750000');
+    assert.equal(draft.currency,'INR');
+    assert.deepEqual(await invoices.prepare(ids.session),draft);
+    const draftRows=await owner.query(`SELECT id,status,grand_total::text AS total
+      FROM invoices WHERE charging_session_id=$1`,[ids.session]);
+    assert.equal(draftRows.rows.length,1);
+    assert.equal(draftRows.rows[0].status,'DRAFT');
+    assert.equal(Number(draftRows.rows[0].total),15.75);
+    assert.equal((await owner.query(`SELECT count(*)::int AS count FROM invoice_items
+      WHERE invoice_id=$1`,[draft.invoiceId])).rows[0].count,1);
+    assert.equal((await owner.query('SELECT count(*)::int AS count FROM payments')).rows[0].count,0);
+    console.log('PASS idempotent draft billing from immutable snapshots without money movement');
     console.log('PASS simulator physical lifecycle persisted with financial separation');
     // Internal, opt-in remote command outbox never bypasses authorization or
     // the physical evidence state machine. No hardware or payment is contacted.
