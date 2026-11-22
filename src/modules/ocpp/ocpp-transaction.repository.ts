@@ -1,0 +1,102 @@
+import { Injectable } from '@nestjs/common';
+import { PrismaService } from '../../database/prisma.service.js';
+import { Prisma } from '../../generated/prisma/client.js';
+import type { ChargerIdentity } from './ocpp.types.js';
+import type { PhysicalMeterSample } from './transaction-evidence.js';
+
+export class UnmatchedTransactionEvidenceError extends Error {}
+
+export interface MeterEvidenceBatch {
+  protocolTransactionId: string;
+  connectorNumber: number;
+  evseNumericId?: number;
+  samples: PhysicalMeterSample[];
+}
+
+// Persist only meter evidence for an already authorized, physically started session.
+// This is not a transaction creator or remote start/stop orchestration service.
+@Injectable()
+export class OcppTransactionRepository {
+  constructor(private readonly prisma: PrismaService) {}
+
+  async recordMeterEvidence(identity: ChargerIdentity, messageId: string, action: string,
+    raw: unknown, evidence: MeterEvidenceBatch): Promise<void> {
+    if (!evidence.protocolTransactionId || evidence.samples.length === 0) {
+      throw new UnmatchedTransactionEvidenceError('Transaction and cumulative meter evidence required');
+    }
+    await this.prisma.withPlatformTransaction(async (tx) => {
+      // Serialize replays across socket replacement and concurrent gateway requests.
+      await tx.$queryRaw`SELECT pg_advisory_xact_lock(
+        hashtextextended(${identity.id + ':' + action + ':' + messageId}, 0)
+      )`;
+      const prior = await tx.chargerEvent.findFirst({
+        where: { charging_device_id: identity.id, action, message_id: messageId, direction: 'IN' },
+        select: { payload: true },
+      });
+      if (prior) {
+        if (JSON.stringify(prior.payload) !== JSON.stringify(raw)) {
+          throw new UnmatchedTransactionEvidenceError('OCPP message ID reused with different payload');
+        }
+        return;
+      }
+      const connectors = await tx.connector.findMany({ where: {
+        charging_device_id: identity.id, connector_number: evidence.connectorNumber,
+        ...(evidence.evseNumericId === undefined ? {} :
+          { evse: { evse_numeric_id: evidence.evseNumericId } }),
+      }, select: { id: true }, take: 2 });
+      if (connectors.length !== 1) throw new UnmatchedTransactionEvidenceError('Unmapped connector');
+      const connectorId = connectors[0]!.id;
+      const sessions = await tx.chargingSession.findMany({ where: {
+        charging_device_id: identity.id, connector_id: connectorId,
+        protocol_transaction_id: evidence.protocolTransactionId,
+        status: { in: ['CHARGING', 'STOP_REQUESTED'] },
+      }, select: { id: true }, take: 2 });
+      if (sessions.length !== 1) throw new UnmatchedTransactionEvidenceError('No matching active session');
+      const sessionId = sessions[0]!.id;
+      // Lock the authoritative session before checking monotonic meter values.
+      await tx.$queryRaw`SELECT id FROM charging_sessions WHERE id = ${sessionId}::uuid FOR UPDATE`;
+      const current = await tx.chargingSession.findUnique({ where: { id: sessionId },
+        select: { status: true, start_meter_wh: true, organization_id: true,
+          station_id: true, evse_id: true, connector_id: true,
+          charging_device_id: true, protocol_transaction_id: true } });
+      if (!current || !['CHARGING', 'STOP_REQUESTED'].includes(current.status) ||
+          current.protocol_transaction_id !== evidence.protocolTransactionId ||
+          current.charging_device_id !== identity.id || current.connector_id !== connectorId) {
+        throw new UnmatchedTransactionEvidenceError('Session changed during ingestion');
+      }
+      const priorMeter = await tx.meterValue.findFirst({
+        where: { charging_session_id: sessionId, measurand: 'Energy.Active.Import.Register' },
+        orderBy: [{ measured_at: 'desc' }, { id: 'desc' }],
+        select: { value: true, measured_at: true },
+      });
+      const ordered = [...evidence.samples].sort((a, b) => a.reportedAt.getTime() - b.reportedAt.getTime());
+      let lastWh = priorMeter ? BigInt(priorMeter.value.toFixed(0)) :
+        current.start_meter_wh ? BigInt(current.start_meter_wh.toFixed(0)) : 0n;
+      let lastTime = priorMeter?.measured_at;
+      for (const sample of ordered) {
+        if (sample.meterWh < lastWh || (lastTime && sample.reportedAt < lastTime)) {
+          throw new UnmatchedTransactionEvidenceError('Stale or decreasing meter evidence');
+        }
+        lastWh = sample.meterWh;
+        lastTime = sample.reportedAt;
+      }
+      const event = await tx.chargerEvent.create({ data: {
+        organization_id: identity.organizationId, charging_device_id: identity.id,
+        protocol_version: identity.version, action, message_id: messageId, direction: 'IN',
+        payload: raw as Prisma.InputJsonValue, received_at: new Date(), processed_at: new Date(),
+        processing_status: 'PROCESSED',
+      } });
+      for (let i = 0; i < ordered.length; i++) {
+        const sample = ordered[i]!;
+        await tx.meterValue.create({ data: {
+          organization_id: current.organization_id, charging_session_id: sessionId,
+          charging_device_id: identity.id, station_id: current.station_id,
+          evse_id: current.evse_id, connector_id: connectorId,
+          measured_at: sample.reportedAt, measurand: 'Energy.Active.Import.Register',
+          value: sample.meterWh.toString(), unit: 'Wh', source_protocol: identity.version,
+          source_message_key: `${action}:${messageId}:${i}`, raw_event_id: event.id,
+        } });
+      }
+    });
+  }
+}
