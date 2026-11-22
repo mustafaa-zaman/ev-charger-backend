@@ -1,0 +1,106 @@
+import { Injectable } from '@nestjs/common';
+import { PrismaService } from '../../database/prisma.service.js';
+import { ApiException } from '../../common/api-exception.js';
+import { Prisma } from '../../generated/prisma/client.js';
+
+/**
+ * Authenticated stop requests are accepted only for already physically active,
+ * owned sessions. The DB status update, durable OCPP command, and outbox event
+ * are one transaction. A charger ACK never completes physical charging.
+ */
+@Injectable()
+export class OcppCustomerStopService {
+  constructor(private readonly prisma: PrismaService) {}
+
+  async requestStop(userId: string, sessionId: string, key: string): Promise<{
+    sessionId: string; commandId: string; status: 'STOP_REQUESTED';
+  }> {
+    if (process.env.OCPP_CUSTOMER_STOP_ENABLED !== 'true' ||
+        process.env.OCPP_COMMAND_WORKER_ENABLED !== 'true') {
+      throw new ApiException('CHARGING_INTEGRATION_UNAVAILABLE',
+        'Remote stop is not enabled on a verified persistent charger gateway',503);
+    }
+    if (!/^[A-Za-z0-9:_-]{8,120}$/.test(key)) {
+      throw new ApiException('INVALID_IDEMPOTENCY_KEY','Invalid stop request key',400);
+    }
+    const scope=`REMOTE_STOP:${key}`;
+    return this.prisma.withPlatformTransaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM charging_sessions WHERE id=${sessionId}::uuid FOR UPDATE`;
+      const session=await tx.chargingSession.findUnique({
+        where:{id:sessionId},
+        select:{id:true,user_id:true,organization_id:true,charging_device_id:true,
+          status:true,protocol_transaction_id:true,
+          connector:{select:{connector_number:true}},
+        },
+      });
+      if (!session || session.user_id !== userId) {
+        throw new ApiException('CHARGING_SESSION_NOT_FOUND','Charging session not found',404);
+      }
+      const previous=await tx.chargerCommand.findFirst({
+        where:{charging_device_id:session.charging_device_id,idempotency_key:scope},
+        select:{id:true,charging_session_id:true,command_type:true,command_payload:true},
+      });
+      if (previous) {
+        const original=previous.command_payload as {protocolTransactionId?:string};
+        if (previous.charging_session_id !== session.id ||
+            previous.command_type !== 'REMOTE_STOP' ||
+            original.protocolTransactionId !== session.protocol_transaction_id) {
+          throw new ApiException('IDEMPOTENCY_CONFLICT','Stop request key used for a different command',409);
+        }
+        return {sessionId:session.id,commandId:previous.id,status:'STOP_REQUESTED' as const};
+      }
+      if (session.status !== 'CHARGING' || !session.protocol_transaction_id) {
+        throw new ApiException('CHARGING_NOT_ACTIVE','No active physical charging transaction to stop',409);
+      }
+      const device=await tx.chargingDevice.findUnique({
+        where:{id:session.charging_device_id},
+        select:{protocol_version:true,commissioned_at:true,security_profile:true,
+          station:{select:{status:true,organization:{select:{status:true}}}},
+        },
+      });
+      if (!device || !device.commissioned_at || device.security_profile !== 2 ||
+          device.station.status !== 'ACTIVE' || device.station.organization.status !== 'ACTIVE' ||
+          !['1.6J','2.0.1'].includes(device.protocol_version)) {
+        throw new ApiException('CHARGER_UNAVAILABLE','Charger control not approved',503);
+      }
+      const capability=await tx.chargerCapability.findFirst({
+        where:{charging_device_id:session.charging_device_id,capability_key:'remoteStop',
+          is_supported:true,verified_at:{not:null}},
+        select:{id:true},
+      });
+      if (!capability) throw new ApiException('STOP_UNSUPPORTED','Remote stop not verified for charger',503);
+      if (device.protocol_version === '1.6J' &&
+          (!/^[1-9]\d*$/.test(session.protocol_transaction_id) ||
+            !Number.isSafeInteger(Number(session.protocol_transaction_id)))) {
+        throw new ApiException('INVALID_CHARGER_TRANSACTION','Physical transaction ID invalid',409);
+      }
+      const now=new Date();
+      const command=await tx.chargerCommand.create({data:{
+        organization_id:session.organization_id,charging_device_id:session.charging_device_id,
+        charging_session_id:session.id,command_type:'REMOTE_STOP',
+        protocol_version:device.protocol_version,idempotency_key:scope,
+        command_payload:{
+          action:device.protocol_version==='1.6J'?'RemoteStopTransaction':'RequestStopTransaction',
+          protocolTransactionId:session.protocol_transaction_id,
+        } as Prisma.InputJsonValue,
+        status:'PENDING',requested_by_user_id:userId,
+        requested_at:now,expires_at:new Date(now.getTime()+30_000),
+      }});
+      await tx.chargingSession.update({
+        where:{id:session.id},data:{status:'STOP_REQUESTED'},
+      });
+      await tx.chargingSessionEvent.create({data:{
+        organization_id:session.organization_id,charging_session_id:session.id,
+        event_type:'STOP_REQUESTED',previous_status:'CHARGING',new_status:'STOP_REQUESTED',
+        event_data:{eventKey:`user-stop:${command.id}`,commandId:command.id},
+        occurred_at:now,source:'APP',
+      }});
+      await tx.outboxEvent.create({data:{
+        aggregate_type:'CHARGER_COMMAND',aggregate_id:command.id,
+        event_type:'CHARGER_COMMAND_QUEUED',payload:{commandId:command.id},
+        occurred_at:now,
+      }});
+      return {sessionId:session.id,commandId:command.id,status:'STOP_REQUESTED' as const};
+    });
+  }
+}
