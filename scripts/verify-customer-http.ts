@@ -26,7 +26,7 @@ const id = () => randomUUID();
 const u1=id(),u2=id(),admin=id(),org=id(),blockedOrg=id(),hiddenOrg=id();
 const platformRole=id(), organizationRole=id(), organizationMembership=id();
 const near=id(),far=id(),privateStation=id(),blockedStation=id(),hiddenStation=id();
-const d1=id(),d2=id(),e1=id(),e2=id(),c1=id(),c2=id(),tariff=id(),element=id(),assignment=id();
+const d1=id(),d2=id(),privateDevice=id(),e1=id(),e2=id(),c1=id(),c2=id(),tariff=id(),element=id(),assignment=id();
 const expiredTariff=id(),expiredElement=id(),expiredAssignment=id();
 const wallet=id(),walletTx=id(),paymentMethod=id(),paymentIntent=id(),payment=id();
 const publicCoupon=id(),privateCoupon=id(),perUserCoupon=id(),otherReservation=id();
@@ -59,6 +59,8 @@ for (const [sid,oid,name,city,lat,lon,isPublic] of [
 }
 await owner.query(`INSERT INTO charging_devices(id,organization_id,station_id,protocol_version,charge_point_identity,connection_status,last_heartbeat_at)
   VALUES ($1,$2,$3,'1.6J','fixture-fresh','CONNECTED',now()),($4,$2,$3,'1.6J','fixture-stale','CONNECTED',now()-interval '1 hour')`,[d1,org,near,d2]);
+await owner.query(`INSERT INTO charging_devices(id,organization_id,station_id,protocol_version,charge_point_identity,connection_status)
+  VALUES ($1,$2,$3,'1.6J','fixture-private','DISCONNECTED')`,[privateDevice,org,privateStation]);
 for (const [eid,did] of [[e1,d1],[e2,d2]]) await owner.query(`INSERT INTO evses(id,organization_id,station_id,charging_device_id,evse_uid,status)
   VALUES ($1,$2,$3,$4,$5,'AVAILABLE')`,[eid,org,near,did,eid]);
 for (const [cid,did,eid] of [[c1,d1,e1],[c2,d2,e2]]) await owner.query(`INSERT INTO connectors(id,organization_id,station_id,charging_device_id,evse_id,connector_number,connector_standard,power_type,max_power_kw,current_status,last_status_at)
@@ -229,6 +231,21 @@ try {
   assert.equal((await call('GET',`/stations/${privateStation}`)).statusCode,404);
   assert.equal((await call('GET',`/stations/${blockedStation}`)).statusCode,404);
   assert.equal((await call('GET',`/stations/${hiddenStation}`)).statusCode,404);
+  const stationReadPaths = [
+    ['', '/stations/{id}'], ['/chargers', '/stations/{id}/chargers'],
+    ['/evses', '/stations/{id}/evses'], ['/connectors', '/stations/{id}/connectors'],
+    ['/availability', '/stations/{id}/availability'], ['/tariffs', '/stations/{id}/tariffs'],
+  ] as const;
+  for (const [suffix, route] of stationReadPaths) {
+    const before = await sideEffects();
+    for (const hiddenId of [privateStation, blockedStation, hiddenStation]) {
+      const denied = await call('GET',`/stations/${hiddenId}${suffix}`);
+      assert.equal(denied.statusCode,404,`${route} exposed hidden station: ${denied.body}`);
+      assert.ok(!denied.body.includes(hiddenId),`${route} leaked hidden station identifier`);
+    }
+    assert.deepEqual(await sideEffects(),before,`${route} hidden reads changed database state`);
+    negativeProof.set(`GET /api/v1${route}`,'Private, suspended and unlisted stations stay hidden');
+  }
   const nearby = await call('GET','/stations/nearby?latitude=28.6&longitude=77.2&radiusMeters=10000');
   assert.equal(nearby.statusCode,200,nearby.body);
   assert.deepEqual(nearby.json().data.map((s:{id:string})=>s.id),[near]);
@@ -261,6 +278,10 @@ try {
   assert.equal((await call('GET',`/stations/${near}/evses`)).json().data.length,2);
   assert.equal((await call('GET',`/chargers/${d1}/status`)).json().data.connectionStatus,'CONNECTED');
   assert.equal((await call('GET',`/chargers/${d2}/status`)).json().data.connectionStatus,'UNKNOWN');
+  const privateChargerStatus = await call('GET',`/chargers/${privateDevice}/status`);
+  assert.equal(privateChargerStatus.statusCode,404,privateChargerStatus.body);
+  assert.ok(!privateChargerStatus.body.includes(privateDevice));
+  negativeProof.set('GET /api/v1/chargers/{id}/status','Private-station charger status is hidden');
   assert.equal((await call('GET',`/chargers/${id()}/status`)).statusCode,404);
   const availability = await call('GET',`/stations/${near}/availability`);
   assert.equal(availability.json().data.available,1);
@@ -607,6 +628,13 @@ try {
   let adminRoleChecks = 0;
   const foundPublic = new Set<string>();
   const routeRows: string[] = [];
+  const adminListRoutes = new Set([
+    '/api/v1/admin/users', '/api/v1/admin/organizations', '/api/v1/admin/stations',
+    '/api/v1/admin/chargers', '/api/v1/admin/charging/sessions',
+    '/api/v1/admin/payments', '/api/v1/admin/wallet/transactions',
+    '/api/v1/admin/invoices', '/api/v1/admin/reviews',
+    '/api/v1/admin/support/tickets', '/api/v1/admin/audit-logs',
+  ]);
   const blockedReason = (key: string) => {
     if (key === 'POST /api/v1/charging/sessions/start' || key === 'POST /api/v1/charging/sessions/{id}/stop')
       return 'BLOCKED: authenticated real charger command route unavailable';
@@ -643,6 +671,18 @@ try {
         assert.equal(customer.statusCode, 403, `${key} customer: ${customer.body}`);
         adminRoleChecks++;
         roleResult = 'PASS: customer 403';
+        const invalidUrl = path.includes('{id}') ? path.replace(/\{[^}]+\}/g,'not-a-uuid') :
+          method === 'get' && adminListRoutes.has(path) ? `${path}?limit=101` : null;
+        if (invalidUrl) {
+          const before = await sideEffects();
+          const invalid = await app.inject({ method: method.toUpperCase() as 'GET'|'POST'|'PATCH'|'PUT'|'DELETE',
+            url: invalidUrl, payload: ['post', 'patch', 'put'].includes(method) ? {} : undefined,
+            headers: { authorization: `Bearer ${adminToken}` } });
+          assert.equal(invalid.statusCode,400,`${key} invalid parameter: ${invalid.body}`);
+          assert.deepEqual(await sideEffects(),before,`${key} invalid parameter caused side effects`);
+          negativeProof.set(key,path.includes('{id}') ? 'Invalid resource UUID rejected before action' :
+            'Overflow pagination limit rejected before read');
+        }
       }
       const proof = routeProof.get(key);
       const negative = negativeProof.get(key);

@@ -16,7 +16,7 @@ This is an interim report, not a release sign-off. The full adversarial security
 | Customer/admin HTTP integration suite | Passed on a separate clean database |
 | Seeded invalid payment amounts | 30/30 rejected with unchanged finance state (`fast-check` seed `20261120`) |
 | Route rows with explicit A/B ownership evidence | 33; owner controls and attacker outcomes asserted |
-| Route rows with explicit malicious/negative input evidence | 6; affected state checked |
+| Route rows with explicit malicious/negative input evidence | 37; affected state checked |
 | Full per-route adversarial, stateful and property-based gate | BLOCKED |
 | Latest observed GitHub Actions status before this change | [`4c99d12` passed](https://github.com/mustafaa-zaman/ev-charger-backend/actions/runs/44688153916) |
 
