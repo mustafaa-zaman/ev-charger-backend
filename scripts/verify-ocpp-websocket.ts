@@ -191,9 +191,11 @@ try {
   const displaced = once(resumed16,'close');
   const pendingFrame = once(resumed16,'message');
   const pendingReplacement = gateway.sendCommand(device16,'1.6J','Reset',{type:'Soft'});
+  // Attach the rejection handler *before* the replacement closes the old socket.
+  const pendingReplacementAssertion = assert.rejects(pendingReplacement,/connection replaced/i);
   await pendingFrame;
   const replacement = await opened(connect(identity16,'ocpp1.6'));
-  await assert.rejects(pendingReplacement,/connection replaced/i);
+  await pendingReplacementAssertion;
   await displaced;
   assert.equal((await exchange(replacement,[2,'boot-reconnected','BootNotification',
     {chargePointVendor:'Fixture',chargePointModel:'Model 16'}]))[0],3);
