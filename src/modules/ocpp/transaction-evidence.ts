@@ -47,7 +47,7 @@ export function energyWh(value: string, unit: string = 'Wh'): bigint {
 }
 
 interface SampledValue {
-  value: string;
+  value: string | number;
   measurand?: string;
   unit?: string;
   unitOfMeasure?: { unit?: string; multiplier?: number };
@@ -66,7 +66,14 @@ function cumulativeReading(samples: SampledValue[], version: '1.6J' | '2.0.1'): 
       sample.unitOfMeasure.multiplier !== 0) {
     throw new InvalidMeterEvidenceError('Unsupported unit multiplier');
   }
-  return energyWh(sample.value, unit);
+  if (version === '1.6J' && typeof sample.value !== 'string') {
+    throw new InvalidMeterEvidenceError('OCPP 1.6 energy value must be a string');
+  }
+  if (version === '2.0.1' && (typeof sample.value !== 'number' ||
+      !Number.isFinite(sample.value) || sample.value < 0)) {
+    throw new InvalidMeterEvidenceError('OCPP 2.0.1 energy value must be a finite number');
+  }
+  return energyWh(String(sample.value), unit);
 }
 
 export function normalizeMeterValues16(payload: {
