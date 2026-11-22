@@ -71,6 +71,9 @@ export class OcppCommandOutbox {
     commandKey();
     const now = new Date();
     return this.prisma.withPlatformTransaction(async (tx) => {
+      // Serialize duplicate/competing command requests for the same session.
+      await tx.$queryRaw`SELECT id FROM charging_sessions
+        WHERE id = ${input.sessionId}::uuid FOR UPDATE`;
       const session = await tx.chargingSession.findUnique({ where: { id: input.sessionId },
         select: { id: true, organization_id: true, user_id: true, charging_device_id: true,
           connector_id: true, protocol_transaction_id: true, status: true,
