@@ -59,6 +59,12 @@ export class OcppCommandRouter {
     this.states.set(deviceId, { socket, version, booted: false, pending: new Map(), expired: new Set() });
   }
 
+  ready(deviceId: string, version: OcppVersion): boolean {
+    const state = this.states.get(deviceId);
+    return !!state && state.booted && state.version === version &&
+      state.socket.readyState === WebSocket.OPEN;
+  }
+
   bootAccepted(deviceId: string, socket: WebSocket): void {
     const state = this.states.get(deviceId);
     if (state?.socket === socket) state.booted = true;
