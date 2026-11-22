@@ -3,7 +3,7 @@ import 'dotenv/config';
 import 'reflect-metadata';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import pg from 'pg';
 import WebSocket from 'ws';
 import { Test } from '@nestjs/testing';
@@ -55,6 +55,37 @@ await owner.query(`INSERT INTO charging_sessions(
          ($2,$3,$4,$5,$9,$10,$11,'tx-active-201','CHARGING','APP',now()-interval '2 minutes',0)`,
   [activeSession16, activeSession201, organization, customer, station,
     device16, evse16, connector16, device201, evse201, connector201]);
+const authorizedToken = 'fixture-app-token';
+const authorizedTokenHash = createHash('sha256').update(authorizedToken).digest('hex');
+const tokenId = randomUUID(), auth16 = randomUUID(), auth201 = randomUUID();
+const session16 = randomUUID(), session201 = randomUUID();
+const extraEvse16 = randomUUID(), extraEvse201 = randomUUID();
+const extraConnector16 = randomUUID(), extraConnector201 = randomUUID();
+await owner.query(`INSERT INTO evses(id,organization_id,station_id,charging_device_id,evse_uid,evse_numeric_id,status)
+  VALUES ($1,$3,$4,$5,'authorized-evse-16',2,'AVAILABLE'),
+         ($2,$3,$4,$6,'authorized-evse-201',2,'AVAILABLE')`,
+  [extraEvse16,extraEvse201,organization,station,device16,device201]);
+await owner.query(`INSERT INTO connectors(id,organization_id,station_id,charging_device_id,evse_id,
+  connector_number,connector_standard,power_type,current_status)
+  VALUES ($1,$3,$4,$5,$6,2,'IEC_62196_T2','AC_3_PHASE','AVAILABLE'),
+         ($2,$3,$4,$7,$8,1,'IEC_62196_T2','AC_3_PHASE','AVAILABLE')`,
+  [extraConnector16,extraConnector201,organization,station,device16,extraEvse16,device201,extraEvse201]);
+await owner.query(`INSERT INTO charging_tokens(id,user_id,token_uid_hash,token_type,status)
+  VALUES ($1,$2,$3,'APP','ACTIVE')`,[tokenId,customer,authorizedTokenHash]);
+await owner.query(`INSERT INTO charging_authorizations(
+  id,user_id,charging_token_id,organization_id,station_id,charging_device_id,evse_id,connector_id,
+  authorization_method,status,authorized_at,expires_at)
+  VALUES ($1,$3,$4,$5,$6,$7,$8,$9,'APP','AUTHORIZED',now()-interval '5 minutes',now()+interval '1 hour'),
+         ($2,$3,$4,$5,$6,$10,$11,$12,'APP','AUTHORIZED',now()-interval '5 minutes',now()+interval '1 hour')`,
+  [auth16,auth201,customer,tokenId,organization,station,device16,extraEvse16,extraConnector16,
+    device201,extraEvse201,extraConnector201]);
+await owner.query(`INSERT INTO charging_sessions(
+  id,organization_id,user_id,station_id,charging_device_id,evse_id,connector_id,charging_token_id,
+  authorization_id,status,start_source)
+  VALUES ($1,$3,$4,$5,$6,$7,$8,$9,$10,'START_REQUESTED','APP'),
+         ($2,$3,$4,$5,$11,$12,$13,$9,$14,'START_REQUESTED','APP')`,
+  [session16,session201,organization,customer,station,device16,extraEvse16,extraConnector16,
+    tokenId,auth16,device201,extraEvse201,extraConnector201,auth201]);
 process.env.OCPP_TEST_SECRET = 'fixture-secret-with-enough-entropy-12345';
 process.env.DATABASE_URL = appUrl.toString();
 const { AppModule } = await import('../dist/app.module.js');
@@ -161,6 +192,29 @@ try {
   assert.equal((await exchange(resumed16,[2,'boot-new-16','BootNotification',
     {chargePointVendor:'Fixture',chargePointModel:'Model 16'}]))[0],3);
 
+  assert.deepEqual((await exchange(resumed16,[2,'authorize-good-16','Authorize',
+    {idTag:authorizedToken}]))[2],{idTagInfo:{status:'Accepted'}});
+  assert.deepEqual((await exchange(resumed16,[2,'authorize-bad-16','Authorize',
+    {idTag:'unregistered-token'}]))[2],{idTagInfo:{status:'Invalid'}});
+  const beginAt16 = new Date().toISOString();
+  const started16 = await exchange(resumed16,[2,'start-authorized-16','StartTransaction',{
+    connectorId:2,idTag:authorizedToken,meterStart:200,timestamp:beginAt16,
+  }]);
+  assert.equal(started16[0],3);
+  const transaction16 = (started16[2] as {transactionId:number}).transactionId;
+  assert.ok(transaction16 > 0);
+  assert.equal((await owner.query('SELECT status,protocol_transaction_id FROM charging_sessions WHERE id=$1',
+    [session16])).rows[0].status,'CHARGING');
+  const end16 = await exchange(resumed16,[2,'stop-authorized-16','StopTransaction',{
+    transactionId:transaction16,meterStop:1450,
+    timestamp:new Date(Date.now()+1000).toISOString(),reason:'Local',
+  }]);
+  assert.equal(end16[0],3);
+  const ended16 = (await owner.query('SELECT status,energy_kwh::text AS energy FROM charging_sessions WHERE id=$1',
+    [session16])).rows[0];
+  assert.equal(ended16.status,'COMPLETED');
+  assert.equal(Number(ended16.energy),1.25);
+
   const v201 = await opened(connect(identity201,'ocpp2.0.1'));
   assert.equal(v201.protocol,'ocpp2.0.1');
   const boot201 = await exchange(v201,[2,'boot-201','BootNotification',{
@@ -188,6 +242,20 @@ try {
   assert.equal(Number(persisted201.rows[0].value),1750);
   assert.equal(persisted201.rows[0].unit,'Wh');
 
+  assert.deepEqual((await exchange(v201,[2,'authorize-good-201','Authorize',{
+    idToken:{idToken:authorizedToken,type:'Central'},
+  }]))[2],{idTokenInfo:{status:'Invalid'}});
+  // App tokens must be explicitly eligible; authorization cannot be inferred from
+  // an unrelated charger-issued token.
+  const timestamp201 = new Date().toISOString();
+  const started201 = await exchange(v201,[2,'start-authorized-201','TransactionEvent',{
+    eventType:'Started',timestamp:timestamp201,triggerReason:'RemoteStart',seqNo:0,
+    transactionInfo:{transactionId:'tx-authorized-201'},evse:{id:2,connectorId:1},
+    idToken:{idToken:authorizedToken,type:'Central'},
+    meterValue:[{timestamp:timestamp201,sampledValue:[{value:100}]}],
+  }]);
+  assert.equal(started201[2],'PropertyConstraintViolation');
+
   // Transaction lifecycle is deliberately held until session state persistence is implemented.
   assert.equal((await exchange(v201,[2,'orphan-meter-201','TransactionEvent',{
     eventType:'Updated', timestamp:new Date().toISOString(), triggerReason:'MeterValuePeriodic',
@@ -198,7 +266,7 @@ try {
   assert.equal((await exchange(v201,[2,'unhandled-start-201','TransactionEvent',{
     eventType:'Started', timestamp:new Date().toISOString(), triggerReason:'CablePluggedIn',
     seqNo:0, transactionInfo:{transactionId:'unhandled-transaction'}, evse:{id:1,connectorId:1},
-  }]))[2],'NotImplemented');
+  }]))[2],'PropertyConstraintViolation');
   assert.equal((await exchange(v201,[2,'bad-201','BootNotification',{
     chargePointVendor:'Fixture',chargePointModel:'Wrong Version',
   }]))[2],'FormationViolation');
