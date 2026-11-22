@@ -49,7 +49,7 @@ export class ChargingDraftInvoiceService {
         select:{id:true,grand_total:true,currency:true},
       });
       if (existing) return {invoiceId:existing.id,
-        amount:existing.grand_total.toString(),currency:existing.currency};
+        amount:existing.grand_total.toFixed(6),currency:existing.currency};
       const applied = await tx.sessionTariffSnapshot.findUnique({
         where:{charging_session_id:sessionId},
         select:{currency:true,snapshot:true},
