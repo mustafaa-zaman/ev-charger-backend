@@ -82,6 +82,9 @@ try {
   await rejected(connect(identity16,'ocpp1.6','wrong-secret'),401);
 
   const v16 = await opened(connect(identity16,'ocpp1.6'));
+  const gateway = app.get(OcppGatewayService);
+  assert.throws(() => gateway.sendCommand(device16, '1.6J', 'Reset', { type: 'Soft' }),
+    /not ready/i);
   assert.equal(v16.protocol,'ocpp1.6');
   assert.equal((await exchange(v16,[2,'preboot','Heartbeat',{}]))[2],'ProtocolError');
   const boot16 = [2,'boot-16','BootNotification',{chargePointVendor:'Fixture',chargePointModel:'Model 16'}];
@@ -100,6 +103,36 @@ try {
     {connectorId:0,errorCode:'NoError',status:'Available'}]))[2],'PropertyConstraintViolation');
   assert.equal((await exchange(v16,[2,'unsupported-16','Reset',{type:'Soft'}]))[2],'NotImplemented');
 
+  // Central system sends a CALL; the charger responds with correlated CALLRESULT.
+  const outbound16 = once(v16, 'message');
+  const accepted16 = gateway.sendCommand(device16, '1.6J', 'Reset', { type: 'Soft' });
+  const command16 = JSON.parse((await outbound16)[0].toString());
+  assert.equal(command16[0], 2);
+  assert.equal(command16[2], 'Reset');
+  assert.equal(command16[3].type, 'Soft');
+  v16.send(JSON.stringify([3,command16[1],{status:'Accepted'}]));
+  assert.deepEqual(await accepted16, { status: 'Accepted' });
+
+  // A remote CALLERROR must reject the pending request without closing the socket.
+  const errorFrame16 = once(v16, 'message');
+  const rejected16 = gateway.sendCommand(device16, '1.6J', 'Reset', { type: 'Soft' });
+  const commandError16 = JSON.parse((await errorFrame16)[0].toString());
+  v16.send(JSON.stringify([4,commandError16[1],'NotSupported','Rejected by charger',{}]));
+  await assert.rejects(rejected16, /CALLERROR/);
+
+  // Schema-invalid responses must never resolve an operation as accepted.
+  const invalidFrame16 = once(v16, 'message');
+  const invalid16 = gateway.sendCommand(device16, '1.6J', 'Reset', { type: 'Soft' });
+  const commandInvalid16 = JSON.parse((await invalidFrame16)[0].toString());
+  const invalidClose = once(v16, 'close');
+  v16.send(JSON.stringify([3,commandInvalid16[1],{status:'NotAResetStatus'}]));
+  await assert.rejects(invalid16, /invalid command response/i);
+  await invalidClose;
+
+  const resumed16 = await opened(connect(identity16,'ocpp1.6'));
+  assert.equal((await exchange(resumed16,[2,'boot-new-16','BootNotification',
+    {chargePointVendor:'Fixture',chargePointModel:'Model 16'}]))[0],3);
+
   const v201 = await opened(connect(identity201,'ocpp2.0.1'));
   assert.equal(v201.protocol,'ocpp2.0.1');
   const boot201 = await exchange(v201,[2,'boot-201','BootNotification',{
@@ -116,6 +149,26 @@ try {
   assert.equal((await exchange(v201,[2,'bad-201','BootNotification',{
     chargePointVendor:'Fixture',chargePointModel:'Wrong Version',
   }]))[2],'FormationViolation');
+
+  const outbound201 = once(v201,'message');
+  const accepted201 = gateway.sendCommand(device201, '2.0.1', 'Reset', {type:'OnIdle'});
+  const command201 = JSON.parse((await outbound201)[0].toString());
+  assert.equal(command201[2],'Reset');
+  assert.equal(command201[3].type,'OnIdle');
+  v201.send(JSON.stringify([3,command201[1],{status:'Scheduled'}]));
+  assert.deepEqual(await accepted201,{status:'Scheduled'});
+  assert.throws(() => gateway.sendCommand(device201,'2.0.1','RemoteStartTransaction',{}),
+    /not permitted/i);
+  assert.throws(() => gateway.sendCommand(device201,'2.0.1','Reset',{type:'Soft'}),
+    /schema/i);
+
+  // Timeouts leave the physical outcome unknown; a bounded late reply is ignored.
+  const timeoutFrame = once(v201,'message');
+  const timedOut = gateway.sendCommand(device201,'2.0.1','Reset',{type:'Immediate'},60);
+  const timeoutCommand = JSON.parse((await timeoutFrame)[0].toString());
+  await assert.rejects(timedOut,/timed out/i);
+  v201.send(JSON.stringify([3,timeoutCommand[1],{status:'Accepted'}]));
+  assert.equal((await exchange(v201,[2,'heart-post-timeout','Heartbeat',{}]))[0],3);
 
   const events = await owner.query(`SELECT charging_device_id,action,message_id FROM charger_events
     WHERE charging_device_id IN ($1,$2) ORDER BY received_at`,[device16,device201]);
@@ -135,8 +188,14 @@ try {
   const devices = await owner.query(`SELECT connection_status,last_heartbeat_at FROM charging_devices WHERE id IN ($1,$2)`,
     [device16,device201]);
   assert.ok(devices.rows.every((row) => row.connection_status === 'CONNECTED' && row.last_heartbeat_at));
-  const displaced = once(v16,'close');
+  const displaced = once(resumed16,'close');
+  const pendingFrame = once(resumed16,'message');
+  const pendingReplacement = gateway.sendCommand(device16,'1.6J','Reset',{type:'Soft'});
+  // Attach the rejection handler *before* the replacement closes the old socket.
+  const pendingReplacementAssertion = assert.rejects(pendingReplacement,/connection replaced/i);
+  await pendingFrame;
   const replacement = await opened(connect(identity16,'ocpp1.6'));
+  await pendingReplacementAssertion;
   await displaced;
   assert.equal((await exchange(replacement,[2,'boot-reconnected','BootNotification',
     {chargePointVendor:'Fixture',chargePointModel:'Model 16'}]))[0],3);

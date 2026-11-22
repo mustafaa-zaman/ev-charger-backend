@@ -1,0 +1,160 @@
+import { randomUUID } from 'node:crypto';
+import WebSocket from 'ws';
+import { OcppSchemaValidator, type OcppFrame, type OcppVersion } from './schema-validator.js';
+
+// Internal transport only: callers must persist/authorize commands and verify
+// charger capabilities before using this router. No public command API exists.
+const MAX_PENDING_PER_CHARGER = 32;
+const MAX_LATE_RESPONSE_IDS = 128;
+const DEFAULT_TIMEOUT_MS = 30_000;
+
+const centralActions: Record<OcppVersion, ReadonlySet<string>> = {
+  '1.6J': new Set([
+    'CancelReservation', 'ChangeAvailability', 'ChangeConfiguration', 'ClearCache',
+    'ClearChargingProfile', 'DataTransfer', 'GetCompositeSchedule', 'GetConfiguration',
+    'GetDiagnostics', 'GetLocalListVersion', 'RemoteStartTransaction',
+    'RemoteStopTransaction', 'ReserveNow', 'Reset', 'SendLocalList',
+    'SetChargingProfile', 'TriggerMessage', 'UnlockConnector', 'UpdateFirmware',
+  ]),
+  '2.0.1': new Set([
+    'CancelReservation', 'ChangeAvailability', 'ClearCache', 'ClearChargingProfile',
+    'DataTransfer', 'GetBaseReport', 'GetChargingProfiles', 'GetCompositeSchedule',
+    'GetVariables', 'RequestStartTransaction', 'RequestStopTransaction',
+    'ReserveNow', 'Reset', 'SetChargingProfile', 'SetVariables', 'TriggerMessage',
+    'UnlockConnector', 'UpdateFirmware',
+  ]),
+};
+
+export class OcppCommandUnavailableError extends Error {}
+export class OcppCommandTimeoutError extends Error {}
+export class OcppCommandProtocolError extends Error {}
+export class OcppRemoteCommandError extends Error {
+  constructor(readonly ocppCode: string) { super('Charger returned an OCPP CALLERROR'); }
+}
+
+interface PendingCommand {
+  action: string;
+  timeout: ReturnType<typeof setTimeout>;
+  resolve(value: Record<string, unknown>): void;
+  reject(reason: Error): void;
+}
+
+interface ConnectionState {
+  socket: WebSocket;
+  version: OcppVersion;
+  booted: boolean;
+  pending: Map<string, PendingCommand>;
+  expired: Set<string>;
+}
+
+type ResponseFrame = Extract<OcppFrame, { type: 'CALLRESULT' | 'CALLERROR' }>;
+
+export class OcppCommandRouter {
+  private readonly states = new Map<string, ConnectionState>();
+  constructor(private readonly schemas: OcppSchemaValidator) {}
+
+  connected(deviceId: string, version: OcppVersion, socket: WebSocket): void {
+    const previous = this.states.get(deviceId);
+    if (previous) this.rejectAll(previous, new OcppCommandUnavailableError('Charger connection replaced'));
+    this.states.set(deviceId, { socket, version, booted: false, pending: new Map(), expired: new Set() });
+  }
+
+  bootAccepted(deviceId: string, socket: WebSocket): void {
+    const state = this.states.get(deviceId);
+    if (state?.socket === socket) state.booted = true;
+  }
+
+  disconnected(deviceId: string, socket: WebSocket): void {
+    const state = this.states.get(deviceId);
+    if (!state || state.socket !== socket) return;
+    this.rejectAll(state, new OcppCommandUnavailableError('Charger disconnected'));
+    this.states.delete(deviceId);
+  }
+
+  shutdown(): void {
+    for (const state of this.states.values()) {
+      this.rejectAll(state, new OcppCommandUnavailableError('OCPP gateway shutting down'));
+    }
+    this.states.clear();
+  }
+
+  sendCommand(deviceId: string, version: OcppVersion, action: string,
+    payload: Record<string, unknown>, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<Record<string, unknown>> {
+    const state = this.states.get(deviceId);
+    if (!state || !state.booted || state.version !== version || state.socket.readyState !== WebSocket.OPEN) {
+      throw new OcppCommandUnavailableError('Charger is not ready for commands');
+    }
+    if (!centralActions[version].has(action)) {
+      throw new OcppCommandProtocolError('Action is not permitted as a central-system command');
+    }
+    if (!Number.isInteger(timeoutMs) || timeoutMs < 50 || timeoutMs > 60_000) {
+      throw new RangeError('Command timeout must be 50-60000 milliseconds');
+    }
+    if (state.pending.size >= MAX_PENDING_PER_CHARGER) {
+      throw new OcppCommandUnavailableError('Too many outstanding charger commands');
+    }
+    // Strict version-specific validation before anything is sent to the charger.
+    this.schemas.validate(version, action, 'Request', payload);
+    const messageId = randomUUID();
+    const frame = JSON.stringify([2, messageId, action, payload]);
+    return new Promise<Record<string, unknown>>((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        if (!state.pending.delete(messageId)) return;
+        this.rememberExpired(state, messageId);
+        reject(new OcppCommandTimeoutError('Charger command timed out; physical outcome is unknown'));
+      }, timeoutMs);
+      timeout.unref();
+      state.pending.set(messageId, { action, timeout, resolve, reject });
+      try {
+        state.socket.send(frame, (error?: Error) => {
+          if (error) this.failOne(state, messageId,
+            new OcppCommandUnavailableError('Charger command could not be sent'));
+        });
+      } catch {
+        this.failOne(state, messageId,
+          new OcppCommandUnavailableError('Charger command could not be sent'));
+      }
+    });
+  }
+
+  receiveResponse(deviceId: string, socket: WebSocket, frame: ResponseFrame): boolean {
+    const state = this.states.get(deviceId);
+    if (!state || state.socket !== socket) return false;
+    const pending = state.pending.get(frame.messageId);
+    if (!pending) return state.expired.has(frame.messageId);
+    state.pending.delete(frame.messageId);
+    clearTimeout(pending.timeout);
+    if (frame.type === 'CALLERROR') {
+      pending.reject(new OcppRemoteCommandError(frame.code));
+      return true;
+    }
+    try {
+      this.schemas.validate(state.version, pending.action, 'Response', frame.payload);
+    } catch {
+      pending.reject(new OcppCommandProtocolError('Charger returned an invalid command response'));
+      socket.close(1002, 'Invalid command response');
+      return true;
+    }
+    pending.resolve(frame.payload as Record<string, unknown>);
+    return true;
+  }
+
+  private failOne(state: ConnectionState, id: string, reason: Error): void {
+    const pending = state.pending.get(id);
+    if (!pending) return;
+    state.pending.delete(id);
+    clearTimeout(pending.timeout);
+    pending.reject(reason);
+  }
+
+  private rejectAll(state: ConnectionState, reason: Error): void {
+    for (const id of [...state.pending.keys()]) this.failOne(state, id, reason);
+    state.expired.clear();
+    state.booted = false;
+  }
+
+  private rememberExpired(state: ConnectionState, id: string): void {
+    state.expired.add(id);
+    if (state.expired.size > MAX_LATE_RESPONSE_IDS) state.expired.delete(state.expired.values().next().value!);
+  }
+}
