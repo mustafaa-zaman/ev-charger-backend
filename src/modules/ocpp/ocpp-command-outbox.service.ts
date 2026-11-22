@@ -116,6 +116,24 @@ export class OcppCommandOutbox {
             !token || token.status !== 'ACTIVE' || token.token_uid_hash !== tokenFingerprint) {
           throw new UnsafeOcppCommandError('Funding/authorization or registered token missing');
         }
+        // An authorization token is not a payment authorization. Fail closed
+        // until a provider-backed charging intent exists for this exact session.
+        const intent = await tx.paymentIntent.findFirst({
+          where: {
+            charging_session_id: session.id, user_id: session.user_id,
+            organization_id: session.organization_id, purpose: 'CHARGING',
+            status: 'AUTHORIZED', expires_at: { gt: now },
+          },
+          select: { id: true, amount: true },
+        });
+        if (!intent || !(await tx.payment.findFirst({
+          where: { payment_intent_id: intent.id, user_id: session.user_id,
+            status: 'AUTHORIZED', authorized_at: { not: null },
+            amount_authorized: { gte: intent.amount } },
+          select: { id: true },
+        }))) {
+          throw new UnsafeOcppCommandError('Verified, unexpired payment hold is required');
+        }
       } else if (!session.protocol_transaction_id) {
         throw new UnsafeOcppCommandError('Physical transaction ID required before stop');
       }
@@ -187,10 +205,44 @@ export class OcppCommandOutbox {
   }
 
   /**
+   * A worker dispatches only commands for chargers booted on THIS process.
+   * Unknown outcomes are fenced and reconciled rather than replayed.
+   */
+  async drainLocalPending(limit = 16): Promise<number> {
+    if (!Number.isInteger(limit) || limit < 1 || limit > 64) {
+      throw new RangeError('Worker batch size must be 1-64');
+    }
+    const rows = await this.prisma.withPlatformTransaction((tx) =>
+      tx.chargerCommand.findMany({
+        where: {status:'PENDING'},
+        select: {id:true,charging_device_id:true,protocol_version:true},
+        orderBy: [{requested_at:'asc'},{id:'asc'}],
+        take: Math.min(limit * 8, 128),
+      }));
+    let total = 0;
+    for (const row of rows) {
+      if (total >= limit) break;
+      const version = row.protocol_version as OcppVersion;
+      if ((version === '1.6J' || version === '2.0.1') &&
+          this.gateway.isLocalChargerReady(row.charging_device_id, version)) {
+        await this.dispatch(row.id);
+        total++;
+      }
+    }
+    return total;
+  }
+
+  /**
    * Claims a command *before* the network write. A crash between claim and
    * response leaves it in SENDING until reconcileExpired(), never auto-resends.
    */
   async dispatch(commandId: string): Promise<void> {
+    const readiness = await this.prisma.withPlatformTransaction((tx) =>
+      tx.chargerCommand.findUnique({where:{id:commandId},
+        select:{charging_device_id:true,protocol_version:true,status:true}}));
+    if (!readiness || readiness.status !== 'PENDING' ||
+        !this.gateway.isLocalChargerReady(
+          readiness.charging_device_id, readiness.protocol_version as OcppVersion)) return;
     const command = await this.prisma.withPlatformTransaction(async (tx) => {
       await tx.$queryRaw`SELECT id FROM charger_commands
         WHERE id = ${commandId}::uuid FOR UPDATE`;
@@ -207,6 +259,43 @@ export class OcppCommandOutbox {
           payload:{commandId:row.id,reason:'EXPIRED_BEFORE_SEND'},occurred_at:now,
         }});
         return null;
+      }
+      const session = row.charging_session_id ? await tx.chargingSession.findUnique({
+        where:{id:row.charging_session_id},
+        select:{status:true,protocol_transaction_id:true,organization_id:true},
+      }) : null;
+      const payload = row.command_payload as PreparedCommand;
+      const active = !!session &&
+        session.organization_id === row.organization_id &&
+        (row.command_type === 'REMOTE_START' ? session.status === 'START_REQUESTED' :
+          session.status === 'STOP_REQUESTED' &&
+          session.protocol_transaction_id === payload.protocolTransactionId);
+      if (!active || !this.gateway.isLocalChargerReady(
+        row.charging_device_id, row.protocol_version as OcppVersion)) {
+        // State change or socket replacement before claim: never send.
+        await tx.chargerCommand.update({where:{id:row.id},data:{
+          status:'REJECTED',error_code:'COMMAND_PRECONDITION_CHANGED',
+        }});
+        return null;
+      }
+      if (row.command_type === 'REMOTE_START') {
+        const intent = await tx.paymentIntent.findFirst({
+          where:{charging_session_id:row.charging_session_id!,purpose:'CHARGING',
+            organization_id:row.organization_id,status:'AUTHORIZED',
+            expires_at:{gt:now}},
+          select:{id:true,amount:true},
+        });
+        const funded = intent && await tx.payment.findFirst({
+          where:{payment_intent_id:intent.id,status:'AUTHORIZED',
+            authorized_at:{not:null},amount_authorized:{gte:intent.amount}},
+          select:{id:true},
+        });
+        if (!funded) {
+          await tx.chargerCommand.update({where:{id:row.id},data:{
+            status:'REJECTED',error_code:'FUNDING_HOLD_NO_LONGER_VALID',
+          }});
+          return null;
+        }
       }
       await tx.chargerCommand.update({where:{id:row.id},data:{
         status:'SENDING', sent_at:now,
@@ -266,18 +355,24 @@ export class OcppCommandOutbox {
 
   async reconcileExpired(): Promise<number> {
     return this.prisma.withPlatformTransaction(async (tx) => {
+      const now = new Date();
       const stale = await tx.chargerCommand.findMany({
-        where:{status:'SENDING',sent_at:{lt:new Date(Date.now()-60_000)}},
-        take:100,select:{id:true},
+        where: {OR:[
+          {status:'SENDING',sent_at:{lt:new Date(now.getTime()-60_000)}},
+          {status:'PENDING',expires_at:{lt:now}},
+        ]},
+        take:100,select:{id:true,status:true},
       });
       for (const row of stale) {
         const updated = await tx.chargerCommand.updateMany({
-          where:{id:row.id,status:'SENDING'},data:{status:'UNKNOWN',error_code:'SENDING_STALE'},
+          where:{id:row.id,status:row.status},data:{status:'UNKNOWN',
+            error_code:row.status==='PENDING'?'EXPIRED_BEFORE_SEND':'SENDING_STALE'},
         });
         if (updated.count) await tx.outboxEvent.create({data:{
           aggregate_type:'CHARGER_COMMAND',aggregate_id:row.id,
           event_type:'OCPP_COMMAND_RECONCILIATION_REQUIRED',
-          payload:{commandId:row.id,reason:'SENDING_STALE'},occurred_at:new Date(),
+          payload:{commandId:row.id,reason:row.status==='PENDING'?
+            'EXPIRED_BEFORE_SEND':'SENDING_STALE'},occurred_at:now,
         }});
       }
       return stale.length;
