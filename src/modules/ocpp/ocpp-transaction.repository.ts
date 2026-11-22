@@ -26,9 +26,9 @@ export class OcppTransactionRepository {
     }
     await this.prisma.withPlatformTransaction(async (tx) => {
       // Serialize replays across socket replacement and concurrent gateway requests.
-      await tx.$queryRaw`SELECT pg_advisory_xact_lock(
+      await tx.$queryRaw`SELECT 1 AS acquired FROM (SELECT pg_advisory_xact_lock(
         hashtextextended(${identity.id + ':' + action + ':' + messageId}, 0)
-      )`;
+      )) AS locked`;
       const prior = await tx.chargerEvent.findFirst({
         where: { charging_device_id: identity.id, action, message_id: messageId, direction: 'IN' },
         select: { payload: true },
