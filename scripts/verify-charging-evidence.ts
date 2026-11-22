@@ -2,7 +2,7 @@
 import 'dotenv/config';
 import 'reflect-metadata';
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import pg from 'pg';
 
 if (process.env.DB_VERIFY_DATABASE !== 'ev_charger_charging_verify') {
@@ -93,6 +93,60 @@ try {
       [ids.session])).rows[0].count,3);
     assert.equal((await owner.query('SELECT count(*)::int AS count FROM payments')).rows[0].count,0);
     console.log('PASS simulator physical lifecycle persisted with financial separation');
+    // Internal, opt-in remote command outbox never bypasses authorization or
+    // the physical evidence state machine. No hardware or payment is contacted.
+    const token='outbox-test-token';
+    const tokenHash=createHash('sha256').update(token).digest('hex');
+    const tokenId=randomUUID(), authId=randomUUID(), commandSession=randomUUID();
+    await owner.query(`UPDATE charging_devices SET commissioned_at=now(),security_profile=2,
+      last_heartbeat_at=now(),connection_status='CONNECTED' WHERE id=$1`,[ids.device]);
+    await owner.query(`INSERT INTO charger_capabilities(
+      id,charging_device_id,capability_key,is_supported,verified_at)
+      VALUES ($1,$3,'remoteStart',true,now()),($2,$3,'remoteStop',true,now())`,
+      [randomUUID(),randomUUID(),ids.device]);
+    await owner.query(`INSERT INTO charging_tokens(id,user_id,token_uid_hash,token_type,status)
+      VALUES ($1,$2,$3,'APP','ACTIVE')`,[tokenId,ids.user,tokenHash]);
+    await owner.query(`INSERT INTO charging_authorizations(
+      id,user_id,charging_token_id,organization_id,station_id,charging_device_id,evse_id,connector_id,
+      authorization_method,status,authorized_at,expires_at)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'APP','AUTHORIZED',
+        now()-interval '1 minute',now()+interval '1 hour')`,
+      [authId,ids.user,tokenId,ids.org,ids.station,ids.device,ids.evse,ids.connector]);
+    await owner.query(`INSERT INTO charging_sessions(
+      id,organization_id,user_id,station_id,charging_device_id,evse_id,connector_id,
+      charging_token_id,authorization_id,status,start_source)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'START_REQUESTED','APP')`,
+      [commandSession,ids.org,ids.user,ids.station,ids.device,ids.evse,ids.connector,tokenId,authId]);
+    process.env.OCPP_COMMAND_KEY_BASE64=randomBytes(32).toString('base64');
+    const { OcppCommandOutbox } = await import('../dist/modules/ocpp/ocpp-command-outbox.service.js');
+    const calls:{action:string;payload:unknown}[]=[];
+    const gateway={sendCommand:async (_device:string,_version:string,action:string,payload:unknown)=>{
+      calls.push({action,payload});return {status:'Accepted'};
+    }};
+    const outbox=new OcppCommandOutbox(prisma,gateway as never);
+    const idempotencyKey='verified-outbox-123';
+    const outboxInput={sessionId:commandSession,action:'REMOTE_START' as const,
+      idempotencyKey,requestedByUserId:ids.user,token};
+    const commandId=await outbox.enqueue(outboxInput);
+    assert.equal(await outbox.enqueue(outboxInput),commandId);
+    const queued=(await owner.query(`SELECT status,command_payload FROM charger_commands
+      WHERE id=$1`,[commandId])).rows[0];
+    assert.equal(queued.status,'PENDING');
+    assert.ok(!JSON.stringify(queued.command_payload).includes(token));
+    await assert.rejects(outbox.enqueue({...outboxInput,token:'invalid-token'}));
+    await outbox.dispatch(commandId);
+    assert.equal(calls.length,1);
+    assert.equal(calls[0]?.action,'RemoteStartTransaction');
+    assert.deepEqual(calls[0]?.payload,{idTag:token,connectorId:1});
+    const command=(await owner.query('SELECT status FROM charger_commands WHERE id=$1',
+      [commandId])).rows[0];
+    assert.equal(command.status,'ACKNOWLEDGED');
+    assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
+      [commandSession])).rows[0].status,'START_REQUESTED');
+    assert.equal((await owner.query(`SELECT count(*)::int AS count FROM outbox_events
+      WHERE aggregate_id=$1`,[commandId])).rows[0].count,1);
+    console.log('PASS encrypted durable remote start outbox and ACK/physical separation');
+
   } finally {
     await prisma.onApplicationShutdown();
   }
