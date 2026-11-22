@@ -244,9 +244,10 @@ try {
 
   assert.deepEqual((await exchange(v201,[2,'authorize-good-201','Authorize',{
     idToken:{idToken:authorizedToken,type:'Central'},
+  }]))[2],{idTokenInfo:{status:'Accepted'}});
+  assert.deepEqual((await exchange(v201,[2,'authorize-bad-201','Authorize',{
+    idToken:{idToken:'unregistered',type:'Central'},
   }]))[2],{idTokenInfo:{status:'Invalid'}});
-  // App tokens must be explicitly eligible; authorization cannot be inferred from
-  // an unrelated charger-issued token.
   const timestamp201 = new Date().toISOString();
   const started201 = await exchange(v201,[2,'start-authorized-201','TransactionEvent',{
     eventType:'Started',timestamp:timestamp201,triggerReason:'RemoteStart',seqNo:0,
@@ -254,7 +255,23 @@ try {
     idToken:{idToken:authorizedToken,type:'Central'},
     meterValue:[{timestamp:timestamp201,sampledValue:[{value:100}]}],
   }]);
-  assert.equal(started201[2],'PropertyConstraintViolation');
+  assert.equal(started201[0],3);
+  assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
+    [session201])).rows[0].status,'CHARGING');
+  const ended201 = await exchange(v201,[2,'end-authorized-201','TransactionEvent',{
+    eventType:'Ended',timestamp:new Date(Date.now()+1000).toISOString(),
+    triggerReason:'EVDeparted',seqNo:1,
+    transactionInfo:{transactionId:'tx-authorized-201',stoppedReason:'EVDisconnected'},
+    evse:{id:2,connectorId:1},
+    meterValue:[{timestamp:new Date(Date.now()+1000).toISOString(),
+      sampledValue:[{value:1350}]}],
+  }]);
+  assert.equal(ended201[0],3);
+  const settled201 = (await owner.query(
+    'SELECT status,energy_kwh::text AS energy FROM charging_sessions WHERE id=$1',
+    [session201])).rows[0];
+  assert.equal(settled201.status,'COMPLETED');
+  assert.equal(Number(settled201.energy),1.25);
 
   // Transaction lifecycle is deliberately held until session state persistence is implemented.
   assert.equal((await exchange(v201,[2,'orphan-meter-201','TransactionEvent',{
