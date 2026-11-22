@@ -129,6 +129,16 @@ export class OcppCommandOutbox {
         }
         return existing.id;
       }
+      const other = await tx.chargerCommand.findFirst({ where: {
+        charging_session_id: session.id, command_type: input.action,
+        status: { in: ['PENDING', 'SENDING', 'ACKNOWLEDGED', 'UNKNOWN'] },
+      }, select:{id:true} });
+      if (other) throw new UnsafeOcppCommandError(
+        'Another unresolved or acknowledged command already exists for this action and session');
+      if (input.action === 'REMOTE_START' && device.protocol_version === '1.6J' &&
+          (!input.token || input.token.length > 20)) {
+        throw new UnsafeOcppCommandError('OCPP 1.6 remote token exceeds protocol limit');
+      }
       const commandId = randomUUID();
       const version = device.protocol_version as OcppVersion;
       const payload: PreparedCommand = {
