@@ -72,13 +72,36 @@ try {
     assert.equal(started.rows[0].protocol_transaction_id,transaction);
     await simulator.meter(port,1100n);
     await assert.rejects(simulator.meter(port,900n),/Meter cannot decrease/);
+    // Feature-gated user stop is one database transaction and requires a
+    // pre-existing physically active session, verified capability and owner.
+    await owner.query(`UPDATE charging_devices
+      SET commissioned_at=now(), security_profile=2 WHERE id=$1`,[ids.device]);
+    await owner.query(`INSERT INTO charger_capabilities(
+      id,charging_device_id,capability_key,is_supported,verified_at)
+      VALUES ($1,$2,'remoteStop',true,now())`,[randomUUID(),ids.device]);
+    process.env.OCPP_CUSTOMER_STOP_ENABLED='true';
+    process.env.OCPP_COMMAND_WORKER_ENABLED='true';
+    const { OcppCustomerStopService } =
+      await import('../dist/modules/ocpp/ocpp-customer-stop.service.js');
+    const userStops=new OcppCustomerStopService(prisma);
+    const requested=await userStops.requestStop(ids.user,ids.session,'user-stop-verified-123');
+    assert.equal(requested.status,'STOP_REQUESTED');
+    assert.deepEqual(await userStops.requestStop(ids.user,ids.session,'user-stop-verified-123'),
+      requested);
+    assert.equal((await owner.query(`SELECT count(*)::int AS count FROM charger_commands
+      WHERE charging_session_id=$1`,[ids.session])).rows[0].count,1);
+    await assert.rejects(userStops.requestStop(randomUUID(),ids.session,'different-user-123'));
+    assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
+      [ids.session])).rows[0].status,'STOP_REQUESTED');
+    process.env.OCPP_CUSTOMER_STOP_ENABLED='false';
+    process.env.OCPP_COMMAND_WORKER_ENABLED='false';
     const stopAck = await simulator.stop({
       commandId:randomUUID(),sessionId:ids.session,protocolTransactionId:transaction,
       idempotencyKey:'verified-stop',port,
     });
     assert.equal(stopAck.outcome,'ACCEPTED');
     assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',[ids.session])).rows[0].status,
-      'CHARGING'); // ACK alone cannot finish physical charging.
+      'STOP_REQUESTED'); // ACK alone cannot finish physical charging.
     await simulator.finish(port,2350n,'EVDisconnected');
     const final = (await owner.query(`SELECT status,energy_kwh::text AS energy,protocol_transaction_id,
       start_meter_wh::text AS initial,end_meter_wh::text AS final
@@ -90,7 +113,7 @@ try {
     assert.equal((await owner.query('SELECT count(*)::int AS count FROM meter_values WHERE charging_session_id=$1',
       [ids.session])).rows[0].count,3);
     assert.equal((await owner.query('SELECT count(*)::int AS count FROM charging_session_events WHERE charging_session_id=$1',
-      [ids.session])).rows[0].count,3);
+      [ids.session])).rows[0].count,4);
     assert.equal((await owner.query('SELECT count(*)::int AS count FROM payments')).rows[0].count,0);
     // The physical outcome can be quoted and invoiced as a DRAFT without
     // representing any provider payment as captured or legally issued.
@@ -126,8 +149,8 @@ try {
       last_heartbeat_at=now(),connection_status='CONNECTED' WHERE id=$1`,[ids.device]);
     await owner.query(`INSERT INTO charger_capabilities(
       id,charging_device_id,capability_key,is_supported,verified_at)
-      VALUES ($1,$3,'remoteStart',true,now()),($2,$3,'remoteStop',true,now())`,
-      [randomUUID(),randomUUID(),ids.device]);
+      VALUES ($1,$2,'remoteStart',true,now())`,
+      [randomUUID(),ids.device]);
     await owner.query(`INSERT INTO charging_tokens(id,user_id,token_uid_hash,token_type,status)
       VALUES ($1,$2,$3,'APP','ACTIVE')`,[tokenId,ids.user,tokenHash]);
     await owner.query(`INSERT INTO charging_authorizations(
