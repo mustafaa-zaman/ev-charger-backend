@@ -136,7 +136,7 @@ export class ChargingEvidenceStore {
   }
 
   private parseWh(value: string): bigint {
-    if (!/^(0|[1-9]\\d*)$/.test(value)) {
+    if (!/^(0|[1-9]\d*)$/.test(value)) {
       throw new UnmatchedChargingEvidenceError('Cumulative meter must be whole nonnegative Wh');
     }
     return BigInt(value);
