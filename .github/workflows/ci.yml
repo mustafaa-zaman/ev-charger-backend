@@ -42,6 +42,7 @@ jobs:
       - run: npm run test:charging
       - run: npm run test:ocpp-schema
       - run: npm run test:ocpp-adapters
+      - run: node --import tsx --test tests/ocpp-transaction-evidence.test.ts
       - run: npm run test:coverage
       - name: Create and migrate disposable databases
         run: |
