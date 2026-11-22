@@ -39,6 +39,7 @@ export class AuthService {
   }
 
   async requestOtp(channel: OtpChannel, destination: string) {
+    if (channel === 'SMS') throw new ApiException('SMS_OTP_UNAVAILABLE', 'SMS OTP is unavailable', 503);
     if (!this.otp || this.delivery instanceof UnconfiguredOtpDelivery) {
       throw new ApiException('OTP_NOT_CONFIGURED', 'OTP delivery and hash key must be configured', 503);
     }
@@ -57,6 +58,7 @@ export class AuthService {
     channel: OtpChannel; destination: string; challengeId: string; code: string;
     firstName?: string; deviceId?: string;
   }) {
+    if (input.channel === 'SMS') throw new ApiException('SMS_OTP_UNAVAILABLE', 'SMS OTP is unavailable', 503);
     const otp = this.requireOtp();
     const sessions = this.requireSessions();
     let destination: string;

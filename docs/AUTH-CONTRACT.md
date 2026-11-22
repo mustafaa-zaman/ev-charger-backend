@@ -4,7 +4,7 @@ The implemented HTTP API uses `/api/v1`. JWT authentication is required by defau
 
 ## OTP and sessions
 
-`OtpDelivery` is a provider-neutral interface. No real SMS/email adapter or credentials are configured, so OTP requests return 503 in the running application. Tests inject a delivery adapter only in their own process. Challenges store an HMAC-SHA-256 digest, expire after five minutes, allow five attempts and have a per-destination limit of five requests per 15 minutes. A wrong code increments attempts. On a correct code, challenge consumption and user/identity creation share one transaction; a failed validation or write rolls back consumption so the valid code can be retried. Delivery failure invalidates the challenge.
+`OtpDelivery` is a provider-neutral interface. Email OTP uses Resend when `RESEND_API_KEY` and `RESEND_VERIFIED_DOMAIN` are configured; the sender is `no-reply@<verified-domain>`. The domain must be verified in Resend. Missing configuration or provider failure returns 503 without exposing the code or API key. SMS OTP request and verification return `SMS_OTP_UNAVAILABLE` (503) until an SMS provider is integrated. Challenges store an HMAC-SHA-256 digest, expire after five minutes, allow five attempts and have a per-destination limit of five requests per 15 minutes. A wrong code increments attempts. On a correct code, challenge consumption and user/identity creation share one transaction; a failed validation or write rolls back consumption so the valid code can be retried. Delivery failure invalidates the challenge.
 
 Access JWTs expire after 15 minutes and are checked against an active database session. Opaque refresh tokens expire after 30 days, rotate under a row lock and store only a SHA-256 digest. A concurrent old-token retry within ten seconds returns 409; a later authenticated replay revokes the session. Forged tokens cannot revoke a session. Logout, session revocation and account closure immediately invalidate access through the session check.
 
@@ -20,8 +20,8 @@ Success: `{ "success": true, "message": "Operation successful", "data": { ... } 
 
 | Method | Path | Access | Success status |
 | --- | --- | --- | --- |
-| POST | `/auth/otp/request` | Public; configured delivery needed | 202 |
-| POST | `/auth/otp/verify` | Public; verified challenge needed | 200 |
+| POST | `/auth/otp/request` | Public; email delivery configured, `channel: EMAIL` | 202 |
+| POST | `/auth/otp/verify` | Public; valid email challenge needed | 200 |
 | POST | `/auth/social/nonce` | Public | 201 |
 | POST | `/auth/social` | Public; Google only | 200 |
 | POST | `/auth/social/link` | JWT; own account | 200 |
@@ -34,4 +34,4 @@ Success: `{ "success": true, "message": "Operation successful", "data": { ... } 
 
 The sessions list uses `page` (default 1), `limit` (default 20, maximum 100), optional `platform`, `sortBy=createdAt|lastUsedAt` and `sortOrder=asc|desc`; it returns `meta.page`, `meta.limit`, `meta.total` and `meta.totalPages`. Profile PATCH excludes email and phone changes because they require re-verification. Omitted fields remain unchanged; `lastName: null` and `profileImageUrl: null` clear those nullable fields. `firstName: null` and `preferredLanguage: null` are invalid. DELETE marks the account `CLOSED`, revokes sessions and writes audit evidence; it does not hard-delete financial or charging records.
 
-Run `npm run test:auth` for Google token verification. The disposable database scripts `verify-auth-http.ts`, `verify-otp-store.ts` and `verify-session-tokens.ts` check the end-to-end HTTP and storage behavior after migrations; GitHub Actions runs them on isolated PostGIS databases.
+Run `npm run test:auth` for Google token verification and the Resend adapter's request/error handling. The disposable database scripts `verify-auth-http.ts`, `verify-otp-store.ts` and `verify-session-tokens.ts` check the end-to-end HTTP and storage behavior after migrations; the HTTP script uses the real Resend adapter with a test-only HTTP transport. GitHub Actions runs them on isolated PostGIS databases. Live email delivery needs a verified Resend domain, a production API key and a recipient mailbox, then a manual request/verify/login check against the deployed `/api/v1/auth/otp` routes. Automated tests do not prove inbox delivery.

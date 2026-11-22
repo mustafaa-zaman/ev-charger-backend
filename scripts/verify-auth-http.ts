@@ -1,4 +1,4 @@
-// Disposable database only; injects a fake OTP delivery adapter into Nest tests.
+// Disposable database only; intercepts Resend transport in Nest tests.
 import 'dotenv/config';
 import 'reflect-metadata';
 import assert from 'node:assert/strict';
@@ -26,6 +26,7 @@ process.env.AUTH_SIGNING_KEY_BASE64 = randomBytes(32).toString('base64');
 process.env.OTP_HASH_KEY_BASE64 = randomBytes(32).toString('base64');
 const { AppModule } = await import('../dist/app.module.js');
 const { OTP_DELIVERY } = await import('../dist/modules/auth/auth.service.js');
+const { ResendOtpDelivery } = await import('../dist/integrations/email/resend-otp.delivery.js');
 const { SocialVerifier } = await import('../dist/integrations/social/social-verifier.js');
 const { HttpExceptionFilter } = await import('../dist/common/http-exception.filter.js');
 const { RejectNulPipe } = await import('../dist/common/reject-nul.pipe.js');
@@ -41,8 +42,15 @@ const signGoogle = (nonce: string, email = 'google-http@example.com', subject = 
   .setIssuer('https://accounts.google.com').setAudience('http-google-client')
   .setSubject(subject).setIssuedAt().setExpirationTime('5m').sign(privateKey);
 let deliveredCode = '';
+const emailDelivery = new ResendOtpDelivery('test-only-key', 'example.test',
+  (async (_url: string, init?: RequestInit) => {
+    const message = JSON.parse(String(init?.body));
+    assert.equal(message.from, 'no-reply@example.test');
+    deliveredCode = String(message.html.match(/letter-spacing:8px">(\d{6})</)?.[1] ?? '');
+    return new Response('{"id":"test-only"}', { status: 200 });
+  }) as typeof fetch);
 const module = await Test.createTestingModule({ imports: [AppModule] })
-  .overrideProvider(OTP_DELIVERY).useValue({ async send(input: { code: string }) { deliveredCode = input.code; } })
+  .overrideProvider(OTP_DELIVERY).useValue(emailDelivery)
   .overrideProvider(SocialVerifier).useValue(socialVerifier)
   .compile();
 const app = module.createNestApplication<NestFastifyApplication>(new FastifyAdapter());
@@ -192,21 +200,14 @@ try {
   const phoneRequest = await call('POST', '/auth/otp/request', {
     channel: 'SMS', destination: '+919876543210',
   });
-  assert.equal(phoneRequest.statusCode, 202, phoneRequest.body);
+  assert.equal(phoneRequest.statusCode, 503, phoneRequest.body);
+  assert.equal(phoneRequest.json().error.code, 'SMS_OTP_UNAVAILABLE');
   const phoneLogin = await call('POST', '/auth/otp/verify', {
     channel: 'SMS', destination: '+919876543210',
-    challengeId: phoneRequest.json().data.challengeId, code: deliveredCode, firstName: 'Phone',
+    challengeId, code: deliveredCode, firstName: 'Phone',
   });
-  assert.equal(phoneLogin.statusCode, 200, phoneLogin.body);
-  const phoneToken = phoneLogin.json().data.accessToken;
-  const phoneProfile = await call('GET', '/users/me', undefined, phoneToken);
-  assert.equal(phoneProfile.json().data.phoneE164, '+919876543210');
-  const phoneSessions = await call('GET', '/users/me/sessions', undefined, phoneToken);
-  assert.equal(phoneSessions.json().data.length, 1);
-  const revoke = await call('DELETE', `/users/me/sessions/${phoneSessions.json().data[0].id}`, undefined, phoneToken);
-  assert.equal(revoke.statusCode, 200, revoke.body);
-  assert.equal(revoke.json().data, null);
-  assert.equal((await call('GET', '/users/me', undefined, phoneToken)).statusCode, 401);
+  assert.equal(phoneLogin.statusCode, 503, phoneLogin.body);
+  assert.equal(phoneLogin.json().error.code, 'SMS_OTP_UNAVAILABLE');
   for (let index = 0; index < 1; index++) {
     const limited = await call('POST', '/auth/otp/request', {
       channel: 'EMAIL', destination: `limit-${index}@example.com`,

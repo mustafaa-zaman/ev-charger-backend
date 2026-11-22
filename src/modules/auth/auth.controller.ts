@@ -17,9 +17,9 @@ export class AuthController {
   @Public()
   @HttpCode(HttpStatus.ACCEPTED)
   @Throttle({ default: { limit: 5, ttl: 15 * 60_000 } })
-  @ApiOperation({ summary: 'Request phone or email login OTP' })
+  @ApiOperation({ summary: 'Request email login OTP (SMS unavailable)' })
   @ApiDataResponse(OtpChallengeResponseDto, { status: 202, description: 'Challenge created and sent' })
-  @ApiResponse({ status: 503, description: 'OTP delivery or hash key is not configured' })
+  @ApiResponse({ status: 503, description: 'Resend delivery or hash key is unavailable; SMS is disabled' })
   requestOtp(@Body() body: OtpRequestDto) {
     return this.auth.requestOtp(body.channel, body.destination);
   }
