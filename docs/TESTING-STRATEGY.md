@@ -6,4 +6,6 @@ Run `npm ci`, `npx prisma validate`, `npm run typecheck`, `npm run lint`, `npm r
 
 The existing HTTP scripts also exercise selected happy paths, cross-user reads/writes, validation, disabled external actions, response envelopes, and live session SSE. `scripts/verify-database.mjs` checks financial and reservation constraints and non-owner RLS. `scripts/verify-ocpp-websocket.ts` exercises current protocol transport. `npm audit --omit=dev --audit-level=high` is a CI dependency gate.
 
+The customer HTTP suite includes A/B ownership scenarios with a permitted owner request, denied attacker request, targeted row snapshots, and audit/financial/command/message side-effect counts. Its payment amount property test uses `fast-check` with seed `20261120` and 30 runs so failures reproduce. The financial suite tests parallel attempts to exceed both a payment intent and an invoice allocation limit. Exact route evidence is generated into the matrix; unproven cells remain empty.
+
 The full requested release gate remains incomplete. Route-specific ownership, cross-tenant, mutation side effects, concurrency, recovery, and property-based coverage are not comprehensive. The matrix records only assertions proven by its generator and marks the full gate BLOCKED. No result here establishes production readiness.

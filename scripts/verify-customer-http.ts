@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { writeFileSync } from 'node:fs';
 import pg from 'pg';
+import fc from 'fast-check';
 import { Test } from '@nestjs/testing';
 import { ValidationPipe, VersioningType } from '@nestjs/common';
 import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
@@ -115,7 +116,9 @@ await owner.query(`INSERT INTO qr_codes(id,organization_id,station_id,public_cod
   VALUES ($1,$2,$3,$4,'ACTIVE',now())`,[id(),org,near,createHash('sha256').update(qrCode).digest('hex')]);
 process.env.DATABASE_URL = appUrl.toString();
 process.env.AUTH_SIGNING_KEY_BASE64 = randomBytes(32).toString('base64');
+process.env.OTP_HASH_KEY_BASE64 = randomBytes(32).toString('base64');
 const { AppModule } = await import('../dist/app.module.js');
+const { OTP_DELIVERY } = await import('../dist/modules/auth/auth.service.js');
 const { PrismaService } = await import('../dist/database/prisma.service.js');
 const { SessionTokenService } = await import('../dist/modules/auth/session-tokens.js');
 const { HttpExceptionFilter } = await import('../dist/common/http-exception.filter.js');
@@ -125,7 +128,10 @@ const sessions = new SessionTokenService(prisma, Buffer.from(process.env.AUTH_SI
 const t1 = (await sessions.issue(u1)).accessToken;
 let t2 = (await sessions.issue(u2)).accessToken;
 const adminToken = (await sessions.issue(admin)).accessToken;
-const module = await Test.createTestingModule({ imports: [AppModule] }).compile();
+let deliveredOtp = '';
+const module = await Test.createTestingModule({ imports: [AppModule] })
+  .overrideProvider(OTP_DELIVERY).useValue({ async send(input: {code: string}) { deliveredOtp = input.code; } })
+  .compile();
 const app = module.createNestApplication<NestFastifyApplication>(new FastifyAdapter());
 app.setGlobalPrefix('api');
 app.enableVersioning({ type: VersioningType.URI, defaultVersion: '1' });
@@ -134,6 +140,56 @@ app.useGlobalFilters(new HttpExceptionFilter());
 await app.init(); await app.getHttpAdapter().getInstance().ready();
 const call = (method: 'GET'|'POST'|'PATCH'|'DELETE', path: string, payload?: object, token?: string) =>
   app.inject({ method, url: `/api/v1${path}`, payload, headers: token ? { authorization: `Bearer ${token}` } : undefined });
+const routeProof = new Map<string, string>();
+const negativeProof = new Map<string, string>();
+const sideEffects = async () => (await owner.query(`SELECT
+  (SELECT count(*) FROM audit_logs)::int AS audit,
+  (SELECT count(*) FROM charger_commands)::int AS commands,
+  (SELECT count(*) FROM outbox_events)::int AS outbox,
+  (SELECT count(*) FROM financial_ledger_entries)::int AS ledger,
+  (SELECT count(*) FROM wallet_transactions)::int AS wallet,
+  (SELECT count(*) FROM invoice_settlements)::int AS settlements,
+  (SELECT count(*) FROM support_messages)::int AS messages`)).rows[0];
+async function deniedWithoutEffects(method: 'POST'|'PATCH'|'DELETE', path: string,
+  payload: object | undefined, token: string, status: number, resourceSql: string, values: unknown[],
+  route: string, scenario: string) {
+  const before = { effects: await sideEffects(), resource: (await owner.query(resourceSql, values)).rows };
+  const response = await call(method, path, payload, token);
+  assert.equal(response.statusCode, status, `${scenario}: ${response.body}`);
+  const after = { effects: await sideEffects(), resource: (await owner.query(resourceSql, values)).rows };
+  assert.deepEqual(after, before, `${scenario}: rejected action changed database state`);
+  routeProof.set(`${method} /api/v1${route}`, scenario);
+  return response;
+}
+async function ownedRead(path: string, route: string, scenario: string) {
+  const before = await sideEffects();
+  const ownerResponse = await call('GET', path, undefined, t1);
+  assert.equal(ownerResponse.statusCode, 200, `${scenario} owner: ${ownerResponse.body}`);
+  const attackerResponse = await call('GET', path, undefined, t2);
+  assert.equal(attackerResponse.statusCode, 404, `${scenario} attacker: ${attackerResponse.body}`);
+  assert.deepEqual(await sideEffects(), before, `${scenario}: read caused side effects`);
+  routeProof.set(`GET /api/v1${route}`, scenario);
+}
+async function isolatedList(path: string, ownedId: string, route: string, scenario: string) {
+  const before = await sideEffects();
+  const allowed = await call('GET',path,undefined,t1);
+  const denied = await call('GET',path,undefined,t2);
+  assert.equal(allowed.statusCode,200,`${scenario} owner: ${allowed.body}`);
+  assert.equal(denied.statusCode,200,`${scenario} other user: ${denied.body}`);
+  assert.ok(allowed.body.includes(ownedId),`${scenario}: owner's record absent`);
+  assert.ok(!denied.body.includes(ownedId),`${scenario}: owner's record leaked`);
+  assert.deepEqual(await sideEffects(),before,`${scenario}: read caused side effects`);
+  routeProof.set(`GET /api/v1${route}`,scenario);
+}
+async function invalidWithoutEffects(method: 'POST'|'PATCH', path: string, payload: object,
+  token: string, status: number, resourceSql: string, values: unknown[], route: string, scenario: string) {
+  const before = { effects: await sideEffects(), resource: (await owner.query(resourceSql, values)).rows };
+  const response = await call(method, path, payload, token);
+  assert.equal(response.statusCode, status, `${scenario}: ${response.body}`);
+  const after = { effects: await sideEffects(), resource: (await owner.query(resourceSql, values)).rows };
+  assert.deepEqual(after, before, `${scenario}: rejected input changed database state`);
+  negativeProof.set(`${method} /api/v1${route}`, scenario);
+}
 try {
   assert.equal((await call('GET','/admin/stats')).statusCode,401);
   assert.equal((await call('GET','/admin/stats',undefined,t1)).statusCode,403);
@@ -159,9 +215,12 @@ try {
   assert.equal((await call('GET','/admin/audit-logs',undefined,adminToken)).json().meta.total,0);
   assert.equal((await call('PATCH','/admin/users/'+admin+'/status',{status:'SUSPENDED'},adminToken)).statusCode,409);
   assert.equal((await call('PATCH','/admin/users/'+u2+'/status',{status:'SUSPENDED'},adminToken)).statusCode,200);
+  assert.equal((await owner.query('SELECT status FROM users WHERE id=$1',[u2])).rows[0].status,'SUSPENDED');
+  assert.equal((await owner.query("SELECT count(*)::int AS n FROM audit_logs WHERE action='ADMIN_USER_STATUS_CHANGED' AND resource_id=$1",[u2])).rows[0].n,1);
   assert.equal((await call('GET','/admin/audit-logs',undefined,adminToken)).json().meta.total,1);
   assert.equal((await call('GET','/admin/stats',undefined,t2)).statusCode,401);
   assert.equal((await call('PATCH','/admin/users/'+u2+'/status',{status:'ACTIVE'},adminToken)).statusCode,200);
+  assert.equal((await owner.query('SELECT status FROM users WHERE id=$1',[u2])).rows[0].status,'ACTIVE');
   t2 = (await sessions.issue(u2)).accessToken;
   const list = await call('GET','/stations');
   assert.equal(list.statusCode,200,list.body);
@@ -178,6 +237,10 @@ try {
   assert.equal((await call('GET','/stations?q=Delhi&connectorStandard=CCS2&minPowerKw=40')).json().meta.total,1);
   assert.equal((await call('GET','/stations?availability=AVAILABLE')).json().meta.total,1);
   assert.equal((await call('GET','/stations?availability=INVALID')).statusCode,400);
+  const injectionSearch = await call('GET',`/stations?q=${encodeURIComponent("' OR 1=1 --")}`);
+  assert.equal(injectionSearch.statusCode,200,injectionSearch.body);
+  assert.equal(injectionSearch.json().meta.total,0);
+  negativeProof.set('GET /api/v1/stations','SQL-like input remains a literal search');
   const nulSearch = await call('GET','/stations?q=%00',undefined,t1);
   assert.equal(nulSearch.statusCode,400,nulSearch.body);
   assert.equal(nulSearch.json().error.code,'INVALID_INPUT_CHARACTERS');
@@ -217,6 +280,8 @@ try {
   assert.equal((await call('GET','/wallet',undefined,t1)).json().data.wallets[0].balance,'0');
   assert.equal((await call('GET','/wallet/transactions',undefined,t1)).json().data[0].amount,'7.123456');
   assert.equal((await call('GET',`/wallet/transactions/${walletTx}`,undefined,t2)).statusCode,404);
+  await ownedRead(`/wallet/transactions/${walletTx}`, '/wallet/transactions/{id}',
+    'Customer B cannot read Customer A wallet movement');
   assert.equal((await call('GET','/wallet',undefined,t2)).json().data.wallets.length,0);
   assert.equal((await call('GET','/wallet?currency=ZZZ',undefined,t1)).json().error.code,'INVALID_CURRENCY');
   assert.equal((await call('GET','/payment-methods',undefined,t1)).json().data[0].lastFour,'1234');
@@ -224,16 +289,39 @@ try {
   assert.equal((await call('GET','/payment-methods',undefined,t2)).json().data.length,0);
   assert.equal((await call('GET','/payments/history',undefined,t1)).json().data[0].status,'PENDING');
   assert.equal((await call('GET',`/payments/${payment}`,undefined,t2)).statusCode,404);
+  await ownedRead(`/payments/${payment}`, '/payments/{id}',
+    'Customer B cannot read Customer A payment attempt');
   const unavailablePayment = await call('POST','/payments/intents',{purpose:'WALLET_TOPUP',amount:'10.00',currency:'INR',idempotencyKey:'x'},t1);
   assert.equal(unavailablePayment.statusCode,503);
   assert.equal(unavailablePayment.json().error.code,'PAYMENT_PROVIDER_UNAVAILABLE');
+  const paymentStateBefore = { effects: await sideEffects(),
+    intents: (await owner.query('SELECT count(*)::int AS n FROM payment_intents')).rows[0].n };
+  await fc.assert(fc.asyncProperty(fc.string({ minLength: 1, maxLength: 22 })
+    .filter((value) => !/^(?:[1-9]\d{0,13})(?:\.\d{1,6})?$/.test(value)), async (amount) => {
+    const response = await call('POST','/payments/intents',
+      { purpose:'WALLET_TOPUP',amount,currency:'INR',idempotencyKey:'property-test' },t1);
+    assert.equal(response.statusCode,400,`invalid amount ${JSON.stringify(amount)}: ${response.body}`);
+  }), { seed: 20261120, numRuns: 30 });
+  assert.deepEqual({ effects: await sideEffects(),
+    intents: (await owner.query('SELECT count(*)::int AS n FROM payment_intents')).rows[0].n },paymentStateBefore);
+  negativeProof.set('POST /api/v1/payments/intents','30 seeded invalid amount strings leave finance unchanged');
   assert.equal((await call('GET','/invoices',undefined,t1)).json().meta.total,1);
   assert.equal((await call('GET',`/invoices/${invoice}`,undefined,t1)).json().data.outstandingAmount,'7.123456');
   assert.equal((await call('GET',`/invoices/${invoice}`,undefined,t2)).statusCode,404);
+  await ownedRead(`/invoices/${invoice}`, '/invoices/{id}',
+    'Customer B cannot read Customer A invoice');
   assert.equal((await call('GET',`/invoices/${invoice}/download`,undefined,t1)).statusCode,404);
   assert.equal((await call('GET','/charging/sessions')).statusCode,401);
   assert.equal((await call('GET','/charging/sessions',undefined,t1)).json().meta.total,2);
   assert.equal((await call('GET',`/charging/sessions/${completedSession}`,undefined,t2)).statusCode,404);
+  await ownedRead(`/charging/sessions/${completedSession}`, '/charging/sessions/{id}',
+    'Customer B cannot read Customer A charging session');
+  await ownedRead(`/charging/sessions/${completedSession}/meter-values`, '/charging/sessions/{id}/meter-values',
+    'Customer B cannot read Customer A meter evidence');
+  await ownedRead(`/charging/sessions/${completedSession}/events`, '/charging/sessions/{id}/events',
+    'Customer B cannot read Customer A charging events');
+  await ownedRead(`/charging/sessions/${completedSession}/summary`, '/charging/sessions/{id}/summary',
+    'Customer B cannot read Customer A charging summary');
   assert.equal((await call('GET',`/charging/sessions/${completedSession}/meter-values`,undefined,t1)).json().data[0].value,'1250');
   const events = await call('GET',`/charging/sessions/${completedSession}/events?page=1&limit=1`,undefined,t1);
   assert.equal(events.statusCode,200,events.body);
@@ -261,6 +349,8 @@ try {
   assert.deepEqual(hardwareSlots.json().data.slots,[]);
   assert.equal((await call('GET','/reservations',undefined,t1)).json().meta.total,1);
   assert.equal((await call('GET',`/reservations/${reservation}`,undefined,t2)).statusCode,404);
+  await ownedRead(`/reservations/${reservation}`, '/reservations/{id}',
+    'Customer B cannot read Customer A reservation');
   assert.equal((await call('POST',`/reservations/${reservation}/cancel`,undefined,t1)).statusCode,503);
   assert.equal((await call('POST','/reservations',{
     evseId:e1,startsAt:'2026-11-20T10:00:00Z',endsAt:'2026-11-20T11:00:00Z' },t1)).statusCode,503);
@@ -297,7 +387,15 @@ try {
   assert.equal(reviewCreate.statusCode,201,reviewCreate.body);
   const reviewId = reviewCreate.json().data.id;
   assert.equal(reviewCreate.json().data.status,'PENDING');
-  assert.equal((await call('PATCH',`/reviews/${reviewId}`,{rating:4},t2)).statusCode,404);
+  await invalidWithoutEffects('POST',`/stations/${near}/reviews`,{rating:0,reviewText:'Invalid'},t1,400,
+    'SELECT id,rating,status FROM station_reviews WHERE user_id=$1',[u1],
+    '/stations/{stationId}/reviews','Rating below allowed range is rejected');
+  await deniedWithoutEffects('PATCH',`/reviews/${reviewId}`,{rating:4},t2,404,
+    'SELECT rating,review_text,status FROM station_reviews WHERE id=$1',[reviewId],
+    '/reviews/{id}','Customer B cannot edit Customer A review');
+  await deniedWithoutEffects('DELETE',`/reviews/${reviewId}`,undefined,t2,404,
+    'SELECT rating,review_text,status FROM station_reviews WHERE id=$1',[reviewId],
+    '/reviews/{id}','Customer B cannot delete Customer A review');
   const rated = await call('PATCH',`/reviews/${reviewId}`,{rating:4},t1);
   assert.equal(rated.json().data.rating,4);
   assert.equal(rated.json().data.reviewText,'Nice');
@@ -313,15 +411,24 @@ try {
   assert.equal((await call('GET','/admin/reviews',undefined,adminToken)).json().meta.total,1);
   assert.equal((await call('PATCH',`/admin/reviews/${reviewId}/status`,{status:'PUBLISHED'},t1)).statusCode,403);
   assert.equal((await call('PATCH',`/admin/reviews/${reviewId}/status`,{status:'PUBLISHED'},adminToken)).statusCode,200);
+  assert.equal((await owner.query('SELECT status FROM station_reviews WHERE id=$1',[reviewId])).rows[0].status,'PUBLISHED');
   assert.equal((await call('GET',`/stations/${near}/reviews`)).json().meta.total,1);
   assert.equal((await call('DELETE',`/reviews/${reviewId}`,undefined,t1)).statusCode,200);
   const ticketCreate = await call('POST','/support/tickets',{
     subject:'Connector question',category:'STATION',stationId:near,message:'Please help' },t1);
   assert.equal(ticketCreate.statusCode,201,ticketCreate.body);
   const ticketId = ticketCreate.json().data.id;
+  await invalidWithoutEffects('POST','/support/tickets',
+    {subject:'Cross-user session',category:'CHARGING',chargingSessionId:completedSession,message:'Illicit'},t2,404,
+    'SELECT id,subject,status FROM support_tickets WHERE user_id=$1',[u2],
+    '/support/tickets','Customer B cannot link Customer A charging session');
   assert.equal((await call('GET','/support/tickets',undefined,t1)).json().meta.total,1);
   assert.equal((await call('GET',`/support/tickets/${ticketId}`,undefined,t2)).statusCode,404);
-  assert.equal((await call('POST',`/support/tickets/${ticketId}/messages`,{message:'Follow up'},t2)).statusCode,404);
+  await ownedRead(`/support/tickets/${ticketId}`, '/support/tickets/{id}',
+    'Customer B cannot read Customer A support ticket');
+  await deniedWithoutEffects('POST',`/support/tickets/${ticketId}/messages`,{message:'Follow up'},t2,404,
+    'SELECT status,subject FROM support_tickets WHERE id=$1',[ticketId],
+    '/support/tickets/{id}/messages','Customer B cannot append to Customer A ticket');
   assert.equal((await call('POST',`/support/tickets/${ticketId}/messages`,{message:'Follow up'},t1)).statusCode,201);
   await owner.query(`INSERT INTO support_messages(id,ticket_id,sender_user_id,message,is_internal)
     VALUES ($1,$2,NULL,'Internal fixture note',true)`, [id(),ticketId]);
@@ -329,24 +436,35 @@ try {
   assert.equal((await call('GET','/admin/support/tickets',undefined,adminToken)).json().meta.total,1);
   assert.equal((await call('GET',`/admin/support/tickets/${ticketId}`,undefined,adminToken)).json().data.messages.length,3);
   assert.equal((await call('POST',`/admin/support/tickets/${ticketId}/messages`,{message:'Admin reply'},adminToken)).statusCode,201);
+  assert.equal((await owner.query("SELECT count(*)::int AS n FROM support_messages WHERE ticket_id=$1 AND message='Admin reply'",[ticketId])).rows[0].n,1);
   assert.equal((await call('GET',`/support/tickets/${ticketId}`,undefined,t1)).json().data.messages.length,3);
   assert.equal((await call('PATCH',`/admin/support/tickets/${ticketId}`,{status:'RESOLVED'},adminToken)).statusCode,200);
+  assert.equal((await owner.query('SELECT status FROM support_tickets WHERE id=$1',[ticketId])).rows[0].status,'RESOLVED');
   assert.equal((await call('POST',`/admin/support/tickets/${ticketId}/messages`,{message:'Late'},adminToken)).statusCode,409);
   assert.equal((await call('PATCH',`/admin/organizations/${org}/status`,{status:'SUSPENDED'},adminToken)).statusCode,200);
+  assert.equal((await owner.query('SELECT status FROM organizations WHERE id=$1',[org])).rows[0].status,'SUSPENDED');
   assert.equal((await call('PATCH',`/admin/stations/${near}/status`,{status:'ACTIVE'},adminToken)).statusCode,200);
   assert.equal((await call('PATCH',`/admin/stations/${near}/status`,{status:'INACTIVE'},adminToken)).statusCode,200);
+  assert.equal((await owner.query('SELECT status FROM stations WHERE id=$1',[near])).rows[0].status,'INACTIVE');
   assert.equal((await call('PATCH',`/admin/stations/${near}/status`,{status:'ACTIVE'},adminToken)).statusCode,409);
   assert.equal((await call('PATCH',`/admin/organizations/${org}/status`,{status:'ACTIVE'},adminToken)).statusCode,200);
   assert.equal((await call('PATCH',`/admin/stations/${near}/status`,{status:'ACTIVE'},adminToken)).statusCode,200);
+  assert.equal((await owner.query('SELECT status FROM stations WHERE id=$1',[near])).rows[0].status,'ACTIVE');
   assert.equal((await call('GET','/stations/favorites')).statusCode,401);
   assert.equal((await call('POST',`/stations/${near}/favorite`)).statusCode,401);
   const badVehicle = await call('POST','/vehicles',{ brand:'',model:'X' },t1);
   assert.equal(badVehicle.statusCode,400);
+  await invalidWithoutEffects('POST','/vehicles',{brand:'Fixture',model:'Car',userId:u2},t1,400,
+    'SELECT id,brand,status FROM vehicles WHERE user_id=$1',[u1],
+    '/vehicles','Vehicle creation rejects userId mass assignment');
   assert.equal((await call('POST','/vehicles',{brand:'Fixture',model:'Car',connectors:[null]},t1)).statusCode,400);
   const created = await call('POST','/vehicles',{ brand:'Fixture',model:'Car',batteryCapacityKwh:'50.125',
     connectors:[{connectorStandard:'CCS2',chargingType:'DC'}] },t1);
   assert.equal(created.statusCode,201,created.body);
   const vehicleId = created.json().data.id;
+  await invalidWithoutEffects('PATCH',`/vehicles/${vehicleId}`,{userId:u2},t1,400,
+    'SELECT user_id,brand,status FROM vehicles WHERE id=$1',[vehicleId],
+    '/vehicles/{id}','Vehicle update rejects userId mass assignment');
   assert.equal(created.json().data.batteryCapacityKwh,'50.125');
   assert.equal(created.json().data.connectors[0].connectorStandard,'CCS2');
   const match = await call('GET',`/stations/${near}/compatibility?vehicleId=${vehicleId}`,undefined,t1);
@@ -355,8 +473,19 @@ try {
   assert.equal(match.json().data.matches.length,2);
   assert.equal((await call('GET',`/stations/${near}/compatibility?vehicleId=${vehicleId}`,undefined,t2)).statusCode,404);
   assert.equal((await call('GET',`/vehicles/${vehicleId}`,undefined,t2)).statusCode,404);
-  assert.equal((await call('PATCH',`/vehicles/${vehicleId}`,{nickname:'Other'},t2)).statusCode,404);
-  assert.equal((await call('DELETE',`/vehicles/${vehicleId}`,undefined,t2)).statusCode,404);
+  await ownedRead(`/vehicles/${vehicleId}`, '/vehicles/{id}',
+    'Customer B cannot read Customer A vehicle');
+  await ownedRead(`/stations/${near}/compatibility?vehicleId=${vehicleId}`, '/stations/{id}/compatibility',
+    'Customer B cannot use Customer A vehicle for compatibility');
+  await deniedWithoutEffects('PATCH',`/vehicles/${vehicleId}`,{nickname:'Other'},t2,404,
+    'SELECT nickname,status,is_default FROM vehicles WHERE id=$1',[vehicleId],
+    '/vehicles/{id}','Customer B cannot edit Customer A vehicle');
+  await deniedWithoutEffects('DELETE',`/vehicles/${vehicleId}`,undefined,t2,404,
+    'SELECT nickname,status,is_default FROM vehicles WHERE id=$1',[vehicleId],
+    '/vehicles/{id}','Customer B cannot delete Customer A vehicle');
+  await deniedWithoutEffects('PATCH',`/vehicles/${vehicleId}/default`,{isDefault:true},t2,404,
+    'SELECT nickname,status,is_default FROM vehicles WHERE id=$1',[vehicleId],
+    '/vehicles/{id}/default','Customer B cannot select Customer A vehicle as default');
   const update = await call('PATCH',`/vehicles/${vehicleId}`,{nickname:'My EV'},t1);
   assert.equal(update.json().data.nickname,'My EV');
   assert.equal((await call('PATCH',`/vehicles/${vehicleId}`,{brand:null},t1)).statusCode,400);
@@ -385,10 +514,77 @@ try {
   assert.equal((await call('POST','/users/me/favorites',{stationId:near},t1)).statusCode,201);
   assert.equal((await call('GET',`/stations/${near}`,undefined,t1)).json().data.isFavorite,true);
   assert.equal((await call('GET','/stations/favorites',undefined,t2)).json().meta.total,0);
+  await isolatedList('/vehicles',vehicleId,'/vehicles','Customer B vehicle list excludes Customer A vehicle');
+  await isolatedList('/stations/favorites',near,'/stations/favorites','Customer B legacy favorites exclude Customer A favorite');
+  await isolatedList('/users/me/favorites',near,'/users/me/favorites','Customer B favorites exclude Customer A favorite');
+  await isolatedList('/wallet',wallet,'/wallet','Customer B wallet excludes Customer A wallet');
+  await isolatedList('/wallet/transactions',walletTx,'/wallet/transactions','Customer B ledger view excludes Customer A movement');
+  await isolatedList('/payment-methods',paymentMethod,'/payment-methods','Customer B methods exclude Customer A method');
+  await isolatedList('/payments/history',payment,'/payments/history','Customer B payments exclude Customer A attempt');
+  await isolatedList('/invoices',invoice,'/invoices','Customer B invoices exclude Customer A invoice');
+  await isolatedList('/charging/sessions',completedSession,'/charging/sessions','Customer B sessions exclude Customer A session');
+  await isolatedList('/reservations',reservation,'/reservations','Customer B reservations exclude Customer A reservation');
+  await isolatedList('/support/tickets',ticketId,'/support/tickets','Customer B tickets exclude Customer A ticket');
+  const favoriteCounts = async () => (await owner.query(
+    'SELECT user_id,count(*)::int AS n FROM user_favorite_stations WHERE station_id=$1 GROUP BY user_id ORDER BY user_id',[near]
+  )).rows;
+  const favoriteBefore = await favoriteCounts();
+  const favoriteEffectsBefore = await sideEffects();
+  assert.equal(favoriteBefore.find((row) => row.user_id === u1)?.n,1);
+  assert.equal((await call('POST',`/stations/${near}/favorite`,undefined,t2)).statusCode,201);
+  assert.equal((await favoriteCounts()).find((row) => row.user_id === u1)?.n,1);
+  assert.equal((await favoriteCounts()).find((row) => row.user_id === u2)?.n,1);
+  routeProof.set('POST /api/v1/stations/{id}/favorite','Customer B favorite creation does not change Customer A favorite');
+  assert.equal((await call('DELETE',`/users/me/favorites/${near}`,undefined,t2)).statusCode,200);
+  assert.deepEqual(await favoriteCounts(),favoriteBefore);
+  assert.deepEqual(await sideEffects(),favoriteEffectsBefore);
+  routeProof.set('DELETE /api/v1/users/me/favorites/{stationId}',
+    'Customer B favorite deletion does not remove Customer A favorite');
+  assert.equal((await call('POST','/users/me/favorites',{stationId:near},t2)).statusCode,201);
+  assert.equal((await favoriteCounts()).find((row) => row.user_id === u1)?.n,1);
+  routeProof.set('POST /api/v1/users/me/favorites','Customer B favorite creation remains separately owned');
+  assert.equal((await call('DELETE',`/stations/${near}/favorite`,undefined,t2)).statusCode,200);
+  assert.deepEqual(await favoriteCounts(),favoriteBefore);
+  assert.deepEqual(await sideEffects(),favoriteEffectsBefore);
+  routeProof.set('DELETE /api/v1/stations/{id}/favorite',
+    'Customer B favorite deletion leaves Customer A favorite untouched');
   assert.equal((await call('DELETE',`/stations/${near}/favorite`,undefined,t1)).json().data.isFavorite,false);
   assert.equal((await call('DELETE',`/users/me/favorites/${near}`,undefined,t1)).statusCode,200);
   assert.equal((await call('DELETE',`/vehicles/${vehicleId}`,undefined,t1)).statusCode,200);
   assert.equal((await call('GET',`/vehicles/${vehicleId}`,undefined,t1)).statusCode,404);
+  // Connected customer journey: registration, owned resources, safe hardware boundary, logout.
+  const journeyRequest = await call('POST','/auth/otp/request',
+    {channel:'EMAIL',destination:'journey@example.test'});
+  assert.equal(journeyRequest.statusCode,202,journeyRequest.body);
+  assert.match(deliveredOtp,/^\d{6}$/);
+  const journeyLogin = await call('POST','/auth/otp/verify',
+    {channel:'EMAIL',destination:'journey@example.test',challengeId:journeyRequest.json().data.challengeId,
+      code:deliveredOtp,firstName:'Journey'});
+  assert.equal(journeyLogin.statusCode,200,journeyLogin.body);
+  const journeyToken = journeyLogin.json().data.accessToken;
+  const journeyUser = journeyLogin.json().data.userId;
+  assert.equal((await owner.query('SELECT email FROM users WHERE id=$1',[journeyUser])).rows[0].email,'journey@example.test');
+  assert.equal((await call('PATCH','/users/me',{lastName:'Customer'},journeyToken)).json().data.lastName,'Customer');
+  const journeyVehicle = await call('POST','/vehicles',
+    {brand:'Journey',model:'EV',connectors:[{connectorStandard:'CCS2',chargingType:'DC'}]},journeyToken);
+  assert.equal(journeyVehicle.statusCode,201,journeyVehicle.body);
+  assert.equal((await owner.query('SELECT user_id FROM vehicles WHERE id=$1',[journeyVehicle.json().data.id])).rows[0].user_id,journeyUser);
+  assert.equal((await call('GET','/stations/nearby?latitude=28.6&longitude=77.2',undefined,journeyToken)).json().data[0].id,near);
+  assert.equal((await call('POST',`/stations/${near}/favorite`,undefined,journeyToken)).statusCode,201);
+  assert.equal((await owner.query('SELECT count(*)::int AS n FROM user_favorite_stations WHERE user_id=$1 AND station_id=$2',[journeyUser,near])).rows[0].n,1);
+  assert.equal((await call('POST','/charging/qr/resolve',{code:qrCode},journeyToken)).json().data.stationId,near);
+  const beforeUnavailableStart = await sideEffects();
+  const journeyStart = await call('POST','/charging/sessions/start',
+    {connectorId:c1,idempotencyKey:'journey-start-1'},journeyToken);
+  assert.equal(journeyStart.statusCode,503,journeyStart.body);
+  assert.deepEqual(await sideEffects(),beforeUnavailableStart);
+  assert.equal((await owner.query('SELECT count(*)::int AS n FROM charging_sessions WHERE user_id=$1',[journeyUser])).rows[0].n,0);
+  const journeyTicket = await call('POST','/support/tickets',
+    {subject:'Journey help',category:'STATION',stationId:near,message:'Need assistance'},journeyToken);
+  assert.equal(journeyTicket.statusCode,201,journeyTicket.body);
+  assert.equal((await owner.query('SELECT user_id FROM support_tickets WHERE id=$1',[journeyTicket.json().data.id])).rows[0].user_id,journeyUser);
+  assert.equal((await call('POST','/auth/logout',{},journeyToken)).statusCode,200);
+  assert.equal((await call('GET','/users/me',undefined,journeyToken)).statusCode,401);
   const openApi=SwaggerModule.createDocument(app,new DocumentBuilder().setTitle('Test').setVersion('1').addBearerAuth().build());
   // Keep the anonymous boundary tied to the routes Nest actually registers.
   // A new route fails this check until its public/protected decision is explicit.
@@ -411,6 +607,18 @@ try {
   let adminRoleChecks = 0;
   const foundPublic = new Set<string>();
   const routeRows: string[] = [];
+  const blockedReason = (key: string) => {
+    if (key === 'POST /api/v1/charging/sessions/start' || key === 'POST /api/v1/charging/sessions/{id}/stop')
+      return 'BLOCKED: authenticated real charger command route unavailable';
+    if (key === 'POST /api/v1/reservations' || key === 'POST /api/v1/reservations/{id}/cancel'
+      || key === 'GET /api/v1/stations/{stationId}/reservation-slots')
+      return 'BLOCKED: hardware reservation capability/confirmation unavailable';
+    if (key === 'GET /api/v1/invoices/{id}/download')
+      return 'BLOCKED: stored PDF and storage integration unavailable';
+    if (key === 'POST /api/v1/payments/intents')
+      return 'BLOCKED: verified provider adapter unavailable';
+    return 'BLOCKED: route-specific security cases incomplete';
+  };
   for (const [path, methods] of Object.entries(openApi.paths)) {
     for (const method of ['get', 'post', 'patch', 'put', 'delete'] as const) {
       if (!methods?.[method]) continue;
@@ -418,7 +626,8 @@ try {
       const key = `${method.toUpperCase()} ${path}`;
       if (publicRoutes.has(key)) {
         foundPublic.add(key);
-        routeRows.push(`| ${method.toUpperCase()} | \`${path}\` | Public | — | — | — | — | BLOCKED |`);
+        const negative = negativeProof.get(key);
+        routeRows.push(`| ${method.toUpperCase()} | \`${path}\` | Public | — | — | — | — | ${negative ? `PASS: ${negative}` : '—'} | ${negative ? 'scripts/verify-customer-http.ts' : '—'} | ${blockedReason(key)} |`);
         continue;
       }
       const url = path.replace(/\{[^}]+\}/g, id());
@@ -435,7 +644,9 @@ try {
         adminRoleChecks++;
         roleResult = 'PASS: customer 403';
       }
-      routeRows.push(`| ${method.toUpperCase()} | \`${path}\` | JWT | ${path.startsWith('/api/v1/admin/') ? 'SUPER_ADMIN' : 'Authenticated'} | PASS: 401 | ${roleResult} | Not assessed here | BLOCKED |`);
+      const proof = routeProof.get(key);
+      const negative = negativeProof.get(key);
+      routeRows.push(`| ${method.toUpperCase()} | \`${path}\` | JWT | ${path.startsWith('/api/v1/admin/') ? 'SUPER_ADMIN' : 'Authenticated'} | PASS: 401 | ${roleResult} | ${proof ? `PASS: ${proof}` : 'Not assessed here'} | ${negative ? `PASS: ${negative}` : '—'} | ${proof || negative ? 'scripts/verify-customer-http.ts' : '—'} | ${blockedReason(key)} |`);
     }
   }
   assert.deepEqual(foundPublic, publicRoutes, 'Public route inventory differs from the approved list');
@@ -443,12 +654,13 @@ try {
     writeFileSync(process.env.SECURITY_MATRIX_OUTPUT, [
       '# Route Security Test Matrix', '',
       'Generated from the actual NestJS OpenAPI document by `scripts/verify-customer-http.ts`.',
-      'PASS records only the asserted anonymous or platform-role boundary. Ownership,',
-      'cross-tenant, negative-input, concurrency, and side-effect coverage require',
-      'separate route-specific proof; BLOCKED means the full security gate is incomplete.', '',
+      'PASS records only an assertion executed by the cited verification script.',
+      'The ownership and negative-input entries include database side-effect snapshots.',
+      'Other route-specific and concurrency coverage remains unproven;',
+      'BLOCKED means the full security gate is incomplete.', '',
       `Routes: ${routeCount}; anonymous denials: ${protectedRouteCount}; admin role denials: ${adminRoleChecks}.`, '',
-      '| Method | Route | Auth | Role | Anonymous test | Role test | Ownership | Full gate |',
-      '| --- | --- | --- | --- | --- | --- | --- | --- |',
+      '| Method | Route | Auth | Role | Anonymous test | Role test | Ownership | Negative input | Test reference | Full gate |',
+      '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |',
       ...routeRows, '',
     ].join('\n'));
   }

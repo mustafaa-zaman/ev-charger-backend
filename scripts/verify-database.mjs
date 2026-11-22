@@ -154,6 +154,52 @@ try {
     assert.equal(Number(total.rows[0].captured), 60); checks++;
   } finally { await otherClient.end(); }
 
+  // Invoice allocation is a separate invariant from the payment-intent cap.
+  // Two distinct captured sources may each be valid alone but not together.
+  const settlementSession = id(), settlementInvoice = id();
+  await passes(`INSERT INTO charging_sessions(id,organization_id,user_id,station_id,charging_device_id,evse_id,connector_id,status,start_source)
+    VALUES ($1,$2,$3,$4,$5,$6,$7,'COMPLETED','APP')`,
+  [settlementSession, orgA, user, station, device, evse, connector]);
+  await passes(`INSERT INTO invoices(id,organization_id,user_id,charging_session_id,invoice_number,currency,subtotal,tax_total,grand_total,status,billing_snapshot)
+    VALUES ($1,$2,$3,$4,'INV-CONCURRENT','INR',80,0,80,'ISSUED','{}')`,
+  [settlementInvoice, orgA, user, settlementSession]);
+  const sourcePayments = [];
+  for (let index = 0; index < 2; index++) {
+    const sourceIntent = id(), sourcePayment = id();
+    await passes(`INSERT INTO payment_intents(id,user_id,organization_id,purpose,charging_session_id,amount,currency,status,idempotency_key)
+      VALUES ($1,$2,$3,'CHARGING',$4,60,'INR','CAPTURED',$5)`,
+    [sourceIntent, user, orgA, settlementSession, `settlement-source-${index}`]);
+    await passes(`INSERT INTO payments(id,payment_intent_id,user_id,provider,amount_captured,currency,status)
+      VALUES ($1,$2,$3,'test',60,'INR','CAPTURED')`, [sourcePayment, sourceIntent, user]);
+    sourcePayments.push(sourcePayment);
+  }
+  const settlementClient = new pg.Client({ connectionString: url.toString() });
+  await settlementClient.connect();
+  try {
+    const allocate = (connection, sourcePayment, key) => connection.query(
+      `INSERT INTO invoice_settlements(id,invoice_id,user_id,payment_id,amount_applied,currency,applied_at,idempotency_key)
+       VALUES ($1,$2,$3,$4,60,'INR',now(),$5)`,
+      [id(), settlementInvoice, user, sourcePayment, key]);
+    const outcomes = await Promise.allSettled([
+      allocate(client, sourcePayments[0], 'concurrent-settle-1'),
+      allocate(settlementClient, sourcePayments[1], 'concurrent-settle-2'),
+    ]);
+    assert.equal(outcomes.filter((outcome) => outcome.status === 'fulfilled').length, 1);
+    assert.equal(outcomes.find((outcome) => outcome.status === 'rejected')?.reason?.code, 'P0001'); checks++;
+    const allocated = await query('SELECT payment_id, amount_applied FROM invoice_settlements WHERE invoice_id=$1', [settlementInvoice]);
+    assert.equal(allocated.rowCount, 1);
+    assert.equal(Number(allocated.rows[0].amount_applied), 60); checks++;
+    const usedPayment = allocated.rows[0].payment_id;
+    await query('BEGIN');
+    await rejects(`INSERT INTO invoice_settlements(id,invoice_id,user_id,payment_id,amount_applied,currency,applied_at,idempotency_key)
+      VALUES ($1,$2,$3,$4,1,'INR',now(),'duplicate-source')`,
+    [id(), settlementInvoice, user, usedPayment], '23505');
+    await query('COMMIT');
+    const unchanged = await query('SELECT count(*)::int AS n, sum(amount_applied) AS total FROM invoice_settlements WHERE invoice_id=$1', [settlementInvoice]);
+    assert.equal(unchanged.rows[0].n, 1);
+    assert.equal(Number(unchanged.rows[0].total), 60); checks++;
+  } finally { await settlementClient.end(); }
+
   // The application role is deliberately not the table owner or BYPASSRLS.
   await query('GRANT USAGE ON SCHEMA public TO ev_charger_app');
   await query('GRANT SELECT ON ALL TABLES IN SCHEMA public TO ev_charger_app');
