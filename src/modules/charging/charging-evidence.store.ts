@@ -78,6 +78,10 @@ export class ChargingEvidenceStore {
         select: { measured_at: true, value: true },
         orderBy: [{ measured_at: 'desc' }, { id: 'desc' }],
       });
+      if ((prev && !prev.value.isInteger()) ||
+          (session.start_meter_wh && !session.start_meter_wh.isInteger())) {
+        throw new UnmatchedChargingEvidenceError('Fractional Wh register is unsupported');
+      }
       if (meter !== undefined && (meter < 0n ||
           (prev && (meter < BigInt(prev.value.toFixed(0)) ||
             evidence.occurredAt < prev.measured_at)) ||

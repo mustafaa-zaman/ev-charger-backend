@@ -69,6 +69,10 @@ export class OcppTransactionRepository {
         orderBy: [{ measured_at: 'desc' }, { id: 'desc' }],
         select: { value: true, measured_at: true },
       });
+      if ((priorMeter && !priorMeter.value.isInteger()) ||
+          (current.start_meter_wh && !current.start_meter_wh.isInteger())) {
+        throw new UnmatchedTransactionEvidenceError('Fractional Wh register is unsupported');
+      }
       const ordered = [...evidence.samples].sort((a, b) => a.reportedAt.getTime() - b.reportedAt.getTime());
       let lastWh = priorMeter ? BigInt(priorMeter.value.toFixed(0)) :
         current.start_meter_wh ? BigInt(current.start_meter_wh.toFixed(0)) : 0n;

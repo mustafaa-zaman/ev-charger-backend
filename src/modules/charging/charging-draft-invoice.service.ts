@@ -57,6 +57,9 @@ export class ChargingDraftInvoiceService {
       if (!applied) throw new UnbillableChargingSessionError('Immutable approved tariff snapshot missing');
       const parsed = tariffSnapshotSchema.safeParse(applied.snapshot);
       if (!parsed.success) throw new UnbillableChargingSessionError('Tariff snapshot not billable');
+      if (!session.start_meter_wh.isInteger() || !session.end_meter_wh.isInteger()) {
+        throw new UnbillableChargingSessionError('Fractional Wh meter evidence cannot be billed');
+      }
       const startWh = BigInt(session.start_meter_wh.toFixed(0));
       const endWh = BigInt(session.end_meter_wh.toFixed(0));
       if (startWh < 0n || endWh < startWh || session.duration_seconds < 0n) {

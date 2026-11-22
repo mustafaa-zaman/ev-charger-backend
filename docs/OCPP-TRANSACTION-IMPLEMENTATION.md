@@ -1,21 +1,38 @@
-# OCPP transaction evidence normalization — in progress
+# EV charging backend — current implementation and production gates
 
-This branch adds normalization and a **restricted database-backed metering path** for OCPP 1.6J MeterValues and OCPP 2.0.1 TransactionEvent Updated messages.
+## Verified foundation
+- Authenticated OCPP 1.6J and 2.0.1 WebSocket transports, schema validation and outbound CALL correlation.
+- Inbound 1.6 Authorize, StartTransaction, MeterValues and StopTransaction, plus
+  2.0.1 Authorize and TransactionEvent Started/Updated/Ended.
+- Transaction identifiers and physical evidence are correlated to a **pre-existing authorized,
+  user-owned charging session**, registered token and a unique physical port.
+  Unmatched or orphan events must never create a paid session.
+- Cumulative energy readings are stored as whole Wh with monotonicity, replay,
+  physical-connector mapping and row/transaction locking.
+- Internal simulator evidence persists physical start/meter/end transitions and
+  stays independent of payment collection.
+- Optional encrypted command outbox creates charger commands and outbox events
+  after explicit ownership, authorization, charger capability and heartbeat checks.
+  Unknown network outcomes are reconciled, not blindly retried.
+- Decimal-safe energy/time/flat quote calculator and idempotent **DRAFT only**
+  invoice preparation from physically completed sessions and immutable tariff snapshots.
+- Disposable database/WebSocket regression tests run through CI.
 
-- Extracts cumulative `Energy.Active.Import.Register` values into integral Wh without floating-point rounding.
-- Preserves protocol transaction identity, EVSE/connector references (where available), OCPP 2.0.1 sequence number, and reported sample timestamps.
-- Rejects invalid connector IDs, unsupported energy units/multipliers, malformed readings, and ambiguous cumulative samples.
-- Must be used **after** the existing protocol-specific AJV frame validation, not instead of it.
-- Requires authenticated device-to-connector mapping, durable session correlation, deduplication, ordering, transactional persistence, physical outcome proof and reconciliation before connecting it to customer APIs.
-- After authenticated boot, valid 1.6J MeterValues and 2.0.1 TransactionEvent Updated frames with cumulative readings may be persisted **only** for a uniquely matching pre-existing active charging session and protocol transaction ID. Writes are atomic and reject orphan, stale or decreasing meter evidence; repeated message IDs are deduplicated under an advisory transaction lock.\n- StartTransaction/StopTransaction/TransactionEvent Started/Ended transitions, authorization, remote control, reconciliation and settlement **are not implemented**. Existing customer 503 safety gates are unchanged.
+## Intentionally not enabled / not production ready
+- Customer start/stop HTTP routes remain 503: create the authorization,
+  eligible funding hold, immutable tariff snapshot, session, command and outbox
+  in one validated transaction **before enabling any customer command**.
+- The internal outbox requires `OCPP_COMMAND_KEY_BASE64` (32 random bytes,
+  base64) and a dedicated worker. It must be used only by trusted internal code;
+  no public send-command endpoint exists. Crash recovery requires reconciliation.
+- Payment authorization, capture, refunds, wallet settlement and legal invoice
+  issuance are not implemented; a draft is not a bill sent to a customer.
+- Real charger compatibility, prolonged WSS interoperability, multi-instance
+  connection ownership/fencing, worker leadership, reconnect and unknown physical
+  outcome reconciliation require deployment/hardware verification.
+- A successful Vercel deployment proves only the HTTP build, **not** persistent WSS.
+  Production OCPP service needs a long-running TLS-enabled host and an explicit
+  hardware acceptance matrix.
 
-For now run the isolated regression check using `node --import tsx --test tests/ocpp-transaction-evidence.test.ts`. Real WebSocket negative tests cover orphaned readings and unhandled starts. A positive persisted-session test, full transaction lifecycle tests, and CI verification are still required before merge.
-
-## Safe continuation order
-
-1. Implement 1.6J Authorize/StartTransaction/StopTransaction and 2.0.1 Authorize/TransactionEvent dispatch with strict schema validation and device authorization.
-2. Correlate protocol transaction IDs to sessions and canonical physical ports under database locks. Persist deduplicated, ordered evidence and state changes atomically.
-3. Add durable command/outbox orchestration and capability/authorization gates before activating remote start/stop.
-4. Validate the full session lifecycle in the isolated simulator and then a known hardware compatibility matrix.
-5. Integrate verified payments, tariff snapshots, invoicing and reconciliation without coupling financial status to physical session completion.
-6. Validate production WSS hosting, long-lived connections, secrets, deployments and failure recovery. Do not treat a regular successful HTTP deployment as evidence the persistent OCPP gateway is production-ready.
+Do not remove the 503 gates or merge a draft PR as feature-complete without
+funding, capability, hardware, reconciliation and operational acceptance tests.
