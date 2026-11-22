@@ -30,7 +30,7 @@ export function energyWh(value: string, unit: string = 'Wh'): bigint {
   if (unit !== 'Wh' && unit !== 'kWh') {
     throw new InvalidMeterEvidenceError('Unsupported energy unit');
   }
-  if (!/^(?:0|[1-9]\\d*)(?:\\.\\d+)?$/.test(value)) {
+  if (!/^(?:0|[1-9]\d*)(?:\.\d+)?$/.test(value)) {
     throw new InvalidMeterEvidenceError('Invalid cumulative energy reading');
   }
   const [whole, fractional = ''] = value.split('.');
