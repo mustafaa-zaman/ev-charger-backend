@@ -2,7 +2,7 @@ import { ApiException } from '../../common/api-exception.js';
 import type { OtpDelivery } from '../../modules/auth/otp-delivery.js';
 
 export class ResendOtpDelivery implements OtpDelivery {
-  constructor(private readonly apiKey: string, private readonly domain: string,
+  constructor(private readonly apiKey: string, private readonly fromEmail: string,
     private readonly sendRequest: typeof fetch = fetch) {}
 
   async send(input: Parameters<OtpDelivery['send']>[0]): Promise<void> {
@@ -12,7 +12,7 @@ export class ResendOtpDelivery implements OtpDelivery {
       const response = await this.sendRequest('https://api.resend.com/emails', {
         method: 'POST', signal: AbortSignal.timeout(10_000),
         headers: { Authorization: `Bearer ${this.apiKey}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ from: `no-reply@${this.domain}`, to: [input.destination],
+        body: JSON.stringify({ from: this.fromEmail, to: [input.destination],
           subject: 'Your EV Charger sign-in code', html }),
       });
       if (response.ok) return;
