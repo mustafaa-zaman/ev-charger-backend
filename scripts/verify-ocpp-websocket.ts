@@ -21,6 +21,7 @@ await owner.query('GRANT USAGE ON SCHEMA public TO ev_charger_app');
 await owner.query('GRANT SELECT,INSERT,UPDATE,DELETE ON ALL TABLES IN SCHEMA public TO ev_charger_app');
 
 const organization = randomUUID(), station = randomUUID();
+const customer = randomUUID(), activeSession16 = randomUUID(), activeSession201 = randomUUID();
 const device16 = randomUUID(), device201 = randomUUID();
 const evse16 = randomUUID(), evse201 = randomUUID();
 const connector16 = randomUUID(), connector201 = randomUUID();
@@ -46,6 +47,14 @@ await owner.query(`INSERT INTO connectors(id,organization_id,station_id,charging
   VALUES ($1,$3,$4,$5,$6,1,'IEC_62196_T2','AC_3_PHASE','UNKNOWN'),
     ($2,$3,$4,$7,$8,1,'IEC_62196_T2','AC_3_PHASE','UNKNOWN')`,
   [connector16,connector201,organization,station,device16,evse16,device201,evse201]);
+await owner.query("INSERT INTO users(id,first_name,email,status) VALUES ($1,'OCPP Customer','ocpp-customer@example.test','ACTIVE')", [customer]);
+await owner.query(`INSERT INTO charging_sessions(
+    id,organization_id,user_id,station_id,charging_device_id,evse_id,connector_id,
+    protocol_transaction_id,status,start_source,started_at,start_meter_wh)
+  VALUES ($1,$3,$4,$5,$6,$7,$8,'42','CHARGING','APP',now()-interval '2 minutes',0),
+         ($2,$3,$4,$5,$9,$10,$11,'tx-active-201','CHARGING','APP',now()-interval '2 minutes',0)`,
+  [activeSession16, activeSession201, organization, customer, station,
+    device16, evse16, connector16, device201, evse201, connector201]);
 process.env.OCPP_TEST_SECRET = 'fixture-secret-with-enough-entropy-12345';
 process.env.DATABASE_URL = appUrl.toString();
 const { AppModule } = await import('../dist/app.module.js');
@@ -103,6 +112,20 @@ try {
     {connectorId:0,errorCode:'NoError',status:'Available'}]))[2],'PropertyConstraintViolation');
   assert.equal((await exchange(v16,[2,'unsupported-16','Reset',{type:'Soft'}]))[2],'NotImplemented');
   // Valid meter frames must not be accepted without a matching funded/authorized active session.
+  const meter16 = [2,'active-meter-16','MeterValues',{
+    connectorId:1,transactionId:42,
+    meterValue:[{timestamp:new Date().toISOString(),
+      sampledValue:[{value:'1500',measurand:'Energy.Active.Import.Register',unit:'Wh'}]}],
+  }];
+  assert.equal((await exchange(v16,meter16))[0],3);
+  assert.equal((await exchange(v16,meter16))[0],3);
+  assert.equal((await owner.query(`SELECT count(*)::int AS count FROM meter_values
+    WHERE charging_session_id=$1`,[activeSession16])).rows[0].count,1);
+  assert.equal((await exchange(v16,[2,'decrease-meter-16','MeterValues',{
+    connectorId:1,transactionId:42,meterValue:[{timestamp:new Date().toISOString(),
+      sampledValue:[{value:'100',unit:'Wh'}]}],
+  }]))[2],'PropertyConstraintViolation');
+
   assert.equal((await exchange(v16,[2,'orphan-meter-16','MeterValues',{
     connectorId:1, transactionId:123456,
     meterValue:[{timestamp:new Date().toISOString(),sampledValue:[{value:'500',unit:'Wh'}]}],
@@ -151,6 +174,20 @@ try {
   assert.equal((await exchange(v201,[2,'missing-201','StatusNotification',
     {evseId:99,connectorId:1,connectorStatus:'Available',timestamp:new Date().toISOString()}]))[2],
     'PropertyConstraintViolation');
+  const meter201 = [2,'active-meter-201','TransactionEvent',{
+    eventType:'Updated',timestamp:new Date().toISOString(),triggerReason:'MeterValuePeriodic',
+    seqNo:1,transactionInfo:{transactionId:'tx-active-201'},evse:{id:1,connectorId:1},
+    meterValue:[{timestamp:new Date().toISOString(),sampledValue:[{value:1.75,
+      measurand:'Energy.Active.Import.Register',unitOfMeasure:{unit:'kWh'}}]}],
+  }];
+  assert.equal((await exchange(v201,meter201))[0],3);
+  assert.equal((await exchange(v201,meter201))[0],3);
+  const persisted201 = await owner.query(`SELECT value::text AS value,unit FROM meter_values
+    WHERE charging_session_id=$1`,[activeSession201]);
+  assert.equal(persisted201.rows.length,1);
+  assert.equal(Number(persisted201.rows[0].value),1750);
+  assert.equal(persisted201.rows[0].unit,'Wh');
+
   // Transaction lifecycle is deliberately held until session state persistence is implemented.
   assert.equal((await exchange(v201,[2,'orphan-meter-201','TransactionEvent',{
     eventType:'Updated', timestamp:new Date().toISOString(), triggerReason:'MeterValuePeriodic',
