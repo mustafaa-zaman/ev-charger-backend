@@ -53,12 +53,12 @@ jobs:
           await owner.connect();
           await owner.query("CREATE ROLE ev_charger_app LOGIN PASSWORD 'ci_app'");
           for (const name of ['ev_charger_auth_http_verify', 'ev_charger_auth_verify',
-            'ev_charger_session_verify', 'ev_charger_review_verify', 'ev_charger_customer_verify', 'ev_charger_ocpp_verify']) {
+            'ev_charger_session_verify', 'ev_charger_review_verify', 'ev_charger_customer_verify', 'ev_charger_ocpp_verify', 'ev_charger_charging_verify']) {
             await owner.query(`CREATE DATABASE ${name}`);
           }
           await owner.end();
           for (const name of ['ev_charger_auth_http_verify', 'ev_charger_auth_verify',
-            'ev_charger_session_verify', 'ev_charger_review_verify', 'ev_charger_customer_verify', 'ev_charger_ocpp_verify']) {
+            'ev_charger_session_verify', 'ev_charger_review_verify', 'ev_charger_customer_verify', 'ev_charger_ocpp_verify', 'ev_charger_charging_verify']) {
             const url = new URL(process.env.MIGRATION_DATABASE_URL);
             url.pathname = `/${name}`;
             const result = spawnSync('npx', ['prisma', 'migrate', 'deploy'], {
@@ -75,3 +75,4 @@ jobs:
       - run: DB_VERIFY_DATABASE=ev_charger_customer_verify SECURITY_MATRIX_OUTPUT=docs/SECURITY-TEST-MATRIX.md npx tsx scripts/verify-customer-http.ts
       - run: git diff --exit-code -- docs/SECURITY-TEST-MATRIX.md
       - run: DB_VERIFY_DATABASE=ev_charger_ocpp_verify node --import tsx scripts/verify-ocpp-websocket.ts
+      - run: DB_VERIFY_DATABASE=ev_charger_charging_verify node --import tsx scripts/verify-charging-evidence.ts
