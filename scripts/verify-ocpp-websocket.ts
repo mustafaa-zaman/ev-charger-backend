@@ -273,6 +273,9 @@ try {
     [device16,device201]);
   assert.ok(disconnected.rows.every((row) => row.connection_status === 'DISCONNECTED'));
   console.log('PASS: authenticated OCPP 1.6J/2.0.1 boot, heartbeat, connector status, reconnect, frame rejection and persisted evidence');
+} catch (error) {
+  console.error('OCPP disposable verification failed:', error);
+  throw error;
 } finally {
   if (!appClosed) await app.close();
   await owner.end();
