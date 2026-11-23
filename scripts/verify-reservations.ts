@@ -129,6 +129,12 @@ try{
     const myNotices=await reservations.notifications(user);
     assert.equal(myNotices.filter(x=>x.event_type==='RESERVATION_REMINDER').length,2);
     assert.equal((await reservations.notifications(other)).length,0);
+    const history=await reservations.history(user,free.id);
+    assert.equal(history.reservationId,free.id);
+    assert.ok(history.events.some(x=>x.type==='CHARGER_ACCEPTED'));
+    assert.ok(history.events.some(x=>x.type==='RESERVATION_REMINDER'));
+    await assert.rejects(reservations.history(other,free.id),
+      /Reservation not found/);
     assert.equal((await owner.query(`SELECT count(*)::int AS count FROM outbox_events
       WHERE event_type='RESERVATION_REMINDER_DUE'`)).rows[0].count,2);
     console.log('PASS owner-scoped reminder feed, durable outbox and idempotent reminders');
