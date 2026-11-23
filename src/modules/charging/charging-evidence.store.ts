@@ -17,7 +17,8 @@ export class ChargingEvidenceStore {
         !Number.isFinite(evidence.occurredAt.getTime())) {
       throw new UnmatchedChargingEvidenceError('Invalid evidence key or timestamp');
     }
-    const meter = 'meterWh' in evidence ? this.parseWh(evidence.meterWh) : undefined;
+    const meter = 'meterWh' in evidence && evidence.meterWh !== undefined ?
+      this.parseWh(evidence.meterWh) : undefined;
     await this.prisma.withPlatformTransaction(async (tx) => {
       await tx.$queryRaw`SELECT id FROM charging_sessions WHERE id = ${evidence.sessionId}::uuid FOR UPDATE`;
       const session = await tx.chargingSession.findUnique({
