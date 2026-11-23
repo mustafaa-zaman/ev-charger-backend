@@ -125,9 +125,142 @@ export class ReservationsService {
       return {stationId,reservable:true,reasonCode:null,slots};
     });
   }
-  create(): never {
-    throw new ApiException('RESERVATION_INTEGRATION_UNAVAILABLE',
-      'Hardware reservation confirmation is not available', 503);
+  async create(userId:string,input:CreateReservationDto){
+    if(process.env.OCPP_COMMAND_WORKER_ENABLED!=='true')throw new ApiException(
+      'RESERVATION_INTEGRATION_UNAVAILABLE','Hardware reservation worker disabled',503);
+    const start=new Date(input.startsAt),end=new Date(input.endsAt),now=new Date();
+    if(!Number.isFinite(start.getTime())||!Number.isFinite(end.getTime())||
+      start<=now||end<=start||end.getTime()-start.getTime()>86400000)
+      throw new ApiException('INVALID_BOOKING_RANGE','Invalid reservation range',400);
+    if(!/^[A-Za-z0-9:_-]{8,120}$/.test(input.idempotencyKey))
+      throw new ApiException('INVALID_IDEMPOTENCY_KEY','Invalid booking key',400);
+    const code='R'+createHash('sha256').update(userId+':'+input.idempotencyKey)
+      .digest('hex').slice(0,36);
+    return this.prisma.withPlatformTransaction(async tx=>{
+      const user=await tx.user.findUnique({where:{id:userId},select:{status:true}});
+      if(user?.status!=='ACTIVE')throw new ApiException('USER_INACTIVE','User inactive',403);
+      const evse=await tx.evse.findUnique({where:{id:input.evseId},select:{
+        id:true,organization_id:true,station_id:true,charging_device_id:true,
+        evse_numeric_id:true,status:true,
+        charging_device:{select:{protocol_version:true}},
+        station:{select:{status:true,is_public:true,timezone:true,opening_type:true,
+          organization:{select:{status:true}}}}}});
+      if(!evse)throw new ApiException('EVSE_NOT_FOUND','EVSE unavailable',404);
+      await tx.$queryRaw`SELECT id FROM evses WHERE id=${input.evseId}::uuid FOR UPDATE`;
+      const previous=await tx.reservation.findUnique({where:{reservation_code:code}});
+      if(previous){
+        if(previous.user_id!==userId||previous.evse_id!==evse.id||
+          previous.starts_at.getTime()!==start.getTime()||
+          previous.ends_at.getTime()!==end.getTime())
+          throw new ApiException('IDEMPOTENCY_CONFLICT','Booking key reused',409);
+        return response(previous);
+      }
+      const eligibility=await tx.$queryRaw<Array<{allowed:boolean}>>`
+        SELECT ev_public_station_visible(${evse.station_id}::uuid) AS allowed`;
+      if(eligibility[0]?.allowed!==true||evse.station.organization.status!=='ACTIVE')
+        throw new ApiException('STATION_UNAVAILABLE','Station not public',403);
+      const [setting,override,defaults]=await Promise.all([
+        tx.organizationSetting.findUnique({where:{organization_id:evse.organization_id},
+          select:{reservation_enabled:true}}),
+        tx.reservationPolicy.findFirst({where:{station_id:evse.station_id}}),
+        tx.reservationPolicy.findFirst({where:{
+          organization_id:evse.organization_id,station_id:null}}),
+      ]);
+      const policy=override??defaults;
+      if(!setting?.reservation_enabled||!policy?.enabled||policy.status!=='ACTIVE')
+        throw new ApiException('RESERVATIONS_DISABLED','Reservations disabled',409);
+      const duration=(end.getTime()-start.getTime())/60000,local=slotClock(start,evse.station.timezone);
+      if(duration>policy.max_duration_minutes||duration%policy.slot_minutes!==0||
+        start.getTime()>now.getTime()+policy.max_advance_days*86400000||
+        local.minute%policy.slot_minutes!==0)
+        throw new ApiException('POLICY_SLOT_CONFLICT','Outside permitted booking window',409);
+      const [hours,closures,busy,charging,ports]=await Promise.all([
+        tx.stationOperatingHour.findMany({where:{station_id:evse.station_id}}),
+        tx.stationClosure.findFirst({where:{station_id:evse.station_id,
+          starts_at:{lt:end},ends_at:{gt:start}},select:{id:true}}),
+        tx.reservation.findFirst({where:{evse_id:evse.id,
+          status:{in:['PENDING','CONFIRMED','ACTIVE']},
+          starts_at:{lt:end},ends_at:{gt:start}},select:{id:true}}),
+        tx.chargingSession.findFirst({where:{evse_id:evse.id,
+          status:{in:['PENDING','START_REQUESTED','CHARGING','STOP_REQUESTED']}},
+          select:{id:true}}),
+        tx.connector.findMany({where:{evse_id:evse.id,current_status:'AVAILABLE'},
+          select:{id:true,connector_number:true}}),
+      ]);
+      const device=await tx.chargingDevice.findUnique({where:{id:evse.charging_device_id},
+        select:{commissioned_at:true,security_profile:true,connection_status:true,
+          last_heartbeat_at:true,protocol_version:true,
+          charger_capabilities:{where:{
+            capability_key:{in:['reserveNow','cancelReservation']},
+            is_supported:true,verified_at:{not:null}},select:{capability_key:true}}}});
+      if(!device||!device.commissioned_at||device.security_profile!==2||
+        device.connection_status!=='CONNECTED'||!device.last_heartbeat_at||
+        Date.now()-device.last_heartbeat_at.getTime()>180000||
+        !['1.6J','2.0.1'].includes(device.protocol_version)||
+        !['reserveNow','cancelReservation'].every(k=>
+          device.charger_capabilities.some(x=>x.capability_key===k))||
+        evse.status!=='AVAILABLE'||!ports.length||closures||busy||charging||
+        !operating(evse.station.opening_type,hours,start,end,evse.station.timezone))
+        throw new ApiException('RESERVATION_SLOT_UNAVAILABLE','Slot or charger unavailable',409);
+      if(input.vehicleId&&!(await tx.vehicle.findFirst({where:{
+        id:input.vehicleId,user_id:userId,status:'ACTIVE'},select:{id:true}})))
+        throw new ApiException('VEHICLE_NOT_FOUND','Vehicle unavailable',404);
+      const connector=ports[0]!,reservationId=randomUUID(),commandId=randomUUID();
+      const tokenId=randomUUID(),token=randomBytes(10).toString('hex');
+      const [next]=await tx.$queryRaw<Array<{id:number}>>`
+        SELECT nextval('ocpp201_remote_start_id_seq')::integer AS id`;
+      if(!next?.id)throw new ApiException('RESERVATION_ID_EXHAUSTED',
+        'OCPP reservation ID unavailable',503);
+      const expiry=new Date(end.getTime()+policy.grace_period_minutes*60000);
+      // ReserveNow has expiry but NO future start. Dispatch close to arrival;
+      // booking is PENDING until the charger explicitly accepts ReserveNow.
+      const sendAt=new Date(Math.max(now.getTime(),start.getTime()-
+        Math.min(policy.grace_period_minutes||5,15)*60000));
+      const snapshot={policyId:policy.id,stationId:evse.station_id,
+        slotMinutes:policy.slot_minutes,maxDurationMinutes:policy.max_duration_minutes,
+        gracePeriodMinutes:policy.grace_period_minutes,
+        cancellationCutoffMinutes:policy.cancellation_cutoff_minutes,
+        noShowBehavior:policy.no_show_behavior,noShowFee:policy.no_show_fee.toFixed(6),
+        lateCancellationFee:policy.late_cancellation_fee.toFixed(6),
+        feeMode:policy.reservation_fee.isZero()?'FREE':'PAID',
+        startsAt:start.toISOString(),endsAt:end.toISOString(),
+        ocppReservationId:next.id,chargingTokenId:tokenId,
+        sendNotBefore:sendAt.toISOString()};
+      await tx.chargingToken.create({data:{id:tokenId,user_id:userId,
+        token_uid_hash:createHash('sha256').update(token).digest('hex'),
+        token_type:'APP',issuer_organization_id:evse.organization_id,
+        status:'ACTIVE',valid_from:now,valid_until:expiry}});
+      const row=await tx.reservation.create({data:{
+        id:reservationId,organization_id:evse.organization_id,user_id:userId,
+        ...(input.vehicleId?{vehicle_id:input.vehicleId}:{}),
+        station_id:evse.station_id,charging_device_id:evse.charging_device_id,
+        evse_id:evse.id,connector_id:connector.id,reservation_code:code,
+        status:'PENDING',starts_at:start,ends_at:end,
+        policy_snapshot:snapshot as Prisma.InputJsonValue,
+        reservation_fee:policy.reservation_fee,currency:policy.currency,
+      }});
+      await tx.chargerCommand.create({data:{
+        id:commandId,organization_id:evse.organization_id,
+        charging_device_id:evse.charging_device_id,command_type:'RESERVE',
+        protocol_version:device.protocol_version,
+        command_payload:{action:'ReserveNow',reservationId:row.id,
+          ocppReservationId:next.id,connectorNumber:connector.connector_number,
+          evseNumericId:evse.evse_numeric_id,expiresAt:expiry.toISOString(),
+          sendNotBefore:sendAt.toISOString(),
+          encryptedToken:encryptToken(token,commandId+':'+row.id),
+        } as Prisma.InputJsonValue,
+        status:'PENDING',idempotency_key:'RESERVE:'+row.id,
+        requested_by_user_id:userId,requested_at:now,expires_at:expiry,
+      }});
+      await tx.reservationEvent.create({data:{reservation_id:row.id,
+        event_type:'RESERVATION_REQUESTED',new_status:'PENDING',
+        event_data:{commandId,sendNotBefore:sendAt.toISOString()},
+        occurred_at:now}});
+      await tx.outboxEvent.create({data:{aggregate_type:'CHARGER_COMMAND',
+        aggregate_id:commandId,event_type:'CHARGER_COMMAND_QUEUED',
+        payload:{commandId,reservationId:row.id},occurred_at:now}});
+      return response(row);
+    });
   }
   async list(userId: string, query: ReservationListQueryDto) {
     return this.prisma.withRlsContext({ userId }, async (tx) => {
