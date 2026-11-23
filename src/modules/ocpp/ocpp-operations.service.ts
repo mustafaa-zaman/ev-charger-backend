@@ -10,6 +10,7 @@ export interface OcppOperationsSnapshot {
   reconciliationBacklog: number;
   stalledChargingSessions: number;
   completedUnbilledMeterSessions: number;
+  completedUninvoicedSessions: number;
   sampledAt: string;
 }
 
@@ -19,7 +20,7 @@ export class OcppOperationsService {
 
   async snapshot(): Promise<OcppOperationsSnapshot> {
     return this.prisma.withPlatformTransaction(async (tx) => {
-      const [lease, commands, reconciliations, stalled, missingMeters] = await Promise.all([
+      const [lease, commands, reconciliations, stalled, missingMeters, uninvoiced] = await Promise.all([
         tx.$queryRaw<Array<{ active: bigint; expired: bigint }>>`
           SELECT count(*) FILTER (WHERE expires_at > now()) AS active,
                  count(*) FILTER (WHERE expires_at <= now()) AS expired
@@ -41,6 +42,9 @@ export class OcppOperationsService {
           status:'COMPLETED',
           OR:[{start_meter_wh:null},{end_meter_wh:null},{energy_kwh:null}],
         }}),
+        tx.chargingSession.count({where:{
+          status:'COMPLETED',invoices:{none:{}},
+        }}),
       ]);
       const toCount = (status: string) =>
         commands.find(x => x.status === status)?._count._all ?? 0;
@@ -51,6 +55,7 @@ export class OcppOperationsService {
         unknownCommands: toCount('UNKNOWN'), pendingCommands: toCount('PENDING'),
         reconciliationBacklog: reconciliations, stalledChargingSessions: stalled,
         completedUnbilledMeterSessions: missingMeters,
+        completedUninvoicedSessions: uninvoiced,
         sampledAt: new Date().toISOString(),
       };
     });
