@@ -278,9 +278,71 @@ export class ReservationsService {
     if (!row) throw new ApiException('RESERVATION_NOT_FOUND', 'Reservation not found', 404);
     return response(row);
   }
-  async cancel(userId: string, id: string): Promise<never> {
-    await this.get(userId, id);
-    throw new ApiException('RESERVATION_INTEGRATION_UNAVAILABLE',
-      'Hardware cancellation and fee settlement are not available', 503);
+  async cancel(userId:string,id:string){
+    return this.prisma.withPlatformTransaction(async tx=>{
+      await tx.$queryRaw`SELECT id FROM reservations WHERE id=${id}::uuid FOR UPDATE`;
+      const booking=await tx.reservation.findUnique({where:{id},select:{
+        id:true,user_id:true,organization_id:true,charging_device_id:true,
+        status:true,policy_snapshot:true,ends_at:true}});
+      if(!booking||booking.user_id!==userId)
+        throw new ApiException('RESERVATION_NOT_FOUND','Reservation not found',404);
+      if(booking.status==='CANCELLED')return {reservationId:id,status:'CANCELLED'};
+      if(['ACTIVE','COMPLETED','EXPIRED','NO_SHOW'].includes(booking.status))
+        throw new ApiException('RESERVATION_NOT_CANCELLABLE','Booking no longer cancellable',409);
+      const previousCancel=await tx.chargerCommand.findFirst({where:{
+        charging_device_id:booking.charging_device_id,
+        idempotency_key:'CANCEL_RES:'+id},select:{id:true}});
+      if(previousCancel)return {reservationId:id,status:'CANCEL_REQUESTED',
+        commandId:previousCancel.id};
+      if(booking.status==='PENDING'){
+        const reserve=await tx.chargerCommand.findFirst({where:{
+          charging_device_id:booking.charging_device_id,
+          idempotency_key:'RESERVE:'+id},select:{id:true,status:true}});
+        if(reserve?.status!=='PENDING')
+          throw new ApiException('RESERVATION_OUTCOME_UNKNOWN',
+            'Charger booking result must be reconciled before cancellation',409);
+        await tx.chargerCommand.update({where:{id:reserve.id},data:{
+          status:'REJECTED',error_code:'CANCELLED_BEFORE_SEND'}});
+        await tx.reservation.update({where:{id},data:{status:'CANCELLED',
+          cancelled_at:new Date(),cancellation_reason:'CUSTOMER'}});
+        const data=booking.policy_snapshot as {chargingTokenId?:string};
+        if(data.chargingTokenId)await tx.chargingToken.update({
+          where:{id:data.chargingTokenId},data:{status:'REVOKED'}});
+        await tx.reservationEvent.create({data:{reservation_id:id,
+          event_type:'CANCELLED_BEFORE_SEND',previous_status:'PENDING',
+          new_status:'CANCELLED',occurred_at:new Date()}});
+        await tx.outboxEvent.create({data:{aggregate_type:'RESERVATION',
+          aggregate_id:id,event_type:'RESERVATION_CANCELLED',
+          payload:{reservationId:id},occurred_at:new Date()}});
+        return {reservationId:id,status:'CANCELLED'};
+      }
+      if(booking.status!=='CONFIRMED')throw new ApiException(
+        'RESERVATION_NOT_CANCELLABLE','Booking not confirmed',409);
+      const snapshot=booking.policy_snapshot as {ocppReservationId?:number};
+      if(!snapshot.ocppReservationId)throw new ApiException(
+        'RESERVATION_COMMAND_MISSING','OCPP booking identifier missing',409);
+      const charger=await tx.chargingDevice.findUnique({
+        where:{id:booking.charging_device_id},select:{protocol_version:true}});
+      if(!charger)throw new ApiException('CHARGER_UNAVAILABLE','Charger missing',503);
+      const command=await tx.chargerCommand.create({data:{
+        organization_id:booking.organization_id,
+        charging_device_id:booking.charging_device_id,
+        command_type:'CANCEL_RESERVATION',protocol_version:charger.protocol_version,
+        command_payload:{action:'CancelReservation',reservationId:id,
+          ocppReservationId:snapshot.ocppReservationId,
+          connectorNumber:0,evseNumericId:null,expiresAt:booking.ends_at.toISOString()},
+        status:'PENDING',idempotency_key:'CANCEL_RES:'+id,
+        requested_by_user_id:userId,requested_at:new Date(),
+        expires_at:booking.ends_at,
+      }});
+      await tx.reservationEvent.create({data:{reservation_id:id,
+        event_type:'CANCELLATION_REQUESTED',previous_status:'CONFIRMED',
+        new_status:'CONFIRMED',event_data:{commandId:command.id},
+        occurred_at:new Date()}});
+      await tx.outboxEvent.create({data:{aggregate_type:'CHARGER_COMMAND',
+        aggregate_id:command.id,event_type:'CHARGER_COMMAND_QUEUED',
+        payload:{commandId:command.id,reservationId:id},occurred_at:new Date()}});
+      return {reservationId:id,status:'CANCEL_REQUESTED',commandId:command.id};
+    });
   }
 }
