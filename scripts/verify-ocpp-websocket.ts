@@ -291,9 +291,27 @@ try {
   assert.equal(started201[0],3);
   assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
     [session201])).rows[0].status,'CHARGING');
+  // Two connectors are active on the same physical charger. An Updated
+  // frame without EVSE/connector must resolve by transaction ID first.
+  const update201={
+    eventType:'Updated',timestamp:new Date().toISOString(),
+    triggerReason:'MeterValuePeriodic',seqNo:1,
+    transactionInfo:{transactionId:'tx-authorized-201'},
+    meterValue:[{timestamp:new Date().toISOString(),
+      sampledValue:[{value:900}]}],
+  };
+  assert.equal((await exchange(v201,[2,'updated-wrong-port','TransactionEvent',{
+    ...update201,evse:{id:1,connectorId:1},
+  }]))[2],'PropertyConstraintViolation');
+  assert.equal((await exchange(v201,[2,'updated-missing-port','TransactionEvent',
+    update201]))[0],3);
+  assert.equal((await exchange(v201,[2,'updated-replayed','TransactionEvent',
+    update201]))[0],3);
+  assert.equal((await owner.query(`SELECT count(*)::int AS count FROM meter_values
+    WHERE charging_session_id=$1`,[session201])).rows[0].count,2);
   const ended201 = await exchange(v201,[2,'end-authorized-201','TransactionEvent',{
     eventType:'Ended',timestamp:new Date(Date.now()+1000).toISOString(),
-    triggerReason:'EVDeparted',seqNo:1,
+    triggerReason:'EVDeparted',seqNo:2,
     transactionInfo:{transactionId:'tx-authorized-201',stoppedReason:'EVDisconnected'},
     evse:{id:2,connectorId:1},
     meterValue:[{timestamp:new Date(Date.now()+1000).toISOString(),
@@ -415,8 +433,19 @@ try {
   await displaced;
   assert.equal((await exchange(replacement,[2,'boot-reconnected','BootNotification',
     {chargePointVendor:'Fixture',chargePointModel:'Model 16'}]))[0],3);
-  const closed = Promise.all([once(replacement,'close'),once(v201,'close')]);
-  replacement.close(); v201.close();
+  const v201Displaced=once(v201,'close');
+  const resumed201=await opened(connect(identity201,'ocpp2.0.1'));
+  await v201Displaced;
+  assert.equal((await exchange(resumed201,[2,'boot-reconnected-201','BootNotification',{
+    chargingStation:{model:'Model 201',vendorName:'Fixture'},reason:'PowerUp',
+  }]))[0],3);
+  assert.equal((await exchange(resumed201,[2,'replayed-after-reconnect-201',
+    'TransactionEvent',update201]))[0],3);
+  assert.equal((await owner.query(`SELECT count(*)::int AS count FROM meter_values
+    WHERE charging_session_id=$1`,[session201])).rows[0].count,3);
+  console.log('PASS 2.0.1 multi-connector Updated correlation, duplicate replay and reconnect');
+  const closed = Promise.all([once(replacement,'close'),once(resumed201,'close')]);
+  replacement.close(); resumed201.close();
   await closed;
   const binary = await opened(connect(identity16,'ocpp1.6'));
   const binaryClosed = once(binary,'close');
