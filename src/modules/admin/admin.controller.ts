@@ -116,6 +116,11 @@ export class AdminController {
   issueQr(@Req() r:AuthenticatedRequest,@Body() b:AdminQrIssueDto){
     return this.configuration.issueQr(this.actor(r),b);
   }
+  @Post('qr/:id/rotate')
+  @ApiOperation({summary:'Atomically revoke old QR and issue a new one-time code'})
+  rotateQr(@Req() r:AuthenticatedRequest,@Param('id',ParseUUIDPipe) id:string){
+    return this.configuration.rotateQr(this.actor(r),id);
+  }
   @Post('qr/:id/revoke')
   revokeQr(@Req() r:AuthenticatedRequest,
     @Param('id',ParseUUIDPipe) id:string){
