@@ -286,6 +286,11 @@ try{
     assert.equal((await wallet.balances(user,{currency:'INR'})).outstandingBills[0]!.amountDue,
       '14.000000');
     console.log('PASS linked reservation idTag, physical completion, separate charging invoice and wallet debt');
+    // Test fixture charger returns to AVAILABLE after physical disconnect.
+    await owner.query(`UPDATE connectors SET current_status='AVAILABLE' WHERE id=$1`,
+      [connectors[0]]);
+    await owner.query(`UPDATE evses SET status='AVAILABLE' WHERE id=$1`,
+      [evses[0]]);
     const rejectedBooking=await create(0,user,'reserve-rejected-1234');
     rejectNextReserve=true;
     assert.ok(await commands.drainLocalPending(16)>=1);
