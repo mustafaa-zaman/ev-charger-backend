@@ -12,6 +12,7 @@ export interface TransactionEvent201Evidence {
   sequenceNumber: number;
   eventType: 'Started' | 'Updated' | 'Ended';
   triggerReason: string;
+  remoteStartId?: number;
   evseNumericId?: number;
   connectorNumber?: number;
   samples: PhysicalMeterSample[];
@@ -103,7 +104,7 @@ export function normalizeTransactionEvent201(payload: {
   timestamp: string;
   triggerReason: string;
   seqNo: number;
-  transactionInfo: { transactionId: string };
+  transactionInfo: { transactionId: string; remoteStartId?: number };
   evse?: { id: number; connectorId?: number };
   meterValue?: { timestamp: string; sampledValue: SampledValue[] }[];
 }): TransactionEvent201Evidence {
@@ -125,6 +126,8 @@ export function normalizeTransactionEvent201(payload: {
     sequenceNumber: payload.seqNo,
     eventType: payload.eventType,
     triggerReason: payload.triggerReason,
+    ...(payload.transactionInfo.remoteStartId !== undefined ?
+      {remoteStartId:payload.transactionInfo.remoteStartId}:{}),
     ...(payload.evse ? { evseNumericId: payload.evse.id,
       ...(payload.evse.connectorId !== undefined ? { connectorNumber: payload.evse.connectorId } : {}) } : {}),
     samples,
