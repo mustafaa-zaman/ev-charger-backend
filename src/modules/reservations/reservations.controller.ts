@@ -39,6 +39,11 @@ export class ReservationsController {
   get(@Req() request: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) {
     return this.reservations.get(request.auth!.userId, id);
   }
+  @Get(':id/events')
+  @ApiOperation({summary:'My reservation status history, charger decisions and reminder events'})
+  history(@Req() request:AuthenticatedRequest,@Param('id',ParseUUIDPipe) id:string){
+    return this.reservations.history(request.auth!.userId,id);
+  }
   @Post(':id/cancel') @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Cancel owned reservation through durable OCPP CancelReservation' })
   @ApiResponse({ status: 503, type: ApiErrorResponseDto })
