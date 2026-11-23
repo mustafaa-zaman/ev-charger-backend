@@ -29,6 +29,16 @@ export class Ocpp201SequenceService {
       throw new Ocpp201SequenceRejectedError('Sequence reused with changed evidence');
     }
     if (sequence<row[0]!.last_seq_no) {
+      // A reconnect may retransmit an already committed earlier frame.
+      // The high-water mark alone cannot distinguish this from stale data;
+      // require the EXACT authenticated processed audit fingerprint.
+      const audited=await this.prisma.withPlatformTransaction(tx=>
+        tx.chargerEvent.findFirst({where:{
+          charging_device_id:deviceId,action:'TransactionEvent',direction:'IN',
+          processing_status:'PROCESSED',
+          payload:{path:['fingerprint'],equals:fingerprint},
+        },select:{id:true}}));
+      if(audited)return 'REPLAY';
       throw new Ocpp201SequenceRejectedError('Out-of-order transaction frame');
     }
     return 'NEW';
