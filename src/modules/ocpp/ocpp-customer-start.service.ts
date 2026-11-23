@@ -5,6 +5,7 @@ import { ApiException } from '../../common/api-exception.js';
 import { PrismaService } from '../../database/prisma.service.js';
 import { prepareDeferredBillingStartCommand } from './ocpp-command-outbox.service.js';
 import { ChargingTariffSnapshotService } from '../charging/charging-tariff-snapshot.service.js';
+import { decideChargingTransition } from '../charging/lifecycle.js';
 
 /**
  * Deferred charging: capture an immutable tariff when creating the session,
@@ -159,7 +160,7 @@ export class OcppCustomerStartService {
         vehicle_id:input.vehicleId,station_id:connector.station_id,
         charging_device_id:connector.charging_device_id,evse_id:connector.evse_id,
         connector_id:connector.id,charging_token_id:tokenId,
-        authorization_id:authorizationId,status:'START_REQUESTED',start_source:'APP',
+        authorization_id:authorizationId,status:'PENDING',start_source:'APP',
       }});
       await this.tariffs.capture(tx, {
         sessionId,organizationId:connector.organization_id,stationId:connector.station_id,
@@ -173,6 +174,11 @@ export class OcppCustomerStartService {
         requested_by_user_id:userId,requested_at:now,
         expires_at:new Date(now.getTime()+30_000),
       }});
+      const transition=decideChargingTransition('PENDING',{type:'START_REQUESTED'});
+      const advanced=await tx.chargingSession.updateMany({where:{
+        id:sessionId,status:'PENDING',
+      },data:{status:transition.status}});
+      if(advanced.count!==1)throw new Error('Start lifecycle changed during authorization');
       await tx.chargingSessionEvent.create({data:{
         organization_id:connector.organization_id,charging_session_id:sessionId,
         event_type:'START_REQUESTED',previous_status:'PENDING',new_status:'START_REQUESTED',
