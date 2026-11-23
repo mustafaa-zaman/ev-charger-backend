@@ -497,6 +497,7 @@ export class ReservationsService {
       const charger=await tx.chargingDevice.findUnique({
         where:{id:booking.charging_device_id},select:{protocol_version:true}});
       if(!charger)throw new ApiException('CHARGER_UNAVAILABLE','Charger missing',503);
+      const requestedAt=new Date();
       const command=await tx.chargerCommand.create({data:{
         organization_id:booking.organization_id,
         charging_device_id:booking.charging_device_id,
@@ -507,13 +508,13 @@ export class ReservationsService {
         status:'PENDING',
         idempotency_key:'CANCEL_RES:'+id+(cancellations.length?
           ':retry'+cancellations.length:''),
-        requested_by_user_id:userId,requested_at:new Date(),
+        requested_by_user_id:userId,requested_at:requestedAt,
         expires_at:booking.ends_at,
       }});
       await tx.reservationEvent.create({data:{reservation_id:id,
         event_type:'CANCELLATION_REQUESTED',previous_status:'CONFIRMED',
         new_status:'CONFIRMED',event_data:{commandId:command.id},
-        occurred_at:new Date()}});
+        occurred_at:requestedAt}});
       await tx.outboxEvent.create({data:{aggregate_type:'CHARGER_COMMAND',
         aggregate_id:command.id,event_type:'CHARGER_COMMAND_QUEUED',
         payload:{commandId:command.id,reservationId:id},occurred_at:new Date()}});
