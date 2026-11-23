@@ -60,7 +60,7 @@ export class OcppGatewayService implements OnModuleDestroy {
   async isLocalLeaseValid(deviceId: string, version: OcppVersion): Promise<boolean> {
     const epoch = this.leases.localEpoch(deviceId);
     return epoch !== undefined && this.commands.ready(deviceId, version) &&
-      this.leases.valid(deviceId, epoch);
+      this.leases.renew(deviceId, epoch);
   }
 
   sendCommand(deviceId: string, version: OcppVersion, action: string,
@@ -174,7 +174,7 @@ export class OcppGatewayService implements OnModuleDestroy {
       chain = chain.then(async () => {
         // A displaced socket must never commit evidence after its successor connects.
         if (this.connections.get(identity.id) !== ws || !connectionReady || epoch === null) return;
-        if (!await this.leases.valid(identity.id, epoch)) {
+        if (!await this.leases.renew(identity.id, epoch)) {
           ws.close(1012, 'Charger lease lost');
           return;
         }
