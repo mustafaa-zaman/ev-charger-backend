@@ -6,7 +6,7 @@ The ownership and negative-input entries include database side-effect snapshots.
 Other route-specific and concurrency coverage remains unproven;
 BLOCKED means the full security gate is incomplete.
 
-Routes: 101; anonymous denials: 81; admin role denials: 30.
+Routes: 102; anonymous denials: 82; admin role denials: 31.
 
 | Method | Route | Auth | Role | Anonymous test | Role test | Ownership | Negative input | Test reference | Full gate |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -83,6 +83,7 @@ Routes: 101; anonymous denials: 81; admin role denials: 30.
 | POST | `/api/v1/charging/sessions/{id}/stop` | JWT | Authenticated | PASS: 401 | — | Not assessed here | — | — | BLOCKED: authenticated real charger command route unavailable |
 | GET | `/api/v1/admin/dashboard` | JWT | SUPER_ADMIN | PASS: 401 | PASS: customer 403 | Not assessed here | — | — | BLOCKED: route-specific security cases incomplete |
 | GET | `/api/v1/admin/stats` | JWT | SUPER_ADMIN | PASS: 401 | PASS: customer 403 | Not assessed here | — | — | BLOCKED: route-specific security cases incomplete |
+| GET | `/api/v1/admin/ocpp/operations` | JWT | SUPER_ADMIN | PASS: 401 | PASS: customer 403 | Not assessed here | — | — | BLOCKED: route-specific security cases incomplete |
 | GET | `/api/v1/admin/reports` | JWT | SUPER_ADMIN | PASS: 401 | PASS: customer 403 | Not assessed here | — | — | BLOCKED: route-specific security cases incomplete |
 | GET | `/api/v1/admin/reports/charging` | JWT | SUPER_ADMIN | PASS: 401 | PASS: customer 403 | Not assessed here | — | — | BLOCKED: route-specific security cases incomplete |
 | GET | `/api/v1/admin/reports/stations` | JWT | SUPER_ADMIN | PASS: 401 | PASS: customer 403 | Not assessed here | — | — | BLOCKED: route-specific security cases incomplete |
