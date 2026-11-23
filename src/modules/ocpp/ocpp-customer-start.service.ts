@@ -187,11 +187,12 @@ export class OcppCustomerStartService {
       return {sessionId,commandId,status:'START_REQUESTED' as const};
     });
     } catch (error) {
-      if (error instanceof Prisma.PrismaClientKnownRequestError &&
-          (error.code==='P2002' ||
-            (error.code==='P2010' && ['23505','23P01'].includes(
-              String((error.meta as {code?:string}|undefined)?.code ?? ''))))) {
-        throw new ApiException('EVSE_BUSY','EVSE already has an active charging request',409);
+      if (error instanceof Prisma.PrismaClientKnownRequestError) {
+        const meta=JSON.stringify(error.meta ?? {});
+        if ((error.code==='P2002' || error.code==='P2010') &&
+            meta.includes('sessions_active_evse_uq')) {
+          throw new ApiException('EVSE_BUSY','EVSE already has an active charging request',409);
+        }
       }
       throw error;
     }
