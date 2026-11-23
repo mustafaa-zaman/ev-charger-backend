@@ -271,6 +271,64 @@ export class ReservationsService {
       return response(row);
     });
   }
+  /**
+   * Existing reservation_events serve as durable, owner-scoped in-app notices.
+   * No notification table or external-delivery success is invented.
+   */
+  async notifications(userId:string,limit=50){
+    const bounded=Math.max(1,Math.min(100,limit));
+    return this.prisma.withRlsContext({userId},tx=>tx.reservationEvent.findMany({
+      where:{reservation:{user_id:userId},event_type:{in:[
+        'CHARGER_ACCEPTED','CHARGER_REJECTED','RESERVATION_REMINDER',
+        'CANCELLATION_ACCEPTED','CANCELLATION_REJECTED','CANCELLED_BEFORE_SEND',
+        'NO_SHOW','EXPIRED',
+      ]}},
+      select:{id:true,reservation_id:true,event_type:true,new_status:true,occurred_at:true},
+      orderBy:[{occurred_at:'desc'},{id:'desc'}],take:bounded,
+    }));
+  }
+
+  /** One durable reminder per reservation, safe across multiple workers. */
+  async remind(limit=40):Promise<number>{
+    if(!Number.isInteger(limit)||limit<1||limit>100)
+      throw new RangeError('Reminder batch must be between 1 and 100');
+    const now=new Date(),horizon=new Date(now.getTime()+30*60000);
+    const due=await this.prisma.withPlatformTransaction(tx=>
+      tx.reservation.findMany({where:{status:'CONFIRMED',
+        starts_at:{gt:now,lte:horizon}},
+        select:{id:true},orderBy:[{starts_at:'asc'},{id:'asc'}],take:limit,
+      }));
+    let sent=0;
+    for(const {id} of due){
+      const created=await this.prisma.withPlatformTransaction(async tx=>{
+        await tx.$queryRaw`SELECT id FROM reservations WHERE id=${id}::uuid FOR UPDATE`;
+        const reservation=await tx.reservation.findUnique({where:{id},
+          select:{status:true,starts_at:true,user_id:true}});
+        if(!reservation||reservation.status!=='CONFIRMED'||
+          reservation.starts_at<=new Date()||
+          reservation.starts_at>new Date(Date.now()+30*60000))return false;
+        const old=await tx.reservationEvent.findFirst({where:{
+          reservation_id:id,event_type:'RESERVATION_REMINDER'},select:{id:true}});
+        if(old)return false;
+        const at=new Date();
+        await tx.reservationEvent.create({data:{
+          reservation_id:id,event_type:'RESERVATION_REMINDER',
+          previous_status:'CONFIRMED',new_status:'CONFIRMED',
+          event_data:{startsAt:reservation.starts_at.toISOString()},
+          occurred_at:at,
+        }});
+        await tx.outboxEvent.create({data:{
+          aggregate_type:'RESERVATION',aggregate_id:id,
+          event_type:'RESERVATION_REMINDER_DUE',
+          payload:{reservationId:id,userId:reservation.user_id},occurred_at:at,
+        }});
+        return true;
+      });
+      if(created)sent++;
+    }
+    return sent;
+  }
+
   async list(userId: string, query: ReservationListQueryDto) {
     return this.prisma.withRlsContext({ userId }, async (tx) => {
       const where = { user_id: userId };
