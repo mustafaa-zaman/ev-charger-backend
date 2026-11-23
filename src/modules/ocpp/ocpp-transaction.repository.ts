@@ -180,7 +180,7 @@ export class OcppTransactionRepository {
           // A late frame cannot be interpreted as a closing register just
           // because it happens to be the latest reading. Only explicit
           // transaction boundary evidence can recover an invoice.
-          const context=rawReadings.find(v=>v.timestamp===sample.reportedAt.toISOString())
+          const context=rawReadings.find(v=>new Date(v.timestamp).getTime()===sample.reportedAt.getTime())
             ?.sampledValue.find(v=>(v.measurand??'Energy.Active.Import.Register')===
               'Energy.Active.Import.Register')?.context;
           if(!['Transaction.Begin','Transaction.End'].includes(context??'') ||
@@ -209,6 +209,9 @@ export class OcppTransactionRepository {
           evse_id: current.evse_id, connector_id: connectorId,
           measured_at: sample.reportedAt, measurand: 'Energy.Active.Import.Register',
           value: sample.meterWh.toString(), unit: 'Wh', source_protocol: identity.version,
+          context: rawReadings.find(v=>new Date(v.timestamp).getTime()===sample.reportedAt.getTime())
+            ?.sampledValue.find(v=>(v.measurand??'Energy.Active.Import.Register')===
+              'Energy.Active.Import.Register')?.context ?? null,
           source_message_key: `${action}:${messageId}:${i}`, raw_event_id: event.id,
         } });
       }
