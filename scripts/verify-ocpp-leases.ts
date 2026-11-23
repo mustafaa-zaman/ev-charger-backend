@@ -28,16 +28,20 @@ try {
     protocol_version,charge_point_identity,connection_status)
     VALUES ($1,$2,$3,'1.6J','fenced-lease-device','DISCONNECTED')`,[device,org,station]);
   process.env.DATABASE_URL=appUrl.toString();
-  const [{ PrismaService }, { OcppConnectionLeaseService }] = await Promise.all([
+  const [{ PrismaService }, { OcppConnectionLeaseService },
+    { OcppOperationsService }] = await Promise.all([
     import('../dist/database/prisma.service.js'),
     import('../dist/modules/ocpp/ocpp-connection-lease.service.js'),
+    import('../dist/modules/ocpp/ocpp-operations.service.js'),
   ]);
   const prisma = new PrismaService();
   try {
+    const operations=new OcppOperationsService(prisma);
     const first=new OcppConnectionLeaseService(prisma);
     const competitor=new OcppConnectionLeaseService(prisma);
     const epoch1=await first.acquire(device);
     assert.equal(epoch1,1n);
+    assert.equal((await operations.snapshot()).activeGatewayLeases,1);
     assert.equal(first.hasLocalLease(device),true);
     assert.equal(await competitor.acquire(device),null);
     assert.equal(await first.valid(device,epoch1!),true);
@@ -83,6 +87,7 @@ try {
     const snapshot=await winner.lease.inspect();
     assert.equal(snapshot.active,0);
     assert.equal(snapshot.expired,0);
+    assert.equal((await operations.snapshot()).activeGatewayLeases,0);
     console.log('PASS Postgres multi-owner lease collision, epoch fencing, stale release, recovery and races');
   } finally {
     await prisma.onApplicationShutdown();
