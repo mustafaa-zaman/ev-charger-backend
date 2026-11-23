@@ -4,14 +4,14 @@ This is a **safety-gated pilot**, not production approval. No payment, wallet, s
 
 ## Deployment
 
-Build with `docker build -f Dockerfile.ocpp -t ev-ocpp:pilot .`. Run on one persistent host with Node 22, Postgres/PostGIS migrations applied separately by a privileged migration role, read-only TLS certificate mounts (readable by UID 1000), secrets from a secure environment store, and an authenticated WSS URL dedicated to charger connections. Do **not** use Vercel functions to host persistent OCPP sockets.
+Build with `docker build -f Dockerfile.ocpp -t ev-ocpp:pilot .`. Run on persistent hosts with Node 22, Postgres/PostGIS migrations applied separately by a privileged migration role, read-only TLS certificate mounts (readable by UID 1000), secrets from a secure environment store, and an authenticated WSS URL dedicated to charger connections. Do **not** use Vercel functions to host persistent OCPP sockets.
 
 Required production environment:
 - `NODE_ENV=production`, `HOST=0.0.0.0`, `PORT=3000`, `DATABASE_URL`
 - `TLS_CERT_PATH`, `TLS_KEY_PATH` pointing to readable files inside the container
 - `AUTH_SIGNING_KEY_BASE64`, `OTP_HASH_KEY_BASE64` and any auth service credentials
 - `OCPP_COMMAND_KEY_BASE64`: independently generated 32-byte random AES-GCM key encoded as base64. Rotate only with a command-reconciliation plan (old encrypted pending envelopes cannot be decrypted with a new key).
-- `OCPP_SINGLE_INSTANCE_GATEWAY_ACK=true` and `OCPP_PERSISTENT_RUNTIME_ACK=true` **only after** the operator verifies a single active WSS owner and persistent runtime. Multiple replicas using the same charger queue without a distributed fencing/owner lease are not supported.
+- `OCPP_SINGLE_INSTANCE_GATEWAY_ACK=true` and `OCPP_PERSISTENT_RUNTIME_ACK=true` **only after** the operator verifies database-fenced ownership per charger and persistent runtime. PostgreSQL charger connection leases fence owners across gateway replicas; worker commands route only to the node holding the local boot-accepted connection. Clients retry connections after lease expiry.
 - `OCPP_COMMAND_WORKER_ENABLED=true`, `OCPP_CUSTOMER_START_ENABLED=true`, `OCPP_CUSTOMER_STOP_ENABLED=true`, `OCPP_NON_BILLABLE_PILOT_ENABLED=true` only in an explicitly operator-approved free pilot.
 - Each charger must have protocol security profile 2, a recent heartbeat, active organization/station, verified `remoteStart`, `remoteStop`, and `freeCharging` charger capabilities, and an AVAILABLE connector/EVSE. The `freeCharging` capability is **not** a generic firmware capability—it is an operator assertion that the site is non-billable, legally permitted to offer free energy, and has authorized electrical supervision.
 
@@ -28,6 +28,6 @@ Required production environment:
 
 ## Unsupported / separate engineering
 
-The single-instance restriction is deliberate. Multi-instance WSS charger ownership, failover routing, cross-node leadership fencing, charger-specific vendor quirks and operational commissioning cannot be declared complete without an actual staging cluster and charger hardware. A passing CI run validates a simulator, not the electrical field test.
+PostgreSQL ownership leases enable multiple WSS gateway nodes with per-charger fencing. Multi-node reconnect behavior requires a multi-process integration test; cross-node physical command delivery relies on reconnecting chargers to an eligible node and can be delayed until ownership changes. Charger-specific firmware quirks and operational commissioning still require actual hardware testing. A passing CI run validates a simulator, not the electrical field test.
 
 Do not enable free-pilot mode on a production paid charger. Operator controls and emergency procedures supersede backend commands.
