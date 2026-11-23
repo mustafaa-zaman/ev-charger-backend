@@ -528,14 +528,19 @@ export class OcppCommandOutbox {
               invoice_number:`RES-${reservation.id}`,
               currency:reservation.currency,
               subtotal:reservation.reservation_fee,tax_total:0,
-              grand_total:reservation.reservation_fee,status:'ISSUED',
-              issued_at:new Date(),billing_snapshot:{
+              grand_total:reservation.reservation_fee,status:'DRAFT',
+              billing_snapshot:{
                 source:'RESERVATION',policy:reservation.policy_snapshot,taxRatePercent:0},
             }});
             await tx.invoiceItem.create({data:{
               invoice_id:invoice.id,description:'Reservation fee',item_type:'RESERVATION',
               quantity:1,unit_price:reservation.reservation_fee,tax_rate:0,
               tax_amount:0,line_total:reservation.reservation_fee,
+            }});
+            // Existing RLS permits invoice_items insertion ONLY while the
+            // parent invoice is DRAFT. Issue atomically after lines exist.
+            await tx.invoice.update({where:{id:invoice.id},data:{
+              status:'ISSUED',issued_at:new Date(),
             }});
             await tx.outboxEvent.create({data:{
               aggregate_type:'INVOICE',aggregate_id:invoice.id,
