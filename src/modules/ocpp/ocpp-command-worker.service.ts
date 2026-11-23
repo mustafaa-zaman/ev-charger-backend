@@ -44,6 +44,7 @@ export class OcppCommandWorker implements OnModuleInit, OnModuleDestroy {
     try {
       // Mark stale or expired commands UNKNOWN before inspecting pending ones.
       await this.outbox.reconcileExpired();
+      await this.sessions.recoverNeverSent(40);
       await this.outbox.drainLocalPending(16);
       await this.sessions.scan(40);
       if (Date.now() - this.lastMetricsAt >= 60_000) {
