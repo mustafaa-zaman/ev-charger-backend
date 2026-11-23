@@ -19,6 +19,47 @@ export interface MeterEvidenceBatch {
 export class OcppTransactionRepository {
   constructor(private readonly prisma: PrismaService) {}
 
+  /** A meterless Updated frame is still tied to an existing physical
+   * transaction; don't acknowledge and lose an orphan transaction ID.
+   */
+  async recordUnmetered201(identity:ChargerIdentity,messageId:string,raw:unknown,
+    transactionId:string,evseNumericId?:number,connectorNumber?:number):Promise<void>{
+    const matches=await this.prisma.withPlatformTransaction(tx=>
+      tx.chargingSession.findMany({where:{
+        organization_id:identity.organizationId,charging_device_id:identity.id,
+        protocol_transaction_id:transactionId,
+        status:{in:['CHARGING','STOP_REQUESTED']},
+        ...(connectorNumber!==undefined||evseNumericId!==undefined?
+          {connector:{
+            ...(connectorNumber!==undefined?{connector_number:connectorNumber}:{}),
+            ...(evseNumericId!==undefined?{evse:{evse_numeric_id:evseNumericId}}:{}),
+          }}:{})
+      },select:{id:true},take:2}));
+    if(matches.length!==1)throw new UnmatchedTransactionEvidenceError(
+      'Unmatched 2.0.1 updated transaction');
+    await this.prisma.withPlatformTransaction(async tx=>{
+      await tx.$queryRaw`SELECT 1 FROM (SELECT pg_advisory_xact_lock(
+        hashtextextended(${identity.id+':TransactionEvent:'+messageId},0))) AS locked`;
+      const previous=await tx.chargerEvent.findFirst({where:{
+        charging_device_id:identity.id,action:'TransactionEvent',
+        message_id:messageId,direction:'IN',
+      },select:{payload:true}});
+      const audit=sanitizedOcppAudit(raw);
+      if(previous){
+        if((previous.payload as {fingerprint?:string}).fingerprint !==
+            (audit as {fingerprint:string}).fingerprint)
+          throw new UnmatchedTransactionEvidenceError('Unmetered message replay conflict');
+        return;
+      }
+      await tx.chargerEvent.create({data:{
+        organization_id:identity.organizationId,charging_device_id:identity.id,
+        protocol_version:identity.version,action:'TransactionEvent',
+        message_id:messageId,direction:'IN',payload:audit,
+        received_at:new Date(),processed_at:new Date(),processing_status:'PROCESSED',
+      }});
+    });
+  }
+
   /** Standalone 2.0.1 MeterValues is valid even without an active charging
    * session. Unattributed station telemetry is audited but never billed.
    */
