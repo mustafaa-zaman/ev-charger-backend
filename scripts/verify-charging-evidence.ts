@@ -246,6 +246,82 @@ try {
     assert.equal(calls.length,1);
     console.log('PASS expired pending commands become UNKNOWN without replay');
 
+    // Non-billable pilot start: user ownership, availability, operator approval,
+    // atomic authorization/session/command and no financial side effects.
+    const freeEvse=randomUUID(),freeConnector=randomUUID();
+    await owner.query(`INSERT INTO evses(id,organization_id,station_id,charging_device_id,
+      evse_uid,evse_numeric_id,status)
+      VALUES ($1,$2,$3,$4,'free-evse-fixture',2,'AVAILABLE')`,
+      [freeEvse,ids.org,ids.station,ids.device]);
+    await owner.query(`INSERT INTO connectors(id,organization_id,station_id,
+      charging_device_id,evse_id,connector_number,connector_standard,power_type,current_status)
+      VALUES ($1,$2,$3,$4,$5,1,'IEC_62196_T2','AC_3_PHASE','AVAILABLE')`,
+      [freeConnector,ids.org,ids.station,ids.device,freeEvse]);
+    await owner.query(`INSERT INTO charger_capabilities(
+      id,charging_device_id,capability_key,is_supported,verified_at)
+      VALUES ($1,$2,'freeCharging',true,now())`,[randomUUID(),ids.device]);
+    process.env.OCPP_NON_BILLABLE_PILOT_ENABLED='true';
+    process.env.OCPP_CUSTOMER_START_ENABLED='true';
+    process.env.OCPP_COMMAND_WORKER_ENABLED='true';
+    const { OcppCustomerStartService } =
+      await import('../dist/modules/ocpp/ocpp-customer-start.service.js');
+    const pilot=new OcppCustomerStartService(prisma);
+    const commandInput={connectorId:freeConnector,idempotencyKey:'free-start-fixture-123'};
+    const beforePayments=Number((await owner.query('SELECT count(*)::int AS count FROM payments')).rows[0].count);
+    const beforeInvoices=Number((await owner.query('SELECT count(*)::int AS count FROM invoices')).rows[0].count);
+    const initiated=await pilot.requestStart(ids.user,commandInput);
+    assert.equal(initiated.status,'START_REQUESTED');
+    assert.deepEqual(await pilot.requestStart(ids.user,commandInput),initiated);
+    await assert.rejects(pilot.requestStart(randomUUID(),commandInput));
+    await assert.rejects(pilot.requestStart(ids.user,{
+      connectorId:freeConnector,idempotencyKey:'free-duplicate-fixture-123',
+    }),/already|available|busy/i);
+    const free=(await owner.query(`SELECT status,authorization_id,charging_token_id FROM charging_sessions
+      WHERE id=$1`,[initiated.sessionId])).rows[0];
+    assert.equal(free.status,'START_REQUESTED');
+    assert.ok(free.authorization_id && free.charging_token_id);
+    const remote=(await owner.query(`SELECT status,command_payload FROM charger_commands WHERE id=$1`,
+      [initiated.commandId])).rows[0];
+    assert.equal(remote.command_payload.nonBillable,true);
+    assert.ok(remote.command_payload.encryptedToken);
+    assert.equal(remote.status,'PENDING');
+    assert.equal(Number((await owner.query('SELECT count(*)::int AS count FROM payments')).rows[0].count),
+      beforePayments);
+    assert.equal(Number((await owner.query('SELECT count(*)::int AS count FROM invoices')).rows[0].count),
+      beforeInvoices);
+    const callsBefore=calls.length;
+    await outbox.dispatch(initiated.commandId);
+    assert.equal(calls.length,callsBefore+1);
+    const freeToken=(calls[calls.length-1]!.payload as {idTag:string}).idTag;
+    assert.match(freeToken,/^[a-f0-9]{20}$/);
+    const expectedHash=createHash('sha256').update(freeToken).digest('hex');
+    const storedHash=(await owner.query('SELECT token_uid_hash FROM charging_tokens WHERE id=$1',
+      [free.charging_token_id])).rows[0].token_uid_hash;
+    assert.equal(expectedHash,storedHash);
+    assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
+      [initiated.sessionId])).rows[0].status,'START_REQUESTED');
+    const freePort={...port,evseId:freeEvse,connectorId:freeConnector};
+    await store.ingest({sessionId:initiated.sessionId,port:freePort,
+      eventKey:'pilot-physical-begin-1',occurredAt:new Date(),source:'OCPP_1_6J',
+      type:'TRANSACTION_STARTED',protocolTransactionId:'1002',meterWh:'0'});
+    await store.ingest({sessionId:initiated.sessionId,port:freePort,
+      eventKey:'pilot-physical-meter-1',occurredAt:new Date(),source:'OCPP_1_6J',
+      type:'METER_READING',protocolTransactionId:'1002',meterWh:'1450'});
+    await store.ingest({sessionId:initiated.sessionId,port:freePort,
+      eventKey:'pilot-physical-end-1',occurredAt:new Date(),source:'OCPP_1_6J',
+      type:'TRANSACTION_ENDED',protocolTransactionId:'1002',meterWh:'1450'});
+    assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
+      [initiated.sessionId])).rows[0].status,'COMPLETED');
+    assert.equal(Number((await owner.query('SELECT count(*)::int AS count FROM payments')).rows[0].count),
+      beforePayments);
+    assert.equal(Number((await owner.query('SELECT count(*)::int AS count FROM invoices')).rows[0].count),
+      beforeInvoices);
+    process.env.OCPP_CUSTOMER_START_ENABLED='false';
+    process.env.OCPP_NON_BILLABLE_PILOT_ENABLED='false';
+    process.env.OCPP_COMMAND_WORKER_ENABLED='false';
+    console.log('PASS authorized free pilot start, encrypted OCPP command, physical E2E and no finance writes');
+
+
 
 
   } finally {
