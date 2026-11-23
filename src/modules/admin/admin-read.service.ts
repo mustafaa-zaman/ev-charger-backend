@@ -72,7 +72,7 @@ export class AdminReadService {
         tx.reservation.findMany({where,orderBy:order(q),...page(q),
           select:{id:true,organization_id:true,user_id:true,station_id:true,
             evse_id:true,status:true,starts_at:true,ends_at:true,
-            reservation_fee:true,currency:true,created_at:true}},
+            reservation_fee:true,currency:true,created_at:true},
         }),
       ]);
       return paginated(rows.map(r=>({
