@@ -2,11 +2,12 @@ import { Controller, Get, Inject, Param, ParseUUIDPipe, Query, Req } from '@nest
 import { ApiBearerAuth, ApiOperation, ApiProperty, ApiTags } from '@nestjs/swagger';
 import { ApiDataResponse, ResponseMessage } from '../../common/api-response.js';
 import type { AuthenticatedRequest } from '../auth/access.guard.js';
-import { WalletBalanceDto, WalletQueryDto, WalletTransactionQueryDto, WalletTransactionResponseDto } from './wallet.dto.js';
+import { WalletBalanceDto, WalletOutstandingBillDto, WalletQueryDto, WalletTransactionQueryDto, WalletTransactionResponseDto } from './wallet.dto.js';
 import { WalletService } from './wallet.service.js';
 
 class WalletBalancesDto {
   @ApiProperty({ type: [WalletBalanceDto] }) wallets!: WalletBalanceDto[];
+  @ApiProperty({type:[WalletOutstandingBillDto]}) outstandingBills!: WalletOutstandingBillDto[];
 }
 @ApiTags('wallet') @ApiBearerAuth() @Controller({ path: 'wallet', version: '1' })
 export class WalletController {
