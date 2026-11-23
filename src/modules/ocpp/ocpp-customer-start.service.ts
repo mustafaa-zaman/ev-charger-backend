@@ -1,5 +1,6 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { Injectable } from '@nestjs/common';
+import { Prisma } from '../../generated/prisma/client.js';
 import { ApiException } from '../../common/api-exception.js';
 import { PrismaService } from '../../database/prisma.service.js';
 import { prepareDeferredBillingStartCommand } from './ocpp-command-outbox.service.js';
@@ -28,7 +29,8 @@ export class OcppCustomerStartService {
       throw new ApiException('INVALID_IDEMPOTENCY_KEY','Invalid start key',400);
     }
     const now = new Date(), scopedKey = `REMOTE_START:${input.idempotencyKey}`;
-    return this.prisma.withPlatformTransaction(async (tx) => {
+    try {
+    return await this.prisma.withPlatformTransaction(async (tx) => {
       const user = await tx.user.findUnique({where:{id:userId},select:{status:true}});
       if (user?.status !== 'ACTIVE') {
         throw new ApiException('USER_INACTIVE','User not eligible to start charging',403);
@@ -73,6 +75,21 @@ export class OcppCustomerStartService {
           station:{select:{status:true,organization:{select:{status:true}}}},
         },
       });
+      // Platform DB credentials bypass customer RLS. Reapply the exact
+      // public discovery policy (station + org visibility) before charging.
+      const eligibility = await tx.$queryRaw<Array<{allowed:boolean}>>`
+        SELECT ev_public_station_visible(${connector.station_id}::uuid) AS allowed
+      `;
+      if (eligibility[0]?.allowed !== true) {
+        // Private charging is limited to an explicitly assigned ACTIVE staff
+        // member; ordinary users of other tenants cannot charge here.
+        const member = await tx.organizationMember.findFirst({where:{
+          organization_id:connector.organization_id,user_id:userId,status:'ACTIVE',
+          station_staff_assignments:{some:{station_id:connector.station_id}},
+        },select:{id:true}});
+        if (!member) throw new ApiException('STATION_ACCESS_DENIED',
+          'Station is not available to this customer',403);
+      }
       if (!device || !device.commissioned_at || device.security_profile !== 2 ||
           device.connection_status !== 'CONNECTED' || !device.last_heartbeat_at ||
           now.getTime()-device.last_heartbeat_at.getTime()>180_000 ||
@@ -169,5 +186,14 @@ export class OcppCustomerStartService {
       }});
       return {sessionId,commandId,status:'START_REQUESTED' as const};
     });
+    } catch (error) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError &&
+          (error.code==='P2002' ||
+            (error.code==='P2010' && ['23505','23P01'].includes(
+              String((error.meta as {code?:string}|undefined)?.code ?? ''))))) {
+        throw new ApiException('EVSE_BUSY','EVSE already has an active charging request',409);
+      }
+      throw error;
+    }
   }
 }
