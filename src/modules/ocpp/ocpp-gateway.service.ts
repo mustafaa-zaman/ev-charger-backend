@@ -55,6 +55,8 @@ export class OcppGatewayService implements OnModuleDestroy {
     return this.commands.ready(deviceId, version) && this.leases.hasLocalLease(deviceId);
   }
 
+  localDeviceIds(): string[] { return this.leases.localDeviceIds(); }
+
   async isLocalLeaseValid(deviceId: string, version: OcppVersion): Promise<boolean> {
     const epoch = this.leases.localEpoch(deviceId);
     return epoch !== undefined && this.commands.ready(deviceId, version) &&
