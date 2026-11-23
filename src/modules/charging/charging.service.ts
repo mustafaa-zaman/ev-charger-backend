@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { findRelevantChargingReservations } from '../reservations/charging-reservation-lookup.js';
 import { Inject, Injectable, Logger, type MessageEvent } from '@nestjs/common';
 import { Observable } from 'rxjs';
 import { ApiException } from '../../common/api-exception.js';
@@ -101,12 +102,7 @@ export class ChargingService {
             status: { in: ['PENDING', 'START_REQUESTED', 'CHARGING', 'STOP_REQUESTED'] } },
             select: { id: true },
           }),
-          tx.reservation.findMany({ where: { evse_id: port.evse_id,
-            status: { in: ['PENDING', 'CONFIRMED', 'ACTIVE'] },
-            starts_at: { lte: now }, ends_at: { gt: now } },
-            select: { id: true, user_id: true, status: true,
-              connector_id: true, policy_snapshot: true }, take: 2,
-          }),
+          findRelevantChargingReservations(tx, port.evse_id, now),
         ]);
         if (!device?.commissioned_at || device.security_profile !== 2 ||
           device.connection_status !== 'CONNECTED' || !device.last_heartbeat_at ||
@@ -114,6 +110,12 @@ export class ChargingService {
           !['1.6J', '2.0.1'].includes(device.protocol_version) ||
           !device.charger_capabilities.length || active) continue;
 
+        // Never offer immediate start against a near-future reservation,
+        // including a reservation owned by this customer before its start.
+        if (bookings.some(b => b.starts_at > now)) {
+          reasonCode = 'UPCOMING_RESERVATION';
+          continue;
+        }
         const booked = bookings[0];
         if (bookings.length > 1 || (booked && booked.user_id !== userId)) {
           reasonCode = 'RESERVED_FOR_ANOTHER_USER';
