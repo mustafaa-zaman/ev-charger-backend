@@ -88,7 +88,7 @@ export class ChargingReconciliationService {
       tx.chargerCommand.findMany({where:{status:'REJECTED',
         error_code:'CHARGER_REJECTED',command_type:{in:['REMOTE_START','REMOTE_STOP']},
         charging_session_id:{not:null}},
-        select:{id:true,charging_session_id:true,command_type:true},
+        select:{id:true,charging_session_id:true,command_type:true,requested_at:true},
         orderBy:[{updated_at:'asc'},{id:'asc'}],take:limit,
       }));
     let changed=0;
@@ -101,6 +101,14 @@ export class ChargingReconciliationService {
           select:{id:true,status:true,organization_id:true,protocol_transaction_id:true,
             charging_token_id:true,authorization_id:true}});
         if (!session) return false;
+        // A rejected earlier attempt must never revert a newer stop/start
+        // command while the customer is already retrying.
+        const newer=await tx.chargerCommand.findFirst({where:{
+          charging_session_id:id,command_type:command.command_type,
+          requested_at:{gt:command.requested_at},
+          status:{in:['PENDING','SENDING','ACKNOWLEDGED','UNKNOWN']},
+        },select:{id:true}});
+        if (newer) return false;
         const isStart=command.command_type==='REMOTE_START';
         if (isStart ? session.status!=='START_REQUESTED' ||
             session.protocol_transaction_id!==null :
