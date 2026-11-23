@@ -133,3 +133,18 @@ export function normalizeTransactionEvent201(payload: {
     samples,
   };
 }
+
+export function normalizeMeterValues201(payload: {
+  evseId:number;
+  meterValue:{timestamp:string;sampledValue:SampledValue[]}[];
+}):{evseNumericId:number;samples:PhysicalMeterSample[]}{
+  if(!Number.isInteger(payload.evseId)||payload.evseId<0) {
+    throw new InvalidMeterEvidenceError('Invalid 2.0.1 EVSE telemetry target');
+  }
+  const samples:PhysicalMeterSample[]=[];
+  for(const item of payload.meterValue){
+    const wh=cumulativeReading(item.sampledValue,'2.0.1');
+    if(wh!==undefined)samples.push({reportedAt:reportedAt(item.timestamp),meterWh:wh});
+  }
+  return {evseNumericId:payload.evseId,samples};
+}
