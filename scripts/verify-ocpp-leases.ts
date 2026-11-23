@@ -100,6 +100,12 @@ try {
       {...raw0,eventType:'Ended'}),Ocpp201SequenceRejectedError);
     await sequences.record(device,'seq-fixture',2,
       {...raw1,seqNo:2});
+    const gaps=await owner.query(`SELECT payload FROM outbox_events
+      WHERE aggregate_id=$1 AND event_type='OCPP_SEQUENCE_GAP_DETECTED'`,
+      [device]);
+    assert.equal(gaps.rows.length,1);
+    assert.equal(gaps.rows[0].payload.expectedSeq,1);
+    assert.equal(gaps.rows[0].payload.receivedSeq,2);
     await assert.rejects(sequences.check(device,'seq-fixture',1,raw1),
       Ocpp201SequenceRejectedError);
     assert.equal(await sequences.check(device,'seq-fixture',3,
