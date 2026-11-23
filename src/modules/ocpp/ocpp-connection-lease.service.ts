@@ -115,16 +115,15 @@ export class OcppConnectionLeaseService {
         FOR UPDATE SKIP LOCKED LIMIT ${limit}
       `;
       if (!stale.length) return 0;
-      const ids = stale.map(x => x.charging_device_id);
-      await tx.$executeRaw`
-        DELETE FROM ocpp_connection_leases
-        WHERE charging_device_id = ANY(${ids}::uuid[]) AND expires_at <= now()
-      `;
-      await tx.chargingDevice.updateMany({
-        where: { id: { in: ids } }, data: { connection_status: 'DISCONNECTED' },
-      });
-      for (const id of ids) this.held.delete(id);
-      return ids.length;
+      for (const {charging_device_id: id} of stale) {
+        await tx.$executeRaw`DELETE FROM ocpp_connection_leases
+          WHERE charging_device_id = ${id}::uuid AND expires_at <= now()`;
+        await tx.chargingDevice.update({
+          where: { id }, data: { connection_status: 'DISCONNECTED' },
+        });
+        this.held.delete(id);
+      }
+      return stale.length;
     });
   }
 
