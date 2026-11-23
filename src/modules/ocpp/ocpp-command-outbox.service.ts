@@ -432,7 +432,7 @@ export class OcppCommandOutbox {
   private async dispatchReservation(commandId:string):Promise<void>{
     const row=await this.prisma.withPlatformTransaction(tx=>tx.chargerCommand.findUnique({
       where:{id:commandId},select:{id:true,charging_device_id:true,organization_id:true,
-        command_type:true,command_payload:true,protocol_version:true,status:true},
+        command_type:true,command_payload:true,protocol_version:true,status:true,requested_at:true},
     }));
     if(!row || row.status!=='PENDING')return;
     const payload=row.command_payload as {
@@ -558,8 +558,14 @@ export class OcppCommandOutbox {
             select:{id:true,grand_total:true,currency:true}});
           if(invoice){
             const now=new Date(),cutoff=Number(policy.cancellationCutoffMinutes??0);
+            // The policy depends on the customer's FIRST durable cancellation
+            // request, not the charger's eventual response (or a later retry).
+            const originalRequest=await tx.reservationEvent.findFirst({where:{
+              reservation_id:reservation.id,event_type:'CANCELLATION_REQUESTED',
+            },select:{occurred_at:true},orderBy:[{occurred_at:'asc'},{id:'asc'}]});
+            const requestedAt=originalRequest?.occurred_at??row.requested_at;
             const onTime=!policy.startsAt ||
-              now.getTime()<=new Date(policy.startsAt).getTime()-cutoff*60_000;
+              requestedAt.getTime()<=new Date(policy.startsAt).getTime()-cutoff*60_000;
             const retained=onTime?new Prisma.Decimal(0):
               Prisma.Decimal.min(invoice.grand_total,
                 new Prisma.Decimal(policy.lateCancellationFee??'0'));
