@@ -10,6 +10,7 @@ import { AdminActionsService } from './admin-actions.service.js';
 import { AdminAccessGuard } from './admin-access.guard.js';
 import { AdminConfigurationService } from './admin-configuration.service.js';
 import { AdminOrganizationCreateDto, AdminOrganizationSettingsDto,
+  AdminOrganizationVerificationDto,
   AdminStationCreateDto, AdminStationUpdateDto, AdminStationHourDto,
   AdminStationClosureDto, AdminChargerCreateDto, AdminHardwareCapabilityDto,
   AdminEvseCreateDto, AdminConnectorCreateDto, AdminQrIssueDto,
@@ -47,6 +48,12 @@ export class AdminController {
   createOrganization(@Req() r:AuthenticatedRequest,
     @Body() b:AdminOrganizationCreateDto){
     return this.configuration.createOrganization(this.actor(r),b);
+  }
+  @Patch('organizations/:id/verify')
+  verifyOrganization(@Req() r:AuthenticatedRequest,
+    @Param('id',ParseUUIDPipe) id:string,
+    @Body() b:AdminOrganizationVerificationDto){
+    return this.configuration.verifyOrganization(this.actor(r),id,b);
   }
   @Patch('organizations/:id/settings')
   updateSettings(@Req() r:AuthenticatedRequest,
