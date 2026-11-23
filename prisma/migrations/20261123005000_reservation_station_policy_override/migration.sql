@@ -16,8 +16,6 @@ CREATE UNIQUE INDEX reservation_policy_station_override_uq
   ON reservation_policies(station_id) WHERE station_id IS NOT NULL;
 ALTER TABLE reservation_policies ADD CONSTRAINT reservation_policy_extended_ck CHECK (
   slot_minutes BETWEEN 5 AND 1440
-  AND max_duration_minutes >= slot_minutes
-  AND (max_duration_minutes % slot_minutes) = 0
   AND late_cancellation_fee >= 0 AND no_show_fee >= 0
 );
 -- Existing rows remain organization defaults. Rollback (only after safely
