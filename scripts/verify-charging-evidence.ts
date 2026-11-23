@@ -412,6 +412,27 @@ try {
       beforePayments);
     assert.equal(Number((await owner.query('SELECT count(*)::int AS count FROM invoices')).rows[0].count),
       beforeInvoices+1);
+    // Separate idempotency keys racing on one EVSE must yield exactly
+    // one successful session, one meaningful conflict (not HTTP 500).
+    const attempts=await Promise.allSettled([
+      pilot.requestStart(ids.user,{
+        connectorId:freeConnector,idempotencyKey:'parallel-evse-a-123',
+      }),
+      pilot.requestStart(ids.user,{
+        connectorId:freeConnector,idempotencyKey:'parallel-evse-b-123',
+      }),
+    ]);
+    assert.equal(attempts.filter(x=>x.status==='fulfilled').length,1);
+    assert.equal(attempts.filter(x=>x.status==='rejected').length,1);
+    const failure=attempts.find(x=>x.status==='rejected');
+    assert.match(String(failure && 'reason' in failure ? failure.reason : ''),
+      /EVSE|busy|active charging request/i);
+    const active=(await owner.query(`SELECT count(*)::int AS count
+      FROM charging_sessions WHERE evse_id=$1 AND status IN
+      ('PENDING','START_REQUESTED','CHARGING','STOP_REQUESTED')`,
+      [freeEvse])).rows[0].count;
+    assert.equal(active,1);
+    console.log('PASS concurrent start race: one winner and one customer EVSE_BUSY error');
     console.log('PASS never-sent deferred start auto-recovery and ambiguous outcome fencing');
     process.env.OCPP_CUSTOMER_START_ENABLED='false';
     process.env.OCPP_DEFERRED_BILLING_ENABLED='false';
