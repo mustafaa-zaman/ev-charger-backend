@@ -24,54 +24,143 @@ export class ChargingService {
   private readonly logger = new Logger(ChargingService.name);
   constructor(@Inject(PrismaService) private readonly prisma: PrismaService,
     @Inject(AuthService) private readonly auth: AuthService) {}
-  async resolveQr(code: string) {
+  /**
+   * QR eligibility is customer-specific, not merely generic device readiness.
+   * Mirror requestStart's reservation/resource rules without performing a
+   * charging action or exposing another customer's reservation identifiers.
+   */
+  async resolveQr(userId: string, code: string) {
     const hash = createHash('sha256').update(code).digest('hex');
-    const row = await this.prisma.withAnonymousTransaction((tx) => tx.qrCode.findFirst({
-      where: { public_code_hash: hash, status: 'ACTIVE', revoked_at: null,
-        station: { is_public: true, status: 'ACTIVE' } },
-      select: { station_id: true, evse_id: true, connector_id: true },
-    }));
-    if (!row) throw new ApiException('QR_CODE_NOT_FOUND', 'QR code not found or inactive', 404);
-    // Anonymous QR resolution can only promise public charger readiness,
-    // never authorization for a particular customer or a reserved slot.
-    const readiness=await this.prisma.withPlatformTransaction(async tx=>{
-      const connectors=await tx.connector.findMany({where:{
-        station_id:row.station_id,
-        ...(row.evse_id?{evse_id:row.evse_id}:{}),
-        ...(row.connector_id?{id:row.connector_id}:{}),
-        current_status:'AVAILABLE',evse:{status:'AVAILABLE'},
-      },select:{id:true,evse_id:true,charging_device_id:true},
-        orderBy:[{evse_id:'asc'},{connector_number:'asc'}],take:30});
-      for(const port of connectors){
-        const [device,active,booking]=await Promise.all([
-          tx.chargingDevice.findUnique({where:{id:port.charging_device_id},
-            select:{commissioned_at:true,security_profile:true,connection_status:true,
-              last_heartbeat_at:true,protocol_version:true,
-              charger_capabilities:{where:{capability_key:'remoteStart',
-                is_supported:true,verified_at:{not:null}},select:{id:true}}}}),
-          tx.chargingSession.findFirst({where:{evse_id:port.evse_id,
-            status:{in:['PENDING','START_REQUESTED','CHARGING','STOP_REQUESTED']}},
-            select:{id:true}}),
-          tx.reservation.findFirst({where:{evse_id:port.evse_id,
-            status:{in:['PENDING','CONFIRMED','ACTIVE']},
-            starts_at:{lte:new Date()},ends_at:{gt:new Date()}},select:{id:true}}),
-        ]);
-        if(device?.commissioned_at&&device.security_profile===2&&
-          device.connection_status==='CONNECTED'&&device.last_heartbeat_at&&
-          Date.now()-device.last_heartbeat_at.getTime()<180000&&
-          ['1.6J','2.0.1'].includes(device.protocol_version)&&
-          device.charger_capabilities.length&&!active&&!booking)
-          return {ready:true,connectorId:port.id,evseId:port.evse_id};
+    const now = new Date();
+    return this.prisma.withPlatformTransaction(async (tx) => {
+      const [user, qr] = await Promise.all([
+        tx.user.findUnique({ where: { id: userId }, select: { status: true } }),
+        tx.qrCode.findFirst({
+          where: { public_code_hash: hash, status: 'ACTIVE', revoked_at: null,
+            station: { is_public: true, status: 'ACTIVE' } },
+          select: { station_id: true, organization_id: true, evse_id: true,
+            connector_id: true },
+        }),
+      ]);
+      if (user?.status !== 'ACTIVE') {
+        throw new ApiException('USER_INACTIVE', 'Customer is not active', 403);
       }
-      return {ready:false,connectorId:row.connector_id,evseId:row.evse_id};
+      if (!qr) throw new ApiException('QR_CODE_NOT_FOUND',
+        'QR code not found or inactive', 404);
+      const visibility = await tx.$queryRaw<Array<{allowed:boolean}>>`
+        SELECT ev_public_station_visible(${qr.station_id}::uuid) AS allowed`;
+      if (visibility[0]?.allowed !== true) {
+        throw new ApiException('QR_CODE_NOT_FOUND',
+          'QR code not found or inactive', 404);
+      }
+
+      const base = { stationId: qr.station_id, evseId: qr.evse_id,
+        connectorId: qr.connector_id, reservationId: null as string | null };
+      const enabled = process.env.OCPP_CUSTOMER_START_ENABLED === 'true' &&
+        process.env.OCPP_DEFERRED_BILLING_ENABLED === 'true' &&
+        process.env.OCPP_COMMAND_WORKER_ENABLED === 'true';
+      if (!enabled) return { ...base, canStart: false, reasonCode: 'CHARGING_DISABLED' };
+
+      const [stationOverride, organizationDefault, closure] = await Promise.all([
+        tx.reservationPolicy.findFirst({ where: {
+          organization_id: qr.organization_id, station_id: qr.station_id },
+          select: { enabled: true, reservation_required: true },
+        }),
+        tx.reservationPolicy.findFirst({ where: {
+          organization_id: qr.organization_id, station_id: null },
+          select: { enabled: true, reservation_required: true },
+        }),
+        tx.stationClosure.findFirst({ where: { station_id: qr.station_id,
+          starts_at: { lte: now }, ends_at: { gt: now } }, select: { id: true } }),
+      ]);
+      if (closure) return { ...base, canStart: false, reasonCode: 'STATION_CLOSED' };
+      const policy = stationOverride ?? organizationDefault;
+      const reservationRequired = !!(policy?.enabled && policy.reservation_required);
+      const ports = await tx.connector.findMany({
+        where: { station_id: qr.station_id,
+          ...(qr.evse_id ? { evse_id: qr.evse_id } : {}),
+          ...(qr.connector_id ? { id: qr.connector_id } : {}),
+        },
+        select: { id: true, evse_id: true, charging_device_id: true,
+          current_status: true, evse: { select: { status: true } } },
+        orderBy: [{ evse_id: 'asc' }, { connector_number: 'asc' }],
+      });
+
+      let reasonCode = 'CHARGER_OR_SLOT_UNAVAILABLE';
+      for (const port of ports) {
+        const [device, active, bookings] = await Promise.all([
+          tx.chargingDevice.findUnique({ where: { id: port.charging_device_id },
+            select: { commissioned_at: true, security_profile: true,
+              connection_status: true, last_heartbeat_at: true, protocol_version: true,
+              charger_capabilities: { where: {
+                capability_key: 'remoteStart', is_supported: true,
+                verified_at: { not: null } }, select: { id: true } },
+            },
+          }),
+          tx.chargingSession.findFirst({ where: { evse_id: port.evse_id,
+            status: { in: ['PENDING', 'START_REQUESTED', 'CHARGING', 'STOP_REQUESTED'] } },
+            select: { id: true },
+          }),
+          tx.reservation.findMany({ where: { evse_id: port.evse_id,
+            status: { in: ['PENDING', 'CONFIRMED', 'ACTIVE'] },
+            starts_at: { lte: now }, ends_at: { gt: now } },
+            select: { id: true, user_id: true, status: true,
+              connector_id: true, policy_snapshot: true }, take: 2,
+          }),
+        ]);
+        if (!device?.commissioned_at || device.security_profile !== 2 ||
+          device.connection_status !== 'CONNECTED' || !device.last_heartbeat_at ||
+          now.getTime() - device.last_heartbeat_at.getTime() >= 180_000 ||
+          !['1.6J', '2.0.1'].includes(device.protocol_version) ||
+          !device.charger_capabilities.length || active) continue;
+
+        const booked = bookings[0];
+        if (bookings.length > 1 || (booked && booked.user_id !== userId)) {
+          reasonCode = 'RESERVED_FOR_ANOTHER_USER';
+          continue;
+        }
+        if (booked && booked.status !== 'CONFIRMED') {
+          reasonCode = 'RESERVATION_PENDING';
+          continue;
+        }
+        if (booked && booked.connector_id !== port.id) {
+          reasonCode = 'RESERVATION_RESOURCE_CONFLICT';
+          continue;
+        }
+        if (!booked && reservationRequired) {
+          reasonCode = 'RESERVATION_REQUIRED';
+          continue;
+        }
+
+        const allowedStates = booked ? ['AVAILABLE', 'RESERVED'] : ['AVAILABLE'];
+        if (!allowedStates.includes(port.current_status) ||
+          !allowedStates.includes(port.evse.status)) continue;
+
+        if (booked) {
+          const snapshot = booked.policy_snapshot as { chargingTokenId?: string };
+          const [reserveCommand, token] = await Promise.all([
+            tx.chargerCommand.findFirst({ where: {
+              charging_device_id: port.charging_device_id,
+              idempotency_key: 'RESERVE:' + booked.id, status: 'ACKNOWLEDGED',
+            }, select: { id: true } }),
+            snapshot.chargingTokenId ? tx.chargingToken.findUnique({
+              where: { id: snapshot.chargingTokenId },
+              select: { status: true, valid_from: true, valid_until: true },
+            }) : Promise.resolve(null),
+          ]);
+          if (!reserveCommand || token?.status !== 'ACTIVE' ||
+            token.valid_from && token.valid_from > now ||
+            token.valid_until && token.valid_until <= now) {
+            reasonCode = 'RESERVATION_TOKEN_EXPIRED';
+            continue;
+          }
+        }
+        return { stationId: qr.station_id, evseId: port.evse_id,
+          connectorId: port.id, reservationId: booked?.id ?? null,
+          canStart: true, reasonCode: null };
+      }
+      return { ...base, canStart: false, reasonCode };
     });
-    const enabled=process.env.OCPP_CUSTOMER_START_ENABLED==='true'&&
-      process.env.OCPP_DEFERRED_BILLING_ENABLED==='true'&&
-      process.env.OCPP_COMMAND_WORKER_ENABLED==='true';
-    return {stationId:row.station_id,evseId:readiness.evseId,
-      connectorId:readiness.connectorId,canStart:enabled&&readiness.ready,
-      reasonCode:!enabled?'CHARGING_DISABLED':
-        readiness.ready?null:'CHARGER_OR_SLOT_UNAVAILABLE'};
   }
   start(): never {
     throw new ApiException('CHARGING_INTEGRATION_UNAVAILABLE',
