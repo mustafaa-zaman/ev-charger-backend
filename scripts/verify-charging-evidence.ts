@@ -315,14 +315,13 @@ try {
       type:'TRANSACTION_ENDED',protocolTransactionId:'1002',meterWh:'1450'});
     assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
       [initiated.sessionId])).rows[0].status,'COMPLETED');
-    const { ChargingDraftInvoiceService } =
-      await import('../dist/modules/charging/charging-draft-invoice.service.js');
     const { ChargingInvoiceAccrualService } =
       await import('../dist/modules/charging/charging-invoice-accrual.service.js');
-    const invoices = new ChargingInvoiceAccrualService(prisma,new ChargingDraftInvoiceService(prisma));
-    assert.equal(await invoices.recoverMissing(),1);
-    assert.equal(await invoices.recoverMissing(),0);
-    const issued=await invoices.accrue(initiated.sessionId);
+    const accrual = new ChargingInvoiceAccrualService(prisma,new ChargingDraftInvoiceService(prisma));
+    // Older completed, already-drafted sessions also become properly issued.
+    assert.equal(await accrual.recoverMissing(),2);
+    assert.equal(await accrual.recoverMissing(),0);
+    const issued=await accrual.accrue(initiated.sessionId);
     assert.equal(issued.currency,'INR');
     assert.equal(issued.amount,'14.500000');
     const recorded = await owner.query(`SELECT status,tax_total,grand_total,issued_at
@@ -334,8 +333,8 @@ try {
     const { WalletService } = await import('../dist/modules/wallet/wallet.service.js');
     const balances=await new WalletService(prisma).balances(ids.user,{currency:'INR'});
     const debt=balances.outstandingBills.find(x=>x.currency==='INR');
-    assert.equal(debt?.amountDue,'14.500000');
-    assert.equal(debt?.invoiceCount,1);
+    assert.equal(debt?.amountDue,'30.250000');
+    assert.equal(debt?.invoiceCount,2);
     assert.equal(Number((await owner.query('SELECT count(*)::int AS count FROM payments')).rows[0].count),
       beforePayments);
     assert.equal(Number((await owner.query('SELECT count(*)::int AS count FROM invoices')).rows[0].count),
