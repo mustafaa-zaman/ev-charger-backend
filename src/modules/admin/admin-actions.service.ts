@@ -101,13 +101,13 @@ export class AdminActionsService {
         select: { id: true, status: true, legal_name:true,registration_number:true } });
       if (!current) throw notFound('ORGANIZATION');
       if (current.status === status) return { id, status };
-      if (current.status==='DRAFT' && status==='ACTIVE' &&
-          (!current.legal_name || !current.registration_number)) {
+      if (status==='ACTIVE' &&
+          (!current.legal_name?.trim() || !current.registration_number?.trim())) {
         throw new ApiException('ORGANIZATION_VERIFICATION_REQUIRED',
           'Verify legal name and registration before activation',409);
       }
-      if (!['ACTIVE','SUSPENDED','DRAFT'].includes(current.status) ||
-          current.status==='DRAFT' && status!=='ACTIVE') throw conflict('ORGANIZATION');
+      if (!['PENDING','ACTIVE','SUSPENDED'].includes(current.status) ||
+          (current.status==='PENDING' && status!=='ACTIVE')) throw conflict('ORGANIZATION');
       const changed = await tx.organization.updateMany({ where: { id, status: current.status }, data: { status } });
       if (changed.count !== 1) throw conflict('ORGANIZATION');
       await this.audit(tx, actor, 'ADMIN_ORGANIZATION_STATUS_CHANGED', 'ORGANIZATION', id,
