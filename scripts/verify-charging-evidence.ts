@@ -182,6 +182,7 @@ try {
     const { OcppCommandOutbox } = await import('../dist/modules/ocpp/ocpp-command-outbox.service.js');
     const calls:{action:string;payload:unknown}[]=[];
     const gateway={isLocalChargerReady:(_device:string,_version:string)=>true,
+      isLocalLeaseValid:async (_device:string,_version:string)=>true,
       sendCommand:async (_device:string,_version:string,action:string,payload:unknown)=>{
       calls.push({action,payload});return {status:'Accepted'};
     }};
