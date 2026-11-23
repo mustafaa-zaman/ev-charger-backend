@@ -148,9 +148,9 @@ export class ChargingService {
               select: { status: true, valid_from: true, valid_until: true },
             }) : Promise.resolve(null),
           ]);
-          if (!reserveCommand || token?.status !== 'ACTIVE' ||
-            token.valid_from && token.valid_from > now ||
-            token.valid_until && token.valid_until <= now) {
+          if (!reserveCommand || !token || token.status !== 'ACTIVE' ||
+            (token.valid_from !== null && token.valid_from > now) ||
+            !token.valid_until || token.valid_until <= now) {
             reasonCode = 'RESERVATION_TOKEN_EXPIRED';
             continue;
           }
