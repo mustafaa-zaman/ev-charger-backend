@@ -132,6 +132,24 @@ try {
   assert.equal(boot16Reply[0],3);
   assert.equal((boot16Reply[2] as {status:string}).status,'Accepted');
   assert.deepEqual(await exchange(v16,boot16),boot16Reply);
+  // A second independent gateway process cannot take an unexpired charger
+  // connection. It must reject rather than silently split physical ownership.
+  const rivalModule = await Test.createTestingModule({ imports: [AppModule] }).compile();
+  const rivalApp = rivalModule.createNestApplication<NestFastifyApplication>(new FastifyAdapter());
+  await rivalApp.init();
+  rivalApp.get(OcppGatewayService).attach(rivalApp.getHttpServer());
+  await rivalApp.listen(0, '127.0.0.1');
+  const rivalUrl = (await rivalApp.getUrl()).replace(/^http/, 'ws');
+  const rival = new WebSocket(`${rivalUrl}/ocpp/${identity16}`, 'ocpp1.6', {
+    headers: { authorization: 'Basic ' + Buffer.from(
+      `${identity16}:${process.env.OCPP_TEST_SECRET}`).toString('base64') },
+  });
+  const rivalClosed = once(rival, 'close');
+  await opened(rival);
+  assert.equal((await rivalClosed)[0], 1013);
+  await rivalApp.close();
+  assert.equal((await exchange(v16,[2,'after-rejected-rival','Heartbeat',{}]))[0],3);
+
   assert.equal((await exchange(v16,[2,'boot-16','Heartbeat',{}]))[2],'ProtocolError');
   assert.equal((await exchange(v16,[2,'bad-16','BootNotification',{chargePointVendor:'Fixture'}]))[2],'FormationViolation');
   assert.equal((await exchange(v16,[2,'heart-16','Heartbeat',{}]))[0],3);
