@@ -21,6 +21,8 @@ export class AdminController {
   @Get('dashboard') @ApiOperation({ summary: 'Actual platform dashboard counts and recent sessions' })
   dashboard(@Req() r: AuthenticatedRequest) { return this.reads.dashboard(this.actor(r)); }
   @Get('stats') stats(@Req() r: AuthenticatedRequest) { return this.reads.stats(this.actor(r)); }
+  @Get('ocpp/operations') @ApiOperation({ summary: 'Restricted OCPP gateway and recovery counters' })
+  ocppOperations(@Req() r: AuthenticatedRequest) { return this.reads.ocppOperations(this.actor(r)); }
   @Get('reports') reports(@Req() r: AuthenticatedRequest) { return this.reads.reports(this.actor(r)); }
   @Get('reports/charging') reportCharging(@Req() r: AuthenticatedRequest) { return this.reads.reportCharging(this.actor(r)); }
   @Get('reports/stations') reportStations(@Req() r: AuthenticatedRequest) { return this.reads.reportStations(this.actor(r)); }
