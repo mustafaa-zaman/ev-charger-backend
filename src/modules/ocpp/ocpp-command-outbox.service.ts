@@ -239,9 +239,11 @@ export class OcppCommandOutbox {
     if (!Number.isInteger(limit) || limit < 1 || limit > 64) {
       throw new RangeError('Worker batch size must be 1-64');
     }
+    const localDeviceIds = this.gateway.localDeviceIds();
+    if (!localDeviceIds.length) return 0;
     const rows = await this.prisma.withPlatformTransaction((tx) =>
       tx.chargerCommand.findMany({
-        where: {status:'PENDING'},
+        where: {status:'PENDING',charging_device_id:{in:localDeviceIds}},
         select: {id:true,charging_device_id:true,protocol_version:true},
         orderBy: [{requested_at:'asc'},{id:'asc'}],
         take: Math.min(limit * 8, 128),
