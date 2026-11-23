@@ -40,7 +40,11 @@ export class ChargingReconciliationService {
         const commands=session.charger_commands.filter(c=>c.command_type==='REMOTE_START');
         if (commands.length===0 || commands.some(c=>
           !((c.status==='UNKNOWN' && c.error_code==='EXPIRED_BEFORE_SEND') ||
-            (c.status==='REJECTED' && c.error_code==='COMMAND_PRECONDITION_CHANGED')))) {
+            (c.status==='REJECTED' && [
+              'COMMAND_PRECONDITION_CHANGED','AUTHORIZATION_NO_LONGER_VALID',
+              'FUNDING_HOLD_NO_LONGER_VALID',
+              'DEFERRED_BILLING_SNAPSHOT_MISSING',
+            ].includes(c.error_code ?? ''))))) {
           return false;
         }
         // A physical Started event is an absolute veto even if the session
