@@ -35,6 +35,77 @@ export class AdminReadService {
       activeChargingSessions: await tx.chargingSession.count({ where: { status: { in: ['CHARGING','STOP_REQUESTED'] } } }),
       openSupportTickets: await tx.supportTicket.count({ where: { status: { in: ['OPEN','IN_PROGRESS'] } } }) };
   }
+  stationReservationPolicy(actor:string,stationId:string){
+    return this.run(actor,async tx=>{
+      const station=await tx.station.findUnique({where:{id:stationId},
+        select:{organization_id:true}});
+      if(!station)throw new ApiException('STATION_NOT_FOUND','Station missing',404);
+      const override=await tx.reservationPolicy.findFirst({
+        where:{organization_id:station.organization_id,station_id:stationId}});
+      const effective=override??await tx.reservationPolicy.findFirst({
+        where:{organization_id:station.organization_id,station_id:null}});
+      if(!effective)return {stationId,configured:false,policy:null};
+      return {stationId,configured:true,source:override?'STATION':'ORGANIZATION',
+        policy:{id:effective.id,enabled:effective.enabled,
+          feeMode:effective.reservation_fee.isZero()?'FREE':'PAID',
+          reservationFee:effective.reservation_fee.toFixed(6),
+          currency:effective.currency,
+          slotMinutes:effective.slot_minutes,
+          reservationRequired:effective.reservation_required,
+          maxDurationMinutes:effective.max_duration_minutes,
+          maxAdvanceDays:effective.max_advance_days,
+          cancellationCutoffMinutes:effective.cancellation_cutoff_minutes,
+          gracePeriodMinutes:effective.grace_period_minutes,
+          lateCancellationFee:effective.late_cancellation_fee.toFixed(6),
+          noShowFee:effective.no_show_fee.toFixed(6),
+          noShowBehavior:effective.no_show_behavior}};
+    });
+  }
+  reservations(actor:string,q:AdminListQueryDto){
+    return this.run(actor,async tx=>{
+      validateFilters(q, ['PENDING','CONFIRMED','ACTIVE','COMPLETED',
+        'CANCELLED','EXPIRED','NO_SHOW'],true);
+      const where={...(q.organizationId?{organization_id:q.organizationId}:{}),
+        ...(q.status?{status:q.status}:{})};
+      const [total,rows]=await Promise.all([
+        tx.reservation.count({where}),
+        tx.reservation.findMany({where,orderBy:order(q),...page(q),
+          select:{id:true,organization_id:true,user_id:true,station_id:true,
+            evse_id:true,status:true,starts_at:true,ends_at:true,
+            reservation_fee:true,currency:true,created_at:true}},
+        }),
+      ]);
+      return paginated(rows.map(r=>({
+        id:r.id,organizationId:r.organization_id,userId:r.user_id,
+        stationId:r.station_id,evseId:r.evse_id,status:r.status,
+        startsAt:r.starts_at,endsAt:r.ends_at,
+        reservationFee:r.reservation_fee.toFixed(6),currency:r.currency,
+        createdAt:r.created_at,
+      })),q.page,q.limit,total);
+    });
+  }
+  reservation(actor:string,id:string){
+    return this.run(actor,async tx=>{
+      const row=await tx.reservation.findUnique({where:{id},
+        include:{reservation_events:{orderBy:{occurred_at:'asc'},take:100},
+          invoices:{select:{id:true,status:true,grand_total:true,tax_total:true}},
+          charging_sessions:{select:{id:true,status:true,energy_kwh:true}},
+        }});
+      if(!row)throw new ApiException('RESERVATION_NOT_FOUND','Reservation missing',404);
+      return {id:row.id,organizationId:row.organization_id,
+        userId:row.user_id,stationId:row.station_id,evseId:row.evse_id,
+        connectorId:row.connector_id,status:row.status,
+        startsAt:row.starts_at,endsAt:row.ends_at,
+        policySnapshot:row.policy_snapshot,reservationFee:row.reservation_fee.toFixed(6),
+        currency:row.currency,events:row.reservation_events.map(e=>({
+          id:e.id,type:e.event_type,at:e.occurred_at,
+        })),invoices:row.invoices.map(i=>({id:i.id,status:i.status,
+          grandTotal:i.grand_total.toFixed(6),taxTotal:i.tax_total.toFixed(6)})),
+        chargingSessions:row.charging_sessions.map(c=>({id:c.id,status:c.status,
+          energyKwh:c.energy_kwh?.toString()??null}))};
+    });
+  }
+
   stats(actor: string) { return this.run(actor, (tx) => this.counts(tx)); }
   ocppOperations(actor: string) {
     return this.run(actor, async tx => {
