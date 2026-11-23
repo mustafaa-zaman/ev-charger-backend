@@ -125,6 +125,17 @@ export class OcppCustomerStartService {
         throw new ApiException('RESERVED_FOR_ANOTHER_USER',
           'EVSE is reserved for another customer',409);
       const booking=reserved[0];
+      if(!booking){
+        const override=await tx.reservationPolicy.findFirst({where:{
+          organization_id:connector.organization_id,station_id:connector.station_id,
+        },select:{enabled:true,reservation_required:true}});
+        const effective=override??await tx.reservationPolicy.findFirst({where:{
+          organization_id:connector.organization_id,station_id:null,
+        },select:{enabled:true,reservation_required:true}});
+        if(effective?.enabled&&effective.reservation_required)
+          throw new ApiException('RESERVATION_REQUIRED',
+            'This station requires a confirmed reservation before charging',409);
+      }
       if (booking?.status==='PENDING')throw new ApiException(
         'RESERVATION_PENDING','Wait for charger reservation acceptance',409);
       if (booking && (booking.status!=='CONFIRMED' ||
