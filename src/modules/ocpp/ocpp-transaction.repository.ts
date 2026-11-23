@@ -126,29 +126,35 @@ export class OcppTransactionRepository {
         }
         return;
       }
-      const connectors = await tx.connector.findMany({ where: {
-        charging_device_id: identity.id,
-        ...(evidence.connectorNumber === undefined ? {} :
-          { connector_number: evidence.connectorNumber }),
-        ...(evidence.evseNumericId === undefined ? {} :
-          { evse: { evse_numeric_id: evidence.evseNumericId } }),
-      }, select: { id: true }, take: 2 });
-      if (connectors.length !== 1) throw new UnmatchedTransactionEvidenceError('Unmapped connector');
-      const connectorId = connectors[0]!.id;
-      const sessions = await tx.chargingSession.findMany({ where: {
-        charging_device_id: identity.id, connector_id: connectorId,
-        protocol_transaction_id: evidence.protocolTransactionId,
-        status: { in: ['CHARGING', 'STOP_REQUESTED'] },
-      }, select: { id: true }, take: 2 });
-      if (sessions.length !== 1) throw new UnmatchedTransactionEvidenceError('No matching active session');
-      const sessionId = sessions[0]!.id;
+      // Transaction identity is authoritative for 2.0.1. A multi-connector
+      // charger can omit EVSE/connector on Updated; supplied port fields
+      // must match the already persisted session, never choose a new port.
+      const sessions = await tx.chargingSession.findMany({where:{
+        organization_id:identity.organizationId,charging_device_id:identity.id,
+        protocol_transaction_id:evidence.protocolTransactionId,
+        status:{in:['CHARGING','STOP_REQUESTED','COMPLETED']},
+        ...(evidence.connectorNumber!==undefined||evidence.evseNumericId!==undefined?
+          {connector:{
+            ...(evidence.connectorNumber!==undefined?
+              {connector_number:evidence.connectorNumber}:{}),
+            ...(evidence.evseNumericId!==undefined?
+              {evse:{evse_numeric_id:evidence.evseNumericId}}:{}),
+          }}:{}),
+      },select:{id:true,connector_id:true},take:2});
+      if(sessions.length!==1)throw new UnmatchedTransactionEvidenceError(
+        'No unique owned protocol transaction for meter evidence');
+      const sessionId=sessions[0]!.id;
+      const connectorId=sessions[0]!.connector_id;
       // Lock the authoritative session before checking monotonic meter values.
       await tx.$queryRaw`SELECT id FROM charging_sessions WHERE id = ${sessionId}::uuid FOR UPDATE`;
       const current = await tx.chargingSession.findUnique({ where: { id: sessionId },
         select: { status: true, start_meter_wh: true, organization_id: true,
           station_id: true, evse_id: true, connector_id: true,
-          charging_device_id: true, protocol_transaction_id: true } });
-      if (!current || !['CHARGING', 'STOP_REQUESTED'].includes(current.status) ||
+          charging_device_id: true, protocol_transaction_id: true,
+          started_at:true,stopped_at:true,end_meter_wh:true } });
+      const completed=current?.status==='COMPLETED';
+      if (!current || !['CHARGING','STOP_REQUESTED','COMPLETED'].includes(current.status) ||
+          (completed && (current.end_meter_wh!==null || current.stopped_at===null)) ||
           current.protocol_transaction_id !== evidence.protocolTransactionId ||
           current.charging_device_id !== identity.id || current.connector_id !== connectorId) {
         throw new UnmatchedTransactionEvidenceError('Session changed during ingestion');
@@ -166,8 +172,24 @@ export class OcppTransactionRepository {
       let lastWh = priorMeter ? BigInt(priorMeter.value.toFixed(0)) :
         current.start_meter_wh ? BigInt(current.start_meter_wh.toFixed(0)) : 0n;
       let lastTime = priorMeter?.measured_at;
+      const rawReadings=(raw as {meterValue?:Array<{
+        timestamp:string;sampledValue:Array<{context?:string;measurand?:string}>
+      }>}).meterValue??[];
       for (const sample of ordered) {
-        if (sample.meterWh < lastWh || (lastTime && sample.reportedAt < lastTime)) {
+        if(completed){
+          // A late frame cannot be interpreted as a closing register just
+          // because it happens to be the latest reading. Only explicit
+          // transaction boundary evidence can recover an invoice.
+          const context=rawReadings.find(v=>v.timestamp===sample.reportedAt.toISOString())
+            ?.sampledValue.find(v=>(v.measurand??'Energy.Active.Import.Register')===
+              'Energy.Active.Import.Register')?.context;
+          if(!['Transaction.Begin','Transaction.End'].includes(context??'') ||
+            !current.started_at || !current.stopped_at ||
+            sample.reportedAt < current.started_at || sample.reportedAt > current.stopped_at) {
+            throw new UnmatchedTransactionEvidenceError(
+              'Late readings require explicit, in-session transaction boundary evidence');
+          }
+        } else if (sample.meterWh < lastWh || (lastTime && sample.reportedAt < lastTime)) {
           throw new UnmatchedTransactionEvidenceError('Stale or decreasing meter evidence');
         }
         lastWh = sample.meterWh;
