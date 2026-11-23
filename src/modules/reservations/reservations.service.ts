@@ -142,9 +142,7 @@ export class ReservationsService {
       const evse=await tx.evse.findUnique({where:{id:input.evseId},select:{
         id:true,organization_id:true,station_id:true,charging_device_id:true,
         evse_numeric_id:true,status:true,
-        charging_device:{select:{protocol_version:true}},
-        station:{select:{status:true,is_public:true,timezone:true,opening_type:true,
-          organization:{select:{status:true}}}}}});
+        charging_device:{select:{protocol_version:true}}}});
       if(!evse)throw new ApiException('EVSE_NOT_FOUND','EVSE unavailable',404);
       await tx.$queryRaw`SELECT id FROM evses WHERE id=${input.evseId}::uuid FOR UPDATE`;
       const previous=await tx.reservation.findUnique({where:{reservation_code:code}});
@@ -155,9 +153,13 @@ export class ReservationsService {
           throw new ApiException('IDEMPOTENCY_CONFLICT','Booking key reused',409);
         return response(previous);
       }
+      const station=await tx.station.findUnique({where:{id:evse.station_id},
+        select:{status:true,is_public:true,timezone:true,opening_type:true,
+          organization:{select:{status:true}}}});
+      if(!station)throw new ApiException('STATION_UNAVAILABLE','Station missing',404);
       const eligibility=await tx.$queryRaw<Array<{allowed:boolean}>>`
         SELECT ev_public_station_visible(${evse.station_id}::uuid) AS allowed`;
-      if(eligibility[0]?.allowed!==true||evse.station.organization.status!=='ACTIVE')
+      if(eligibility[0]?.allowed!==true||station.organization.status!=='ACTIVE')
         throw new ApiException('STATION_UNAVAILABLE','Station not public',403);
       const [setting,override,defaults]=await Promise.all([
         tx.organizationSetting.findUnique({where:{organization_id:evse.organization_id},
@@ -169,7 +171,7 @@ export class ReservationsService {
       const policy=override??defaults;
       if(!setting?.reservation_enabled||!policy?.enabled||policy.status!=='ACTIVE')
         throw new ApiException('RESERVATIONS_DISABLED','Reservations disabled',409);
-      const duration=(end.getTime()-start.getTime())/60000,local=slotClock(start,evse.station.timezone);
+      const duration=(end.getTime()-start.getTime())/60000,local=slotClock(start,station.timezone);
       if(duration>policy.max_duration_minutes||duration%policy.slot_minutes!==0||
         start.getTime()>now.getTime()+policy.max_advance_days*86400000||
         local.minute%policy.slot_minutes!==0)
@@ -200,7 +202,7 @@ export class ReservationsService {
         !['reserveNow','cancelReservation'].every(k=>
           device.charger_capabilities.some(x=>x.capability_key===k))||
         evse.status!=='AVAILABLE'||!ports.length||closures||busy||charging||
-        !operating(evse.station.opening_type,hours,start,end,evse.station.timezone))
+        !operating(station.opening_type,hours,start,end,station.timezone))
         throw new ApiException('RESERVATION_SLOT_UNAVAILABLE','Slot or charger unavailable',409);
       if(input.vehicleId&&!(await tx.vehicle.findFirst({where:{
         id:input.vehicleId,user_id:userId,status:'ACTIVE'},select:{id:true}})))
