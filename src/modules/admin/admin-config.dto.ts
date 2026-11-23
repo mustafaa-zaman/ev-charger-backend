@@ -9,6 +9,11 @@ export class AdminOrganizationCreateDto {
   @ApiProperty() @Matches(/^[A-Z]{3}$/) currency!:string;
   @ApiProperty() @IsString() @Length(3,60) timezone!:string;
 }
+export class AdminOrganizationVerificationDto {
+  @ApiProperty() @IsString() @Length(2,255) legalName!:string;
+  @ApiProperty() @IsString() @Length(2,100) registrationNumber!:string;
+  @ApiPropertyOptional() @IsOptional() @IsString() @Length(2,100) taxNumber?:string;
+}
 export class AdminOrganizationSettingsDto {
   @ApiProperty() @IsBoolean() publicStationListing!:boolean;
   @ApiProperty() @IsBoolean() reservationEnabled!:boolean;
