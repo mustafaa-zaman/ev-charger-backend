@@ -115,7 +115,12 @@ export class AdminActionsService {
       } });
       if (!current) throw notFound('STATION');
       if (current.status === status) return { id, status };
-      if (current.status === 'DRAFT' || status === 'ACTIVE' && current.organization.status !== 'ACTIVE') {
+      if (status === 'ACTIVE' && current.organization.status !== 'ACTIVE') {
+        throw conflict('STATION');
+      }
+      // A new station needs explicit admin activation after site verification.
+      // Do not auto-publish or energize chargers during onboarding.
+      if (current.status === 'DRAFT' && status !== 'ACTIVE' && status !== 'INACTIVE') {
         throw conflict('STATION');
       }
       const changed = await tx.station.updateMany({ where: { id, status: current.status }, data: { status } });
