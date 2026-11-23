@@ -14,7 +14,7 @@ export class OcppCustomerStopController {
     private readonly starts: OcppCustomerStartService) {}
 
   @Post('sessions/start')
-  @ApiOperation({summary:'Request approved non-billable pilot charging (disabled unless operator opt-in)'})
+  @ApiOperation({summary:'Start tariff-backed deferred charging (no immediate card capture)'})
   @ApiResponse({status:503,type:ApiErrorResponseDto})
   start(@Req() request:AuthenticatedRequest,@Body() body:ChargingStartDto) {
     return this.starts.requestStart(request.auth!.userId,body);
