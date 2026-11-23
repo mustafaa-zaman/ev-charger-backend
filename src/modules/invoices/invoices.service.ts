@@ -1,4 +1,5 @@
-import { Inject, Injectable } from '@nestjs/common';
+import { Inject, Injectable, StreamableFile } from '@nestjs/common';
+import { renderInvoicePdf } from './invoice-pdf.js';
 import { ApiException } from '../../common/api-exception.js';
 import { paginated } from '../../common/api-response.js';
 import { PrismaService } from '../../database/prisma.service.js';
@@ -63,11 +64,42 @@ export class InvoicesService {
     if (!row) throw new ApiException('INVOICE_NOT_FOUND', 'Invoice not found', 404);
     return response(row, true);
   }
-  async download(userId: string, id: string): Promise<never> {
+  async download(userId: string, id: string): Promise<StreamableFile> {
+    // No new storage tables or external provider are needed for an owned,
+    // issued invoice PDF. Keep pdf_storage_key available for future archival.
     const row = await this.prisma.withRlsContext({ userId }, (tx) => tx.invoice.findFirst({
-      where: { id, user_id: userId }, select: { pdf_storage_key: true } }));
-    if (!row) throw new ApiException('INVOICE_NOT_FOUND', 'Invoice not found', 404);
-    if (!row.pdf_storage_key) throw new ApiException('INVOICE_PDF_NOT_AVAILABLE', 'Invoice PDF not available', 404);
-    throw new ApiException('DOCUMENT_STORAGE_UNAVAILABLE', 'Invoice document storage is not configured', 503);
+      where:{id,user_id:userId},select:{
+        invoice_number:true,currency:true,status:true,issued_at:true,
+        subtotal:true,tax_total:true,grand_total:true,billing_snapshot:true,
+        organization:{select:{name:true}},
+        invoice_items:{select:{description:true,quantity:true,unit_price:true,
+          line_total:true},orderBy:{id:'asc'}},
+        invoice_settlements:{select:{amount_applied:true}},
+        credit_notes:{select:{amount:true}},
+      },
+    }));
+    if(!row)throw new ApiException('INVOICE_NOT_FOUND','Invoice not found',404);
+    if(!row.issued_at||row.status==='DRAFT')throw new ApiException(
+      'INVOICE_NOT_ISSUED','Only issued invoices can be downloaded',409);
+    let due=new Prisma.Decimal(row.grand_total);
+    for(const applied of row.invoice_settlements)due=due.minus(applied.amount_applied);
+    for(const credit of row.credit_notes)due=due.minus(credit.amount);
+    const snapshot=row.billing_snapshot as {
+      tariff?:{legal?:{supplierName?:string}}
+    }|null;
+    const bytes=renderInvoicePdf({
+      number:row.invoice_number,issuedAt:row.issued_at,
+      supplier:snapshot?.tariff?.legal?.supplierName??row.organization.name,
+      currency:row.currency,subtotal:row.subtotal.toFixed(6),
+      tax:row.tax_total.toFixed(6),total:row.grand_total.toFixed(6),
+      due:due.toFixed(6),status:row.status,
+      items:row.invoice_items.map(item=>({
+        description:item.description,quantity:item.quantity.toString(),
+        price:item.unit_price.toFixed(6),total:item.line_total.toFixed(6),
+      })),
+    });
+    const name=row.invoice_number.replace(/[^a-zA-Z0-9_-]/g,'_');
+    return new StreamableFile(bytes,{type:'application/pdf',
+      disposition:`attachment; filename="${name}.pdf"`,length:bytes.length});
   }
 }
