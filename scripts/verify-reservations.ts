@@ -60,7 +60,7 @@ try{
         power_type,current_status) VALUES(
         $1,$2,$3,$4,$5,1,'IEC_62196_T2','AC_3_PHASE','AVAILABLE')`,
         [connectors[i],org,stations[i],devices[i],evses[i]]);
-      for(const key of ['reserveNow','cancelReservation']){
+      for(const key of ['reserveNow','cancelReservation','remoteStart']){
         await owner.query(`INSERT INTO charger_capabilities(
           id,charging_device_id,capability_key,is_supported,verified_at)
           VALUES($1,$2,$3,true,now())`,[randomUUID(),devices[i],key]);
@@ -159,6 +159,58 @@ try{
       JOIN invoices i ON i.id=cn.invoice_id WHERE i.reservation_id=$1`,
       [winner.value.id])).rows[0].count,1);
     console.log('PASS no-show and idempotent fee credit-note reconciliation');
+    // Confirm reservation/charging share the existing reservation_id and
+    // the exact preauthorized OCPP idTag rather than creating a disconnected
+    // direct-charging session. Charging generates its OWN separate invoice.
+    process.env.OCPP_CUSTOMER_START_ENABLED='true';
+    process.env.OCPP_DEFERRED_BILLING_ENABLED='true';
+    await owner.query(`UPDATE reservations SET starts_at=now()-interval '10 seconds',
+      ends_at=now()+interval '5 minutes' WHERE id=$1`,[free.id]);
+    const [{OcppCustomerStartService},{ChargingTariffSnapshotService},
+      {ChargingEvidenceStore},{ChargingDraftInvoiceService},
+      {ChargingInvoiceAccrualService}]=await Promise.all([
+        import('../dist/modules/ocpp/ocpp-customer-start.service.js'),
+        import('../dist/modules/charging/charging-tariff-snapshot.service.js'),
+        import('../dist/modules/charging/charging-evidence.store.js'),
+        import('../dist/modules/charging/charging-draft-invoice.service.js'),
+        import('../dist/modules/charging/charging-invoice-accrual.service.js'),
+      ]);
+    const starts=new OcppCustomerStartService(prisma,new ChargingTariffSnapshotService());
+    const started=await starts.requestStart(user,{
+      connectorId:connectors[0]!,idempotencyKey:'linked-reservation-session-123',
+    });
+    const link=(await owner.query(`SELECT reservation_id,charging_token_id,
+      authorization_id,status FROM charging_sessions WHERE id=$1`,
+      [started.sessionId])).rows[0];
+    assert.equal(link.reservation_id,free.id);
+    const bookingToken=(await owner.query(`SELECT policy_snapshot->>'chargingTokenId' AS token_id
+      FROM reservations WHERE id=$1`,[free.id])).rows[0].token_id;
+    assert.equal(link.charging_token_id,bookingToken);
+    assert.equal((await owner.query('SELECT status FROM reservations WHERE id=$1',
+      [free.id])).rows[0].status,'ACTIVE');
+    const store=new ChargingEvidenceStore(prisma);
+    const port={organizationId:org,stationId:stations[0]!,deviceId:devices[0]!,
+      evseId:evses[0]!,connectorId:connectors[0]!};
+    const initial=new Date(),last=new Date(initial.getTime()+60000);
+    await store.ingest({sessionId:started.sessionId,port,source:'OCPP_1_6J',
+      eventKey:'reservation-physical-start',type:'TRANSACTION_STARTED',
+      occurredAt:initial,protocolTransactionId:'9001',meterWh:'100'});
+    await store.ingest({sessionId:started.sessionId,port,source:'OCPP_1_6J',
+      eventKey:'reservation-physical-end',type:'TRANSACTION_ENDED',
+      occurredAt:last,protocolTransactionId:'9001',meterWh:'1500'});
+    assert.equal((await owner.query('SELECT status FROM reservations WHERE id=$1',
+      [free.id])).rows[0].status,'COMPLETED');
+    const chargingInvoice=new ChargingInvoiceAccrualService(prisma,
+      new ChargingDraftInvoiceService(prisma));
+    const accrued=await chargingInvoice.accrue(started.sessionId);
+    assert.equal(Number(accrued.amount),14);
+    assert.equal((await owner.query(`SELECT count(*)::int AS count FROM invoices
+      WHERE reservation_id=$1`,[free.id])).rows[0].count,0);
+    assert.equal((await owner.query(`SELECT count(*)::int AS count FROM invoices
+      WHERE charging_session_id=$1`,[started.sessionId])).rows[0].count,1);
+    assert.equal((await wallet.balances(user,{currency:'INR'})).outstandingBills[0]!.amountDue,
+      '14.000000');
+    console.log('PASS linked reservation idTag, physical completion, separate charging invoice and wallet debt');
     const totals=await owner.query(`SELECT
       (SELECT count(*)::int FROM payments) AS payments,
       (SELECT count(*)::int FROM wallet_transactions) AS wallets,
