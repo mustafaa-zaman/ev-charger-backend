@@ -142,6 +142,23 @@ try{
     assert.equal((await owner.query(`SELECT count(*)::int AS count FROM reservations
       WHERE evse_id=$1 AND status IN ('PENDING','CONFIRMED','ACTIVE')`,
       [evses[1]])).rows[0].count,1);
+    assert.equal(await commands.drainLocalPending(16),1);
+    assert.equal((await reservations.get(
+      (await owner.query('SELECT user_id FROM reservations WHERE id=$1',
+        [winner.value.id])).rows[0].user_id,
+      winner.value.id)).status,'CONFIRMED');
+    await owner.query(`UPDATE reservations
+      SET starts_at=now()-interval '30 minutes',
+          ends_at=now()+interval '10 minutes'
+      WHERE id=$1`,[winner.value.id]);
+    assert.equal(await reservations.reconcile(),1);
+    assert.equal(await reservations.reconcile(),0);
+    assert.equal((await owner.query('SELECT status FROM reservations WHERE id=$1',
+      [winner.value.id])).rows[0].status,'NO_SHOW');
+    assert.equal((await owner.query(`SELECT count(*)::int AS count FROM credit_notes cn
+      JOIN invoices i ON i.id=cn.invoice_id WHERE i.reservation_id=$1`,
+      [winner.value.id])).rows[0].count,1);
+    console.log('PASS no-show and idempotent fee credit-note reconciliation');
     const totals=await owner.query(`SELECT
       (SELECT count(*)::int FROM payments) AS payments,
       (SELECT count(*)::int FROM wallet_transactions) AS wallets,
