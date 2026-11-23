@@ -1,4 +1,5 @@
 import { Injectable } from '@nestjs/common';
+import { Prisma } from '../../generated/prisma/client.js';
 import { PrismaService } from '../../database/prisma.service.js';
 
 /**
@@ -150,6 +151,97 @@ export class ChargingReconciliationService {
       if (didChange) changed++;
     }
     return changed;
+  }
+
+  /**
+   * Recover incomplete, physically COMPLETED 2.0.1 sessions using only
+   * authenticated, explicitly labeled Transaction.Begin/Transaction.End
+   * cumulative register samples associated with THIS persisted transaction.
+   * Unlabeled periodic samples, charger disconnects and out-of-order samples
+   * cannot manufacture a start/end meter. An unresolved session stays
+   * unbilled and visible in the operations reconciliation queue.
+   */
+  async recoverMissingMeters(limit=40):Promise<number>{
+    if(!Number.isInteger(limit)||limit<1||limit>100)
+      throw new RangeError('Meter reconciliation batch size must be 1-100');
+    const candidates=await this.prisma.withPlatformTransaction(tx=>
+      tx.chargingSession.findMany({where:{
+        status:'COMPLETED',OR:[{start_meter_wh:null},{end_meter_wh:null}],
+      },select:{id:true},orderBy:[{completed_at:'asc'},{id:'asc'}],take:limit}));
+    let recovered=0;
+    for(const candidate of candidates){
+      const changed=await this.prisma.withPlatformTransaction(async tx=>{
+        await tx.$queryRaw`SELECT id FROM charging_sessions WHERE id=${candidate.id}::uuid FOR UPDATE`;
+        const session=await tx.chargingSession.findUnique({where:{id:candidate.id},
+          select:{id:true,status:true,organization_id:true,
+            start_meter_wh:true,end_meter_wh:true,started_at:true,stopped_at:true,
+            energy_kwh:true,duration_seconds:true,protocol_transaction_id:true,
+            charging_device_id:true}});
+        if(!session || session.status!=='COMPLETED' ||
+          !session.started_at || !session.stopped_at ||
+          !session.protocol_transaction_id || session.energy_kwh!==null) return false;
+        const missingStart=session.start_meter_wh===null;
+        const missingEnd=session.end_meter_wh===null;
+        if(!missingStart && !missingEnd)return false;
+        const meters=await tx.meterValue.findMany({where:{
+          charging_session_id:session.id,
+          charging_device_id:session.charging_device_id,
+          measurand:'Energy.Active.Import.Register',unit:'Wh',
+        },select:{id:true,value:true,context:true,measured_at:true,
+          source_protocol:true,raw_event_id:true},orderBy:[
+          {measured_at:'asc'},{id:'asc'},
+        ]});
+        const candidatesFor=(context:'Transaction.Begin'|'Transaction.End')=>{
+          const eligible=meters.filter(m=>m.context===context &&
+            m.raw_event_id!==null &&
+            (m.source_protocol==='2.0.1'||m.source_protocol==='OCPP_2_0_1') &&
+            m.measured_at.getTime()>=session.started_at!.getTime() &&
+            m.measured_at.getTime()<=session.stopped_at!.getTime() &&
+            m.value.isInteger() && m.value.gte(0));
+          const distinct=[...new Set(eligible.map(m=>m.value.toFixed(0)))];
+          return distinct.length===1?BigInt(distinct[0]!):null;
+        };
+        const start=missingStart?candidatesFor('Transaction.Begin'):
+          (session.start_meter_wh!.isInteger()?
+            BigInt(session.start_meter_wh!.toFixed(0)):null);
+        const end=missingEnd?candidatesFor('Transaction.End'):
+          (session.end_meter_wh!.isInteger()?
+            BigInt(session.end_meter_wh!.toFixed(0)):null);
+        if(start===null || end===null || end<start)return false;
+        if(meters.some(m=>!m.value.isInteger() || m.value.lt(start.toString()) ||
+          m.value.gt(end.toString()) ||
+          m.measured_at < session.started_at! ||
+          m.measured_at > session.stopped_at!))return false;
+        // A prior invoice or issued settlement is never silently repriced.
+        const invoice=await tx.invoice.findFirst({where:{
+          charging_session_id:session.id,
+        },select:{id:true}});
+        if(invoice)return false;
+        const energyWh=end-start;
+        await tx.chargingSession.update({where:{id:session.id},data:{
+          ...(missingStart?{start_meter_wh:start.toString()}:{}),
+          ...(missingEnd?{end_meter_wh:end.toString()}:{}),
+          energy_kwh:new Prisma.Decimal(energyWh.toString()).div(1000),
+        }});
+        const now=new Date();
+        await tx.chargingSessionEvent.create({data:{
+          organization_id:session.organization_id,charging_session_id:session.id,
+          event_type:'METER_EVIDENCE_RECOVERED',previous_status:'COMPLETED',
+          new_status:'COMPLETED',source:'SYSTEM',occurred_at:now,
+          event_data:{eventKey:`meter-recovered:${session.id}`,
+            startWh:start.toString(),endWh:end.toString(),
+            protocolTransactionId:session.protocol_transaction_id},
+        }});
+        await tx.outboxEvent.create({data:{
+          aggregate_type:'CHARGING_SESSION',aggregate_id:session.id,
+          event_type:'CHARGING_INVOICE_ACCRUAL_REQUESTED',occurred_at:now,
+          payload:{sessionId:session.id,reason:'RECOVERED_VERIFIED_METERS'},
+        }});
+        return true;
+      });
+      if(changed)recovered++;
+    }
+    return recovered;
   }
 
   async scan(limit = 40): Promise<number> {
