@@ -1,4 +1,5 @@
 import { Inject, Injectable } from '@nestjs/common';
+import { Prisma } from '../../generated/prisma/client.js';
 import { PrismaService } from '../../database/prisma.service.js';
 import { ApiException } from '../../common/api-exception.js';
 import { paginated } from '../../common/api-response.js';
@@ -24,8 +25,30 @@ export class WalletService {
         ...(query.currency ? { currency: query.currency } : {}) },
         select: { id: true, currency: true, balance_cached: true, status: true },
         orderBy: { currency: 'asc' } });
+      // Amount due is a customer LIABILITY, not a wallet top-up/credit.
+      // Keep spendable wallet ledger unchanged and expose unpaid invoices
+      // alongside existing wallet balances for later card settlement.
+      const unpaid = await tx.invoice.findMany({
+        where:{user_id:userId,status:{in:['ISSUED','PARTIALLY_PAID']},
+          ...(query.currency?{currency:query.currency}:{})},
+        select:{id:true,currency:true,grand_total:true,
+          invoice_settlements:{select:{amount_applied:true}},
+          credit_notes:{select:{amount:true}}},
+      });
+      const byCurrency=new Map<string,{amount:Prisma.Decimal;count:number}>();
+      for(const invoice of unpaid){
+        let due=new Prisma.Decimal(invoice.grand_total);
+        for(const settlement of invoice.invoice_settlements) due=due.minus(settlement.amount_applied);
+        for(const credit of invoice.credit_notes) due=due.minus(credit.amount);
+        if(due.lte(0))continue;
+        const prev=byCurrency.get(invoice.currency)??{amount:new Prisma.Decimal(0),count:0};
+        byCurrency.set(invoice.currency,{amount:prev.amount.plus(due),count:prev.count+1});
+      }
       return { wallets: rows.map((r) => ({ id: r.id, currency: r.currency,
-        balance: r.balance_cached.toString(), status: r.status })) };
+        balance: r.balance_cached.toString(), status: r.status })),
+        outstandingBills:[...byCurrency].map(([currency,due])=>({
+          currency,amountDue:due.amount.toFixed(6),invoiceCount:due.count,
+        })).sort((a,b)=>a.currency.localeCompare(b.currency)) };
     });
   }
   async transactions(userId: string, query: WalletTransactionQueryDto) {
