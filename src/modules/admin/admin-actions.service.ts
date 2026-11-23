@@ -101,7 +101,10 @@ export class AdminActionsService {
         select: { id: true, status: true, legal_name:true,registration_number:true } });
       if (!current) throw notFound('ORGANIZATION');
       if (current.status === status) return { id, status };
-      if (status==='ACTIVE' &&
+      // New organizations must be verified before first activation.
+      // Preserve legacy ACTIVE -> SUSPENDED -> ACTIVE behavior for already
+      // commissioned organizations that predate identity verification.
+      if (current.status==='PENDING' && status==='ACTIVE' &&
           (!current.legal_name?.trim() || !current.registration_number?.trim())) {
         throw new ApiException('ORGANIZATION_VERIFICATION_REQUIRED',
           'Verify legal name and registration before activation',409);
