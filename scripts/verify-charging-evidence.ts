@@ -75,7 +75,7 @@ try {
     // Feature-gated user stop is one database transaction and requires a
     // pre-existing physically active session, verified capability and owner.
     await owner.query(`UPDATE charging_devices
-      SET commissioned_at=now(), security_profile=2 WHERE id=$1`,[ids.device]);
+      SET commissioned_at=now(), security_profile=2,protocol_version='2.0.1' WHERE id=$1`,[ids.device]);
     await owner.query(`INSERT INTO charger_capabilities(
       id,charging_device_id,capability_key,is_supported,verified_at)
       VALUES ($1,$2,'remoteStop',true,now())`,[randomUUID(),ids.device]);
@@ -146,7 +146,8 @@ try {
     const tokenHash=createHash('sha256').update(token).digest('hex');
     const tokenId=randomUUID(), authId=randomUUID(), commandSession=randomUUID();
     await owner.query(`UPDATE charging_devices SET commissioned_at=now(),security_profile=2,
-      last_heartbeat_at=now(),connection_status='CONNECTED' WHERE id=$1`,[ids.device]);
+      protocol_version='1.6J',last_heartbeat_at=now(),connection_status='CONNECTED' WHERE id=$1`,
+      [ids.device]);
     await owner.query(`INSERT INTO charger_capabilities(
       id,charging_device_id,capability_key,is_supported,verified_at)
       VALUES ($1,$2,'remoteStart',true,now())`,
