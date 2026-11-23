@@ -278,6 +278,91 @@ export class ReservationsService {
     if (!row) throw new ApiException('RESERVATION_NOT_FOUND', 'Reservation not found', 404);
     return response(row);
   }
+  /** Idempotent lifecycle sweep. Hardware outcomes are never inferred from
+   * an UNKNOWN transport command; overdue unconfirmed slots simply expire.
+   */
+  async reconcile(limit=50):Promise<number>{
+    const now=new Date();
+    const due=await this.prisma.withPlatformTransaction(tx=>
+      tx.reservation.findMany({where:{
+        status:{in:['PENDING','CONFIRMED']},
+        OR:[{ends_at:{lt:now}},{starts_at:{lt:new Date(now.getTime()-60000)}}],
+      },select:{id:true},orderBy:[{starts_at:'asc'},{id:'asc'}],take:limit}));
+    let completed=0;
+    for(const {id} of due){
+      const changed=await this.prisma.withPlatformTransaction(async tx=>{
+        await tx.$queryRaw`SELECT id FROM reservations WHERE id=${id}::uuid FOR UPDATE`;
+        const row=await tx.reservation.findUnique({where:{id},select:{
+          id:true,status:true,starts_at:true,ends_at:true,
+          policy_snapshot:true,organization_id:true,charging_device_id:true}});
+        if(!row||!['PENDING','CONFIRMED'].includes(row.status))return false;
+        const p=row.policy_snapshot as {gracePeriodMinutes?:number;
+          noShowBehavior?:string;noShowFee?:string;ocppReservationId?:number};
+        const expired=row.ends_at<=now;
+        const noShow=row.status==='CONFIRMED' &&
+          row.starts_at.getTime()+(p.gracePeriodMinutes??0)*60000<now.getTime();
+        if(!expired&&!noShow)return false;
+        const active=await tx.chargingSession.findFirst({where:{
+          reservation_id:id,status:{in:['PENDING','START_REQUESTED','CHARGING',
+            'STOP_REQUESTED','COMPLETED']}},select:{id:true}});
+        if(active)return false;
+        const status=row.status==='PENDING'?'EXPIRED':'NO_SHOW';
+        await tx.reservation.update({where:{id},data:{status}});
+        await tx.reservationEvent.create({data:{
+          reservation_id:id,event_type:status,previous_status:row.status,
+          new_status:status,occurred_at:now,
+          event_data:{reason:status==='NO_SHOW'?'NO_CHARGING_DURING_GRACE':'BOOKING_WINDOW_PASSED'},
+        }});
+        const invoice=await tx.invoice.findFirst({where:{
+          reservation_id:id,status:{in:['ISSUED','PARTIALLY_PAID']}},
+          select:{id:true,grand_total:true,currency:true}});
+        if(invoice&&status==='NO_SHOW'&&p.noShowBehavior!=='RETAIN_FEE'){
+          const keep=p.noShowBehavior==='CREDIT'?new Prisma.Decimal(0):
+            Prisma.Decimal.min(invoice.grand_total,new Prisma.Decimal(p.noShowFee??'0'));
+          const credit=invoice.grand_total.minus(keep);
+          if(credit.gt(0)&&!(await tx.creditNote.findFirst({
+            where:{invoice_id:invoice.id},select:{id:true}}))){
+            await tx.creditNote.create({data:{
+              invoice_id:invoice.id,credit_note_number:'RES-NOSHOW-'+id,
+              amount:credit,currency:invoice.currency,
+              reason:'Reservation no-show policy adjustment',issued_at:now,
+            }});
+          }
+        }
+        if(status==='NO_SHOW'&&p.ocppReservationId&&
+          !(await tx.chargerCommand.findFirst({where:{
+            charging_device_id:row.charging_device_id,idempotency_key:'CANCEL_RES:'+id},
+            select:{id:true}}))){
+          const device=await tx.chargingDevice.findUnique({
+            where:{id:row.charging_device_id},select:{protocol_version:true}});
+          if(device){
+            const command=await tx.chargerCommand.create({data:{
+              organization_id:row.organization_id,
+              charging_device_id:row.charging_device_id,
+              command_type:'CANCEL_RESERVATION',protocol_version:device.protocol_version,
+              command_payload:{action:'CancelReservation',reservationId:id,
+                ocppReservationId:p.ocppReservationId,connectorNumber:0,
+                evseNumericId:null,expiresAt:row.ends_at.toISOString()},
+              status:'PENDING',idempotency_key:'CANCEL_RES:'+id,
+              requested_at:now,expires_at:new Date(now.getTime()+30000),
+            }});
+            await tx.outboxEvent.create({data:{
+              aggregate_type:'CHARGER_COMMAND',aggregate_id:command.id,
+              event_type:'CHARGER_COMMAND_QUEUED',
+              payload:{commandId:command.id,reservationId:id},occurred_at:now,
+            }});
+          }
+        }
+        await tx.outboxEvent.create({data:{aggregate_type:'RESERVATION',
+          aggregate_id:id,event_type:'RESERVATION_'+status,
+          payload:{reservationId:id},occurred_at:now}});
+        return true;
+      });
+      if(changed)completed++;
+    }
+    return completed;
+  }
+
   async cancel(userId:string,id:string){
     return this.prisma.withPlatformTransaction(async tx=>{
       await tx.$queryRaw`SELECT id FROM reservations WHERE id=${id}::uuid FOR UPDATE`;
