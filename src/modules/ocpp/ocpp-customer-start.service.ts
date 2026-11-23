@@ -6,6 +6,7 @@ import { PrismaService } from '../../database/prisma.service.js';
 import { prepareDeferredBillingStartCommand, decryptToken } from './ocpp-command-outbox.service.js';
 import { ChargingTariffSnapshotService } from '../charging/charging-tariff-snapshot.service.js';
 import { decideChargingTransition } from '../charging/lifecycle.js';
+import { findRelevantChargingReservations } from '../reservations/charging-reservation-lookup.js';
 
 /**
  * Deferred charging: capture an immutable tariff when creating the session,
@@ -116,11 +117,13 @@ export class OcppCustomerStartService {
         });
         if (!vehicle) throw new ApiException('VEHICLE_NOT_FOUND','Active vehicle not found',404);
       }
-      const reserved=await tx.reservation.findMany({where:{
-        evse_id:connector.evse_id,status:{in:['PENDING','CONFIRMED','ACTIVE']},
-        starts_at:{lte:now},ends_at:{gt:now},
-      },select:{id:true,user_id:true,status:true,connector_id:true,
-        vehicle_id:true,policy_snapshot:true},take:2});
+      // Query only selected EVSE + short timestamp window in PostgreSQL.
+      // A booking starting shortly must block a new unbounded direct session,
+      // including the customer's OWN future reservation (not yet startable).
+      const reserved=await findRelevantChargingReservations(tx,connector.evse_id,now);
+      if (reserved.some(r=>r.starts_at>now))
+        throw new ApiException('UPCOMING_RESERVATION',
+          'EVSE has a reservation starting soon',409);
       if (reserved.length>1 || reserved.some(r=>r.user_id!==userId))
         throw new ApiException('RESERVED_FOR_ANOTHER_USER',
           'EVSE is reserved for another customer',409);
