@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
-import { Injectable } from '@nestjs/common';
+import { Injectable, Optional } from '@nestjs/common';
+import { OcppDeviceRepository } from './ocpp-device.repository.js';
 import { PrismaService } from '../../database/prisma.service.js';
 import { ChargingEvidenceStore, UnmatchedChargingEvidenceError } from '../charging/charging-evidence.store.js';
 import type { ChargerEvidence, ChargingPort } from '../charging/contract.js';
@@ -60,6 +61,7 @@ export class OcppLifecycleService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly evidence: ChargingEvidenceStore,
+    @Optional() private readonly devices?: OcppDeviceRepository,
   ) {}
 
   private async matches(identity: ChargerIdentity, options: {
@@ -164,6 +166,7 @@ export class OcppLifecycleService {
       source: 'OCPP_1_6J', type: 'TRANSACTION_STARTED',
       protocolTransactionId: String(transactionId), meterWh,
     });
+    await this.devices?.recordTransaction(identity,'StartTransaction',messageId,payload);
     return { transactionId, idTagInfo: { status: 'Accepted' } };
   }
 
@@ -188,6 +191,7 @@ export class OcppLifecycleService {
       source: 'OCPP_1_6J', type: 'TRANSACTION_ENDED',
       protocolTransactionId: String(payload.transactionId), meterWh,
     });
+    await this.devices?.recordTransaction(identity,'StopTransaction',messageId,payload);
     return {};
   }
 
@@ -268,6 +272,7 @@ export class OcppLifecycleService {
       }
       throw error;
     }
+    await this.devices?.recordTransaction(identity,'TransactionEvent',messageId,payload);
     return {};
   }
 }
