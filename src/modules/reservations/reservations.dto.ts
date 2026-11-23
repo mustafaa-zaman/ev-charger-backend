@@ -1,11 +1,12 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
-import { IsDateString, IsInt, IsOptional, IsUUID, Max, Min } from 'class-validator';
+import { IsDateString, IsInt, IsOptional, IsString, IsUUID, Length, Max, Min } from 'class-validator';
 
 export class ReservationSlotsQueryDto {
   @ApiProperty() @IsDateString() date!: string;
 }
 export class CreateReservationDto {
+  @ApiProperty({minLength:8,maxLength:120}) @IsString() @Length(8,120) idempotencyKey!:string;
   @ApiProperty({ format: 'uuid' }) @IsUUID() evseId!: string;
   @ApiProperty() @IsDateString() startsAt!: string;
   @ApiProperty() @IsDateString() endsAt!: string;
@@ -17,7 +18,7 @@ export class ReservationListQueryDto {
 }
 export class ReservationSlotsResponseDto {
   @ApiProperty() stationId!: string;
-  @ApiProperty() reservable!: false;
+  @ApiProperty() reservable!: boolean;
   @ApiProperty() reasonCode!: string;
   @ApiProperty({ type: 'array', items: { type: 'object' } }) slots!: object[];
 }
