@@ -1,0 +1,81 @@
+// Durable multi-instance charger lease and split-brain regression against disposable Postgres.
+import 'dotenv/config';
+import 'reflect-metadata';
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import pg from 'pg';
+
+if (process.env.DB_VERIFY_DATABASE !== 'ev_charger_lease_verify') {
+  throw new Error('Use only the disposable lease verification database');
+}
+const ownerUrl = new URL(process.env.MIGRATION_DATABASE_URL!);
+const appUrl = new URL(process.env.DATABASE_URL!);
+ownerUrl.pathname = appUrl.pathname = '/ev_charger_lease_verify';
+const owner = new pg.Client({ connectionString: ownerUrl.toString() });
+await owner.connect();
+try {
+  await owner.query('GRANT USAGE ON SCHEMA public TO ev_charger_app');
+  await owner.query('GRANT SELECT,INSERT,UPDATE,DELETE ON ALL TABLES IN SCHEMA public TO ev_charger_app');
+  const org=randomUUID(),station=randomUUID(),device=randomUUID();
+  await owner.query(`INSERT INTO organizations(id,name,slug,country_code,default_currency,
+    default_timezone,status) VALUES($1,'Lease fixture',$2,'IN','INR','Asia/Kolkata','ACTIVE')`,
+    [org,`ocpp-lease-${org.slice(0,8)}`]);
+  await owner.query(`INSERT INTO stations(id,organization_id,name,slug,address_line_1,city,
+    country_code,latitude,longitude,timezone,status,opening_type,is_public)
+    VALUES($1,$2,'Lease Station','lease-station','Fixture','Delhi','IN',28.6,77.2,
+      'Asia/Kolkata','ACTIVE','24_HOURS',true)`,[station,org]);
+  await owner.query(`INSERT INTO charging_devices(id,organization_id,station_id,
+    protocol_version,charge_point_identity,connection_status)
+    VALUES ($1,$2,$3,'1.6J','fenced-lease-device','DISCONNECTED')`,[device,org,station]);
+  process.env.DATABASE_URL=appUrl.toString();
+  const [{ PrismaService }, { OcppConnectionLeaseService }] = await Promise.all([
+    import('../dist/database/prisma.service.js'),
+    import('../dist/modules/ocpp/ocpp-connection-lease.service.js'),
+  ]);
+  const prisma = new PrismaService();
+  try {
+    const first=new OcppConnectionLeaseService(prisma);
+    const competitor=new OcppConnectionLeaseService(prisma);
+    const epoch1=await first.acquire(device);
+    assert.equal(epoch1,1n);
+    assert.equal(first.hasLocalLease(device),true);
+    assert.equal(await competitor.acquire(device),null);
+    assert.equal(await first.valid(device,epoch1!),true);
+    assert.equal(await first.renew(device,epoch1!),true);
+    const reconnect=await first.acquire(device);
+    assert.equal(reconnect,2n);
+    assert.equal(await first.valid(device,epoch1!),false);
+    assert.equal(await first.release(device,epoch1!),false);
+    assert.equal((await owner.query('SELECT connection_status FROM charging_devices WHERE id=$1',
+      [device])).rows[0].connection_status,'CONNECTED');
+    // Simulate dead node / GC pause: expired owner must be fenced and replaced.
+    await owner.query(`UPDATE ocpp_connection_leases SET expires_at=now()-interval '1 second'
+      WHERE charging_device_id=$1`,[device]);
+    const epoch3=await competitor.acquire(device);
+    assert.equal(epoch3,3n);
+    assert.equal(await first.renew(device,reconnect!),false);
+    assert.equal(await first.valid(device,reconnect!),false);
+    assert.equal(await first.release(device,reconnect!),false);
+    assert.equal(await competitor.valid(device,epoch3!),true);
+    assert.equal((await owner.query('SELECT connection_status FROM charging_devices WHERE id=$1',
+      [device])).rows[0].connection_status,'CONNECTED');
+    assert.equal(await competitor.release(device,epoch3!),true);
+    assert.equal(await competitor.release(device,epoch3!),false);
+    assert.equal((await owner.query('SELECT connection_status FROM charging_devices WHERE id=$1',
+      [device])).rows[0].connection_status,'DISCONNECTED');
+    // Race many independent nodes: exactly one wins an unexpired lease.
+    const racers=Array.from({length:8},()=>new OcppConnectionLeaseService(prisma));
+    const claims=await Promise.all(racers.map(async lease=>({lease,epoch:await lease.acquire(device)})));
+    assert.equal(claims.filter(x=>x.epoch!==null).length,1);
+    const winner=claims.find(x=>x.epoch!==null)!;
+    assert.equal(await winner.lease.release(device,winner.epoch!),true);
+    const snapshot=await winner.lease.inspect();
+    assert.equal(snapshot.active,0);
+    assert.equal(snapshot.expired,0);
+    console.log('PASS Postgres multi-owner lease collision, epoch fencing, stale release, recovery and races');
+  } finally {
+    await prisma.onApplicationShutdown();
+  }
+} finally {
+  await owner.end();
+}
