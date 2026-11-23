@@ -490,6 +490,10 @@ try {
       eventKey:'meterless-end-201',occurredAt:gapEnd,source:'OCPP_2_0_1',
       type:'TRANSACTION_ENDED',protocolTransactionId:gapTx});
     assert.equal(await rejected.recoverMissingMeters(),0);
+    const { OcppOperationsService } =
+      await import('../dist/modules/ocpp/ocpp-operations.service.js');
+    const metrics=new OcppOperationsService(prisma);
+    assert.equal((await metrics.snapshot()).completedUnbilledMeterSessions,1);
     assert.equal((await owner.query('SELECT count(*)::int AS count FROM invoices WHERE charging_session_id=$1',
       [gapSession])).rows[0].count,0);
     const { OcppTransactionRepository } =
@@ -520,6 +524,7 @@ try {
       beginRaw,{protocolTransactionId:gapTx,samples:[{reportedAt:gapStart,meterWh:100n}]});
     assert.equal(await rejected.recoverMissingMeters(),1);
     assert.equal(await rejected.recoverMissingMeters(),0);
+    assert.equal((await metrics.snapshot()).completedUnbilledMeterSessions,0);
     assert.equal(await accrual.recoverMissing(),1);
     const restored=await accrual.accrue(gapSession);
     assert.equal(restored.amount,'8.050000'); // 1.15 kWh * 7 in snapshot
