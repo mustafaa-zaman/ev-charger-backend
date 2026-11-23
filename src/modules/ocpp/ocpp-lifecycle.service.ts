@@ -79,7 +79,8 @@ export class OcppLifecycleService {
             ...(options.evseNumericId !== undefined ?
               { evse: { evse_numeric_id: options.evseNumericId } } : {}),
           },
-        } : {}),
+        } : options.evseNumericId !== undefined ?
+          { connector: { evse: { evse_numeric_id: options.evseNumericId } } } : {}),
       },
       select: {
         id: true, organization_id: true, station_id: true, charging_device_id: true,
@@ -198,28 +199,54 @@ export class OcppLifecycleService {
     if (normalized.eventType === 'Updated') {
       throw new OcppLifecycleRejectedError('Updated handled by metering ingestion');
     }
-    if (!normalized.evseNumericId || !normalized.connectorNumber || normalized.samples.length !== 1) {
-      throw new OcppLifecycleRejectedError('Physical EVSE and one cumulative register required');
-    }
+    // The official OCPP 2.0.1 schema does not require EVSE, connector,
+    // idToken or a meterValue on every Started/Ended event. Resolve only an
+    // unambiguous pre-authorized persisted session; never create an orphan.
     const startedOrEndedAt = timestamp(payload.timestamp);
-    const meterWh = normalized.samples[0]!.meterWh.toString();
+    const meterSample = normalized.eventType === 'Started'
+      ? normalized.samples[0] : normalized.samples.at(-1);
     let session: SessionMatch;
     if (normalized.eventType === 'Started') {
-      session = this.one(await this.matches(identity, {
-        states: ['START_REQUESTED'], connectorNumber: normalized.connectorNumber,
-        evseNumericId: normalized.evseNumericId,
-      }));
-      if (!payload.idToken || !this.authorized(session, {
-        value: payload.idToken.idToken, type: payload.idToken.type,
-      }, startedOrEndedAt)) {
-        throw new OcppLifecycleRejectedError('Transaction start not authorized');
-      }
-    } else {
-      session = this.one(await this.matches(identity, {
-        states: ['CHARGING', 'STOP_REQUESTED', 'COMPLETED'],
-        protocolTransactionId: normalized.transactionId,
+      const candidates = await this.matches(identity, {
+        states:['START_REQUESTED'],
         connectorNumber: normalized.connectorNumber,
         evseNumericId: normalized.evseNumericId,
+      });
+      let matching = candidates;
+      if (normalized.remoteStartId !== undefined) {
+        matching = [];
+        for (const candidate of candidates) {
+          const command = await this.prisma.withPlatformTransaction(tx =>
+            tx.chargerCommand.findFirst({where:{
+              charging_session_id:candidate.id,command_type:'REMOTE_START',
+              command_payload:{path:['remoteStartId'],equals:normalized.remoteStartId},
+              status:{in:['PENDING','SENDING','ACKNOWLEDGED']},
+            },select:{id:true}}));
+          if (command) matching.push(candidate);
+        }
+      }
+      session = this.one(matching);
+      const auth=session.authorization, credential=session.charging_token;
+      if (!auth || auth.status !== 'AUTHORIZED' || !auth.authorized_at ||
+          auth.authorized_at > startedOrEndedAt || auth.expires_at <= startedOrEndedAt ||
+          !credential || credential.status !== 'ACTIVE' ||
+          (credential.valid_from && credential.valid_from > startedOrEndedAt) ||
+          (credential.valid_until && credential.valid_until <= startedOrEndedAt)) {
+        throw new OcppLifecycleRejectedError('Transaction start is not authorized');
+      }
+      if (payload.idToken && !this.authorized(session, {
+        value:payload.idToken.idToken,type:payload.idToken.type,
+      },startedOrEndedAt)) {
+        throw new OcppLifecycleRejectedError('Transaction start token mismatch');
+      }
+      // If the port is omitted, a unique device-wide session or matching
+      // remoteStartId is required; this.one() rejects ambiguous candidates.
+    } else {
+      session=this.one(await this.matches(identity,{
+        states:['CHARGING','STOP_REQUESTED','COMPLETED'],
+        protocolTransactionId:normalized.transactionId,
+        connectorNumber:normalized.connectorNumber,
+        evseNumericId:normalized.evseNumericId,
       }));
       if (!session.authorization || !session.charging_token) {
         throw new OcppLifecycleRejectedError('Unowned transaction');
@@ -230,7 +257,8 @@ export class OcppLifecycleService {
       sessionId: session.id, port: portOf(session), occurredAt: startedOrEndedAt,
       source: 'OCPP_2_0_1',
       type: normalized.eventType === 'Started' ? 'TRANSACTION_STARTED' : 'TRANSACTION_ENDED',
-      protocolTransactionId: normalized.transactionId, meterWh,
+      protocolTransactionId: normalized.transactionId,
+      ...(meterSample ? {meterWh:meterSample.meterWh.toString()} : {}),
     };
     try {
       await this.evidence.ingest(evidence);
