@@ -225,6 +225,66 @@ try {
   assert.equal((await call('PATCH','/admin/users/'+u2+'/status',{status:'ACTIVE'},adminToken)).statusCode,200);
   assert.equal((await owner.query('SELECT status FROM users WHERE id=$1',[u2])).rows[0].status,'ACTIVE');
   t2 = (await sessions.issue(u2)).accessToken;
+
+  // Real authenticated HTTP + migrated PostgreSQL organization lifecycle.
+  // This catches creation accidentally using DRAFT while the original
+  // organizations_status_ck only permits PENDING/ACTIVE/SUSPENDED/CLOSED.
+  const originalStates = await owner.query(`
+    SELECT pg_get_constraintdef(c.oid) AS definition
+    FROM pg_constraint c JOIN pg_class t ON t.oid = c.conrelid
+    WHERE t.relname = 'organizations' AND c.conname = 'organizations_status_ck'`);
+  assert.equal(originalStates.rows.length,1);
+  assert.match(originalStates.rows[0].definition,/PENDING/);
+  assert.ok(!originalStates.rows[0].definition.includes('DRAFT'));
+  const newOrgSlug = `pending-http-${id().slice(0,12)}`;
+  const createOrgBody={name:'HTTP Onboarding Company',slug:newOrgSlug,
+    countryCode:'IN',currency:'INR',timezone:'Asia/Kolkata'};
+  assert.equal((await call('POST','/admin/organizations',createOrgBody)).statusCode,401);
+  assert.equal((await call('POST','/admin/organizations',createOrgBody,t1)).statusCode,403);
+  const createdOrg=await call('POST','/admin/organizations',createOrgBody,adminToken);
+  assert.equal(createdOrg.statusCode,201,createdOrg.body);
+  const newOrgId=createdOrg.json().data.id as string;
+  assert.equal(createdOrg.json().data.status,'PENDING');
+  const databaseOrg=await owner.query(`
+    SELECT o.status,o.legal_name,o.registration_number,
+      s.public_station_listing,s.reservation_enabled,s.wallet_enabled
+    FROM organizations o JOIN organization_settings s ON s.organization_id=o.id
+    WHERE o.id=$1`,[newOrgId]);
+  assert.equal(databaseOrg.rows.length,1);
+  assert.equal(databaseOrg.rows[0].status,'PENDING');
+  assert.equal(databaseOrg.rows[0].legal_name,null);
+  assert.equal(databaseOrg.rows[0].registration_number,null);
+  assert.equal(databaseOrg.rows[0].public_station_listing,false);
+  assert.equal(databaseOrg.rows[0].reservation_enabled,false);
+  assert.equal(databaseOrg.rows[0].wallet_enabled,false);
+  const unverified=await call('PATCH',`/admin/organizations/${newOrgId}/status`,
+    {status:'ACTIVE'},adminToken);
+  assert.equal(unverified.statusCode,409,unverified.body);
+  assert.equal((await call('PATCH',`/admin/organizations/${newOrgId}/status`,
+    {status:'SUSPENDED'},adminToken)).statusCode,409);
+  assert.equal((await owner.query('SELECT status FROM organizations WHERE id=$1',
+    [newOrgId])).rows[0].status,'PENDING');
+  const verifyOrg=await call('PATCH',`/admin/organizations/${newOrgId}/verify`,
+    {legalName:'HTTP Onboarding Company Private Limited',
+      registrationNumber:'HTTP-REG-2026',taxNumber:'HTTP-TAX-2026'},adminToken);
+  assert.equal(verifyOrg.statusCode,200,verifyOrg.body);
+  assert.equal(verifyOrg.json().data.status,'PENDING');
+  const activation=await call('PATCH',`/admin/organizations/${newOrgId}/status`,
+    {status:'ACTIVE'},adminToken);
+  assert.equal(activation.statusCode,200,activation.body);
+  assert.equal((await owner.query('SELECT status FROM organizations WHERE id=$1',
+    [newOrgId])).rows[0].status,'ACTIVE');
+  assert.equal((await call('PATCH',`/admin/organizations/${newOrgId}/status`,
+    {status:'SUSPENDED'},adminToken)).statusCode,200);
+  assert.equal((await call('PATCH',`/admin/organizations/${newOrgId}/status`,
+    {status:'ACTIVE'},adminToken)).statusCode,200);
+  assert.equal((await owner.query('SELECT status FROM organizations WHERE id=$1',
+    [newOrgId])).rows[0].status,'ACTIVE');
+  assert.equal((await owner.query(`SELECT count(*)::int AS count FROM audit_logs
+    WHERE resource_id=$1 AND action IN (
+      'ADMIN_ORGANIZATION_CREATED','ADMIN_ORGANIZATION_IDENTITY_VERIFIED',
+      'ADMIN_ORGANIZATION_STATUS_CHANGED')`,[newOrgId])).rows[0].count,5);
+  console.log('PASS migrated organization PENDING creation, verification, activation, suspension and authorization');
   const list = await call('GET','/stations');
   assert.equal(list.statusCode,200,list.body);
   assert.deepEqual(list.json().data.map((s: {id:string})=>s.id).sort(),[near,far].sort());
