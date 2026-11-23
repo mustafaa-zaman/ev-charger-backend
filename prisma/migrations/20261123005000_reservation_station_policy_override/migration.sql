@@ -12,6 +12,8 @@ ALTER TABLE reservation_policies
 DROP INDEX uq_reservation_policies_organization_id;
 CREATE UNIQUE INDEX reservation_policy_org_default_uq
   ON reservation_policies(organization_id) WHERE station_id IS NULL;
+CREATE INDEX ix_reservation_policies_org_station
+  ON reservation_policies(organization_id, station_id);
 CREATE UNIQUE INDEX reservation_policy_station_override_uq
   ON reservation_policies(station_id) WHERE station_id IS NOT NULL;
 ALTER TABLE reservation_policies ADD CONSTRAINT reservation_policy_extended_ck CHECK (
