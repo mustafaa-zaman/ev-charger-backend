@@ -316,7 +316,8 @@ try {
     const { ChargingService }=await import('../dist/modules/charging/charging.service.js');
     const qrResolved=await new ChargingService(prisma,{} as never).resolveQr(qrCode);
     assert.equal(qrResolved.connectorId,freeConnector);
-    assert.equal(qrResolved.canStart,false);
+    assert.equal(qrResolved.canStart,true);
+    assert.equal(qrResolved.reasonCode,null);
     const initiated=await pilot.requestStart(ids.user,{
       ...commandInput,connectorId:qrResolved.connectorId!,
     });
