@@ -31,7 +31,7 @@ export class OcppOperationsService {
             'CHARGING_RECONCILIATION_REQUIRED']},published_at:null,
         }}),
         tx.chargingSession.count({where: {
-          status:{in:['START_REQUESTED','STOP_REQUESTED','CHARGING']},
+          status:{in:['START_REQUESTED','STOP_REQUESTED']},
           updated_at:{lt:new Date(Date.now()-180_000)},
         }}),
       ]);
