@@ -6,7 +6,7 @@ The ownership and negative-input entries include database side-effect snapshots.
 Other route-specific and concurrency coverage remains unproven;
 BLOCKED means the full security gate is incomplete.
 
-Routes: 124; anonymous denials: 104; admin role denials: 51.
+Routes: 125; anonymous denials: 105; admin role denials: 52.
 
 | Method | Route | Auth | Role | Anonymous test | Role test | Ownership | Negative input | Test reference | Full gate |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -110,6 +110,7 @@ Routes: 124; anonymous denials: 104; admin role denials: 51.
 | POST | `/api/v1/admin/chargers/{id}/evses` | JWT | SUPER_ADMIN | PASS: 401 | PASS: customer 403 | Not assessed here | PASS: Invalid resource UUID rejected before action | scripts/verify-customer-http.ts | BLOCKED: route-specific security cases incomplete |
 | POST | `/api/v1/admin/chargers/{id}/connectors` | JWT | SUPER_ADMIN | PASS: 401 | PASS: customer 403 | Not assessed here | PASS: Invalid resource UUID rejected before action | scripts/verify-customer-http.ts | BLOCKED: route-specific security cases incomplete |
 | POST | `/api/v1/admin/qr` | JWT | SUPER_ADMIN | PASS: 401 | PASS: customer 403 | Not assessed here | — | — | BLOCKED: route-specific security cases incomplete |
+| POST | `/api/v1/admin/qr/{id}/rotate` | JWT | SUPER_ADMIN | PASS: 401 | PASS: customer 403 | Not assessed here | — | — | BLOCKED: route-specific security cases incomplete |
 | POST | `/api/v1/admin/qr/{id}/revoke` | JWT | SUPER_ADMIN | PASS: 401 | PASS: customer 403 | Not assessed here | PASS: Invalid resource UUID rejected before action | scripts/verify-customer-http.ts | BLOCKED: route-specific security cases incomplete |
 | POST | `/api/v1/admin/tariffs` | JWT | SUPER_ADMIN | PASS: 401 | PASS: customer 403 | Not assessed here | — | — | BLOCKED: route-specific security cases incomplete |
 | POST | `/api/v1/admin/tariffs/assignments` | JWT | SUPER_ADMIN | PASS: 401 | PASS: customer 403 | Not assessed here | — | — | BLOCKED: route-specific security cases incomplete |
