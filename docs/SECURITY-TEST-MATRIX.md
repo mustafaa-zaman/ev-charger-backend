@@ -76,8 +76,8 @@ Routes: 125; anonymous denials: 105; admin role denials: 52.
 | GET | `/api/v1/charging/sessions/{id}` | JWT | Authenticated | PASS: 401 | — | PASS: Customer B cannot read Customer A charging session | — | scripts/verify-customer-http.ts | BLOCKED: route-specific security cases incomplete |
 | GET | `/api/v1/stations/{stationId}/reservation-slots` | Public | — | — | — | — | — | — | BLOCKED: physical charger reservation acceptance not field-tested |
 | GET | `/api/v1/reservations` | JWT | Authenticated | PASS: 401 | — | PASS: Customer B reservations exclude Customer A reservation | — | scripts/verify-customer-http.ts | BLOCKED: route-specific security cases incomplete |
-| GET | `/api/v1/reservations/notifications` | JWT | Authenticated | PASS: 401 | — | Not assessed here | — | — | BLOCKED: route-specific security cases incomplete |
 | POST | `/api/v1/reservations` | JWT | Authenticated | PASS: 401 | — | Not assessed here | — | — | BLOCKED: physical charger reservation acceptance not field-tested |
+| GET | `/api/v1/reservations/notifications` | JWT | Authenticated | PASS: 401 | — | Not assessed here | — | — | BLOCKED: route-specific security cases incomplete |
 | GET | `/api/v1/reservations/{id}` | JWT | Authenticated | PASS: 401 | — | PASS: Customer B cannot read Customer A reservation | — | scripts/verify-customer-http.ts | BLOCKED: route-specific security cases incomplete |
 | GET | `/api/v1/reservations/{id}/events` | JWT | Authenticated | PASS: 401 | — | Not assessed here | — | — | BLOCKED: route-specific security cases incomplete |
 | POST | `/api/v1/reservations/{id}/cancel` | JWT | Authenticated | PASS: 401 | — | Not assessed here | — | — | BLOCKED: physical charger reservation acceptance not field-tested |
