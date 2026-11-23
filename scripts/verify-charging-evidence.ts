@@ -270,6 +270,30 @@ try {
     const commandInput={connectorId:freeConnector,idempotencyKey:'free-start-fixture-123'};
     const beforePayments=Number((await owner.query('SELECT count(*)::int AS count FROM payments')).rows[0].count);
     const beforeInvoices=Number((await owner.query('SELECT count(*)::int AS count FROM invoices')).rows[0].count);
+    // Private station must never become publicly chargeable just because the
+    // customer endpoint uses the platform-level DB transaction context.
+    await owner.query('UPDATE stations SET is_public=false WHERE id=$1',[ids.station]);
+    const otherOrg=randomUUID(),otherUser=randomUUID();
+    await owner.query(`INSERT INTO organizations(
+      id,name,slug,country_code,default_currency,default_timezone,status)
+      VALUES($1,'Other Tenant',$2,'IN','INR','Asia/Kolkata','ACTIVE')`,
+      [otherOrg,`other-tenant-${otherOrg.slice(0,8)}`]);
+    await owner.query(`INSERT INTO users(id,first_name,email,status)
+      VALUES($1,'Other Tenant User',$2,'ACTIVE')`,
+      [otherUser,`other-${otherUser.slice(0,8)}@example.test`]);
+    await assert.rejects(pilot.requestStart(ids.user,commandInput),
+      /not available to this customer/);
+    await assert.rejects(pilot.requestStart(otherUser,commandInput),
+      /not available to this customer/);
+    await owner.query('UPDATE stations SET is_public=true WHERE id=$1',[ids.station]);
+    await owner.query(`INSERT INTO organization_settings(
+      id,organization_id,public_station_listing) VALUES($1,$2,false)`,
+      [randomUUID(),ids.org]);
+    await assert.rejects(pilot.requestStart(ids.user,commandInput),
+      /not available to this customer/);
+    await owner.query('UPDATE organization_settings SET public_station_listing=true WHERE organization_id=$1',
+      [ids.org]);
+    console.log('PASS private station, cross-tenant and unlisted organization start denials');
     const initiated=await pilot.requestStart(ids.user,commandInput);
     assert.equal(initiated.status,'START_REQUESTED');
     assert.deepEqual(await pilot.requestStart(ids.user,commandInput),initiated);
