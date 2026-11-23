@@ -377,6 +377,14 @@ try {
   assert.equal((await call('GET',`/reservations/${reservation}`,undefined,t2)).statusCode,404);
   await ownedRead(`/reservations/${reservation}`, '/reservations/{id}',
     'Customer B cannot read Customer A reservation');
+  await owner.query(`INSERT INTO reservation_events(id,reservation_id,event_type,
+    previous_status,new_status,event_data,occurred_at)
+    VALUES($1,$2,'RESERVATION_REMINDER','PENDING','PENDING','{}',now())`,
+    [id(),reservation]);
+  await ownedRead(`/reservations/${reservation}/events`,
+    '/reservations/{id}/events','Customer B cannot read Customer A event history');
+  await isolatedList('/reservations/notifications',reservation,
+    '/reservations/notifications','Customer B cannot read Customer A in-app notices');
   const missingChargerReservation=await call('POST',
     `/reservations/${reservation}/cancel`,undefined,t1);
   assert.equal(missingChargerReservation.statusCode,409,
