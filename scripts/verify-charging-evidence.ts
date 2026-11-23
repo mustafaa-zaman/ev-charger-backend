@@ -314,7 +314,7 @@ try {
       [randomUUID(),ids.org,ids.station,freeEvse,freeConnector,
         createHash('sha256').update(qrCode).digest('hex')]);
     const { ChargingService }=await import('../dist/modules/charging/charging.service.js');
-    const qrResolved=await new ChargingService(prisma,{} as never).resolveQr(qrCode);
+    const qrResolved=await new ChargingService(prisma,{} as never).resolveQr(ids.user,qrCode);
     assert.equal(qrResolved.connectorId,freeConnector);
     assert.equal(qrResolved.canStart,true);
     assert.equal(qrResolved.reasonCode,null);
