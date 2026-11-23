@@ -133,7 +133,7 @@ export class OcppGatewayService implements OnModuleDestroy {
         return;
       }
       epoch = owned;
-      if (ws.readyState !== WebSocket.OPEN) {
+      if (this.leases.localEpoch(identity.id) !== owned || ws.readyState !== WebSocket.OPEN) {
         await this.leases.release(identity.id, owned);
         return;
       }
