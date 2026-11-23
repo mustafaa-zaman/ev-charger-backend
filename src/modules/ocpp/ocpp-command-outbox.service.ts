@@ -453,7 +453,7 @@ export class OcppCommandOutbox {
         where:{id:payload.reservationId},select:{status:true,ends_at:true}});
       if(current?.status!=='PENDING' || !reservation ||
           (row.command_type==='RESERVE' ? reservation.status!=='PENDING' ||
-            reservation.ends_at<=new Date() : reservation.status!=='CONFIRMED'))return false;
+            reservation.ends_at<=new Date() : !['CONFIRMED','NO_SHOW'].includes(reservation.status)))return false;
       await tx.chargerCommand.update({where:{id:commandId},data:{
         status:'SENDING',sent_at:new Date(),
       }});
@@ -493,8 +493,9 @@ export class OcppCommandOutbox {
         });
         if(!updated.count || !reservation)return;
         const booking=row.command_type==='RESERVE';
-        const expected=booking?'PENDING':'CONFIRMED';
-        const next=booking?(accepted?'CONFIRMED':'EXPIRED'):(accepted?'CANCELLED':'CONFIRMED');
+        const expected=booking?'PENDING':reservation.status;
+        const next=booking?(accepted?'CONFIRMED':'EXPIRED'):
+          (reservation.status==='NO_SHOW'?'NO_SHOW':accepted?'CANCELLED':'CONFIRMED');
         if(reservation.status!==expected)return;
         await tx.reservation.update({where:{id:reservation.id},data:{
           status:next,...(!booking && accepted?
@@ -537,7 +538,7 @@ export class OcppCommandOutbox {
             }});
           }
         }
-        if(!booking && accepted){
+        if(!booking && accepted && reservation.status==='CONFIRMED'){
           const policy=reservation.policy_snapshot as {lateCancellationFee?:string;
             cancellationCutoffMinutes?:number;startsAt?:string};
           const invoice=await tx.invoice.findFirst({
