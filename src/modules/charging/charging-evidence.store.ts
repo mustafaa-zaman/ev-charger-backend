@@ -88,25 +88,25 @@ export class ChargingEvidenceStore {
           (session.start_meter_wh && meter < BigInt(session.start_meter_wh.toFixed(0))))) {
         throw new UnmatchedChargingEvidenceError('Stale or decreasing energy reading');
       }
-      if (evidence.type === 'TRANSACTION_ENDED' && (!session.start_meter_wh || meter === undefined)) {
-        // Initial meter 0 is valid, but null means the baseline was never recorded.
-        if (session.start_meter_wh === null || meter === undefined) {
-          throw new UnmatchedChargingEvidenceError('Final and initial meters are required');
-        }
-      }
+      // A valid OCPP transaction end does not necessarily contain a meter.
+      // Physically complete the session but keep its billing evidence NULL
+      // until a verified final register can be reconciled.
+      const billableMeter = session.start_meter_wh !== null && meter !== undefined;
       const updates: Prisma.ChargingSessionUpdateInput = { status: decision.status };
       if (evidence.type === 'TRANSACTION_STARTED') {
         updates.protocol_transaction_id = evidence.protocolTransactionId;
         updates.started_at = evidence.occurredAt;
-        updates.start_meter_wh = meter!.toString();
+        if (meter !== undefined) updates.start_meter_wh = meter.toString();
       } else if (evidence.type === 'TRANSACTION_ENDED') {
-        const baseline = BigInt(session.start_meter_wh!.toFixed(0));
-        const energyWh = meter! - baseline;
-        if (energyWh < 0n) throw new UnmatchedChargingEvidenceError('Negative delivered energy');
         updates.stopped_at = evidence.occurredAt;
         updates.completed_at = evidence.occurredAt;
-        updates.end_meter_wh = meter!.toString();
-        updates.energy_kwh = new Prisma.Decimal(energyWh.toString()).div(1000);
+        if (billableMeter) {
+          const baseline = BigInt(session.start_meter_wh!.toFixed(0));
+          const energyWh = meter! - baseline;
+          if (energyWh < 0n) throw new UnmatchedChargingEvidenceError('Negative delivered energy');
+          updates.end_meter_wh = meter!.toString();
+          updates.energy_kwh = new Prisma.Decimal(energyWh.toString()).div(1000);
+        }
         if (session.started_at) {
           const duration = evidence.occurredAt.getTime() - session.started_at.getTime();
           if (duration < 0) throw new UnmatchedChargingEvidenceError('End predates start');
@@ -117,11 +117,19 @@ export class ChargingEvidenceStore {
         updates.failure_reason = evidence.reason;
       }
       await tx.chargingSession.update({ where: { id: session.id }, data: updates });
-      if (evidence.type === 'TRANSACTION_ENDED') {
+      if (evidence.type === 'TRANSACTION_ENDED' && billableMeter) {
         await tx.outboxEvent.create({data:{
           aggregate_type:'CHARGING_SESSION',aggregate_id:session.id,
           event_type:'CHARGING_INVOICE_ACCRUAL_REQUESTED',
           occurred_at:new Date(),payload:{sessionId:session.id},
+        }});
+      }
+      if (evidence.type==='TRANSACTION_ENDED' && !billableMeter) {
+        await tx.outboxEvent.create({data:{
+          aggregate_type:'CHARGING_SESSION',aggregate_id:session.id,
+          event_type:'CHARGING_METER_RECONCILIATION_REQUIRED',
+          payload:{sessionId:session.id,reason:'INCOMPLETE_FINAL_METER_EVIDENCE'},
+          occurred_at:new Date(),
         }});
       }
       await tx.chargingSessionEvent.create({ data: {
