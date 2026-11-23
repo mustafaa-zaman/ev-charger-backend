@@ -30,7 +30,7 @@ function commandKey(): Buffer {
   }
   return key;
 }
-function encryptToken(token: string, aad: string): EncryptionEnvelope {
+export function encryptToken(token: string, aad: string): EncryptionEnvelope {
   if (!token || token.length > 36) throw new UnsafeOcppCommandError('Invalid short-lived remote token');
   const iv = randomBytes(12);
   const cipher = createCipheriv('aes-256-gcm', commandKey(), iv);
@@ -64,7 +64,7 @@ export function prepareDeferredBillingStartCommand(input: {
   };
 }
 
-function decryptToken(envelope: EncryptionEnvelope, aad: string): string {
+export function decryptToken(envelope: EncryptionEnvelope, aad: string): string {
   const decipher = createDecipheriv('aes-256-gcm', commandKey(), Buffer.from(envelope.nonce, 'base64'));
   decipher.setAAD(Buffer.from(aad));
   decipher.setAuthTag(Buffer.from(envelope.tag, 'base64'));
@@ -269,6 +269,13 @@ export class OcppCommandOutbox {
     const readiness = await this.prisma.withPlatformTransaction((tx) =>
       tx.chargerCommand.findUnique({where:{id:commandId},
         select:{charging_device_id:true,protocol_version:true,status:true}}));
+    if (readiness && ['RESERVE','CANCEL_RESERVATION'].includes(
+      (await this.prisma.withPlatformTransaction(tx => tx.chargerCommand.findUnique({
+        where:{id:commandId},select:{command_type:true},
+      })))?.command_type ?? '')) {
+      await this.dispatchReservation(commandId);
+      return;
+    }
     if (!readiness || readiness.status !== 'PENDING' ||
         !this.gateway.isLocalChargerReady(
           readiness.charging_device_id, readiness.protocol_version as OcppVersion)) return;
@@ -414,6 +421,168 @@ export class OcppCommandOutbox {
             occurred_at:new Date(),
           }});
         }
+      });
+    }
+  }
+
+  /** Reservation commands reuse the existing encrypted command/outbox model.
+   * ReserveNow is sent only close to booking start; future bookings must never
+   * block a physical EVSE days in advance. Unknown outcomes never confirm.
+   */
+  private async dispatchReservation(commandId:string):Promise<void>{
+    const row=await this.prisma.withPlatformTransaction(tx=>tx.chargerCommand.findUnique({
+      where:{id:commandId},select:{id:true,charging_device_id:true,organization_id:true,
+        command_type:true,command_payload:true,protocol_version:true,status:true},
+    }));
+    if(!row || row.status!=='PENDING')return;
+    const payload=row.command_payload as {
+      reservationId:string;ocppReservationId:number;action:string;
+      connectorNumber:number;evseNumericId:number|null;encryptedToken?:EncryptionEnvelope;
+      expiresAt:string;sendNotBefore?:string;
+    };
+    if (!payload.reservationId || !['RESERVE','CANCEL_RESERVATION'].includes(row.command_type) ||
+        payload.sendNotBefore && new Date(payload.sendNotBefore)>new Date())return;
+    const version=row.protocol_version as OcppVersion;
+    if (!this.gateway.isLocalChargerReady(row.charging_device_id,version) ||
+        !await this.gateway.isLocalLeaseValid(row.charging_device_id,version))return;
+    const claimed=await this.prisma.withPlatformTransaction(async tx=>{
+      await tx.$queryRaw`SELECT id FROM charger_commands WHERE id=${commandId}::uuid FOR UPDATE`;
+      const current=await tx.chargerCommand.findUnique({where:{id:commandId},
+        select:{status:true}});
+      const reservation=await tx.reservation.findUnique({
+        where:{id:payload.reservationId},select:{status:true,ends_at:true}});
+      if(current?.status!=='PENDING' || !reservation ||
+          (row.command_type==='RESERVE' ? reservation.status!=='PENDING' ||
+            reservation.ends_at<=new Date() : reservation.status!=='CONFIRMED'))return false;
+      await tx.chargerCommand.update({where:{id:commandId},data:{
+        status:'SENDING',sent_at:new Date(),
+      }});
+      return true;
+    });
+    if(!claimed)return;
+    let wire:Record<string,unknown>;
+    if(row.command_type==='RESERVE'){
+      if(!payload.encryptedToken)throw new UnsafeOcppCommandError('Reservation token missing');
+      const token=decryptToken(payload.encryptedToken,
+        `${commandId}:${payload.reservationId}`);
+      wire=version==='1.6J'?
+        {connectorId:payload.connectorNumber,expiryDate:payload.expiresAt,
+          idTag:token,reservationId:payload.ocppReservationId}:
+        {id:payload.ocppReservationId,expiryDateTime:payload.expiresAt,
+          idToken:{idToken:token,type:'Central'},
+          ...(payload.evseNumericId?{evseId:payload.evseNumericId}:{})};
+    }else{
+      wire={reservationId:payload.ocppReservationId};
+    }
+    try{
+      const result=await this.gateway.sendCommand(row.charging_device_id,version,
+        payload.action,wire,15_000);
+      const accepted=result.status==='Accepted';
+      await this.prisma.withPlatformTransaction(async tx=>{
+        await tx.$queryRaw`SELECT id FROM reservations WHERE id=${payload.reservationId}::uuid FOR UPDATE`;
+        const reservation=await tx.reservation.findUnique({
+          where:{id:payload.reservationId},
+          select:{id:true,user_id:true,organization_id:true,status:true,
+            reservation_fee:true,currency:true,policy_snapshot:true},
+        });
+        const updated=await tx.chargerCommand.updateMany({
+          where:{id:commandId,status:'SENDING'},data:{
+            status:accepted?'ACKNOWLEDGED':'REJECTED',
+            acknowledged_at:new Date(),...(accepted?{}:{error_code:'CHARGER_REJECTED'}),
+          },
+        });
+        if(!updated.count || !reservation)return;
+        const booking=row.command_type==='RESERVE';
+        const expected=booking?'PENDING':'CONFIRMED';
+        const next=booking?(accepted?'CONFIRMED':'EXPIRED'):(accepted?'CANCELLED':'CONFIRMED');
+        if(reservation.status!==expected)return;
+        await tx.reservation.update({where:{id:reservation.id},data:{
+          status:next,...(!booking && accepted?
+            {cancelled_at:new Date(),cancellation_reason:'CUSTOMER'}:{})
+        }});
+        await tx.reservationEvent.create({data:{
+          reservation_id:reservation.id,
+          event_type:booking?(accepted?'CHARGER_ACCEPTED':'CHARGER_REJECTED'):
+            (accepted?'CANCELLATION_ACCEPTED':'CANCELLATION_REJECTED'),
+          previous_status:expected,new_status:next,
+          event_data:{commandId,ocppReservationId:payload.ocppReservationId},
+          occurred_at:new Date(),
+        }});
+        if(booking && accepted && reservation.reservation_fee.gt(0)){
+          // One reservation fee invoice. Existing invoices_reservation_uq
+          // provides a second database-level idempotency boundary.
+          const existing=await tx.invoice.findFirst({
+            where:{reservation_id:reservation.id},select:{id:true}});
+          if(!existing){
+            const invoice=await tx.invoice.create({data:{
+              organization_id:reservation.organization_id,user_id:reservation.user_id,
+              reservation_id:reservation.id,
+              invoice_number:`RES-${reservation.id}`,
+              currency:reservation.currency,
+              subtotal:reservation.reservation_fee,tax_total:0,
+              grand_total:reservation.reservation_fee,status:'ISSUED',
+              issued_at:new Date(),billing_snapshot:{
+                source:'RESERVATION',policy:reservation.policy_snapshot,taxRatePercent:0},
+            }});
+            await tx.invoiceItem.create({data:{
+              invoice_id:invoice.id,description:'Reservation fee',item_type:'RESERVATION',
+              quantity:1,unit_price:reservation.reservation_fee,tax_rate:0,
+              tax_amount:0,line_total:reservation.reservation_fee,
+            }});
+            await tx.outboxEvent.create({data:{
+              aggregate_type:'INVOICE',aggregate_id:invoice.id,
+              event_type:'RESERVATION_INVOICE_ISSUED',
+              payload:{reservationId:reservation.id,invoiceId:invoice.id},
+              occurred_at:new Date(),
+            }});
+          }
+        }
+        if(!booking && accepted){
+          const policy=reservation.policy_snapshot as {lateCancellationFee?:string;
+            cancellationCutoffMinutes?:number;startsAt?:string};
+          const invoice=await tx.invoice.findFirst({
+            where:{reservation_id:reservation.id,status:{in:['ISSUED','PARTIALLY_PAID']}},
+            select:{id:true,grand_total:true,currency:true}});
+          if(invoice){
+            const now=new Date(),cutoff=Number(policy.cancellationCutoffMinutes??0);
+            const onTime=!policy.startsAt ||
+              now.getTime()<=new Date(policy.startsAt).getTime()-cutoff*60_000;
+            const retained=onTime?new Prisma.Decimal(0):
+              Prisma.Decimal.min(invoice.grand_total,
+                new Prisma.Decimal(policy.lateCancellationFee??'0'));
+            const credit=invoice.grand_total.minus(retained);
+            if(credit.gt(0)&&!(await tx.creditNote.findFirst({
+              where:{invoice_id:invoice.id},select:{id:true}}))){
+              await tx.creditNote.create({data:{
+                invoice_id:invoice.id,credit_note_number:`RES-CN-${reservation.id}`,
+                amount:credit,currency:invoice.currency,
+                reason:onTime?'Timely reservation cancellation':'Late cancellation adjustment',
+                issued_at:now,
+              }});
+            }
+          }
+        }
+        await tx.outboxEvent.create({data:{
+          aggregate_type:'RESERVATION',aggregate_id:reservation.id,
+          event_type:booking?(accepted?'RESERVATION_CONFIRMED':'RESERVATION_REJECTED'):
+            (accepted?'RESERVATION_CANCELLED':'RESERVATION_CANCEL_REJECTED'),
+          payload:{reservationId:reservation.id,commandId},occurred_at:new Date(),
+        }});
+      });
+    }catch(error){
+      this.logger.warn({message:'Reservation command outcome uncertain',
+        commandId,errorType:error instanceof Error?error.name:'UnknownError'});
+      await this.prisma.withPlatformTransaction(async tx=>{
+        const updated=await tx.chargerCommand.updateMany({
+          where:{id:commandId,status:'SENDING'},
+          data:{status:'UNKNOWN',error_code:'COMMAND_OUTCOME_UNKNOWN'},
+        });
+        if(updated.count)await tx.outboxEvent.create({data:{
+          aggregate_type:'CHARGER_COMMAND',aggregate_id:commandId,
+          event_type:'OCPP_COMMAND_RECONCILIATION_REQUIRED',
+          payload:{commandId,reservationId:payload.reservationId,
+            reason:'RESERVATION_COMMAND_OUTCOME_UNKNOWN'},occurred_at:new Date(),
+        }});
       });
     }
   }
