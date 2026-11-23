@@ -63,6 +63,17 @@ try {
     assert.equal(await competitor.release(device,epoch3!),false);
     assert.equal((await owner.query('SELECT connection_status FROM charging_devices WHERE id=$1',
       [device])).rows[0].connection_status,'DISCONNECTED');
+    // A crashed owner leaves a stale CONNECTED projection until cleanup;
+    // lease reaping must repair the projection without disturbing live leases.
+    const abandoned=await first.acquire(device);
+    assert.ok(abandoned);
+    await owner.query(`UPDATE ocpp_connection_leases
+      SET expires_at=now()-interval '1 second' WHERE charging_device_id=$1`,[device]);
+    assert.equal(await competitor.reapExpired(),1);
+    assert.equal(await competitor.reapExpired(),0);
+    assert.equal(await first.renew(device,abandoned!),false);
+    assert.equal((await owner.query('SELECT connection_status FROM charging_devices WHERE id=$1',
+      [device])).rows[0].connection_status,'DISCONNECTED');
     // Race many independent nodes: exactly one wins an unexpired lease.
     const racers=Array.from({length:8},()=>new OcppConnectionLeaseService(prisma));
     const claims=await Promise.all(racers.map(async lease=>({lease,epoch:await lease.acquire(device)})));
