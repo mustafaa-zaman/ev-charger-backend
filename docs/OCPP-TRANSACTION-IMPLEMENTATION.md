@@ -1,53 +1,59 @@
-# EV charging backend — current implementation and production gates
+# EV charging backend — implementation and production gates
 
-## Verified foundation
-- Authenticated OCPP 1.6J and 2.0.1 WebSocket transports, schema validation and outbound CALL correlation.
-- Inbound 1.6 Authorize, StartTransaction, MeterValues and StopTransaction, plus
-  2.0.1 Authorize and TransactionEvent Started/Updated/Ended.
-- Transaction identifiers and physical evidence are correlated to a **pre-existing authorized,
-  user-owned charging session**, registered token and a unique physical port.
-  Unmatched or orphan events must never create a paid session.
-- Cumulative energy readings are stored as whole Wh with monotonicity, replay,
-  physical-connector mapping and row/transaction locking.
-- Internal simulator evidence persists physical start/meter/end transitions and
-  stays independent of payment collection.
-- Optional encrypted command outbox creates charger commands and outbox events
-  after explicit ownership, authorization, charger capability and heartbeat checks.
-  Unknown network outcomes are reconciled, not blindly retried.
-- Decimal-safe energy/time/flat quote calculator and idempotent **DRAFT only**
-  invoice preparation from physically completed sessions and immutable tariff snapshots.
-- Disposable database/WebSocket regression tests run through CI.
+## Existing architecture preserved
 
-## Intentionally not enabled / not production ready
-- Customer start/stop HTTP routes remain 503: create the authorization,
-  eligible funding hold, immutable tariff snapshot, session, command and outbox
-  in one validated transaction **before enabling any customer command**.
-- The internal outbox requires `OCPP_COMMAND_KEY_BASE64` (32 random bytes,
-  base64) and a dedicated worker. It must be used only by trusted internal code;
-  no public send-command endpoint exists. Crash recovery requires reconciliation.
-- Payment authorization, capture, refunds, wallet settlement and legal invoice
-  issuance are not implemented; a draft is not a bill sent to a customer.
-- Real charger compatibility, prolonged WSS interoperability, multi-instance
-  connection ownership/fencing, worker leadership, reconnect and unknown physical
-  outcome reconciliation require deployment/hardware verification.
-- A successful Vercel deployment proves only the HTTP build, **not** persistent WSS.
-  Production OCPP service needs a long-running TLS-enabled host and an explicit
-  hardware acceptance matrix.
+NestJS modular monolith, Prisma/PostgreSQL, authenticated charging sessions,
+wallet ledger, payment intents/methods, invoices, settlements and tax rules
+remain in place. **Card-provider payment capture is the later integration,
+not a reason to delete payment or billing logic.**
 
-Do not remove the 503 gates or merge a draft PR as feature-complete without
-funding, capability, hardware, reconciliation and operational acceptance tests.
+The customer deferred-charging path is explicitly enabled with
+`OCPP_CUSTOMER_START_ENABLED`, `OCPP_DEFERRED_BILLING_ENABLED`, and
+`OCPP_COMMAND_WORKER_ENABLED`. The customer-owned session authorization,
+ephemeral charger token, immutable tariff snapshot, encrypted command, and
+outbox event are committed atomically. Assigned tariff is used where possible;
+temporary fallback rate: **10 per kWh**, organization currency, **tax 0%**.
+Tax calculation and TaxRule data model remain for future admin configuration.
 
+On verified physical start/meter/end, energy and elapsed time are persisted.
+Only physical completion triggers invoice accrual. A durable outbox event
+records the need to bill; an idempotent worker creates/finishes any missing
+invoice and retries safely after restart. Invoice `ISSUED` amount is exposed
+as `outstandingBills` in `GET /api/v1/wallet`. This customer debt is
+separate from spendable `wallet.balance_cached`; **no fake wallet credit,
+wallet debit or captured card payment** is created. Future card capture pays
+these existing invoices through the retained settlement workflow.
 
-## Phase 3–6 implementation added after initial review
+## OCPP protocols and supported actions
 
-- `OcppCommandOutbox.enqueue` now requires an unexpired **CHARGING** payment intent and a matching provider payment authorization amount for REMOTE_START. It verifies the same payment hold and registered token again at dispatch time. A token alone is not sufficient funding.
-- `OcppCommandWorker` is **opt-in**, polls a bounded batch of locally booted charger connections, fences expired or previously dispatched commands as `UNKNOWN`, and never retries an unknown physical outcome.
-- Worker startup fails closed without `OCPP_COMMAND_KEY_BASE64` and both `OCPP_SINGLE_INSTANCE_GATEWAY_ACK=true` and `OCPP_PERSISTENT_RUNTIME_ACK=true`. Production direct WSS TLS files are required. These flags are operator attestations, not proof of production readiness.
-- `ChargingReconciliationService` raises one durable operator outbox event for stalled start/stop and disconnected charging sessions, without changing the physical state.
-- `POST /api/v1/charging/sessions/:id/stop` now has an opt-in implementation. It verifies session ownership, a physical transaction, charger readiness/capability, and atomically persists `STOP_REQUESTED`, a charger command, and an outbox event. It returns 503 unless **both** `OCPP_CUSTOMER_STOP_ENABLED` and `OCPP_COMMAND_WORKER_ENABLED` are true. An ACK is not transaction completion.
-- Database integration tests exercise payment-hold rejection, remote-command idempotency, orphan/expired commands, physical-stop state transitions, and reconciliation idempotency.
+Authenticated WebSocket negotiation selects `ocpp1.6` versus
+`ocpp2.0.1` only when it matches the registered/approved charger's version.
+Each uses the correct JSON schemas and version-specific payload adaptation.
 
-### Still outstanding (do not represent as fully completed)
-- Customer start still returns 503. End-to-end provider authorization, tariff assignment/snapshot, session creation, and command creation must be committed with strong funding guarantees.
-- No live provider capture, wallet settlement, legal tax invoice issuance, credit/reversal/refund workflow, or verified integration with an actual merchant account.
-- Real charging-station hardware, production multi-instance WSS leadership/lease fencing, operational runbooks, and interoperability testing remain external acceptance requirements. A green CI pipeline tests synthetic chargers, not real hardware.
+- OCPP 1.6J: BootNotification, Heartbeat, StatusNotification, Authorize,
+  StartTransaction, MeterValues, StopTransaction, outbound
+  RemoteStartTransaction and RemoteStopTransaction.
+- OCPP 2.0.1: BootNotification, Heartbeat, StatusNotification, Authorize,
+  TransactionEvent Started/Updated/Ended and outbound RequestStartTransaction
+  and RequestStopTransaction.
+- Request/response message correlation, CALLERROR, timeouts, command
+  idempotency, strict payload schemas and physical transaction evidence
+  are implemented. Command ACK never proves physical charging.
+- PostgreSQL charger leases, renewable fencing epochs, per-owner command
+  routing, unknown-outcome reconciliation and safe recovery of provably
+  never-sent starts are implemented and covered by synthetic DB/WS tests.
+
+**Not** a line-for-line clone of mikuso/ocpp-rpc or opencpo/opencpo-core;
+the former is an RPC transport reference and the latter additionally
+implements many protocol modules. Full firmware/diagnostic/smart-charge/
+certificate/charger-profile commands are **not** A-to-Z implemented yet.
+See [OCPP-REFERENCE-COVERAGE.md](OCPP-REFERENCE-COVERAGE.md) for audit.
+
+## Production/field gates
+
+Automated CI runs schema, TypeScript, security, live WebSocket, simulator,
+charging lifecycle, database, fencing and billing idempotency checks.
+It cannot prove physical charger interoperability, electrical safeguards,
+operational TLS/WSS hosting, merchant capture, or human on-call response.
+The PR remains draft until operators approve hardware staging and release.
+Vercel HTTP deployments must not be used as evidence of persistent WSS.
