@@ -44,7 +44,7 @@ export class AdminController {
     @Body() body: AdminUserStatusDto) { return this.actions.userStatus(this.actor(r), id, body.status); }
 
   @Post('organizations')
-  @ApiOperation({summary:'Onboard organization in DRAFT with secure defaults'})
+  @ApiOperation({summary:'Create organization in PENDING state with secure defaults; verify before activation'})
   createOrganization(@Req() r:AuthenticatedRequest,
     @Body() b:AdminOrganizationCreateDto){
     return this.configuration.createOrganization(this.actor(r),b);
