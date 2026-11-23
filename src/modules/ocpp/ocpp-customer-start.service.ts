@@ -1,0 +1,168 @@
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { Injectable } from '@nestjs/common';
+import { ApiException } from '../../common/api-exception.js';
+import { PrismaService } from '../../database/prisma.service.js';
+import { prepareNonBillableStartCommand } from './ocpp-command-outbox.service.js';
+
+/**
+ * Explicit FREE-pilot only: no payment, invoice, tariff charge or wallet writes.
+ * Never enables paid charging implicitly. Requires verified operator approval
+ * and a long-running, single-owner OCPP gateway.
+ */
+@Injectable()
+export class OcppCustomerStartService {
+  constructor(private readonly prisma: PrismaService) {}
+
+  async requestStart(userId: string, input: {
+    connectorId: string; vehicleId?: string; idempotencyKey: string;
+  }): Promise<{sessionId:string;commandId:string;status:'START_REQUESTED'}> {
+    if (process.env.OCPP_CUSTOMER_START_ENABLED !== 'true' ||
+        process.env.OCPP_NON_BILLABLE_PILOT_ENABLED !== 'true' ||
+        process.env.OCPP_COMMAND_WORKER_ENABLED !== 'true') {
+      throw new ApiException('CHARGING_INTEGRATION_UNAVAILABLE',
+        'Free pilot remote start is disabled on this charger gateway',503);
+    }
+    if (!/^[A-Za-z0-9:_-]{8,120}$/.test(input.idempotencyKey)) {
+      throw new ApiException('INVALID_IDEMPOTENCY_KEY','Invalid start key',400);
+    }
+    const now = new Date(), scopedKey = `REMOTE_START:${input.idempotencyKey}`;
+    return this.prisma.withPlatformTransaction(async (tx) => {
+      const user = await tx.user.findUnique({where:{id:userId},select:{status:true}});
+      if (user?.status !== 'ACTIVE') {
+        throw new ApiException('USER_INACTIVE','User not eligible to start charging',403);
+      }
+      // Lock charger target to serialize pilot starts for the same physical port.
+      const connector = await tx.connector.findUnique({where:{id:input.connectorId},
+        select:{id:true,organization_id:true,station_id:true,charging_device_id:true,
+          evse_id:true,connector_number:true,current_status:true,
+          evse:{select:{evse_numeric_id:true,status:true}},
+        },
+      });
+      if (!connector) throw new ApiException('CONNECTOR_NOT_FOUND','Connector not found',404);
+      await tx.$queryRaw`SELECT id FROM connectors WHERE id=${connector.id}::uuid FOR UPDATE`;
+      const previous = await tx.chargerCommand.findFirst({
+        where:{charging_device_id:connector.charging_device_id,idempotency_key:scopedKey},
+        select:{id:true,charging_session_id:true,requested_by_user_id:true,
+          command_payload:true,command_type:true},
+      });
+      if (previous) {
+        const session = previous.charging_session_id ?
+          await tx.chargingSession.findUnique({where:{id:previous.charging_session_id},
+            select:{user_id:true,connector_id:true,vehicle_id:true}}) : null;
+        if (!session || session.user_id !== userId ||
+            session.connector_id !== input.connectorId ||
+            session.vehicle_id !== (input.vehicleId ?? null) ||
+            previous.requested_by_user_id !== userId ||
+            previous.command_type !== 'REMOTE_START' ||
+            (previous.command_payload as {nonBillable?:boolean}).nonBillable !== true) {
+          throw new ApiException('IDEMPOTENCY_CONFLICT',
+            'Start key reused for a different charging request',409);
+        }
+        return {sessionId:previous.charging_session_id!,commandId:previous.id,
+          status:'START_REQUESTED' as const};
+      }
+      if (connector.current_status !== 'AVAILABLE' || connector.evse.status !== 'AVAILABLE') {
+        throw new ApiException('CONNECTOR_UNAVAILABLE','Connector is not available',409);
+      }
+      const device=await tx.chargingDevice.findUnique({
+        where:{id:connector.charging_device_id},
+        select:{protocol_version:true,commissioned_at:true,security_profile:true,
+          connection_status:true,last_heartbeat_at:true,
+          station:{select:{status:true,organization:{select:{status:true}}}},
+        },
+      });
+      if (!device || !device.commissioned_at || device.security_profile !== 2 ||
+          device.connection_status !== 'CONNECTED' || !device.last_heartbeat_at ||
+          now.getTime()-device.last_heartbeat_at.getTime()>180_000 ||
+          device.station.status !== 'ACTIVE' || device.station.organization.status !== 'ACTIVE' ||
+          !['1.6J','2.0.1'].includes(device.protocol_version)) {
+        throw new ApiException('CHARGER_NOT_READY','Charger is not commissioned and ready',503);
+      }
+      const capabilities = await tx.chargerCapability.findMany({where:{
+        charging_device_id:connector.charging_device_id,
+        capability_key:{in:['remoteStart','freeCharging']},
+        is_supported:true,verified_at:{not:null},
+      },select:{capability_key:true}});
+      if (!['remoteStart','freeCharging'].every(key =>
+        capabilities.some(c=>c.capability_key===key))) {
+        throw new ApiException('FREE_PILOT_NOT_APPROVED',
+          'Free pilot and remote start require operator verification',503);
+      }
+      const conflict = await tx.chargingSession.findFirst({
+        where:{evse_id:connector.evse_id,status:{in:
+          ['PENDING','START_REQUESTED','CHARGING','STOP_REQUESTED']}},
+        select:{id:true},
+      });
+      if (conflict) throw new ApiException('EVSE_BUSY','EVSE is already reserved for active charging',409);
+      if (input.vehicleId) {
+        const vehicle=await tx.vehicle.findFirst({
+          where:{id:input.vehicleId,user_id:userId,status:'ACTIVE'},select:{id:true},
+        });
+        if (!vehicle) throw new ApiException('VEHICLE_NOT_FOUND','Active vehicle not found',404);
+      }
+      const occupied = await tx.reservation.findFirst({where:{
+        evse_id:connector.evse_id,status:{in:['CONFIRMED','ACTIVE']},
+        user_id:{not:userId},starts_at:{lte:now},ends_at:{gt:now},
+      },select:{id:true}});
+      if (occupied) throw new ApiException('RESERVED_FOR_ANOTHER_USER',
+        'EVSE has a current reservation for another user',409);
+
+      const version=device.protocol_version as '1.6J'|'2.0.1';
+      if (version==='2.0.1' && !connector.evse.evse_numeric_id) {
+        throw new ApiException('EVSE_NOT_CONFIGURED','OCPP 2.0.1 EVSE ID missing',409);
+      }
+      const sessionId=randomUUID(), commandId=randomUUID(), tokenId=randomUUID();
+      const authorizationId=randomUUID();
+      const token=randomBytes(10).toString('hex');
+      const expiresAt=new Date(now.getTime()+45*60_000);
+      const transactionRemoteId=version==='2.0.1' ?
+        (await tx.$queryRaw<Array<{id:number}>>`SELECT nextval('ocpp201_remote_start_id_seq')::integer AS id`)[0]?.id
+        : undefined;
+      const envelope=prepareNonBillableStartCommand({
+        commandId,sessionId,token,version,connectorNumber:connector.connector_number,
+        evseNumericId:connector.evse.evse_numeric_id,
+        remoteStartId:transactionRemoteId,
+      });
+      await tx.chargingToken.create({data:{
+        id:tokenId,user_id:userId,token_uid_hash:createHash('sha256').update(token).digest('hex'),
+        token_type:'APP',issuer_organization_id:connector.organization_id,
+        status:'ACTIVE',valid_from:now,valid_until:expiresAt,
+      }});
+      await tx.chargingAuthorization.create({data:{
+        id:authorizationId,user_id:userId,charging_token_id:tokenId,
+        organization_id:connector.organization_id,station_id:connector.station_id,
+        charging_device_id:connector.charging_device_id,evse_id:connector.evse_id,
+        connector_id:connector.id,vehicle_id:input.vehicleId,
+        authorization_method:'APP',status:'AUTHORIZED',authorized_at:now,
+        expires_at:expiresAt,
+      }});
+      await tx.chargingSession.create({data:{
+        id:sessionId,organization_id:connector.organization_id,user_id:userId,
+        vehicle_id:input.vehicleId,station_id:connector.station_id,
+        charging_device_id:connector.charging_device_id,evse_id:connector.evse_id,
+        connector_id:connector.id,charging_token_id:tokenId,
+        authorization_id:authorizationId,status:'START_REQUESTED',start_source:'APP',
+      }});
+      await tx.chargerCommand.create({data:{
+        id:commandId,organization_id:connector.organization_id,
+        charging_device_id:connector.charging_device_id,charging_session_id:sessionId,
+        command_type:'REMOTE_START',protocol_version:version,
+        command_payload:envelope,status:'PENDING',idempotency_key:scopedKey,
+        requested_by_user_id:userId,requested_at:now,
+        expires_at:new Date(now.getTime()+30_000),
+      }});
+      await tx.chargingSessionEvent.create({data:{
+        organization_id:connector.organization_id,charging_session_id:sessionId,
+        event_type:'START_REQUESTED',previous_status:'PENDING',new_status:'START_REQUESTED',
+        event_data:{eventKey:`user-start:${commandId}`,commandId,nonBillable:true},
+        occurred_at:now,source:'APP',
+      }});
+      await tx.outboxEvent.create({data:{
+        aggregate_type:'CHARGER_COMMAND',aggregate_id:commandId,
+        event_type:'CHARGER_COMMAND_QUEUED',payload:{commandId},
+        occurred_at:now,
+      }});
+      return {sessionId,commandId,status:'START_REQUESTED' as const};
+    });
+  }
+}
