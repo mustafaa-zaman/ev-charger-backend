@@ -70,8 +70,8 @@ export class InvoicesService {
     const row = await this.prisma.withRlsContext({ userId }, (tx) => tx.invoice.findFirst({
       where:{id,user_id:userId},select:{
         invoice_number:true,currency:true,status:true,issued_at:true,
-        subtotal:true,tax_total:true,grand_total:true,billing_snapshot:true,
-        organization:{select:{name:true}},
+        organization_id:true,subtotal:true,tax_total:true,grand_total:true,
+        billing_snapshot:true,
         invoice_items:{select:{description:true,quantity:true,unit_price:true,
           line_total:true},orderBy:{id:'asc'}},
         invoice_settlements:{select:{amount_applied:true}},
@@ -87,9 +87,16 @@ export class InvoicesService {
     const snapshot=row.billing_snapshot as {
       tariff?:{legal?:{supplierName?:string}}
     }|null;
+    // Ownership was checked under user RLS above. Load the legal supplier
+    // separately so an unrelated org read-policy cannot break PDF delivery.
+    const supplier=await this.prisma.withPlatformTransaction(tx=>
+      tx.organization.findUnique({where:{id:row.organization_id},
+        select:{name:true,legal_name:true}}));
+    if(!supplier)throw new ApiException('INVOICE_SUPPLIER_NOT_FOUND',
+      'Invoice supplier unavailable',503);
     const bytes=renderInvoicePdf({
       number:row.invoice_number,issuedAt:row.issued_at,
-      supplier:snapshot?.tariff?.legal?.supplierName??row.organization.name,
+      supplier:snapshot?.tariff?.legal?.supplierName??supplier.legal_name??supplier.name,
       currency:row.currency,subtotal:row.subtotal.toFixed(6),
       tax:row.tax_total.toFixed(6),total:row.grand_total.toFixed(6),
       due:due.toFixed(6),status:row.status,
