@@ -402,6 +402,12 @@ try {
     assert.equal(await reconciliation.recoverNeverSent(),0);
     assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
       [ambiguous.sessionId])).rows[0].status,'START_REQUESTED');
+    await owner.query(`UPDATE charger_commands SET status='REJECTED',
+      error_code='CHARGER_REJECTED' WHERE id=$1`,[ambiguous.commandId]);
+    assert.equal(await rejected.reconcileRejected(),1);
+    assert.equal(await rejected.reconcileRejected(),0);
+    assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
+      [ambiguous.sessionId])).rows[0].status,'FAILED');
     assert.equal(Number((await owner.query('SELECT count(*)::int AS count FROM payments')).rows[0].count),
       beforePayments);
     assert.equal(Number((await owner.query('SELECT count(*)::int AS count FROM invoices')).rows[0].count),
