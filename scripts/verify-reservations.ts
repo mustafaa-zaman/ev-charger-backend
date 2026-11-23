@@ -124,6 +124,14 @@ try{
     assert.equal(sent.find(x=>x.version==='2.0.1')?.action,'ReserveNow');
     assert.equal((await reservations.get(user,free.id)).status,'CONFIRMED');
     assert.equal((await reservations.get(user,paid.id)).status,'CONFIRMED');
+    assert.equal(await reservations.remind(40),2);
+    assert.equal(await reservations.remind(40),0);
+    const myNotices=await reservations.notifications(user);
+    assert.equal(myNotices.filter(x=>x.event_type==='RESERVATION_REMINDER').length,2);
+    assert.equal((await reservations.notifications(other)).length,0);
+    assert.equal((await owner.query(`SELECT count(*)::int AS count FROM outbox_events
+      WHERE event_type='RESERVATION_REMINDER_DUE'`)).rows[0].count,2);
+    console.log('PASS owner-scoped reminder feed, durable outbox and idempotent reminders');
     assert.equal((await owner.query(`SELECT count(*)::int AS count FROM invoices WHERE
       reservation_id=$1`,[free.id])).rows[0].count,0);
     const bill=(await owner.query(`SELECT id,status,grand_total,tax_total FROM invoices
