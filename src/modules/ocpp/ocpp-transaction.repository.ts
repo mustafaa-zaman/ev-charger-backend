@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../../database/prisma.service.js';
 import { Prisma } from '../../generated/prisma/client.js';
+import { sanitizedOcppAudit } from './ocpp-audit.js';
 import type { ChargerIdentity } from './ocpp.types.js';
 import type { PhysicalMeterSample } from './transaction-evidence.js';
 
@@ -8,7 +9,7 @@ export class UnmatchedTransactionEvidenceError extends Error {}
 
 export interface MeterEvidenceBatch {
   protocolTransactionId: string;
-  connectorNumber: number;
+  connectorNumber?: number;
   evseNumericId?: number;
   samples: PhysicalMeterSample[];
 }
@@ -18,6 +19,51 @@ export interface MeterEvidenceBatch {
 @Injectable()
 export class OcppTransactionRepository {
   constructor(private readonly prisma: PrismaService) {}
+
+  /** Standalone 2.0.1 MeterValues is valid even without an active charging
+   * session. Unattributed station telemetry is audited but never billed.
+   */
+  async recordStandalone201(identity:ChargerIdentity,messageId:string,raw:unknown,
+    evseNumericId:number,samples:PhysicalMeterSample[]):Promise<void>{
+    if (evseNumericId>0 && samples.length) {
+      const sessions=await this.prisma.withPlatformTransaction(tx=>
+        tx.chargingSession.findMany({where:{
+          charging_device_id:identity.id,organization_id:identity.organizationId,
+          status:{in:['CHARGING','STOP_REQUESTED']},
+          connector:{evse:{evse_numeric_id:evseNumericId}},
+          protocol_transaction_id:{not:null},
+        },select:{protocol_transaction_id:true},take:2}));
+      if(sessions.length===1 && sessions[0]!.protocol_transaction_id){
+        await this.recordMeterEvidence(identity,messageId,'MeterValues',raw,{
+          protocolTransactionId:sessions[0]!.protocol_transaction_id!,
+          evseNumericId,samples,
+        });
+        return;
+      }
+    }
+    await this.prisma.withPlatformTransaction(async tx=>{
+      await tx.$queryRaw`SELECT 1 FROM (SELECT pg_advisory_xact_lock(
+        hashtextextended(${identity.id+':MeterValues:'+messageId},0))) AS locked`;
+      const previous=await tx.chargerEvent.findFirst({where:{
+        charging_device_id:identity.id,action:'MeterValues',
+        message_id:messageId,direction:'IN',
+      },select:{payload:true}});
+      const audit=sanitizedOcppAudit(raw);
+      if(previous){
+        if((previous.payload as {fingerprint?:string}).fingerprint !==
+            (audit as {fingerprint:string}).fingerprint) {
+          throw new UnmatchedTransactionEvidenceError('Telemetry message replay conflict');
+        }
+        return;
+      }
+      await tx.chargerEvent.create({data:{
+        organization_id:identity.organizationId,charging_device_id:identity.id,
+        protocol_version:identity.version,action:'MeterValues',
+        message_id:messageId,direction:'IN',payload:audit,
+        received_at:new Date(),processed_at:new Date(),processing_status:'PROCESSED',
+      }});
+    });
+  }
 
   async recordMeterEvidence(identity: ChargerIdentity, messageId: string, action: string,
     raw: unknown, evidence: MeterEvidenceBatch): Promise<void> {
@@ -34,13 +80,16 @@ export class OcppTransactionRepository {
         select: { payload: true },
       });
       if (prior) {
-        if (JSON.stringify(prior.payload) !== JSON.stringify(raw)) {
+        if ((prior.payload as {fingerprint?:string}).fingerprint !==
+            (sanitizedOcppAudit(raw) as {fingerprint:string}).fingerprint) {
           throw new UnmatchedTransactionEvidenceError('OCPP message ID reused with different payload');
         }
         return;
       }
       const connectors = await tx.connector.findMany({ where: {
-        charging_device_id: identity.id, connector_number: evidence.connectorNumber,
+        charging_device_id: identity.id,
+        ...(evidence.connectorNumber === undefined ? {} :
+          { connector_number: evidence.connectorNumber }),
         ...(evidence.evseNumericId === undefined ? {} :
           { evse: { evse_numeric_id: evidence.evseNumericId } }),
       }, select: { id: true }, take: 2 });
@@ -87,7 +136,7 @@ export class OcppTransactionRepository {
       const event = await tx.chargerEvent.create({ data: {
         organization_id: identity.organizationId, charging_device_id: identity.id,
         protocol_version: identity.version, action, message_id: messageId, direction: 'IN',
-        payload: raw as Prisma.InputJsonValue, received_at: new Date(), processed_at: new Date(),
+        payload: sanitizedOcppAudit(raw), received_at: new Date(), processed_at: new Date(),
         processing_status: 'PROCESSED',
       } });
       for (let i = 0; i < ordered.length; i++) {
