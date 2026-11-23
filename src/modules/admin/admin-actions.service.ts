@@ -48,7 +48,9 @@ export class AdminActionsService {
         no_show_behavior:body.noShowBehavior,
         reservation_fee:body.feeMode==='FREE'?'0':body.reservationFee,
         currency:body.currency,status:'ACTIVE',
-        slot_minutes:body.slotMinutes,late_cancellation_fee:body.lateCancellationFee,
+        slot_minutes:body.slotMinutes,
+        reservation_required:body.reservationRequired??false,
+        late_cancellation_fee:body.lateCancellationFee,
         no_show_fee:body.noShowFee};
       const policy=existing?
         await tx.reservationPolicy.update({where:{id:existing.id},data}):
