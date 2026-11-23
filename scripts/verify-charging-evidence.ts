@@ -181,7 +181,8 @@ try {
     process.env.OCPP_COMMAND_KEY_BASE64=randomBytes(32).toString('base64');
     const { OcppCommandOutbox } = await import('../dist/modules/ocpp/ocpp-command-outbox.service.js');
     const calls:{action:string;payload:unknown}[]=[];
-    const gateway={isLocalChargerReady:(_device:string,_version:string)=>true,
+    const gateway={localDeviceIds:()=>[ids.device],
+      isLocalChargerReady:(_device:string,_version:string)=>true,
       isLocalLeaseValid:async (_device:string,_version:string)=>true,
       sendCommand:async (_device:string,_version:string,action:string,payload:unknown)=>{
       calls.push({action,payload});return {status:'Accepted'};
@@ -291,7 +292,7 @@ try {
     assert.equal(Number((await owner.query('SELECT count(*)::int AS count FROM invoices')).rows[0].count),
       beforeInvoices);
     const callsBefore=calls.length;
-    await outbox.dispatch(initiated.commandId);
+    assert.equal(await outbox.drainLocalPending(1),1);
     assert.equal(calls.length,callsBefore+1);
     const freeToken=(calls[calls.length-1]!.payload as {idTag:string}).idTag;
     assert.match(freeToken,/^[a-f0-9]{20}$/);
