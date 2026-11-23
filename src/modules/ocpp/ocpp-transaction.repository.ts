@@ -151,10 +151,13 @@ export class OcppTransactionRepository {
         select: { status: true, start_meter_wh: true, organization_id: true,
           station_id: true, evse_id: true, connector_id: true,
           charging_device_id: true, protocol_transaction_id: true,
-          started_at:true,stopped_at:true,end_meter_wh:true } });
+          started_at:true,stopped_at:true,start_meter_wh:true,
+          end_meter_wh:true,energy_kwh:true } });
       const completed=current?.status==='COMPLETED';
       if (!current || !['CHARGING','STOP_REQUESTED','COMPLETED'].includes(current.status) ||
-          (completed && (current.end_meter_wh!==null || current.stopped_at===null)) ||
+          (completed && (current.stopped_at===null ||
+            current.energy_kwh!==null ||
+            (current.start_meter_wh!==null && current.end_meter_wh!==null))) ||
           current.protocol_transaction_id !== evidence.protocolTransactionId ||
           current.charging_device_id !== identity.id || current.connector_id !== connectorId) {
         throw new UnmatchedTransactionEvidenceError('Session changed during ingestion');
