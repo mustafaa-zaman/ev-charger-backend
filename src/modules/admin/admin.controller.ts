@@ -8,6 +8,12 @@ import { AdminListQueryDto, AdminOrganizationStatusDto, AdminReviewStatusDto,
 import { AdminReadService } from './admin-read.service.js';
 import { AdminActionsService } from './admin-actions.service.js';
 import { AdminAccessGuard } from './admin-access.guard.js';
+import { AdminConfigurationService } from './admin-configuration.service.js';
+import { AdminOrganizationCreateDto, AdminOrganizationSettingsDto,
+  AdminStationCreateDto, AdminStationUpdateDto, AdminStationHourDto,
+  AdminStationClosureDto, AdminChargerCreateDto, AdminHardwareCapabilityDto,
+  AdminEvseCreateDto, AdminConnectorCreateDto, AdminQrIssueDto,
+  AdminTariffCreateDto, AdminTariffAssignmentDto } from './admin-config.dto.js';
 
 @ApiTags('platform-admin')
 @ApiBearerAuth()
@@ -15,7 +21,9 @@ import { AdminAccessGuard } from './admin-access.guard.js';
 @UseGuards(AdminAccessGuard)
 @Controller({ path: 'admin', version: '1' })
 export class AdminController {
-  constructor(private readonly reads: AdminReadService, private readonly actions: AdminActionsService) {}
+  constructor(private readonly reads: AdminReadService,
+    private readonly actions: AdminActionsService,
+    private readonly configuration: AdminConfigurationService) {}
   private actor(request: AuthenticatedRequest) { return request.auth!.userId; }
 
   @Get('dashboard') @ApiOperation({ summary: 'Actual platform dashboard counts and recent sessions' })
@@ -33,6 +41,89 @@ export class AdminController {
   @Get('users/:id') user(@Req() r: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) { return this.reads.user(this.actor(r), id); }
   @Patch('users/:id/status') userStatus(@Req() r: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string,
     @Body() body: AdminUserStatusDto) { return this.actions.userStatus(this.actor(r), id, body.status); }
+
+  @Post('organizations')
+  @ApiOperation({summary:'Onboard organization in DRAFT with secure defaults'})
+  createOrganization(@Req() r:AuthenticatedRequest,
+    @Body() b:AdminOrganizationCreateDto){
+    return this.configuration.createOrganization(this.actor(r),b);
+  }
+  @Patch('organizations/:id/settings')
+  updateSettings(@Req() r:AuthenticatedRequest,
+    @Param('id',ParseUUIDPipe) id:string,
+    @Body() b:AdminOrganizationSettingsDto){
+    return this.configuration.settings(this.actor(r),id,b);
+  }
+  @Post('stations')
+  createStation(@Req() r:AuthenticatedRequest,
+    @Body() b:AdminStationCreateDto){
+    return this.configuration.createStation(this.actor(r),b);
+  }
+  @Patch('stations/:id')
+  updateStation(@Req() r:AuthenticatedRequest,
+    @Param('id',ParseUUIDPipe) id:string,
+    @Body() b:AdminStationUpdateDto){
+    return this.configuration.updateStation(this.actor(r),id,b);
+  }
+  @Post('stations/:id/hours')
+  addStationHours(@Req() r:AuthenticatedRequest,
+    @Param('id',ParseUUIDPipe) id:string,
+    @Body() b:AdminStationHourDto){
+    return this.configuration.setStationHour(this.actor(r),id,b);
+  }
+  @Post('stations/:id/closures')
+  addClosure(@Req() r:AuthenticatedRequest,
+    @Param('id',ParseUUIDPipe) id:string,
+    @Body() b:AdminStationClosureDto){
+    return this.configuration.addClosure(this.actor(r),id,b);
+  }
+  @Post('chargers')
+  provisionCharger(@Req() r:AuthenticatedRequest,
+    @Body() b:AdminChargerCreateDto){
+    return this.configuration.provisionCharger(this.actor(r),b);
+  }
+  @Post('chargers/:id/commission')
+  commissionCharger(@Req() r:AuthenticatedRequest,
+    @Param('id',ParseUUIDPipe) id:string){
+    return this.configuration.commissionCharger(this.actor(r),id);
+  }
+  @Post('chargers/:id/capabilities')
+  verifyCapability(@Req() r:AuthenticatedRequest,
+    @Param('id',ParseUUIDPipe) id:string,
+    @Body() b:AdminHardwareCapabilityDto){
+    return this.configuration.capability(this.actor(r),id,b);
+  }
+  @Post('chargers/:id/evses')
+  provisionEvse(@Req() r:AuthenticatedRequest,
+    @Param('id',ParseUUIDPipe) id:string,
+    @Body() b:AdminEvseCreateDto){
+    return this.configuration.addEvse(this.actor(r),id,b);
+  }
+  @Post('chargers/:id/connectors')
+  provisionConnector(@Req() r:AuthenticatedRequest,
+    @Param('id',ParseUUIDPipe) id:string,
+    @Body() b:AdminConnectorCreateDto){
+    return this.configuration.addConnector(this.actor(r),id,b);
+  }
+  @Post('qr')
+  issueQr(@Req() r:AuthenticatedRequest,@Body() b:AdminQrIssueDto){
+    return this.configuration.issueQr(this.actor(r),b);
+  }
+  @Post('qr/:id/revoke')
+  revokeQr(@Req() r:AuthenticatedRequest,
+    @Param('id',ParseUUIDPipe) id:string){
+    return this.configuration.revokeQr(this.actor(r),id);
+  }
+  @Post('tariffs')
+  createEnergyTariff(@Req() r:AuthenticatedRequest,
+    @Body() b:AdminTariffCreateDto){
+    return this.configuration.createEnergyTariff(this.actor(r),b);
+  }
+  @Post('tariffs/assignments')
+  assignTariff(@Req() r:AuthenticatedRequest,
+    @Body() b:AdminTariffAssignmentDto){
+    return this.configuration.assignTariff(this.actor(r),b);
+  }
 
   @Get('organizations') @ResponseMessage('Records fetched successfully')
   organizations(@Req() r: AuthenticatedRequest, @Query() q: AdminListQueryDto) { return this.reads.organizations(this.actor(r), q); }
