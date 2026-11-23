@@ -8,7 +8,7 @@ import type { InvoiceListQueryDto } from './invoices.dto.js';
 
 const select = { id: true, invoice_number: true, currency: true, status: true,
   subtotal: true, tax_total: true, discount_total: true, grand_total: true,
-  charging_session_id: true, issued_at: true, pdf_storage_key: true,
+  charging_session_id: true, reservation_id: true, issued_at: true, pdf_storage_key: true,
   invoice_items: { select: { id: true, description: true, item_type: true,
     quantity: true, unit_price: true, tax_rate: true, tax_amount: true, line_total: true } },
   invoice_settlements: { select: { id: true, amount_applied: true, applied_at: true } },
@@ -18,7 +18,8 @@ type Row = {
   id: string; invoice_number: string; currency: string; status: string;
   subtotal: { toString(): string }; tax_total: { toString(): string };
   discount_total: { toString(): string }; grand_total: { toString(): string; minus(v: unknown): Row['grand_total'] };
-  charging_session_id: string | null; issued_at: Date | null; pdf_storage_key: string | null;
+  charging_session_id: string | null; reservation_id: string | null;
+  issued_at: Date | null; pdf_storage_key: string | null;
   invoice_items: Array<{ id: string; description: string; item_type: string;
     quantity: { toString(): string }; unit_price: { toString(): string };
     tax_rate: { toString(): string }; tax_amount: { toString(): string }; line_total: { toString(): string } }>;
@@ -37,6 +38,9 @@ function response(row: Row, detail: boolean) {
     creditAmount: row.credit_notes.reduce((sum, c) => sum.plus(c.amount.toString()),
       new Prisma.Decimal(0)).toString(),
     outstandingAmount: outstanding.toString(), chargingSessionId: row.charging_session_id,
+    reservationId: row.reservation_id,
+    invoiceType: row.charging_session_id ? 'CHARGING' :
+      row.reservation_id ? 'RESERVATION' : 'OTHER',
     issuedAt: row.issued_at };
   return detail ? { ...base, items: row.invoice_items.map((i) => ({ id: i.id,
     description: i.description, itemType: i.item_type, quantity: i.quantity.toString(),
