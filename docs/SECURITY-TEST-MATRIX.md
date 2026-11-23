@@ -6,7 +6,7 @@ The ownership and negative-input entries include database side-effect snapshots.
 Other route-specific and concurrency coverage remains unproven;
 BLOCKED means the full security gate is incomplete.
 
-Routes: 122; anonymous denials: 102; admin role denials: 51.
+Routes: 123; anonymous denials: 103; admin role denials: 51.
 
 | Method | Route | Auth | Role | Anonymous test | Role test | Ownership | Negative input | Test reference | Full gate |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -76,6 +76,7 @@ Routes: 122; anonymous denials: 102; admin role denials: 51.
 | GET | `/api/v1/charging/sessions/{id}` | JWT | Authenticated | PASS: 401 | — | PASS: Customer B cannot read Customer A charging session | — | scripts/verify-customer-http.ts | BLOCKED: route-specific security cases incomplete |
 | GET | `/api/v1/stations/{stationId}/reservation-slots` | Public | — | — | — | — | — | — | BLOCKED: physical charger reservation acceptance not field-tested |
 | GET | `/api/v1/reservations` | JWT | Authenticated | PASS: 401 | — | PASS: Customer B reservations exclude Customer A reservation | — | scripts/verify-customer-http.ts | BLOCKED: route-specific security cases incomplete |
+| GET | `/api/v1/reservations/notifications` | JWT | Authenticated | PASS: 401 | — | Not assessed here | — | — | BLOCKED: route-specific security cases incomplete |
 | POST | `/api/v1/reservations` | JWT | Authenticated | PASS: 401 | — | Not assessed here | — | — | BLOCKED: physical charger reservation acceptance not field-tested |
 | GET | `/api/v1/reservations/{id}` | JWT | Authenticated | PASS: 401 | — | PASS: Customer B cannot read Customer A reservation | — | scripts/verify-customer-http.ts | BLOCKED: route-specific security cases incomplete |
 | POST | `/api/v1/reservations/{id}/cancel` | JWT | Authenticated | PASS: 401 | — | Not assessed here | — | — | BLOCKED: physical charger reservation acceptance not field-tested |
