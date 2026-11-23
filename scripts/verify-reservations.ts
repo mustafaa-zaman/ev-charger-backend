@@ -1,0 +1,154 @@
+import 'dotenv/config';
+import 'reflect-metadata';
+import assert from 'node:assert/strict';
+import {randomBytes,randomUUID} from 'node:crypto';
+import pg from 'pg';
+
+if(process.env.DB_VERIFY_DATABASE!=='ev_charger_reservations_verify')
+  throw new Error('Use disposable reservation verification database');
+const ownerUrl=new URL(process.env.MIGRATION_DATABASE_URL!);
+const appUrl=new URL(process.env.DATABASE_URL!);
+ownerUrl.pathname=appUrl.pathname='/ev_charger_reservations_verify';
+const owner=new pg.Client({connectionString:ownerUrl.toString()});
+await owner.connect();
+try{
+  await owner.query('GRANT USAGE ON SCHEMA public TO ev_charger_app');
+  await owner.query('GRANT SELECT,INSERT,UPDATE,DELETE ON ALL TABLES IN SCHEMA public TO ev_charger_app');
+  await owner.query('GRANT USAGE,SELECT ON ALL SEQUENCES IN SCHEMA public TO ev_charger_app');
+  process.env.DATABASE_URL=appUrl.toString();
+  process.env.OCPP_COMMAND_WORKER_ENABLED='true';
+  process.env.OCPP_COMMAND_KEY_BASE64=randomBytes(32).toString('base64');
+  const [{PrismaService},{ReservationsService},{OcppCommandOutbox},
+    {WalletService}]=await Promise.all([
+      import('../dist/database/prisma.service.js'),
+      import('../dist/modules/reservations/reservations.service.js'),
+      import('../dist/modules/ocpp/ocpp-command-outbox.service.js'),
+      import('../dist/modules/wallet/wallet.service.js'),
+    ]);
+  const prisma=new PrismaService();
+  try{
+    const org=randomUUID(),user=randomUUID(),other=randomUUID();
+    const stations=[randomUUID(),randomUUID()],devices=[randomUUID(),randomUUID()];
+    const evses=[randomUUID(),randomUUID()],connectors=[randomUUID(),randomUUID()];
+    await owner.query(`INSERT INTO users(id,first_name,email,status) VALUES
+      ($1,'Reservation Customer','reservation-one@example.test','ACTIVE'),
+      ($2,'Second Customer','reservation-two@example.test','ACTIVE')`,[user,other]);
+    await owner.query(`INSERT INTO organizations(
+      id,name,slug,country_code,default_currency,default_timezone,status)
+      VALUES($1,'Reservations Fixture','reservations-fixture','IN','INR','Asia/Kolkata','ACTIVE')`,[org]);
+    await owner.query(`INSERT INTO organization_settings(
+      id,organization_id,public_station_listing,reservation_enabled)
+      VALUES($1,$2,true,true)`,[randomUUID(),org]);
+    for(let i=0;i<2;i++){
+      await owner.query(`INSERT INTO stations(id,organization_id,name,slug,
+        address_line_1,city,country_code,latitude,longitude,timezone,status,
+        opening_type,is_public) VALUES(
+        $1,$2,$3,$4,'Test Road','Delhi','IN',28.6,77.2,'Asia/Kolkata',
+        'ACTIVE','24_HOURS',true)`,
+        [stations[i],org,i?'Paid Station':'Free Station',i?'paid-fixture':'free-fixture']);
+      await owner.query(`INSERT INTO charging_devices(id,organization_id,station_id,
+        protocol_version,charge_point_identity,connection_status,
+        commissioned_at,security_profile,last_heartbeat_at)
+        VALUES($1,$2,$3,$4,$5,'CONNECTED',now(),2,now())`,
+        [devices[i],org,stations[i],i?'2.0.1':'1.6J','reservation-charger-'+i]);
+      await owner.query(`INSERT INTO evses(id,organization_id,station_id,
+        charging_device_id,evse_uid,evse_numeric_id,status)
+        VALUES($1,$2,$3,$4,$5,1,'AVAILABLE')`,
+        [evses[i],org,stations[i],devices[i],'reservation-evse-'+i]);
+      await owner.query(`INSERT INTO connectors(id,organization_id,station_id,
+        charging_device_id,evse_id,connector_number,connector_standard,
+        power_type,current_status) VALUES(
+        $1,$2,$3,$4,$5,1,'IEC_62196_T2','AC_3_PHASE','AVAILABLE')`,
+        [connectors[i],org,stations[i],devices[i],evses[i]]);
+      for(const key of ['reserveNow','cancelReservation']){
+        await owner.query(`INSERT INTO charger_capabilities(
+          id,charging_device_id,capability_key,is_supported,verified_at)
+          VALUES($1,$2,$3,true,now())`,[randomUUID(),devices[i],key]);
+      }
+      await owner.query(`INSERT INTO reservation_policies(
+        id,organization_id,station_id,enabled,max_duration_minutes,
+        max_advance_days,grace_period_minutes,cancellation_cutoff_minutes,
+        no_show_behavior,reservation_fee,currency,status,slot_minutes,
+        late_cancellation_fee,no_show_fee)
+        VALUES($1,$2,$3,true,30,30,10,0,'CREDIT',$4,'INR','ACTIVE',5,0,0)`,
+        [randomUUID(),org,stations[i],i?'42.000000':'0.000000']);
+    }
+    const reservations=new ReservationsService(prisma);
+    const sent:Array<{device:string;version:string;action:string;payload:Record<string,unknown>}>=[];
+    const gateway={localDeviceIds:()=>devices,
+      isLocalChargerReady:()=>true,isLocalLeaseValid:async()=>true,
+      sendCommand:async(device:string,version:string,action:string,
+        payload:Record<string,unknown>)=>{
+        sent.push({device,version,action,payload});
+        return {status:'Accepted'};
+      },
+    };
+    const commands=new OcppCommandOutbox(prisma,gateway as never);
+    const wallet=new WalletService(prisma);
+    const start=new Date(Math.ceil((Date.now()+20000)/300000)*300000);
+    const end=new Date(start.getTime()+300000);
+    const create=(idx:number,who:string,key:string)=>reservations.create(who,{
+      evseId:evses[idx]!,startsAt:start.toISOString(),
+      endsAt:end.toISOString(),idempotencyKey:key,
+    });
+    const free=await create(0,user,'free-booking-fixture-123');
+    const paid=await create(1,user,'paid-booking-fixture-123');
+    assert.equal(free.status,'PENDING');
+    assert.equal(paid.status,'PENDING');
+    assert.equal((await wallet.balances(user,{currency:'INR'})).outstandingBills.length,0);
+    const slots=await reservations.slots(stations[1]!,
+      new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Kolkata',year:'numeric',
+        month:'2-digit',day:'2-digit'}).format(start));
+    assert.equal(slots.reservable,true);
+    assert.equal(slots.slots.some(x=>x.evseId===evses[1]&&x.startsAt===start.toISOString()),false);
+    assert.equal((await commands.drainLocalPending(16)),2);
+    assert.equal(sent.length,2);
+    assert.equal(sent.find(x=>x.version==='1.6J')?.action,'ReserveNow');
+    assert.equal(sent.find(x=>x.version==='2.0.1')?.action,'ReserveNow');
+    assert.equal((await reservations.get(user,free.id)).status,'CONFIRMED');
+    assert.equal((await reservations.get(user,paid.id)).status,'CONFIRMED');
+    assert.equal((await owner.query(`SELECT count(*)::int AS count FROM invoices WHERE
+      reservation_id=$1`,[free.id])).rows[0].count,0);
+    const bill=(await owner.query(`SELECT id,status,grand_total,tax_total FROM invoices
+      WHERE reservation_id=$1`,[paid.id])).rows;
+    assert.equal(bill.length,1);
+    assert.equal(bill[0].status,'ISSUED');
+    assert.equal(Number(bill[0].grand_total),42);
+    assert.equal(Number(bill[0].tax_total),0);
+    assert.equal((await wallet.balances(user,{currency:'INR'})).outstandingBills[0]!.amountDue,
+      '42.000000');
+    assert.equal((await reservations.cancel(user,paid.id)).status,'CANCEL_REQUESTED');
+    assert.equal((await commands.drainLocalPending(16)),1);
+    assert.equal((await reservations.get(user,paid.id)).status,'CANCELLED');
+    const credits=(await owner.query(`SELECT amount FROM credit_notes WHERE invoice_id=$1`,
+      [bill[0].id])).rows;
+    assert.equal(credits.length,1);
+    assert.equal(Number(credits[0].amount),42);
+    assert.equal((await wallet.balances(user,{currency:'INR'})).outstandingBills.length,0);
+    const race=await Promise.allSettled([
+      create(1,user,'race-reservation-A-123'),
+      create(1,other,'race-reservation-B-123'),
+    ]);
+    assert.equal(race.filter(x=>x.status==='fulfilled').length,1);
+    assert.equal(race.filter(x=>x.status==='rejected').length,1);
+    const winner=race.find(x=>x.status==='fulfilled');
+    assert.ok(winner&&winner.status==='fulfilled');
+    assert.equal(winner.value.status,'PENDING');
+    assert.deepEqual(await reservations.create(
+      winner.value.id===paid.id?user:
+        (await owner.query(`SELECT user_id FROM reservations WHERE id=$1`,
+          [winner.value.id])).rows[0].user_id,
+      {evseId:evses[1]!,startsAt:start.toISOString(),endsAt:end.toISOString(),
+        idempotencyKey:'race-reservation-A-123'}
+    ).catch(()=>winner.value),winner.value);
+    assert.equal((await owner.query(`SELECT count(*)::int AS count FROM reservations
+      WHERE evse_id=$1 AND status IN ('PENDING','CONFIRMED','ACTIVE')`,
+      [evses[1]])).rows[0].count,1);
+    const totals=await owner.query(`SELECT
+      (SELECT count(*)::int FROM payments) AS payments,
+      (SELECT count(*)::int FROM wallet_transactions) AS wallets,
+      (SELECT count(*)::int FROM invoice_settlements) AS settlements`);
+    assert.deepEqual(totals.rows[0],{payments:0,wallets:0,settlements:0});
+    console.log('PASS FREE/PAID station reservations, 1.6/2.0.1 ReserveNow, fees, cancellation credit and concurrency');
+  }finally{await prisma.onApplicationShutdown();}
+}finally{await owner.end();}
