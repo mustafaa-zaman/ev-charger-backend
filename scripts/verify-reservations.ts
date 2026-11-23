@@ -75,11 +75,21 @@ try{
     }
     const reservations=new ReservationsService(prisma);
     const sent:Array<{device:string;version:string;action:string;payload:Record<string,unknown>}>=[];
+    let rejectNextReserve=false,rejectNextCancel=false,timeoutNextReserve=false;
     const gateway={localDeviceIds:()=>devices,
       isLocalChargerReady:()=>true,isLocalLeaseValid:async()=>true,
       sendCommand:async(device:string,version:string,action:string,
         payload:Record<string,unknown>)=>{
         sent.push({device,version,action,payload});
+        if(action==='ReserveNow'&&rejectNextReserve){
+          rejectNextReserve=false;return {status:'Rejected'};
+        }
+        if(action==='CancelReservation'&&rejectNextCancel){
+          rejectNextCancel=false;return {status:'Rejected'};
+        }
+        if(action==='ReserveNow'&&timeoutNextReserve){
+          timeoutNextReserve=false;throw new Error('Synthetic OCPP reservation timeout');
+        }
         return {status:'Accepted'};
       },
     };
@@ -211,6 +221,34 @@ try{
     assert.equal((await wallet.balances(user,{currency:'INR'})).outstandingBills[0]!.amountDue,
       '14.000000');
     console.log('PASS linked reservation idTag, physical completion, separate charging invoice and wallet debt');
+    const rejectedBooking=await create(0,user,'reserve-rejected-1234');
+    rejectNextReserve=true;
+    assert.ok(await commands.drainLocalPending(16)>=1);
+    assert.equal((await reservations.get(user,rejectedBooking.id)).status,'EXPIRED');
+    assert.equal((await owner.query(`SELECT count(*)::int AS count FROM invoices
+      WHERE reservation_id=$1`,[rejectedBooking.id])).rows[0].count,0);
+    const cancelledAfterRejection=await create(0,user,'cancel-after-rejection-1234');
+    assert.ok(await commands.drainLocalPending(16)>=1);
+    assert.equal((await reservations.get(user,cancelledAfterRejection.id)).status,'CONFIRMED');
+    rejectNextCancel=true;
+    const oldCancel=await reservations.cancel(user,cancelledAfterRejection.id);
+    assert.equal(oldCancel.status,'CANCEL_REQUESTED');
+    assert.ok(await commands.drainLocalPending(16)>=1);
+    assert.equal((await reservations.get(user,cancelledAfterRejection.id)).status,'CONFIRMED');
+    const retry=await reservations.cancel(user,cancelledAfterRejection.id);
+    assert.notEqual(retry.commandId,oldCancel.commandId);
+    assert.ok(await commands.drainLocalPending(16)>=1);
+    assert.equal((await reservations.get(user,cancelledAfterRejection.id)).status,'CANCELLED');
+    const uncertain=await create(0,user,'reserve-timeout-unknown-1234');
+    timeoutNextReserve=true;
+    assert.ok(await commands.drainLocalPending(16)>=1);
+    const unknown=(await owner.query(`SELECT status FROM charger_commands
+      WHERE idempotency_key=$1`,['RESERVE:'+uncertain.id])).rows[0].status;
+    assert.equal(unknown,'UNKNOWN');
+    assert.equal((await reservations.get(user,uncertain.id)).status,'PENDING');
+    assert.equal((await owner.query(`SELECT count(*)::int AS count FROM invoices
+      WHERE reservation_id=$1`,[uncertain.id])).rows[0].count,0);
+    console.log('PASS OCPP ReserveNow rejection/timeout and safe retry after CancelReservation rejection');
     const totals=await owner.query(`SELECT
       (SELECT count(*)::int FROM payments) AS payments,
       (SELECT count(*)::int FROM wallet_transactions) AS wallets,
