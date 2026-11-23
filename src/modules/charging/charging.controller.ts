@@ -1,6 +1,6 @@
 import { Body, Controller, Get, HttpCode, HttpStatus, Inject, Param, ParseUUIDPipe, Post, Query, Req, Sse, SseSignal, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
-import { ApiDataResponse, ApiErrorResponseDto, ResponseMessage, SkipResponseWrap } from '../../common/api-response.js';
+import { ApiDataResponse, ResponseMessage, SkipResponseWrap } from '../../common/api-response.js';
 import type { AuthenticatedRequest } from '../auth/access.guard.js';
 import { ChargingEventResponseDto, ChargingListQueryDto, ChargingSessionResponseDto,
   ChargingSummaryResponseDto, MeterValueResponseDto, QrResolvedResponseDto, QrResolveDto } from './charging.dto.js';
