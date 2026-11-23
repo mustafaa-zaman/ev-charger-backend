@@ -31,3 +31,53 @@ Required production environment:
 PostgreSQL ownership leases enable multiple WSS gateway nodes with per-charger fencing. Multi-node reconnect behavior requires a multi-process integration test; cross-node physical command delivery relies on reconnecting chargers to an eligible node and can be delayed until ownership changes. Charger-specific firmware quirks and operational commissioning still require actual hardware testing. A passing CI run validates a simulator, not the electrical field test.
 
 Do not enable free-pilot mode on a production paid charger. Operator controls and emergency procedures supersede backend commands.
+
+## Multi-instance production software behavior (PostgreSQL ownership)
+
+The gateway uses `ocpp_connection_leases` (schema migration
+`20261123003000_ocpp_connection_leases`). Each physical charger gets a
+durable, expiring ownership epoch. Two replicas cannot simultaneously claim
+the same live charger: a second WebSocket is rejected with close code 1013.
+A reconnect on the same owner increments the epoch and fences its old socket.
+The owner renews every 10 seconds against a 30-second lease. Every charger
+message validates ownership; durable worker commands also verify the current
+lease immediately before sending. Expired owners are reaped without clearing
+a newer owner's CONNECTED device projection.
+
+The load balancer may distribute new connections across persistent WSS nodes,
+but it must preserve each open WebSocket. Failed/denied connections must retry
+with jitter after the lease expiry; avoid fast reconnect loops. Commands are
+picked up by the worker on the node holding the boot-accepted charger socket.
+A crashed node's SENDING/UNKNOWN physical commands are **never replayed**
+without new physical evidence. Each node needs access to the same Postgres,
+same command encryption key and identical charger authentication secrets.
+
+## Recovery and monitoring
+
+The worker processes bounded pending-command batches and runs an idempotent
+physical-reconciliation scan. A `START_REQUESTED` session can automatically
+become FAILED and its temporary token revoked **only when every persisted
+REMOTE_START command is provably never sent**, with no physical start event.
+All unknown post-send outcomes, charging disconnects, and missing stop
+confirmations remain under manual/device-side reconciliation and must not be
+automatically marked COMPLETED or FAILED.
+
+`GET /api/v1/admin/ocpp/operations` is restricted by the platform
+SUPER_ADMIN guard. It reports active/expired gateway leases, pending/unknown
+commands, reconciliation backlog and active physical sessions without
+exposing raw charger credentials. The worker emits structured JSON-style
+Nest logger summaries once per minute, warning when any unresolved or expired
+counter is nonzero. Configure your log pipeline to page operators on repeated
+warnings, high UNKNOWN counts or accumulating reconciliation events.
+This repository does not provision an external observability vendor or
+automatic on-call paging.
+
+## Synthetic checks versus field acceptance
+
+CI runs real PostgreSQL contention tests with independent lease service
+instances, stale-owner release checks, expiry cleanup, simultaneous claims,
+and a second NestJS gateway competing for a live OCPP WebSocket. These
+checks establish the implemented software invariants, **not** an
+end-to-end staging cluster deployment or charger hardware acceptance.
+Hardware-specific timeout, failover and power-control certifications remain
+site/operator tasks.
