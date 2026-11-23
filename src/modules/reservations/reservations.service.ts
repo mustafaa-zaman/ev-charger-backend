@@ -381,11 +381,13 @@ export class ReservationsService {
       if(booking.status==='CANCELLED')return {reservationId:id,status:'CANCELLED'};
       if(['ACTIVE','COMPLETED','EXPIRED','NO_SHOW'].includes(booking.status))
         throw new ApiException('RESERVATION_NOT_CANCELLABLE','Booking no longer cancellable',409);
-      const previousCancel=await tx.chargerCommand.findFirst({where:{
+      const cancellations=await tx.chargerCommand.findMany({where:{
         charging_device_id:booking.charging_device_id,
-        idempotency_key:'CANCEL_RES:'+id},select:{id:true}});
-      if(previousCancel)return {reservationId:id,status:'CANCEL_REQUESTED',
-        commandId:previousCancel.id};
+        idempotency_key:{startsWith:'CANCEL_RES:'+id},
+      },select:{id:true,status:true},orderBy:[{requested_at:'desc'},{id:'desc'}]});
+      const latest=cancellations[0];
+      if(latest && latest.status!=='REJECTED')
+        return {reservationId:id,status:'CANCEL_REQUESTED',commandId:latest.id};
       if(booking.status==='PENDING'){
         const reserve=await tx.chargerCommand.findFirst({where:{
           charging_device_id:booking.charging_device_id,
@@ -423,7 +425,9 @@ export class ReservationsService {
         command_payload:{action:'CancelReservation',reservationId:id,
           ocppReservationId:snapshot.ocppReservationId,
           connectorNumber:0,evseNumericId:null,expiresAt:booking.ends_at.toISOString()},
-        status:'PENDING',idempotency_key:'CANCEL_RES:'+id,
+        status:'PENDING',
+        idempotency_key:'CANCEL_RES:'+id+(cancellations.length?
+          ':retry'+cancellations.length:''),
         requested_by_user_id:userId,requested_at:new Date(),
         expires_at:booking.ends_at,
       }});
