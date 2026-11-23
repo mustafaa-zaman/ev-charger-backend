@@ -25,6 +25,7 @@ export class ChargingEvidenceStore {
         where: { id: evidence.sessionId },
         select: { id: true, status: true, organization_id: true, station_id: true,
           charging_device_id: true, evse_id: true, connector_id: true, authorization_id: true,
+          reservation_id: true,
           protocol_transaction_id: true, started_at: true, start_meter_wh: true },
       });
       if (!session || session.organization_id !== evidence.port.organizationId ||
@@ -122,6 +123,27 @@ export class ChargingEvidenceStore {
         updates.failure_reason = evidence.reason;
       }
       await tx.chargingSession.update({ where: { id: session.id }, data: updates });
+      if(evidence.type==='TRANSACTION_ENDED' && session.reservation_id){
+        const moved=await tx.reservation.updateMany({
+          where:{id:session.reservation_id,status:'ACTIVE'},
+          data:{status:'COMPLETED'},
+        });
+        if(moved.count){
+          await tx.reservationEvent.create({data:{
+            reservation_id:session.reservation_id,
+            event_type:'RESERVATION_CHARGING_COMPLETED',
+            previous_status:'ACTIVE',new_status:'COMPLETED',
+            event_data:{sessionId:session.id},
+            occurred_at:evidence.occurredAt,
+          }});
+          await tx.outboxEvent.create({data:{
+            aggregate_type:'RESERVATION',aggregate_id:session.reservation_id,
+            event_type:'RESERVATION_CONSUMED',
+            payload:{reservationId:session.reservation_id,sessionId:session.id},
+            occurred_at:new Date(),
+          }});
+        }
+      }
       if (evidence.type === 'TRANSACTION_ENDED' && billableMeter) {
         await tx.outboxEvent.create({data:{
           aggregate_type:'CHARGING_SESSION',aggregate_id:session.id,
