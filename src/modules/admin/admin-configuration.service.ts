@@ -120,13 +120,19 @@ export class AdminConfigurationService {
     return this.prisma.withVerifiedPlatformTransaction(actor,async tx=>{
       const station=await tx.station.findUnique({where:{id},select:{organization_id:true}});
       if(!station)throw new ApiException('STATION_NOT_FOUND','Station missing',404);
-      await tx.stationOperatingHour.deleteMany({where:{station_id:id,
-        day_of_week:b.dayOfWeek,valid_from:null,valid_until:null}});
-      const hour=await tx.stationOperatingHour.create({data:{
-        station_id:id,day_of_week:b.dayOfWeek,is_closed:b.isClosed,
-        ...(b.isClosed?{}:{opens_at:new Date('1970-01-01T'+b.opensAt+':00Z'),
-          closes_at:new Date('1970-01-01T'+b.closesAt+':00Z')}),
-      }});
+      const current=await tx.stationOperatingHour.findMany({where:{
+        station_id:id,day_of_week:b.dayOfWeek,valid_from:null,valid_until:null},
+        select:{id:true},take:2});
+      if(current.length>1)throw new ApiException('STATION_HOURS_AMBIGUOUS',
+        'Resolve duplicate default hours manually before changing schedule',409);
+      const data={is_closed:b.isClosed,
+        opens_at:b.isClosed?null:new Date('1970-01-01T'+b.opensAt+':00Z'),
+        closes_at:b.isClosed?null:new Date('1970-01-01T'+b.closesAt+':00Z')};
+      const hour=current[0]?await tx.stationOperatingHour.update({
+        where:{id:current[0].id},data}):
+        await tx.stationOperatingHour.create({data:{
+          station_id:id,day_of_week:b.dayOfWeek,...data,
+        }});
       await this.audit(tx,actor,station.organization_id,'ADMIN_STATION_HOURS',
         'STATION',id,{dayOfWeek:hour.day_of_week,isClosed:hour.is_closed});
       return {id:hour.id,stationId:id,dayOfWeek:hour.day_of_week};
