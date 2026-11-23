@@ -513,6 +513,7 @@ try {
       await import('../dist/modules/ocpp/ocpp-operations.service.js');
     const metrics=new OcppOperationsService(prisma);
     assert.equal((await metrics.snapshot()).completedUnbilledMeterSessions,1);
+    assert.equal((await metrics.snapshot()).completedUninvoicedSessions,1);
     assert.equal((await owner.query('SELECT count(*)::int AS count FROM invoices WHERE charging_session_id=$1',
       [gapSession])).rows[0].count,0);
     const { OcppTransactionRepository } =
@@ -545,6 +546,7 @@ try {
     assert.equal(await rejected.recoverMissingMeters(),0);
     assert.equal((await metrics.snapshot()).completedUnbilledMeterSessions,0);
     assert.equal(await accrual.recoverMissing(),1);
+    assert.equal((await metrics.snapshot()).completedUninvoicedSessions,0);
     const restored=await accrual.accrue(gapSession);
     assert.equal(restored.amount,'8.050000'); // 1.15 kWh * 7 in snapshot
     assert.equal((await owner.query(`SELECT count(*)::int AS count FROM invoices
