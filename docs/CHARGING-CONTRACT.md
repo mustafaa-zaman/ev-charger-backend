@@ -25,3 +25,16 @@ This contract governs future charging control. Customer QR resolution and owned 
 The simulator has explicit `begin`, `meter`, `finish`, `fault` and online/offline controls. A start or stop acknowledgement does not emit physical proof. Test mode must never call a real payment gateway or hardware. Future charging orchestration must persist simulator evidence through the same path as normalized OCPP evidence. No simulator device allowlist or extra environment configuration was added in this stage.
 
 OCA's [OCPP 1.6/2.0.1 message mapping](https://openchargealliance.org/wp-content/uploads/2024/01/ocpp_and_filling_stations-v1_0.pdf) maps 1.6 `RemoteStartTransaction`, `StartTransaction`, `MeterValues`, `StopTransaction` to the corresponding 2.0.1 request and `TransactionEvent` flow. Adapters translate these wire messages into this contract; protocol message names never enter the customer API.
+
+## Implementation update — non-billable pilot (2026-11-23)
+
+This contract's opening historical description predates the authenticated OCPP lifecycle and free-pilot start implementation. The current PR provides inbound OCPP 1.6J/2.0.1 physical transaction evidence, persisted simulator lifecycle, durable encrypted command outbox, feature-gated customer stop, and a feature-gated **non-billable pilot customer start**.
+
+The non-billable pilot requires four flags to be enabled explicitly:
+`OCPP_NON_BILLABLE_PILOT_ENABLED`, `OCPP_CUSTOMER_START_ENABLED`,
+`OCPP_COMMAND_WORKER_ENABLED`, and the worker's persistent single-owner/TLS requirements. The charger itself must be commissioned, online and approved with `remoteStart` and `freeCharging` capabilities. The pilot starts a user-owned session with a short-lived hashed APP charger token and encrypted pending command in one database transaction, with **no payment or invoice creation**.
+
+The commercial paid charging flow is not enabled. Never use free pilot activation on an installation requiring payment; a verified financial hold remains a separate requirement of the normal command path. Customer API acknowledges an enqueued request rather than energy transfer. State `COMPLETED` requires authenticated, matching physical stop evidence.
+
+See [OCPP pilot deployment & hardware acceptance](OCPP-PILOT-DEPLOYMENT.md) for WSS hosting and electrical acceptance prerequisites. Only a persistent single-owner host is supported for outbound command execution in this PR. Field hardware, reconnect/failover and electrical safety approval cannot be inferred from CI.
+
