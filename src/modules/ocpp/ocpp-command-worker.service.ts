@@ -1,6 +1,7 @@
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { OcppCommandOutbox } from './ocpp-command-outbox.service.js';
 import { ChargingReconciliationService } from '../charging/charging-reconciliation.service.js';
+import { OcppOperationsService } from './ocpp-operations.service.js';
 
 // Opt-in to avoid multiple instances sending on a shared queue before
 // production-grade per-charger ownership and worker coordination is configured.
@@ -10,9 +11,11 @@ export class OcppCommandWorker implements OnModuleInit, OnModuleDestroy {
   private timer?: ReturnType<typeof setInterval>;
   private busy = false;
   private closed = false;
+  private lastMetricsAt = 0;
 
   constructor(private readonly outbox: OcppCommandOutbox,
-    private readonly sessions: ChargingReconciliationService) {}
+    private readonly sessions: ChargingReconciliationService,
+    private readonly operations: OcppOperationsService) {}
 
   onModuleInit(): void {
     if (process.env.OCPP_COMMAND_WORKER_ENABLED !== 'true') return;
@@ -43,6 +46,16 @@ export class OcppCommandWorker implements OnModuleInit, OnModuleDestroy {
       await this.outbox.reconcileExpired();
       await this.outbox.drainLocalPending(16);
       await this.sessions.scan(40);
+      if (Date.now() - this.lastMetricsAt >= 60_000) {
+        const stats = await this.operations.snapshot();
+        this.lastMetricsAt = Date.now();
+        if (stats.unknownCommands > 0 || stats.expiredGatewayLeases > 0 ||
+            stats.reconciliationBacklog > 0 || stats.stalledChargingSessions > 0) {
+          this.logger.warn({ message: 'OCPP operational reconciliation required', ...stats });
+        } else {
+          this.logger.log({ message: 'OCPP operational heartbeat', ...stats });
+        }
+      }
     } finally {
       this.busy = false;
     }
