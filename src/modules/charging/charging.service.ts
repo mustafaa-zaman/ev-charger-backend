@@ -32,8 +32,46 @@ export class ChargingService {
       select: { station_id: true, evse_id: true, connector_id: true },
     }));
     if (!row) throw new ApiException('QR_CODE_NOT_FOUND', 'QR code not found or inactive', 404);
-    return { stationId: row.station_id, evseId: row.evse_id,
-      connectorId: row.connector_id, canStart: false };
+    // Anonymous QR resolution can only promise public charger readiness,
+    // never authorization for a particular customer or a reserved slot.
+    const readiness=await this.prisma.withPlatformTransaction(async tx=>{
+      const connectors=await tx.connector.findMany({where:{
+        station_id:row.station_id,
+        ...(row.evse_id?{evse_id:row.evse_id}:{}),
+        ...(row.connector_id?{id:row.connector_id}:{}),
+        current_status:'AVAILABLE',evse:{status:'AVAILABLE'},
+      },select:{id:true,evse_id:true,charging_device_id:true},
+        orderBy:[{evse_id:'asc'},{connector_number:'asc'}],take:30});
+      for(const port of connectors){
+        const [device,active,booking]=await Promise.all([
+          tx.chargingDevice.findUnique({where:{id:port.charging_device_id},
+            select:{commissioned_at:true,security_profile:true,connection_status:true,
+              last_heartbeat_at:true,protocol_version:true,
+              charger_capabilities:{where:{capability_key:'remoteStart',
+                is_supported:true,verified_at:{not:null}},select:{id:true}}}}),
+          tx.chargingSession.findFirst({where:{evse_id:port.evse_id,
+            status:{in:['PENDING','START_REQUESTED','CHARGING','STOP_REQUESTED']}},
+            select:{id:true}}),
+          tx.reservation.findFirst({where:{evse_id:port.evse_id,
+            status:{in:['PENDING','CONFIRMED','ACTIVE']},
+            starts_at:{lte:new Date()},ends_at:{gt:new Date()}},select:{id:true}}),
+        ]);
+        if(device?.commissioned_at&&device.security_profile===2&&
+          device.connection_status==='CONNECTED'&&device.last_heartbeat_at&&
+          Date.now()-device.last_heartbeat_at.getTime()<180000&&
+          ['1.6J','2.0.1'].includes(device.protocol_version)&&
+          device.charger_capabilities.length&&!active&&!booking)
+          return {ready:true,connectorId:port.id,evseId:port.evse_id};
+      }
+      return {ready:false,connectorId:row.connector_id,evseId:row.evse_id};
+    });
+    const enabled=process.env.OCPP_CUSTOMER_START_ENABLED==='true'&&
+      process.env.OCPP_DEFERRED_BILLING_ENABLED==='true'&&
+      process.env.OCPP_COMMAND_WORKER_ENABLED==='true';
+    return {stationId:row.station_id,evseId:readiness.evseId,
+      connectorId:readiness.connectorId,canStart:enabled&&readiness.ready,
+      reasonCode:!enabled?'CHARGING_DISABLED':
+        readiness.ready?null:'CHARGER_OR_SLOT_UNAVAILABLE'};
   }
   start(): never {
     throw new ApiException('CHARGING_INTEGRATION_UNAVAILABLE',
