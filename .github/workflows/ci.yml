@@ -30,6 +30,19 @@ jobs:
         with:
           node-version: '22'
           cache: npm
+      - name: Resolve Unicode PDF dependency lock for review
+        run: |
+          npm install --package-lock-only --ignore-scripts --no-audit --no-fund
+          node --input-type=module <<'JS'
+          import { readFileSync } from 'node:fs';
+          import { execFileSync } from 'node:child_process';
+          const prior=JSON.parse(execFileSync('git',['show','HEAD:package-lock.json'],{encoding:'utf8'}));
+          const current=JSON.parse(readFileSync('package-lock.json','utf8'));
+          const changes=Object.fromEntries(Object.entries(current.packages).filter(
+            ([k,v])=>JSON.stringify(prior.packages[k])!==JSON.stringify(v)));
+          const deletes=Object.keys(prior.packages).filter(k=>!(k in current.packages));
+          console.log('LOCK_PATCH_START'+JSON.stringify({changes,deletes})+'LOCK_PATCH_END');
+          JS
       - run: npm ci
       - run: npm audit --omit=dev --audit-level=high
       - run: npx prisma validate
