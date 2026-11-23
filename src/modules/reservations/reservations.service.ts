@@ -50,14 +50,19 @@ export class ReservationsService {
     if(!calendarDate||!/^\d{4}-\d{2}-\d{2}$/.test(calendarDate)||
       Number.isNaN(Date.parse(calendarDate+'T00:00:00Z')))
       throw new ApiException('INVALID_DATE','Use YYYY-MM-DD for station local date',400);
-    const station=await this.prisma.withAnonymousTransaction(tx=>tx.station.findFirst({
-      where:{id:stationId,status:'ACTIVE',is_public:true},
-      select:{id:true,organization_id:true,timezone:true,opening_type:true,
-        organization:{select:{status:true}}},
-    }));
-    if(!station||station.organization.status!=='ACTIVE')
-      throw new ApiException('STATION_NOT_FOUND','Station not found',404);
     return this.prisma.withPlatformTransaction(async tx=>{
+      const station=await tx.station.findFirst({
+        where:{id:stationId,status:'ACTIVE',is_public:true},
+        select:{id:true,organization_id:true,timezone:true,opening_type:true,
+          organization:{select:{status:true}}},
+      });
+      if(!station||station.organization.status!=='ACTIVE')throw new ApiException(
+        'STATION_NOT_FOUND','Station not found',404);
+      const visibility=await tx.$queryRaw<Array<{allowed:boolean}>>`
+        SELECT ev_public_station_visible(${stationId}::uuid) AS allowed
+      `;
+      if(visibility[0]?.allowed!==true)throw new ApiException(
+        'STATION_NOT_FOUND','Station not publicly available',404);
       const [settings,specific,defaults]=await Promise.all([
         tx.organizationSetting.findUnique({where:{organization_id:station.organization_id},
           select:{reservation_enabled:true,public_station_listing:true}}),
