@@ -640,7 +640,8 @@ try {
   const routeRows: string[] = [];
   const adminListRoutes = new Set([
     '/api/v1/admin/users', '/api/v1/admin/organizations', '/api/v1/admin/stations',
-    '/api/v1/admin/chargers', '/api/v1/admin/charging/sessions',
+    '/api/v1/admin/chargers', '/api/v1/admin/reservations',
+    '/api/v1/admin/charging/sessions',
     '/api/v1/admin/payments', '/api/v1/admin/wallet/transactions',
     '/api/v1/admin/invoices', '/api/v1/admin/reviews',
     '/api/v1/admin/support/tickets', '/api/v1/admin/audit-logs',
