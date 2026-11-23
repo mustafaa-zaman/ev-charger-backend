@@ -386,6 +386,11 @@ try{
       idempotencyKey:'future-overlap-conflict-123',
     }));
     console.log('PASS active charger permits provisional future booking, forbids overlapping booking');
+    // End the earlier synthetic UNKNOWN-cancel fixture after testing it.
+    // It otherwise remains CONFIRMED and would legitimately appear in the
+    // next bounded EVSE lookup, masking this standalone index/window test.
+    await owner.query(`UPDATE reservations SET status='EXPIRED' WHERE id=$1`,
+      [unconfirmedCancel.id]);
     // After the synthetic physical session ends, test only selected EVSE +
     // active/near-future reservations, never the entire future calendar.
     await owner.query(`UPDATE charging_sessions SET status='COMPLETED' WHERE id=$1`,
