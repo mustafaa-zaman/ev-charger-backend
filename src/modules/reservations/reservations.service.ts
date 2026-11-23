@@ -339,6 +339,21 @@ export class ReservationsService {
       return paginated(rows.map(response), query.page, query.limit, total);
     });
   }
+  async history(userId:string,id:string){
+    return this.prisma.withRlsContext({userId},async tx=>{
+      const booking=await tx.reservation.findFirst({where:{id,user_id:userId},
+        select:{id:true}});
+      if(!booking)throw new ApiException('RESERVATION_NOT_FOUND',
+        'Reservation not found',404);
+      const events=await tx.reservationEvent.findMany({where:{reservation_id:id},
+        select:{id:true,event_type:true,previous_status:true,new_status:true,
+          occurred_at:true},orderBy:[{occurred_at:'asc'},{id:'asc'}],take:200});
+      return {reservationId:id,events:events.map(e=>({
+        id:e.id,type:e.event_type,previousStatus:e.previous_status,
+        newStatus:e.new_status,at:e.occurred_at,
+      }))};
+    });
+  }
   async get(userId: string, id: string) {
     const row = await this.prisma.withRlsContext({ userId }, (tx) => tx.reservation.findFirst({
       where: { id, user_id: userId }, select }));
