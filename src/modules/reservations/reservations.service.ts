@@ -131,14 +131,14 @@ export class ReservationsService {
     });
   }
   async create(userId:string,input:CreateReservationDto){
-    if(process.env.OCPP_COMMAND_WORKER_ENABLED!=='true')throw new ApiException(
-      'RESERVATION_INTEGRATION_UNAVAILABLE','Hardware reservation worker disabled',503);
     const start=new Date(input.startsAt),end=new Date(input.endsAt),now=new Date();
     if(!Number.isFinite(start.getTime())||!Number.isFinite(end.getTime())||
       start<=now||end<=start||end.getTime()-start.getTime()>86400000)
       throw new ApiException('INVALID_BOOKING_RANGE','Invalid reservation range',400);
     if(!/^[A-Za-z0-9:_-]{8,120}$/.test(input.idempotencyKey))
       throw new ApiException('INVALID_IDEMPOTENCY_KEY','Invalid booking key',400);
+    if(process.env.OCPP_COMMAND_WORKER_ENABLED!=='true')throw new ApiException(
+      'RESERVATION_INTEGRATION_UNAVAILABLE','Hardware reservation worker disabled',503);
     const code='R'+createHash('sha256').update(userId+':'+input.idempotencyKey)
       .digest('hex').slice(0,36);
     return this.prisma.withPlatformTransaction(async tx=>{
