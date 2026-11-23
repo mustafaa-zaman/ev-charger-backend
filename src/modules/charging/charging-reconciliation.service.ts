@@ -77,6 +77,69 @@ export class ChargingReconciliationService {
     return recovered;
   }
 
+  /**
+   * Explicit charger rejection is definitive for REMOTE_START, but a
+   * remote-stop rejection is NOT a physical stop. Revert STOP_REQUESTED
+   * to CHARGING only while the same physical transaction remains active.
+   * Unknown network outcomes are excluded entirely from this transition.
+   */
+  async reconcileRejected(limit = 40): Promise<number> {
+    const candidates = await this.prisma.withPlatformTransaction(tx =>
+      tx.chargerCommand.findMany({where:{status:'REJECTED',
+        error_code:'CHARGER_REJECTED',command_type:{in:['REMOTE_START','REMOTE_STOP']},
+        charging_session_id:{not:null}},
+        select:{id:true,charging_session_id:true,command_type:true},
+        orderBy:[{updated_at:'asc'},{id:'asc'}],take:limit,
+      }));
+    let changed=0;
+    for (const command of candidates) {
+      if (!command.charging_session_id) continue;
+      const didChange=await this.prisma.withPlatformTransaction(async tx=>{
+        const id=command.charging_session_id!;
+        await tx.$queryRaw`SELECT id FROM charging_sessions WHERE id=${id}::uuid FOR UPDATE`;
+        const session=await tx.chargingSession.findUnique({where:{id},
+          select:{id:true,status:true,organization_id:true,protocol_transaction_id:true,
+            charging_token_id:true,authorization_id:true}});
+        if (!session) return false;
+        const isStart=command.command_type==='REMOTE_START';
+        if (isStart ? session.status!=='START_REQUESTED' ||
+            session.protocol_transaction_id!==null :
+            session.status!=='STOP_REQUESTED' || !session.protocol_transaction_id) return false;
+        const physical=await tx.chargingSessionEvent.findFirst({where:{
+          charging_session_id:id,event_type:'TRANSACTION_STARTED'},select:{id:true}});
+        if (isStart && physical) return false;
+        const target=isStart?'FAILED':'CHARGING',now=new Date();
+        await tx.chargingSession.update({where:{id},data:{
+          status:target,...(isStart?{
+            failure_code:'CHARGER_REJECTED_START',
+            failure_reason:'Charger explicitly rejected remote start',
+          }:{})}});
+        if (isStart && session.charging_token_id) await tx.chargingToken.update({
+          where:{id:session.charging_token_id},data:{status:'REVOKED'}});
+        if (isStart && session.authorization_id) await tx.chargingAuthorization.update({
+          where:{id:session.authorization_id},data:{status:'EXPIRED'}});
+        await tx.chargingSessionEvent.create({data:{
+          organization_id:session.organization_id,charging_session_id:id,
+          event_type:isStart?'START_REJECTED':'STOP_REJECTED',
+          previous_status:isStart?'START_REQUESTED':'STOP_REQUESTED',
+          new_status:target,
+          event_data:{eventKey:`rejected-command:${command.id}`,commandId:command.id},
+          source:'SYSTEM',occurred_at:now,
+        }});
+        await tx.outboxEvent.create({data:{
+          aggregate_type:'CHARGING_SESSION',aggregate_id:id,
+          event_type:'CHARGING_COMMAND_REJECTED',
+          payload:{sessionId:id,commandId:command.id,action:command.command_type,
+            newStatus:target},
+          occurred_at:now,
+        }});
+        return true;
+      });
+      if (didChange) changed++;
+    }
+    return changed;
+  }
+
   async scan(limit = 40): Promise<number> {
     if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
       throw new RangeError('Reconciliation batch size must be 1-100');
