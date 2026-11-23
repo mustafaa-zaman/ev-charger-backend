@@ -48,6 +48,7 @@ export class AdminReservationPolicyDto {
   @ApiProperty({example:'0.000000'}) @IsNumberString() reservationFee!: string;
   @ApiProperty({example:'INR'}) @IsString() @Length(3,3) currency!: string;
   @ApiProperty({minimum:5,maximum:1440}) @IsInt() @Min(5) @Max(1440) slotMinutes!:number;
+  @ApiPropertyOptional({default:false}) @IsOptional() @IsBoolean() reservationRequired?:boolean;
   @ApiProperty({minimum:5,maximum:1440}) @IsInt() @Min(5) @Max(1440) maxDurationMinutes!:number;
   @ApiProperty({minimum:0,maximum:365}) @IsInt() @Min(0) @Max(365) maxAdvanceDays!:number;
   @ApiProperty({minimum:0,maximum:1440}) @IsInt() @Min(0) @Max(1440) cancellationCutoffMinutes!:number;
