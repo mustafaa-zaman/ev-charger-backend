@@ -5,6 +5,7 @@ model ReservationPolicy {
   organization_id             String       @db.Uuid
   station_id                  String?      @db.Uuid
   slot_minutes                Int          @default(30) @db.Integer
+  reservation_required        Boolean      @default(false)
   late_cancellation_fee       Decimal      @default(0) @db.Decimal(20, 6)
   no_show_fee                 Decimal      @default(0) @db.Decimal(20, 6)
   enabled                     Boolean      @default(false)
