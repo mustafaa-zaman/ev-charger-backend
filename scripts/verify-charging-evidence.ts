@@ -305,7 +305,21 @@ try {
     await owner.query('UPDATE organization_settings SET public_station_listing=true WHERE organization_id=$1',
       [ids.org]);
     console.log('PASS private station, cross-tenant and unlisted organization start denials');
-    const initiated=await pilot.requestStart(ids.user,commandInput);
+    // QR discovery does not authorize charging; the subsequent authenticated
+    // request revalidates ownership, public station policy and charger state.
+    const qrCode='qr-customer-e2e-fixture-123456';
+    await owner.query(`INSERT INTO qr_codes(id,organization_id,station_id,evse_id,
+      connector_id,public_code_hash,status,issued_at)
+      VALUES($1,$2,$3,$4,$5,$6,'ACTIVE',now())`,
+      [randomUUID(),ids.org,ids.station,freeEvse,freeConnector,
+        createHash('sha256').update(qrCode).digest('hex')]);
+    const { ChargingService }=await import('../dist/modules/charging/charging.service.js');
+    const qrResolved=await new ChargingService(prisma,{} as never).resolveQr(qrCode);
+    assert.equal(qrResolved.connectorId,freeConnector);
+    assert.equal(qrResolved.canStart,false);
+    const initiated=await pilot.requestStart(ids.user,{
+      ...commandInput,connectorId:qrResolved.connectorId!,
+    });
     assert.equal(initiated.status,'START_REQUESTED');
     assert.deepEqual(await pilot.requestStart(ids.user,commandInput),initiated);
     await assert.rejects(pilot.requestStart(randomUUID(),commandInput));
