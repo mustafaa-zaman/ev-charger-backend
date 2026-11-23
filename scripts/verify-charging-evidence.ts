@@ -317,6 +317,41 @@ try {
       beforePayments);
     assert.equal(Number((await owner.query('SELECT count(*)::int AS count FROM invoices')).rows[0].count),
       beforeInvoices);
+    const neverSent = await pilot.requestStart(ids.user,{
+      connectorId:freeConnector,idempotencyKey:'pilot-never-sent-123',
+    });
+    await owner.query(`UPDATE charger_commands
+      SET expires_at=now()-interval '2 minutes'
+      WHERE id=$1`,[neverSent.commandId]);
+    assert.equal(await outbox.reconcileExpired(),1);
+    await owner.query(`UPDATE charging_sessions
+      SET updated_at=now()-interval '3 minutes'
+      WHERE id=$1`,[neverSent.sessionId]);
+    assert.equal(await reconciliation.recoverNeverSent(),1);
+    assert.equal(await reconciliation.recoverNeverSent(),0);
+    const recovered=(await owner.query(`SELECT s.status,t.status AS token_status
+      FROM charging_sessions s JOIN charging_tokens t ON t.id=s.charging_token_id
+      WHERE s.id=$1`,[neverSent.sessionId])).rows[0];
+    assert.equal(recovered.status,'FAILED');
+    assert.equal(recovered.token_status,'REVOKED');
+
+    const ambiguous = await pilot.requestStart(ids.user,{
+      connectorId:freeConnector,idempotencyKey:'pilot-ambiguous-outcome-123',
+    });
+    await owner.query(`UPDATE charger_commands
+      SET status='UNKNOWN',error_code='COMMAND_OUTCOME_UNKNOWN'
+      WHERE id=$1`,[ambiguous.commandId]);
+    await owner.query(`UPDATE charging_sessions
+      SET updated_at=now()-interval '3 minutes'
+      WHERE id=$1`,[ambiguous.sessionId]);
+    assert.equal(await reconciliation.recoverNeverSent(),0);
+    assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
+      [ambiguous.sessionId])).rows[0].status,'START_REQUESTED');
+    assert.equal(Number((await owner.query('SELECT count(*)::int AS count FROM payments')).rows[0].count),
+      beforePayments);
+    assert.equal(Number((await owner.query('SELECT count(*)::int AS count FROM invoices')).rows[0].count),
+      beforeInvoices);
+    console.log('PASS definitively unsent pilot start auto-recovery and ambiguous send fencing');
     process.env.OCPP_CUSTOMER_START_ENABLED='false';
     process.env.OCPP_NON_BILLABLE_PILOT_ENABLED='false';
     process.env.OCPP_COMMAND_WORKER_ENABLED='false';
