@@ -2,6 +2,7 @@ import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/commo
 import { OcppCommandOutbox } from './ocpp-command-outbox.service.js';
 import { ChargingReconciliationService } from '../charging/charging-reconciliation.service.js';
 import { OcppOperationsService } from './ocpp-operations.service.js';
+import { OcppConnectionLeaseService } from './ocpp-connection-lease.service.js';
 
 // Opt-in to avoid multiple instances sending on a shared queue before
 // production-grade per-charger ownership and worker coordination is configured.
@@ -15,7 +16,8 @@ export class OcppCommandWorker implements OnModuleInit, OnModuleDestroy {
 
   constructor(private readonly outbox: OcppCommandOutbox,
     private readonly sessions: ChargingReconciliationService,
-    private readonly operations: OcppOperationsService) {}
+    private readonly operations: OcppOperationsService,
+    private readonly leases: OcppConnectionLeaseService) {}
 
   onModuleInit(): void {
     if (process.env.OCPP_COMMAND_WORKER_ENABLED !== 'true') return;
@@ -43,6 +45,7 @@ export class OcppCommandWorker implements OnModuleInit, OnModuleDestroy {
     this.busy = true;
     try {
       // Mark stale or expired commands UNKNOWN before inspecting pending ones.
+      await this.leases.reapExpired(100);
       await this.outbox.reconcileExpired();
       await this.sessions.recoverNeverSent(40);
       await this.outbox.drainLocalPending(16);
