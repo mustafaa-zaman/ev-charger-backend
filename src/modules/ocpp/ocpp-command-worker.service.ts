@@ -58,6 +58,7 @@ export class OcppCommandWorker implements OnModuleInit, OnModuleDestroy {
       await this.sessions.recoverMissingMeters(40);
       await this.invoices.recoverMissing(30);
       await this.reservations.reconcile(40);
+      await this.reservations.remind(40);
       if (Date.now() - this.lastMetricsAt >= 60_000) {
         const stats = await this.operations.snapshot();
         this.lastMetricsAt = Date.now();
