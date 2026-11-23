@@ -96,9 +96,12 @@ try{
     assert.equal(free.status,'PENDING');
     assert.equal(paid.status,'PENDING');
     assert.equal((await wallet.balances(user,{currency:'INR'})).outstandingBills.length,0);
+    const localDate=Object.fromEntries(
+      new Intl.DateTimeFormat('en-US',{timeZone:'Asia/Kolkata',
+        year:'numeric',month:'2-digit',day:'2-digit'})
+        .formatToParts(start).map(x=>[x.type,x.value]));
     const slots=await reservations.slots(stations[1]!,
-      new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Kolkata',year:'numeric',
-        month:'2-digit',day:'2-digit'}).format(start));
+      localDate.year+'-'+localDate.month+'-'+localDate.day);
     assert.equal(slots.reservable,true);
     assert.equal(slots.slots.some(x=>x.evseId===evses[1]&&x.startsAt===start.toISOString()),false);
     assert.equal((await commands.drainLocalPending(16)),2);
@@ -134,13 +137,8 @@ try{
     const winner=race.find(x=>x.status==='fulfilled');
     assert.ok(winner&&winner.status==='fulfilled');
     assert.equal(winner.value.status,'PENDING');
-    assert.deepEqual(await reservations.create(
-      winner.value.id===paid.id?user:
-        (await owner.query(`SELECT user_id FROM reservations WHERE id=$1`,
-          [winner.value.id])).rows[0].user_id,
-      {evseId:evses[1]!,startsAt:start.toISOString(),endsAt:end.toISOString(),
-        idempotencyKey:'race-reservation-A-123'}
-    ).catch(()=>winner.value),winner.value);
+    assert.equal((await owner.query(`SELECT count(*)::int AS count FROM invoices
+      WHERE reservation_id=$1`,[winner.value.id])).rows[0].count,0);
     assert.equal((await owner.query(`SELECT count(*)::int AS count FROM reservations
       WHERE evse_id=$1 AND status IN ('PENDING','CONFIRMED','ACTIVE')`,
       [evses[1]])).rows[0].count,1);
