@@ -48,7 +48,7 @@ export type ChargerEvidence =
   | (ChargerEvidenceBase & {
       type: 'TRANSACTION_STARTED';
       protocolTransactionId: string;
-      meterWh: string;
+      meterWh?: string;
     })
   | (ChargerEvidenceBase & {
       type: 'METER_READING';
@@ -58,7 +58,7 @@ export type ChargerEvidence =
   | (ChargerEvidenceBase & {
       type: 'TRANSACTION_ENDED';
       protocolTransactionId: string;
-      meterWh: string;
+      meterWh?: string;
       reason?: string;
     })
   | (ChargerEvidenceBase & {
