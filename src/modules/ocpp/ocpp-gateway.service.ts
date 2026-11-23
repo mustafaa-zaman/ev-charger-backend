@@ -13,10 +13,11 @@ import type { ChargerIdentity } from './ocpp.types.js';
 import { normalizeStatus16 } from './ocpp16.adapter.js';
 import { normalizeStatus201 } from './ocpp201.adapter.js';
 import { InvalidStatusEvidenceError } from './status-evidence.js';
-import { InvalidMeterEvidenceError, normalizeMeterValues16, normalizeTransactionEvent201 } from './transaction-evidence.js';
+import { InvalidMeterEvidenceError, normalizeMeterValues16, normalizeTransactionEvent201, normalizeMeterValues201 } from './transaction-evidence.js';
 import { OcppTransactionRepository, UnmatchedTransactionEvidenceError } from './ocpp-transaction.repository.js';
 import { OcppLifecycleService, OcppLifecycleRejectedError } from './ocpp-lifecycle.service.js';
 import { OcppConnectionLeaseService } from './ocpp-connection-lease.service.js';
+import { Ocpp201SequenceService, Ocpp201SequenceRejectedError } from './ocpp201-sequence.service.js';
 type UpgradeRequest = IncomingMessage & { ocppProtocol?: string };
 const MAX_FRAME_BYTES = 64 * 1024;
 const HEARTBEAT_INTERVAL_SECONDS = 60;
@@ -47,7 +48,8 @@ export class OcppGatewayService implements OnModuleDestroy {
   constructor(private readonly devices: OcppDeviceRepository,
     private readonly transactions: OcppTransactionRepository,
     private readonly lifecycle: OcppLifecycleService,
-    private readonly leases: OcppConnectionLeaseService) {}
+    private readonly leases: OcppConnectionLeaseService,
+    private readonly sequences: Ocpp201SequenceService) {}
 
   // Internal boundary only: authorization, capability checks and durable command
   // creation belong to the charging/orchestration layer added in a later stage.
@@ -265,28 +267,43 @@ export class OcppGatewayService implements OnModuleDestroy {
             const payload = {};
             this.schemas.validate(identity.version, frame.action, 'Response', payload);
             response = JSON.stringify([3, frame.messageId, payload]);
+          } else if (booted && identity.version === '2.0.1' && frame.action === 'MeterValues') {
+            const meters=normalizeMeterValues201(
+              frame.payload as Parameters<typeof normalizeMeterValues201>[0]);
+            await this.transactions.recordStandalone201(identity,frame.messageId,frame.payload,
+              meters.evseNumericId,meters.samples);
+            const payload={};
+            this.schemas.validate(identity.version,frame.action,'Response',payload);
+            response=JSON.stringify([3,frame.messageId,payload]);
           } else if (booted && identity.version === '2.0.1' && frame.action === 'TransactionEvent') {
             const evidence = normalizeTransactionEvent201(
               frame.payload as Parameters<typeof normalizeTransactionEvent201>[0]);
-            if (evidence.eventType !== 'Updated') {
-              const payload = await this.lifecycle.event201(identity, frame.messageId,
-                frame.payload as Parameters<OcppLifecycleService['event201']>[2]);
-              this.schemas.validate(identity.version, frame.action, 'Response', payload);
-              response = JSON.stringify([3, frame.messageId, payload]);
-            } else if (!evidence.connectorNumber || !evidence.evseNumericId) {
-              response = JSON.stringify([4, frame.messageId, 'PropertyConstraintViolation',
-                'Physical port identity is required', {}]);
-            } else {
-              await this.transactions.recordMeterEvidence(identity, frame.messageId, frame.action, frame.payload, {
-                protocolTransactionId: evidence.transactionId,
-                connectorNumber: evidence.connectorNumber,
-                evseNumericId: evidence.evseNumericId,
-                samples: evidence.samples,
-              });
-              const payload = {};
-              this.schemas.validate(identity.version, frame.action, 'Response', payload);
-              response = JSON.stringify([3, frame.messageId, payload]);
+            const state=await this.sequences.check(identity.id,evidence.transactionId,
+              evidence.sequenceNumber,frame.payload);
+            if (state==='NEW') {
+              if (evidence.eventType !== 'Updated') {
+                await this.lifecycle.event201(identity, frame.messageId,
+                  frame.payload as Parameters<OcppLifecycleService['event201']>[2]);
+              } else if (evidence.samples.length) {
+                await this.transactions.recordMeterEvidence(identity,frame.messageId,
+                  frame.action,frame.payload,{
+                    protocolTransactionId:evidence.transactionId,
+                    ...(evidence.connectorNumber!==undefined?
+                      {connectorNumber:evidence.connectorNumber}:{}),
+                    ...(evidence.evseNumericId!==undefined?
+                      {evseNumericId:evidence.evseNumericId}:{}),
+                    samples:evidence.samples,
+                  });
+              } else {
+                await this.devices.recordTransaction(identity,frame.action,
+                  frame.messageId,frame.payload);
+              }
+              await this.sequences.record(identity.id,evidence.transactionId,
+                evidence.sequenceNumber,frame.payload);
             }
+            const payload={};
+            this.schemas.validate(identity.version,frame.action,'Response',payload);
+            response=JSON.stringify([3,frame.messageId,payload]);
           } else {
             response = JSON.stringify([4, frame.messageId, 'NotImplemented', 'Action is not implemented', {}]);
           }
@@ -295,7 +312,8 @@ export class OcppGatewayService implements OnModuleDestroy {
             error instanceof OcppUnsupportedActionError ? 'NotImplemented' :
               error instanceof InvalidStatusEvidenceError || error instanceof InvalidMeterEvidenceError ||
                 error instanceof UnmatchedTransactionEvidenceError ||
-                error instanceof OcppLifecycleRejectedError ? 'PropertyConstraintViolation' : 'InternalError';
+                error instanceof OcppLifecycleRejectedError ||
+                error instanceof Ocpp201SequenceRejectedError ? 'PropertyConstraintViolation' : 'InternalError';
           if (code === 'InternalError') this.logger.error({ message: 'OCPP action failed',
             action: frame.action, errorType: error instanceof Error ? error.name : 'UnknownError' });
           response = JSON.stringify([4, frame.messageId, code, 'Request could not be processed', {}]);
