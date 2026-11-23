@@ -4,6 +4,7 @@ import { Prisma, type Prisma as PrismaType } from '../../generated/prisma/client
 import { PrismaService } from '../../database/prisma.service.js';
 
 type Tx = PrismaType.TransactionClient;
+import type { AdminReservationPolicyDto } from './admin.dto.js';
 const notFound = (name: string) => new ApiException(`${name}_NOT_FOUND`, 'Record not found', 404);
 const conflict = (name: string) => new ApiException(`${name}_STATUS_CONFLICT`, 'Status transition not allowed', 409);
 
@@ -17,6 +18,59 @@ export class AdminActionsService {
       organization_id: organizationId ?? null, action, resource_type: resourceType,
       resource_id: resourceId, before_data: before as Prisma.InputJsonValue,
       after_data: after as Prisma.InputJsonValue, occurred_at: new Date() } });
+  }
+
+
+  stationReservationPolicy(actor:string,stationId:string,body:AdminReservationPolicyDto){
+    return this.prisma.withVerifiedPlatformTransaction(actor, async tx=>{
+      const station=await tx.station.findUnique({where:{id:stationId},
+        select:{id:true,organization_id:true,organization:{select:{default_currency:true,status:true}}}});
+      if(!station)throw notFound('STATION');
+      if(station.organization.status!=='ACTIVE')throw conflict('ORGANIZATION');
+      if(body.slotMinutes>body.maxDurationMinutes ||
+        body.maxDurationMinutes%body.slotMinutes!==0 ||
+        body.feeMode==='FREE' && body.reservationFee!=='0' &&
+          Number(body.reservationFee)!==0 ||
+        body.feeMode==='PAID' && Number(body.reservationFee)<=0 ||
+        !/^(0|[1-9]\\d*)(\\.\\d{1,6})?$/.test(body.reservationFee) ||
+        !/^(0|[1-9]\\d*)(\\.\\d{1,6})?$/.test(body.lateCancellationFee) ||
+        !/^(0|[1-9]\\d*)(\\.\\d{1,6})?$/.test(body.noShowFee) ||
+        body.currency!==station.organization.default_currency){
+        throw new ApiException('INVALID_RESERVATION_POLICY',
+          'Invalid station reservation policy or organization currency',400);
+      }
+      const existing=await tx.reservationPolicy.findFirst({
+        where:{station_id:stationId},select:{id:true,enabled:true,
+          reservation_fee:true,currency:true,slot_minutes:true}});
+      const data={enabled:body.enabled,max_duration_minutes:body.maxDurationMinutes,
+        max_advance_days:body.maxAdvanceDays,grace_period_minutes:body.gracePeriodMinutes,
+        cancellation_cutoff_minutes:body.cancellationCutoffMinutes,
+        no_show_behavior:body.noShowBehavior,
+        reservation_fee:body.feeMode==='FREE'?'0':body.reservationFee,
+        currency:body.currency,status:'ACTIVE',
+        slot_minutes:body.slotMinutes,late_cancellation_fee:body.lateCancellationFee,
+        no_show_fee:body.noShowFee};
+      const policy=existing?
+        await tx.reservationPolicy.update({where:{id:existing.id},data}):
+        await tx.reservationPolicy.create({data:{
+          organization_id:station.organization_id,station_id:stationId,...data,
+        }});
+      await this.audit(tx,actor,'ADMIN_RESERVATION_POLICY_UPDATED',
+        'RESERVATION_POLICY',policy.id,
+        existing?{enabled:existing.enabled,fee:existing.reservation_fee.toString(),
+          currency:existing.currency,slotMinutes:existing.slot_minutes}:{},
+        {enabled:policy.enabled,fee:policy.reservation_fee.toString(),
+          currency:policy.currency,slotMinutes:policy.slot_minutes,
+          feeMode:body.feeMode},station.organization_id);
+      await tx.outboxEvent.create({data:{aggregate_type:'RESERVATION_POLICY',
+        aggregate_id:policy.id,event_type:'RESERVATION_POLICY_UPDATED',
+        payload:{policyId:policy.id,stationId},occurred_at:new Date()}});
+      return {id:policy.id,stationId,organizationId:station.organization_id,
+        enabled:policy.enabled,feeMode:policy.reservation_fee.isZero()?'FREE':'PAID',
+        reservationFee:policy.reservation_fee.toFixed(6),currency:policy.currency,
+        slotMinutes:policy.slot_minutes,maxDurationMinutes:policy.max_duration_minutes,
+        maxAdvanceDays:policy.max_advance_days};
+    });
   }
 
   userStatus(actor: string, id: string, status: 'ACTIVE' | 'SUSPENDED') {
