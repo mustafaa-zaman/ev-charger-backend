@@ -331,7 +331,11 @@ try {
   assert.equal((await call('GET',`/invoices/${invoice}`,undefined,t2)).statusCode,404);
   await ownedRead(`/invoices/${invoice}`, '/invoices/{id}',
     'Customer B cannot read Customer A invoice');
-  assert.equal((await call('GET',`/invoices/${invoice}/download`,undefined,t1)).statusCode,404);
+  const invoicePdf=await call('GET',`/invoices/${invoice}/download`,undefined,t1);
+  assert.equal(invoicePdf.statusCode,200,invoicePdf.body);
+  assert.match(invoicePdf.headers['content-type']??'',/application\\/pdf/);
+  assert.match(invoicePdf.body,/^%PDF-1\\.4/);
+  assert.equal((await call('GET',`/invoices/${invoice}/download`,undefined,t2)).statusCode,404);
   assert.equal((await call('GET','/charging/sessions')).statusCode,401);
   assert.equal((await call('GET','/charging/sessions',undefined,t1)).json().meta.total,2);
   assert.equal((await call('GET',`/charging/sessions/${completedSession}`,undefined,t2)).statusCode,404);
