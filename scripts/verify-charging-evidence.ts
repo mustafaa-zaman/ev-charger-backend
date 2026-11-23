@@ -432,6 +432,82 @@ try {
       ('PENDING','START_REQUESTED','CHARGING','STOP_REQUESTED')`,
       [freeEvse])).rows[0].count;
     assert.equal(active,1);
+
+    // A separate physically completed 2.0.1 transaction has no trustworthy
+    // boundary registers at end. It must not bill from periodic readings.
+    const gapEvse=randomUUID(),gapConnector=randomUUID(),gapAuth=randomUUID(),
+      gapSession=randomUUID(),gapTx='meter-recovery-201';
+    await owner.query(`INSERT INTO evses(id,organization_id,station_id,charging_device_id,
+      evse_uid,evse_numeric_id,status)
+      VALUES($1,$2,$3,$4,'recovery-evse',3,'AVAILABLE')`,
+      [gapEvse,ids.org,ids.station,ids.device]);
+    await owner.query(`INSERT INTO connectors(id,organization_id,station_id,
+      charging_device_id,evse_id,connector_number,connector_standard,power_type,current_status)
+      VALUES($1,$2,$3,$4,$5,3,'IEC_62196_T2','AC_3_PHASE','AVAILABLE')`,
+      [gapConnector,ids.org,ids.station,ids.device,gapEvse]);
+    await owner.query(`INSERT INTO charging_authorizations(
+      id,user_id,organization_id,station_id,charging_device_id,evse_id,connector_id,
+      authorization_method,status,authorized_at,expires_at)
+      VALUES($1,$2,$3,$4,$5,$6,$7,'APP','AUTHORIZED',
+        now()-interval '2 minutes',now()+interval '1 hour')`,
+      [gapAuth,ids.user,ids.org,ids.station,ids.device,gapEvse,gapConnector]);
+    await owner.query(`INSERT INTO charging_sessions(
+      id,organization_id,user_id,station_id,charging_device_id,evse_id,connector_id,
+      authorization_id,status,start_source)
+      VALUES($1,$2,$3,$4,$5,$6,$7,$8,'START_REQUESTED','APP')`,
+      [gapSession,ids.org,ids.user,ids.station,ids.device,gapEvse,gapConnector,gapAuth]);
+    await owner.query(`INSERT INTO session_tariff_snapshots(
+      id,organization_id,charging_session_id,currency,snapshot,calculated_at)
+      VALUES($1,$2,$3,'INR',$4::jsonb,now())`,
+      [randomUUID(),ids.org,gapSession,JSON.stringify(approvedSnapshot)]);
+    const gapPort={...port,evseId:gapEvse,connectorId:gapConnector};
+    const gapStart=new Date(Date.now()-5000), gapEnd=new Date(Date.now()-1000);
+    await store.ingest({sessionId:gapSession,port:gapPort,
+      eventKey:'meterless-start-201',occurredAt:gapStart,source:'OCPP_2_0_1',
+      type:'TRANSACTION_STARTED',protocolTransactionId:gapTx});
+    await store.ingest({sessionId:gapSession,port:gapPort,
+      eventKey:'meterless-end-201',occurredAt:gapEnd,source:'OCPP_2_0_1',
+      type:'TRANSACTION_ENDED',protocolTransactionId:gapTx});
+    assert.equal(await rejected.recoverMissingMeters(),0);
+    assert.equal((await owner.query('SELECT count(*)::int AS count FROM invoices WHERE charging_session_id=$1',
+      [gapSession])).rows[0].count,0);
+    const { OcppTransactionRepository } =
+      await import('../dist/modules/ocpp/ocpp-transaction.repository.js');
+    const meterRepo=new OcppTransactionRepository(prisma);
+    const gapIdentity={id:ids.device,organizationId:ids.org,version:'2.0.1' as const};
+    const meterRaw=(at:Date,wh:number,context:string)=>({
+      eventType:'Updated',timestamp:at.toISOString(),triggerReason:'MeterValuePeriodic',
+      seqNo:context==='Transaction.Begin'?2:3,
+      transactionInfo:{transactionId:gapTx},
+      meterValue:[{timestamp:at.toISOString(),sampledValue:[{
+        value:wh,measurand:'Energy.Active.Import.Register',context,
+      }]}],
+    });
+    const endRaw=meterRaw(gapEnd,1250,'Transaction.End');
+    await meterRepo.recordMeterEvidence(gapIdentity,'late-end-201','TransactionEvent',
+      endRaw,{protocolTransactionId:gapTx,samples:[{reportedAt:gapEnd,meterWh:1250n}]});
+    assert.equal(await rejected.recoverMissingMeters(),0);
+    assert.equal((await owner.query('SELECT count(*)::int AS count FROM invoices WHERE charging_session_id=$1',
+      [gapSession])).rows[0].count,0);
+    const badRaw=meterRaw(gapStart,200,'Sample.Periodic');
+    await assert.rejects(meterRepo.recordMeterEvidence(
+      gapIdentity,'unverified-boundary-201','TransactionEvent',badRaw,{
+        protocolTransactionId:gapTx,samples:[{reportedAt:gapStart,meterWh:200n}],
+      }),/boundary evidence/);
+    const beginRaw=meterRaw(gapStart,100,'Transaction.Begin');
+    await meterRepo.recordMeterEvidence(gapIdentity,'late-begin-201','TransactionEvent',
+      beginRaw,{protocolTransactionId:gapTx,samples:[{reportedAt:gapStart,meterWh:100n}]});
+    assert.equal(await rejected.recoverMissingMeters(),1);
+    assert.equal(await rejected.recoverMissingMeters(),0);
+    assert.equal(await accrual.recoverMissing(),1);
+    const restored=await accrual.accrue(gapSession);
+    assert.equal(restored.amount,'8.050000'); // 1.15 kWh * 7 in snapshot
+    assert.equal((await owner.query(`SELECT count(*)::int AS count FROM invoices
+      WHERE charging_session_id=$1`,[gapSession])).rows[0].count,1);
+    assert.equal((await owner.query(`SELECT count(*)::int AS count FROM charging_session_events
+      WHERE charging_session_id=$1 AND event_type='METER_EVIDENCE_RECOVERED'`,
+      [gapSession])).rows[0].count,1);
+    console.log('PASS delayed 2.0.1 boundary meters recover once; missing or periodic meters never bill');
     console.log('PASS concurrent start race: one winner and one customer EVSE_BUSY error');
     console.log('PASS never-sent deferred start auto-recovery and ambiguous outcome fencing');
     process.env.OCPP_CUSTOMER_START_ENABLED='false';
