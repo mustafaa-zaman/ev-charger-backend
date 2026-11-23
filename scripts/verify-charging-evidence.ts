@@ -93,6 +93,17 @@ try {
     await assert.rejects(userStops.requestStop(randomUUID(),ids.session,'different-user-123'));
     assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
       [ids.session])).rows[0].status,'STOP_REQUESTED');
+    await owner.query(`UPDATE charger_commands SET status='REJECTED',
+      error_code='CHARGER_REJECTED' WHERE id=$1`,[requested.commandId]);
+    const { ChargingReconciliationService: RejectRecovery } =
+      await import('../dist/modules/charging/charging-reconciliation.service.js');
+    const rejected=new RejectRecovery(prisma);
+    assert.equal(await rejected.reconcileRejected(),1);
+    assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
+      [ids.session])).rows[0].status,'CHARGING');
+    const retry=await userStops.requestStop(ids.user,ids.session,'retry-stop-after-rejection-123');
+    assert.equal(retry.status,'STOP_REQUESTED');
+    assert.equal(await rejected.reconcileRejected(),0); // older rejection cannot unwind newer retry.
     process.env.OCPP_CUSTOMER_STOP_ENABLED='false';
     process.env.OCPP_COMMAND_WORKER_ENABLED='false';
     const stopAck = await simulator.stop({
@@ -113,7 +124,7 @@ try {
     assert.equal((await owner.query('SELECT count(*)::int AS count FROM meter_values WHERE charging_session_id=$1',
       [ids.session])).rows[0].count,3);
     assert.equal((await owner.query('SELECT count(*)::int AS count FROM charging_session_events WHERE charging_session_id=$1',
-      [ids.session])).rows[0].count,4);
+      [ids.session])).rows[0].count,6);
     assert.equal((await owner.query('SELECT count(*)::int AS count FROM payments')).rows[0].count,0);
     // The physical outcome can be quoted and invoiced as a DRAFT without
     // representing any provider payment as captured or legally issued.
