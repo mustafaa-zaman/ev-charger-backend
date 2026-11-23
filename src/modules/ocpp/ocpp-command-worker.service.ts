@@ -2,6 +2,7 @@ import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/commo
 import { OcppCommandOutbox } from './ocpp-command-outbox.service.js';
 import { ChargingReconciliationService } from '../charging/charging-reconciliation.service.js';
 import { ChargingInvoiceAccrualService } from '../charging/charging-invoice-accrual.service.js';
+import { ReservationsService } from '../reservations/reservations.service.js';
 import { OcppOperationsService } from './ocpp-operations.service.js';
 import { OcppConnectionLeaseService } from './ocpp-connection-lease.service.js';
 
@@ -19,7 +20,8 @@ export class OcppCommandWorker implements OnModuleInit, OnModuleDestroy {
     private readonly sessions: ChargingReconciliationService,
     private readonly invoices: ChargingInvoiceAccrualService,
     private readonly operations: OcppOperationsService,
-    private readonly leases: OcppConnectionLeaseService) {}
+    private readonly leases: OcppConnectionLeaseService,
+    private readonly reservations: ReservationsService) {}
 
   onModuleInit(): void {
     if (process.env.OCPP_COMMAND_WORKER_ENABLED !== 'true') return;
@@ -55,6 +57,7 @@ export class OcppCommandWorker implements OnModuleInit, OnModuleDestroy {
       await this.sessions.scan(40);
       await this.sessions.recoverMissingMeters(40);
       await this.invoices.recoverMissing(30);
+      await this.reservations.reconcile(40);
       if (Date.now() - this.lastMetricsAt >= 60_000) {
         const stats = await this.operations.snapshot();
         this.lastMetricsAt = Date.now();
