@@ -647,10 +647,10 @@ try {
   ]);
   const blockedReason = (key: string) => {
     if (key === 'POST /api/v1/charging/sessions/start' || key === 'POST /api/v1/charging/sessions/{id}/stop')
-      return 'BLOCKED: authenticated real charger command route unavailable';
+      return 'BLOCKED: real charger hardware acceptance not field-tested';
     if (key === 'POST /api/v1/reservations' || key === 'POST /api/v1/reservations/{id}/cancel'
       || key === 'GET /api/v1/stations/{stationId}/reservation-slots')
-      return 'BLOCKED: hardware reservation capability/confirmation unavailable';
+      return 'BLOCKED: physical charger reservation acceptance not field-tested';
     if (key === 'GET /api/v1/invoices/{id}/download')
       return 'BLOCKED: stored PDF and storage integration unavailable';
     if (key === 'POST /api/v1/payments/intents')
