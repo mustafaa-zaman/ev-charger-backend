@@ -4,6 +4,7 @@ import { Prisma } from '../../generated/prisma/client.js';
 import { ApiException } from '../../common/api-exception.js';
 import { PrismaService } from '../../database/prisma.service.js';
 import type { AdminOrganizationCreateDto,AdminOrganizationSettingsDto,
+  AdminOrganizationVerificationDto,
   AdminStationCreateDto,AdminStationUpdateDto,AdminStationHourDto,
   AdminStationClosureDto,AdminChargerCreateDto,AdminHardwareCapabilityDto,
   AdminEvseCreateDto,AdminConnectorCreateDto,AdminQrIssueDto,
@@ -34,6 +35,25 @@ export class AdminConfigurationService {
       return {id:org.id,slug:org.slug,status:org.status};
     });
   }
+  async verifyOrganization(actor:string,id:string,b:AdminOrganizationVerificationDto){
+    return this.prisma.withVerifiedPlatformTransaction(actor,async tx=>{
+      const org=await tx.organization.findUnique({where:{id},
+        select:{status:true,country_code:true}});
+      if(!org)throw new ApiException('ORGANIZATION_NOT_FOUND','Organization missing',404);
+      if(!['DRAFT','ACTIVE','SUSPENDED'].includes(org.status))
+        throw new ApiException('ORGANIZATION_STATUS_CONFLICT',
+          'Organization cannot be verified in its current state',409);
+      const changed=await tx.organization.update({where:{id},data:{
+        legal_name:b.legalName,registration_number:b.registrationNumber,
+        ...(b.taxNumber?{tax_number:b.taxNumber}:{}),
+      }});
+      await this.audit(tx,actor,id,'ADMIN_ORGANIZATION_IDENTITY_VERIFIED',
+        'ORGANIZATION',id,{verified:true,country:changed.country_code,
+          registrationNumberSet:true,taxNumberSet:!!b.taxNumber});
+      return {id,verified:true,status:changed.status};
+    });
+  }
+
   async settings(actor:string,id:string,b:AdminOrganizationSettingsDto){
     return this.prisma.withVerifiedPlatformTransaction(actor,async tx=>{
       const org=await tx.organization.findUnique({where:{id},
