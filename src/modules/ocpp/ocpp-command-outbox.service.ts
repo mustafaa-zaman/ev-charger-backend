@@ -384,6 +384,9 @@ export class OcppCommandOutbox {
           ? {transactionId:Number(payload.protocolTransactionId)}
           : {transactionId:payload.protocolTransactionId};
       }
+      if (!await this.gateway.isLocalLeaseValid(command.charging_device_id, version)) {
+        throw new UnsafeOcppCommandError('Local charger ownership lost before dispatch');
+      }
       const result = await this.gateway.sendCommand(
         command.charging_device_id, version, payload.action, outbound, 15_000);
       const accepted = result.status === 'Accepted';
