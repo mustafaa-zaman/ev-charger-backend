@@ -173,13 +173,14 @@ try{
     assert.equal((await wallet.balances(user,{currency:'INR'})).outstandingBills[0]!.amountDue,
       '42.000000');
     assert.equal((await reservations.cancel(user,paid.id)).status,'CANCEL_REQUESTED');
-    // Simulate delayed charger response: user requested cancellation before
-    // the snapshotted 10-minute cutoff, but the worker processes it afterward.
-    // This fixture edits only the persisted request event timestamp.
+    // Simulate an earlier durable customer cancellation event followed by
+    // a retry; process the charger response after the snapped cutoff.
+    // Reservation events are append-only and must never be mutated.
     const originalRequestAt=new Date(start.getTime()-11*60000);
-    await owner.query(`UPDATE reservation_events SET occurred_at=$1 WHERE
-      reservation_id=$2 AND event_type='CANCELLATION_REQUESTED'`,
-      [originalRequestAt,paid.id]);
+    await owner.query(`INSERT INTO reservation_events (
+      id,reservation_id,event_type,previous_status,new_status,event_data,occurred_at)
+      VALUES ($1,$2,'CANCELLATION_REQUESTED','CONFIRMED','CONFIRMED','{}',$3)`,
+      [randomUUID(),paid.id,originalRequestAt]);
     assert.ok(Date.now()>start.getTime()-10*60000,
       'Fixture requires current response to be after the cutoff');
     assert.equal((await commands.drainLocalPending(16)),1);
