@@ -331,6 +331,11 @@ try {
     assert.equal(recorded.rows[0].status,'ISSUED');
     assert.equal(Number(recorded.rows[0].tax_total),0);
     assert.ok(recorded.rows[0].issued_at);
+    const { WalletService } = await import('../dist/modules/wallet/wallet.service.js');
+    const balances=await new WalletService(prisma).balances(ids.user,{currency:'INR'});
+    const debt=balances.outstandingBills.find(x=>x.currency==='INR');
+    assert.equal(debt?.amountDue,'14.500000');
+    assert.equal(debt?.invoiceCount,1);
     assert.equal(Number((await owner.query('SELECT count(*)::int AS count FROM payments')).rows[0].count),
       beforePayments);
     assert.equal(Number((await owner.query('SELECT count(*)::int AS count FROM invoices')).rows[0].count),
