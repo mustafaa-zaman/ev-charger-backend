@@ -144,7 +144,7 @@ export class OcppCustomerStartService {
       }
       const sessionId=randomUUID(), commandId=randomUUID();
       const authorizationId=randomUUID();
-      let tokenId=randomUUID(),token=randomBytes(10).toString('hex');
+      let tokenId:string=randomUUID(),token=randomBytes(10).toString('hex');
       let expiresAt=new Date(now.getTime()+45*60_000);
       if(booking){
         const reserveCommand=await tx.chargerCommand.findFirst({where:{
