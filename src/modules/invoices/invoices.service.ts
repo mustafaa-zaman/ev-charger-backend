@@ -98,7 +98,7 @@ export class InvoicesService {
         select:{name:true,legal_name:true}}));
     if(!supplier)throw new ApiException('INVOICE_SUPPLIER_NOT_FOUND',
       'Invoice supplier unavailable',503);
-    const bytes=renderInvoicePdf({
+    const bytes=await renderInvoicePdf({
       number:row.invoice_number,issuedAt:row.issued_at,
       supplier:snapshot?.tariff?.legal?.supplierName??supplier.legal_name??supplier.name,
       currency:row.currency,subtotal:row.subtotal.toFixed(6),
