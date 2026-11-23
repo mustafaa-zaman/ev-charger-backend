@@ -11,9 +11,11 @@ import { ChargingSessionOwnershipGuard } from './charging-session-ownership.guar
 export class ChargingController {
   constructor(@Inject(ChargingService) private readonly charging: ChargingService) {}
   @Post('qr/resolve') @HttpCode(HttpStatus.OK)
-  @ApiOperation({ summary: 'Resolve an active QR code to a public charging resource; no authorization to start' })
+  @ApiOperation({ summary: 'Check customer-specific QR start eligibility against charger, reservations and station policy' })
   @ApiDataResponse(QrResolvedResponseDto)
-  resolve(@Body() body: QrResolveDto) { return this.charging.resolveQr(body.code); }
+  resolve(@Req() request: AuthenticatedRequest, @Body() body: QrResolveDto) {
+    return this.charging.resolveQr(request.auth!.userId, body.code);
+  }
 
   @Get('sessions') @ApiOperation({ summary: 'My persisted charging sessions' })
   @ApiDataResponse(ChargingSessionResponseDto, { array: true, paginated: true })
