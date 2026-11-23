@@ -2,25 +2,27 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { Injectable } from '@nestjs/common';
 import { ApiException } from '../../common/api-exception.js';
 import { PrismaService } from '../../database/prisma.service.js';
-import { prepareNonBillableStartCommand } from './ocpp-command-outbox.service.js';
+import { prepareDeferredBillingStartCommand } from './ocpp-command-outbox.service.js';
+import { ChargingTariffSnapshotService } from '../charging/charging-tariff-snapshot.service.js';
 
 /**
- * Explicit FREE-pilot only: no payment, invoice, tariff charge or wallet writes.
- * Never enables paid charging implicitly. Requires verified operator approval
- * and a long-running, single-owner OCPP gateway.
+ * Deferred charging: capture an immutable tariff when creating the session,
+ * accumulate the invoice as unpaid wallet liability after physical completion.
+ * Card capture remains a separate future provider integration.
  */
 @Injectable()
 export class OcppCustomerStartService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(private readonly prisma: PrismaService,
+    private readonly tariffs: ChargingTariffSnapshotService) {}
 
   async requestStart(userId: string, input: {
     connectorId: string; vehicleId?: string; idempotencyKey: string;
   }): Promise<{sessionId:string;commandId:string;status:'START_REQUESTED'}> {
     if (process.env.OCPP_CUSTOMER_START_ENABLED !== 'true' ||
-        process.env.OCPP_NON_BILLABLE_PILOT_ENABLED !== 'true' ||
+        process.env.OCPP_DEFERRED_BILLING_ENABLED !== 'true' ||
         process.env.OCPP_COMMAND_WORKER_ENABLED !== 'true') {
       throw new ApiException('CHARGING_INTEGRATION_UNAVAILABLE',
-        'Free pilot remote start is disabled on this charger gateway',503);
+        'Deferred charging is disabled on this charger gateway',503);
     }
     if (!/^[A-Za-z0-9:_-]{8,120}$/.test(input.idempotencyKey)) {
       throw new ApiException('INVALID_IDEMPOTENCY_KEY','Invalid start key',400);
@@ -54,7 +56,7 @@ export class OcppCustomerStartService {
             session.vehicle_id !== (input.vehicleId ?? null) ||
             previous.requested_by_user_id !== userId ||
             previous.command_type !== 'REMOTE_START' ||
-            (previous.command_payload as {nonBillable?:boolean}).nonBillable !== true) {
+            (previous.command_payload as {deferredBilling?:boolean}).deferredBilling !== true) {
           throw new ApiException('IDEMPOTENCY_CONFLICT',
             'Start key reused for a different charging request',409);
         }
@@ -80,13 +82,12 @@ export class OcppCustomerStartService {
       }
       const capabilities = await tx.chargerCapability.findMany({where:{
         charging_device_id:connector.charging_device_id,
-        capability_key:{in:['remoteStart','freeCharging']},
+        capability_key:{in:['remoteStart']},
         is_supported:true,verified_at:{not:null},
       },select:{capability_key:true}});
-      if (!['remoteStart','freeCharging'].every(key =>
-        capabilities.some(c=>c.capability_key===key))) {
-        throw new ApiException('FREE_PILOT_NOT_APPROVED',
-          'Free pilot and remote start require operator verification',503);
+      if (!capabilities.some(c=>c.capability_key==='remoteStart')) {
+        throw new ApiException('REMOTE_START_UNAVAILABLE',
+          'Remote start requires verified charger capability',503);
       }
       const conflict = await tx.chargingSession.findFirst({
         where:{evse_id:connector.evse_id,status:{in:
@@ -118,7 +119,7 @@ export class OcppCustomerStartService {
       const transactionRemoteId=version==='2.0.1' ?
         (await tx.$queryRaw<Array<{id:number}>>`SELECT nextval('ocpp201_remote_start_id_seq')::integer AS id`)[0]?.id
         : undefined;
-      const envelope=prepareNonBillableStartCommand({
+      const envelope=prepareDeferredBillingStartCommand({
         commandId,sessionId,token,version,connectorNumber:connector.connector_number,
         evseNumericId:connector.evse.evse_numeric_id,
         remoteStartId:transactionRemoteId,
@@ -143,6 +144,10 @@ export class OcppCustomerStartService {
         connector_id:connector.id,charging_token_id:tokenId,
         authorization_id:authorizationId,status:'START_REQUESTED',start_source:'APP',
       }});
+      await this.tariffs.capture(tx, {
+        sessionId,organizationId:connector.organization_id,stationId:connector.station_id,
+        evseId:connector.evse_id,connectorId:connector.id,at:now,
+      });
       await tx.chargerCommand.create({data:{
         id:commandId,organization_id:connector.organization_id,
         charging_device_id:connector.charging_device_id,charging_session_id:sessionId,
@@ -154,7 +159,7 @@ export class OcppCustomerStartService {
       await tx.chargingSessionEvent.create({data:{
         organization_id:connector.organization_id,charging_session_id:sessionId,
         event_type:'START_REQUESTED',previous_status:'PENDING',new_status:'START_REQUESTED',
-        event_data:{eventKey:`user-start:${commandId}`,commandId,nonBillable:true},
+        event_data:{eventKey:`user-start:${commandId}`,commandId,deferredBilling:true},
         occurred_at:now,source:'APP',
       }});
       await tx.outboxEvent.create({data:{
