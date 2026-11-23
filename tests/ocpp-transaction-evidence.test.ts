@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
-  energyWh, InvalidMeterEvidenceError, normalizeMeterValues16, normalizeTransactionEvent201,
+  energyWh, InvalidMeterEvidenceError, normalizeMeterValues16, normalizeMeterValues201, normalizeTransactionEvent201,
 } from '../src/modules/ocpp/transaction-evidence.js';
 
 test('energy values preserve Wh exactly and reject unsupported precision', () => {
@@ -51,4 +51,32 @@ test('2.0.1 TransactionEvent extracts stable transaction, sequence and meter evi
     eventType: 'Started', timestamp: 'bad', triggerReason: 'Authorized',
     seqNo: 0, transactionInfo: { transactionId: 'tx' },
   }), InvalidMeterEvidenceError);
+});
+
+test('2.0.1 allows Started/Ended without optional EVSE, idToken and meterValue', () => {
+  const started=normalizeTransactionEvent201({
+    eventType:'Started',timestamp:'2026-11-23T00:00:00Z',
+    triggerReason:'RemoteStart',seqNo:0,
+    transactionInfo:{transactionId:'tx-optional',remoteStartId:81},
+  });
+  assert.equal(started.remoteStartId,81);
+  assert.equal(started.evseNumericId,undefined);
+  assert.deepEqual(started.samples,[]);
+  const ended=normalizeTransactionEvent201({
+    eventType:'Ended',timestamp:'2026-11-23T01:00:00Z',
+    triggerReason:'RemoteStop',seqNo:1,
+    transactionInfo:{transactionId:'tx-optional'},
+  });
+  assert.equal(ended.samples.length,0);
+});
+
+test('2.0.1 standalone MeterValues accepts EVSE 0 as non-session telemetry', () => {
+  const measured=normalizeMeterValues201({
+    evseId:0,meterValue:[{timestamp:'2026-11-23T00:00:00Z',
+      sampledValue:[{value:1.45,unitOfMeasure:{unit:'kWh'}}]}],
+  });
+  assert.equal(measured.evseNumericId,0);
+  assert.equal(measured.samples[0]!.meterWh,1450n);
+  assert.throws(()=>normalizeMeterValues201({evseId:-1,meterValue:[]}),
+    InvalidMeterEvidenceError);
 });
