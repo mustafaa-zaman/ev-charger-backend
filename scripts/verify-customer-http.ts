@@ -31,6 +31,7 @@ const expiredTariff=id(),expiredElement=id(),expiredAssignment=id();
 const wallet=id(),walletTx=id(),paymentMethod=id(),paymentIntent=id(),payment=id();
 const publicCoupon=id(),privateCoupon=id(),perUserCoupon=id(),otherReservation=id();
 const qrCode='fixture-qr-code-1234567890';
+const qrId=id();
 const completedSession=id(),liveSession=id(),meterValue=id(),liveMeter=id(),sessionEvent=id(),invoice=id(),invoiceItem=id(),reservation=id();
 await owner.query(`INSERT INTO users(id,first_name,email,status) VALUES
   ($1,'Customer One','customer-one@example.test','ACTIVE'),
@@ -115,7 +116,7 @@ await owner.query(`INSERT INTO coupons(id,organization_id,code,discount_type,dis
     ($4,$3,'USER10','FIXED',10,'INR',now()-interval '1 day',now()+interval '1 day','ACTIVE',true,NULL,1)`,
   [publicCoupon,privateCoupon,org,perUserCoupon]);
 await owner.query(`INSERT INTO qr_codes(id,organization_id,station_id,public_code_hash,status,issued_at)
-  VALUES ($1,$2,$3,$4,'ACTIVE',now())`,[id(),org,near,createHash('sha256').update(qrCode).digest('hex')]);
+  VALUES ($1,$2,$3,$4,'ACTIVE',now())`,[qrId,org,near,createHash('sha256').update(qrCode).digest('hex')]);
 process.env.DATABASE_URL = appUrl.toString();
 process.env.AUTH_SIGNING_KEY_BASE64 = randomBytes(32).toString('base64');
 process.env.OTP_HASH_KEY_BASE64 = randomBytes(32).toString('base64');
@@ -604,6 +605,23 @@ try {
   assert.equal((await call('POST',`/stations/${near}/favorite`,undefined,journeyToken)).statusCode,201);
   assert.equal((await owner.query('SELECT count(*)::int AS n FROM user_favorite_stations WHERE user_id=$1 AND station_id=$2',[journeyUser,near])).rows[0].n,1);
   assert.equal((await call('POST','/charging/qr/resolve',{code:qrCode},journeyToken)).json().data.stationId,near);
+  // Rotating the existing QR must be an admin-only, atomic credential change.
+  const deniedRotate=await call('POST',`/admin/qr/${qrId}/rotate`,{},t1);
+  assert.equal(deniedRotate.statusCode,403,deniedRotate.body);
+  const rotated=await call('POST',`/admin/qr/${qrId}/rotate`,{},adminToken);
+  assert.equal(rotated.statusCode,201,rotated.body);
+  const replacement=rotated.json().data as {code:string;id:string;replacedQrId:string};
+  assert.equal(replacement.replacedQrId,qrId);
+  assert.notEqual(replacement.code,qrCode);
+  assert.equal((await call('POST','/charging/qr/resolve',{code:qrCode},t1)).statusCode,404);
+  const replacementResolve=await call('POST','/charging/qr/resolve',
+    {code:replacement.code},t1);
+  assert.ok([200,201].includes(replacementResolve.statusCode),replacementResolve.body);
+  assert.equal(replacementResolve.json().data.stationId,near);
+  assert.equal((await call('POST',`/admin/qr/${qrId}/rotate`,{},adminToken)).statusCode,409);
+  assert.equal((await owner.query(`SELECT count(*)::int AS count FROM qr_codes
+    WHERE id IN ($1,$2) AND status='ACTIVE'`,[qrId,replacement.id])).rows[0].count,1);
+  console.log('PASS Super Admin QR rotation, old token revoke and customer role denial');
   const beforeUnavailableStart = await sideEffects();
   const journeyStart = await call('POST','/charging/sessions/start',
     {connectorId:c1,idempotencyKey:'journey-start-1'},journeyToken);
