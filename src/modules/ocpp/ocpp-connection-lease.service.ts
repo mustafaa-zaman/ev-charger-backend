@@ -99,6 +99,35 @@ export class OcppConnectionLeaseService {
     });
   }
 
+  /**
+   * Repair stale CONNECTED projections after a process dies. Row locks ensure
+   * a fresh owner cannot acquire the charger between deletion and projection
+   * update, and active owners are never reaped.
+   */
+  async reapExpired(limit = 100): Promise<number> {
+    if (!Number.isInteger(limit) || limit < 1 || limit > 200) {
+      throw new RangeError('Lease cleanup batch size must be 1-200');
+    }
+    return this.prisma.withPlatformTransaction(async tx => {
+      const stale = await tx.$queryRaw<Array<{ charging_device_id: string }>>`
+        SELECT charging_device_id FROM ocpp_connection_leases
+        WHERE expires_at <= now() ORDER BY expires_at
+        FOR UPDATE SKIP LOCKED LIMIT ${limit}
+      `;
+      if (!stale.length) return 0;
+      const ids = stale.map(x => x.charging_device_id);
+      await tx.$executeRaw`
+        DELETE FROM ocpp_connection_leases
+        WHERE charging_device_id = ANY(${ids}::uuid[]) AND expires_at <= now()
+      `;
+      await tx.chargingDevice.updateMany({
+        where: { id: { in: ids } }, data: { connection_status: 'DISCONNECTED' },
+      });
+      for (const id of ids) this.held.delete(id);
+      return ids.length;
+    });
+  }
+
   ttlSeconds(): number { return LEASE_SECONDS; }
 
   async inspect(): Promise<{ active: number; local: number; expired: number }> {
