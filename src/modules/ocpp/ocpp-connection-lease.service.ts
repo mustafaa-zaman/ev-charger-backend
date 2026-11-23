@@ -36,7 +36,9 @@ export class OcppConnectionLeaseService {
       return acquired;
     });
     const epoch = rows[0]?.epoch ?? null;
-    if (epoch !== null) this.held.set(deviceId, epoch);
+    if (epoch !== null && (this.held.get(deviceId) ?? 0n) < epoch) {
+      this.held.set(deviceId, epoch);
+    }
     return epoch;
   }
 
