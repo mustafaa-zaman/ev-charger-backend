@@ -36,6 +36,31 @@ export class AdminReadService {
       openSupportTickets: await tx.supportTicket.count({ where: { status: { in: ['OPEN','IN_PROGRESS'] } } }) };
   }
   stats(actor: string) { return this.run(actor, (tx) => this.counts(tx)); }
+  ocppOperations(actor: string) {
+    return this.run(actor, async tx => {
+      const rows = await tx.$queryRaw<Array<{ active: bigint; expired: bigint }>>`
+        SELECT count(*) FILTER (WHERE expires_at > now()) AS active,
+               count(*) FILTER (WHERE expires_at <= now()) AS expired
+        FROM ocpp_connection_leases
+      `;
+      const [pendingCommands, unknownCommands, reconciliationBacklog, activeSessions] =
+        await Promise.all([
+          tx.chargerCommand.count({where:{status:'PENDING'}}),
+          tx.chargerCommand.count({where:{status:'UNKNOWN'}}),
+          tx.outboxEvent.count({where:{
+            event_type:{in:['OCPP_COMMAND_RECONCILIATION_REQUIRED',
+              'CHARGING_RECONCILIATION_REQUIRED']},published_at:null,
+          }}),
+          tx.chargingSession.count({where:{status:{in:['CHARGING','STOP_REQUESTED']}}}),
+        ]);
+      return {activeGatewayLeases:Number(rows[0]?.active ?? 0n),
+        expiredGatewayLeases:Number(rows[0]?.expired ?? 0n),
+        pendingCommands,unknownCommands,reconciliationBacklog,activeSessions,
+        sampledAt:new Date().toISOString()};
+    });
+  }
+
+
   dashboard(actor: string) {
     return this.run(actor, async (tx) => ({ ...await this.counts(tx),
       recentChargingSessions: (await tx.chargingSession.findMany({ take: 5,
