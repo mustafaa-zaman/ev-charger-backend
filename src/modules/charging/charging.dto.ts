@@ -21,7 +21,8 @@ export class QrResolvedResponseDto {
   @ApiProperty() stationId!: string;
   @ApiPropertyOptional({ nullable: true }) evseId!: string | null;
   @ApiPropertyOptional({ nullable: true }) connectorId!: string | null;
-  @ApiProperty() canStart!: false;
+  @ApiProperty() canStart!: boolean;
+  @ApiPropertyOptional({nullable:true}) reasonCode!:string|null;
 }
 export class ChargingSessionResponseDto {
   @ApiProperty() id!: string;
