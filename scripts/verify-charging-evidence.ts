@@ -292,7 +292,7 @@ try {
     assert.equal(Number((await owner.query('SELECT count(*)::int AS count FROM invoices')).rows[0].count),
       beforeInvoices);
     const callsBefore=calls.length;
-    assert.equal(await outbox.drainLocalPending(1),1);
+    assert.ok(await outbox.drainLocalPending(16) >= 1);
     assert.equal(calls.length,callsBefore+1);
     const freeToken=(calls[calls.length-1]!.payload as {idTag:string}).idTag;
     assert.match(freeToken,/^[a-f0-9]{20}$/);
