@@ -26,7 +26,7 @@ export class AdminConfigurationService {
     return this.prisma.withVerifiedPlatformTransaction(actor,async tx=>{
       const org=await tx.organization.create({data:{
         name:b.name,slug:b.slug,country_code:b.countryCode,
-        default_currency:b.currency,default_timezone:b.timezone,status:'DRAFT',
+        default_currency:b.currency,default_timezone:b.timezone,status:'PENDING',
       }});
       await tx.organizationSetting.create({data:{organization_id:org.id,
         public_station_listing:false,reservation_enabled:false,wallet_enabled:false}});
@@ -40,7 +40,7 @@ export class AdminConfigurationService {
       const org=await tx.organization.findUnique({where:{id},
         select:{status:true,country_code:true}});
       if(!org)throw new ApiException('ORGANIZATION_NOT_FOUND','Organization missing',404);
-      if(!['DRAFT','ACTIVE','SUSPENDED'].includes(org.status))
+      if(!['PENDING','ACTIVE','SUSPENDED'].includes(org.status))
         throw new ApiException('ORGANIZATION_STATUS_CONFLICT',
           'Organization cannot be verified in its current state',409);
       const changed=await tx.organization.update({where:{id},data:{
