@@ -2,7 +2,7 @@ import { Body, Controller, Get, HttpCode, HttpStatus, Inject, Param, ParseUUIDPi
 import { ApiBearerAuth, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { ApiDataResponse, ApiErrorResponseDto, ResponseMessage, SkipResponseWrap } from '../../common/api-response.js';
 import type { AuthenticatedRequest } from '../auth/access.guard.js';
-import { ChargingEventResponseDto, ChargingListQueryDto, ChargingSessionResponseDto, ChargingStartDto,
+import { ChargingEventResponseDto, ChargingListQueryDto, ChargingSessionResponseDto,
   ChargingSummaryResponseDto, MeterValueResponseDto, QrResolvedResponseDto, QrResolveDto } from './charging.dto.js';
 import { ChargingService } from './charging.service.js';
 import { ChargingSessionOwnershipGuard } from './charging-session-ownership.guard.js';
@@ -14,10 +14,6 @@ export class ChargingController {
   @ApiOperation({ summary: 'Resolve an active QR code to a public charging resource; no authorization to start' })
   @ApiDataResponse(QrResolvedResponseDto)
   resolve(@Body() body: QrResolveDto) { return this.charging.resolveQr(body.code); }
-
-  @Post('sessions/start') @ApiOperation({ summary: 'Disabled until an approved charger target is available' })
-  @ApiResponse({ status: 503, type: ApiErrorResponseDto })
-  start(@Body() _body: ChargingStartDto) { return this.charging.start(); }
 
   @Get('sessions') @ApiOperation({ summary: 'My persisted charging sessions' })
   @ApiDataResponse(ChargingSessionResponseDto, { array: true, paginated: true })
