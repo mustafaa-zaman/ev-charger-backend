@@ -295,8 +295,9 @@ export class OcppGatewayService implements OnModuleDestroy {
                     samples:evidence.samples,
                   });
               } else {
-                await this.devices.recordTransaction(identity,frame.action,
-                  frame.messageId,frame.payload);
+                await this.transactions.recordUnmetered201(identity,frame.messageId,
+                  frame.payload,evidence.transactionId,
+                  evidence.evseNumericId,evidence.connectorNumber);
               }
               await this.sequences.record(identity.id,evidence.transactionId,
                 evidence.sequenceNumber,frame.payload);
