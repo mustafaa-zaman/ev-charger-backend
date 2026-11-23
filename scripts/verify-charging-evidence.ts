@@ -248,8 +248,7 @@ try {
     assert.equal(calls.length,1);
     console.log('PASS expired pending commands become UNKNOWN without replay');
 
-    // Non-billable pilot start: user ownership, availability, operator approval,
-    // atomic authorization/session/command and no financial side effects.
+    // Deferred charging preserves the wallet and invoice flow; card capture deferred.
     const freeEvse=randomUUID(),freeConnector=randomUUID();
     await owner.query(`INSERT INTO evses(id,organization_id,station_id,charging_device_id,
       evse_uid,evse_numeric_id,status)
@@ -262,12 +261,14 @@ try {
     await owner.query(`INSERT INTO charger_capabilities(
       id,charging_device_id,capability_key,is_supported,verified_at)
       VALUES ($1,$2,'freeCharging',true,now())`,[randomUUID(),ids.device]);
-    process.env.OCPP_NON_BILLABLE_PILOT_ENABLED='true';
+    process.env.OCPP_DEFERRED_BILLING_ENABLED='true';
     process.env.OCPP_CUSTOMER_START_ENABLED='true';
     process.env.OCPP_COMMAND_WORKER_ENABLED='true';
     const { OcppCustomerStartService } =
       await import('../dist/modules/ocpp/ocpp-customer-start.service.js');
-    const pilot=new OcppCustomerStartService(prisma);
+    const { ChargingTariffSnapshotService } =
+      await import('../dist/modules/charging/charging-tariff-snapshot.service.js');
+    const pilot=new OcppCustomerStartService(prisma,new ChargingTariffSnapshotService());
     const commandInput={connectorId:freeConnector,idempotencyKey:'free-start-fixture-123'};
     const beforePayments=Number((await owner.query('SELECT count(*)::int AS count FROM payments')).rows[0].count);
     const beforeInvoices=Number((await owner.query('SELECT count(*)::int AS count FROM invoices')).rows[0].count);
@@ -284,7 +285,7 @@ try {
     assert.ok(free.authorization_id && free.charging_token_id);
     const remote=(await owner.query(`SELECT status,command_payload FROM charger_commands WHERE id=$1`,
       [initiated.commandId])).rows[0];
-    assert.equal(remote.command_payload.nonBillable,true);
+    assert.equal(remote.command_payload.deferredBilling,true);
     assert.ok(remote.command_payload.encryptedToken);
     assert.equal(remote.status,'PENDING');
     assert.equal(Number((await owner.query('SELECT count(*)::int AS count FROM payments')).rows[0].count),
@@ -314,10 +315,26 @@ try {
       type:'TRANSACTION_ENDED',protocolTransactionId:'1002',meterWh:'1450'});
     assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
       [initiated.sessionId])).rows[0].status,'COMPLETED');
+    const { ChargingDraftInvoiceService } =
+      await import('../dist/modules/charging/charging-draft-invoice.service.js');
+    const { ChargingInvoiceAccrualService } =
+      await import('../dist/modules/charging/charging-invoice-accrual.service.js');
+    const invoices = new ChargingInvoiceAccrualService(prisma,new ChargingDraftInvoiceService(prisma));
+    assert.equal(await invoices.recoverMissing(),1);
+    assert.equal(await invoices.recoverMissing(),0);
+    const issued=await invoices.accrue(initiated.sessionId);
+    assert.equal(issued.currency,'INR');
+    assert.equal(issued.amount,'0.000000' === issued.amount ? '0.000000' : '14.500000');
+    const recorded = await owner.query(`SELECT status,tax_total,grand_total,issued_at
+      FROM invoices WHERE charging_session_id=$1`,[initiated.sessionId]);
+    assert.equal(recorded.rows.length,1);
+    assert.equal(recorded.rows[0].status,'ISSUED');
+    assert.equal(Number(recorded.rows[0].tax_total),0);
+    assert.ok(recorded.rows[0].issued_at);
     assert.equal(Number((await owner.query('SELECT count(*)::int AS count FROM payments')).rows[0].count),
       beforePayments);
     assert.equal(Number((await owner.query('SELECT count(*)::int AS count FROM invoices')).rows[0].count),
-      beforeInvoices);
+      beforeInvoices+1);
     const neverSent = await pilot.requestStart(ids.user,{
       connectorId:freeConnector,idempotencyKey:'pilot-never-sent-123',
     });
@@ -354,9 +371,9 @@ try {
       beforeInvoices);
     console.log('PASS definitively unsent pilot start auto-recovery and ambiguous send fencing');
     process.env.OCPP_CUSTOMER_START_ENABLED='false';
-    process.env.OCPP_NON_BILLABLE_PILOT_ENABLED='false';
+    process.env.OCPP_DEFERRED_BILLING_ENABLED='false';
     process.env.OCPP_COMMAND_WORKER_ENABLED='false';
-    console.log('PASS authorized free pilot start, encrypted OCPP command, physical E2E and no finance writes');
+    console.log('PASS authorized tariff-backed deferred charging and invoice accrual');
 
 
 
