@@ -117,6 +117,13 @@ export class ChargingEvidenceStore {
         updates.failure_reason = evidence.reason;
       }
       await tx.chargingSession.update({ where: { id: session.id }, data: updates });
+      if (evidence.type === 'TRANSACTION_ENDED') {
+        await tx.outboxEvent.create({data:{
+          aggregate_type:'CHARGING_SESSION',aggregate_id:session.id,
+          event_type:'CHARGING_INVOICE_ACCRUAL_REQUESTED',
+          occurred_at:new Date(),payload:{sessionId:session.id},
+        }});
+      }
       await tx.chargingSessionEvent.create({ data: {
         charging_session_id: session.id, organization_id: session.organization_id,
         event_type: evidence.type, previous_status: session.status,
