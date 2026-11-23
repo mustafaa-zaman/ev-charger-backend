@@ -16,6 +16,7 @@ import { InvalidStatusEvidenceError } from './status-evidence.js';
 import { InvalidMeterEvidenceError, normalizeMeterValues16, normalizeTransactionEvent201 } from './transaction-evidence.js';
 import { OcppTransactionRepository, UnmatchedTransactionEvidenceError } from './ocpp-transaction.repository.js';
 import { OcppLifecycleService, OcppLifecycleRejectedError } from './ocpp-lifecycle.service.js';
+import { OcppConnectionLeaseService } from './ocpp-connection-lease.service.js';
 type UpgradeRequest = IncomingMessage & { ocppProtocol?: string };
 const MAX_FRAME_BYTES = 64 * 1024;
 const HEARTBEAT_INTERVAL_SECONDS = 60;
@@ -28,6 +29,7 @@ export class OcppGatewayService implements OnModuleDestroy {
   private readonly schemas = new OcppSchemaValidator();
   private readonly commands = new OcppCommandRouter(this.schemas);
   private readonly connections = new Map<string, WebSocket>();
+  private readonly connectionEpochs = new Map<string, bigint>();
   private readonly disconnectWrites = new Set<Promise<void>>();
   private readonly connectWrites = new Set<Promise<void>>();
   private readonly wss = new WebSocketServer({ noServer: true, maxPayload: MAX_FRAME_BYTES,
@@ -44,12 +46,13 @@ export class OcppGatewayService implements OnModuleDestroy {
 
   constructor(private readonly devices: OcppDeviceRepository,
     private readonly transactions: OcppTransactionRepository,
-    private readonly lifecycle: OcppLifecycleService) {}
+    private readonly lifecycle: OcppLifecycleService,
+    private readonly leases: OcppConnectionLeaseService) {}
 
   // Internal boundary only: authorization, capability checks and durable command
   // creation belong to the charging/orchestration layer added in a later stage.
   isLocalChargerReady(deviceId: string, version: OcppVersion): boolean {
-    return this.commands.ready(deviceId, version);
+    return this.commands.ready(deviceId, version) && this.leases.hasLocalLease(deviceId);
   }
 
   sendCommand(deviceId: string, version: OcppVersion, action: string,
@@ -107,10 +110,10 @@ export class OcppGatewayService implements OnModuleDestroy {
   }
 
   private connected(identity: ChargerIdentity, ws: WebSocket): void {
-    const previous = this.connections.get(identity.id);
-    this.connections.set(identity.id, ws);
-    this.commands.connected(identity.id, identity.version, ws);
-    if (previous && previous !== ws) previous.close(1012, 'Replaced by new connection');
+    // Before accepting any protocol frame, acquire DB-backed ownership.
+    // A charger on another healthy node is not displaced; its successor
+    // retries after the lease has actually expired.
+    let epoch: bigint | null = null;
     let booted = false;
     const connectedAt = Date.now();
     let lastHeartbeatAt = connectedAt;
@@ -124,20 +127,49 @@ export class OcppGatewayService implements OnModuleDestroy {
     idleCheck.unref();
     const seen = new Map<string, { fingerprint: string; response: string }>();
     let connectionReady = false;
-    const connectWrite = this.devices.markConnected(identity.id).then(() => {
+    const connectWrite = this.leases.acquire(identity.id).then(async (owned) => {
+      if (owned === null) {
+        ws.close(1013, 'Charger belongs to another gateway');
+        return;
+      }
+      epoch = owned;
+      if (ws.readyState !== WebSocket.OPEN) {
+        await this.leases.release(identity.id, owned);
+        return;
+      }
+      const previous = this.connections.get(identity.id);
+      this.connections.set(identity.id, ws);
+      this.connectionEpochs.set(identity.id, owned);
+      this.commands.connected(identity.id, identity.version, ws);
+      if (previous && previous !== ws) previous.close(1012, 'Replaced by newer epoch');
       connectionReady = true;
     }).catch((error: unknown) => {
-      this.logger.error({ message: 'Charger connection update failed',
+      this.logger.error({ message: 'Charger lease acquisition failed',
         errorType: error instanceof Error ? error.name : 'UnknownError' });
-      ws.close(1011, 'Connection state unavailable');
+      ws.close(1011, 'Connection ownership unavailable');
     });
     this.connectWrites.add(connectWrite);
     void connectWrite.finally(() => this.connectWrites.delete(connectWrite));
+    const leaseCheck = setInterval(() => {
+      if (!connectionReady || epoch === null || ws.readyState !== WebSocket.OPEN) return;
+      void this.leases.renew(identity.id, epoch).then((ok) => {
+        if (!ok) ws.close(1012, 'Charger lease lost');
+      }).catch((error: unknown) => {
+        this.logger.error({ message: 'Charger lease renewal failed',
+          errorType: error instanceof Error ? error.name : 'UnknownError' });
+        ws.close(1011, 'Charger lease unavailable');
+      });
+    }, 10_000);
+    leaseCheck.unref();
     let chain = connectWrite;
     ws.on('message', (data: RawData, isBinary: boolean) => {
       chain = chain.then(async () => {
         // A displaced socket must never commit evidence after its successor connects.
-        if (this.connections.get(identity.id) !== ws || !connectionReady) return;
+        if (this.connections.get(identity.id) !== ws || !connectionReady || epoch === null) return;
+        if (!await this.leases.valid(identity.id, epoch)) {
+          ws.close(1012, 'Charger lease lost');
+          return;
+        }
         if (isBinary) { ws.close(1003, 'Text frames required'); return; }
         const raw = data.toString();
         let frame;
@@ -271,11 +303,16 @@ export class OcppGatewayService implements OnModuleDestroy {
     });
     ws.on('close', () => {
       clearInterval(idleCheck);
+      clearInterval(leaseCheck);
       this.commands.disconnected(identity.id, ws);
       if (this.connections.get(identity.id) !== ws) return;
       this.connections.delete(identity.id);
-      const write = this.devices.markDisconnected([identity.id]).catch((error: unknown) => this.logger.error({ message: 'Charger disconnect update failed',
-        errorType: error instanceof Error ? error.name : 'UnknownError' }));
+      this.connectionEpochs.delete(identity.id);
+      if (epoch === null) return;
+      const write = this.leases.release(identity.id, epoch).then(() => {}).catch((error: unknown) => {
+        this.logger.error({ message: 'Charger lease release failed',
+          errorType: error instanceof Error ? error.name : 'UnknownError' });
+      });
       this.disconnectWrites.add(write);
       void write.finally(() => this.disconnectWrites.delete(write));
     });
@@ -296,17 +333,15 @@ export class OcppGatewayService implements OnModuleDestroy {
 
   async onModuleDestroy(): Promise<void> {
     this.server?.off('upgrade', this.upgrade);
-    const remainingIds = [...this.connections.keys()];
+    const owned = [...this.connectionEpochs.entries()];
     const sockets = [...this.connections.values()];
     this.connections.clear();
+    this.connectionEpochs.clear();
     this.commands.shutdown();
     for (const ws of sockets) ws.terminate();
-    // Drain in-flight connection writes before final disconnection so a late
-    // connect cannot overwrite the disconnected projection during shutdown.
+    // Drain connection acquisitions before releasing only our epochs.
     await Promise.allSettled([...this.connectWrites]);
-    if (remainingIds.length) {
-      await this.devices.markDisconnected(remainingIds);
-    }
+    await Promise.allSettled(owned.map(([id, token]) => this.leases.release(id, token)));
     await Promise.allSettled([...this.disconnectWrites]);
     await new Promise<void>((resolve) => this.wss.close(() => resolve()));
   }
