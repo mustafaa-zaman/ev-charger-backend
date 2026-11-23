@@ -218,9 +218,13 @@ export class ChargingReconciliationService {
         },select:{id:true}});
         if(invoice)return false;
         const energyWh=end-start;
+        const duration=Math.floor((session.stopped_at.getTime()-
+          session.started_at.getTime())/1000);
+        if(duration<0)return false;
         await tx.chargingSession.update({where:{id:session.id},data:{
           ...(missingStart?{start_meter_wh:start.toString()}:{}),
           ...(missingEnd?{end_meter_wh:end.toString()}:{}),
+          ...(session.duration_seconds===null?{duration_seconds:BigInt(duration)}:{}),
           energy_kwh:new Prisma.Decimal(energyWh.toString()).div(1000),
         }});
         const now=new Date();
