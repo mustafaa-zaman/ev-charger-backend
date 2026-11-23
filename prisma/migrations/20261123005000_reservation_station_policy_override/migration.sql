@@ -3,6 +3,7 @@
 ALTER TABLE reservation_policies
   ADD COLUMN station_id uuid,
   ADD COLUMN slot_minutes integer NOT NULL DEFAULT 30,
+  ADD COLUMN reservation_required boolean NOT NULL DEFAULT false,
   ADD COLUMN late_cancellation_fee decimal(20,6) NOT NULL DEFAULT 0,
   ADD COLUMN no_show_fee decimal(20,6) NOT NULL DEFAULT 0;
 ALTER TABLE reservation_policies
