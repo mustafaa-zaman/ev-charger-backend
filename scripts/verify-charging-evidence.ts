@@ -330,6 +330,13 @@ try {
       WHERE id=$1`,[initiated.sessionId])).rows[0];
     assert.equal(free.status,'START_REQUESTED');
     assert.ok(free.authorization_id && free.charging_token_id);
+    const transition=await owner.query(`SELECT previous_status,new_status FROM charging_session_events
+      WHERE charging_session_id=$1 AND event_type='START_REQUESTED'`,
+      [initiated.sessionId]);
+    assert.equal(transition.rows.length,1);
+    assert.deepEqual(transition.rows[0],{
+      previous_status:'PENDING',new_status:'START_REQUESTED',
+    });
     const remote=(await owner.query(`SELECT status,command_payload FROM charger_commands WHERE id=$1`,
       [initiated.commandId])).rows[0];
     assert.equal(remote.command_payload.deferredBilling,true);
