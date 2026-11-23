@@ -19,7 +19,7 @@ type PreparedCommand = {
   encryptedToken?: EncryptionEnvelope;
   tokenFingerprint?: string;
   remoteStartId?: number;
-  nonBillable?: boolean;
+  deferredBilling?: boolean;
 };
 
 function commandKey(): Buffer {
@@ -42,16 +42,16 @@ function encryptToken(token: string, aad: string): EncryptionEnvelope {
   };
 }
 /**
- * Internal remote-start envelope for a deliberately non-billable pilot.
+ * Internal remote-start envelope for a deliberately deferred-billing session.
  * The raw charger credential never appears in HTTP responses or command JSON.
  */
-export function prepareNonBillableStartCommand(input: {
+export function prepareDeferredBillingStartCommand(input: {
   commandId: string; sessionId: string; version: OcppVersion; token: string;
   connectorNumber: number; evseNumericId: number | null; remoteStartId?: number;
 }): Prisma.InputJsonValue {
   if (!/^[a-f0-9]{20}$/.test(input.token) || input.connectorNumber < 1 ||
       (input.version === '2.0.1' && (!input.evseNumericId || !input.remoteStartId))) {
-    throw new UnsafeOcppCommandError('Invalid non-billable pilot command target');
+    throw new UnsafeOcppCommandError('Invalid deferred-billing session command target');
   }
   return {
     action: input.version === '1.6J' ? 'RemoteStartTransaction' : 'RequestStartTransaction',
@@ -60,7 +60,7 @@ export function prepareNonBillableStartCommand(input: {
     ...(input.remoteStartId ? {remoteStartId:input.remoteStartId} : {}),
     tokenFingerprint: createHash('sha256').update(input.token).digest('hex'),
     encryptedToken: encryptToken(input.token, `${input.commandId}:${input.sessionId}`),
-    nonBillable: true,
+    deferredBilling: true,
   };
 }
 
@@ -324,19 +324,17 @@ export class OcppCommandOutbox {
           }});
           return null;
         }
-        if (payload.nonBillable === true) {
-          // Payment/invoice systems are out of scope for this explicit free pilot.
-          // Both the operator's global flag AND this charger's certified free-mode
-          // capability must still be valid at physical dispatch time.
-          const approved = process.env.OCPP_NON_BILLABLE_PILOT_ENABLED === 'true' &&
-            !!(await tx.chargerCapability.findFirst({
-              where:{charging_device_id:row.charging_device_id,
-                capability_key:'freeCharging',is_supported:true,verified_at:{not:null}},
+        if (payload.deferredBilling === true) {
+          // Charging usage is billable later. Require an immutable tariff before
+          // energizing, but do not misrepresent this as card authorization.
+          const approved = process.env.OCPP_DEFERRED_BILLING_ENABLED === 'true' &&
+            !!(await tx.sessionTariffSnapshot.findUnique({
+              where:{charging_session_id:row.charging_session_id!},
               select:{id:true},
             }));
           if (!approved) {
             await tx.chargerCommand.update({where:{id:row.id},data:{
-              status:'REJECTED',error_code:'FREE_PILOT_NO_LONGER_APPROVED',
+              status:'REJECTED',error_code:'DEFERRED_BILLING_SNAPSHOT_MISSING',
             }});
             return null;
           }
