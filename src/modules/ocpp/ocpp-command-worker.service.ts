@@ -18,15 +18,14 @@ export class OcppCommandWorker implements OnModuleInit, OnModuleDestroy {
     if (process.env.OCPP_COMMAND_WORKER_ENABLED !== 'true') return;
     const secret = process.env.OCPP_COMMAND_KEY_BASE64;
     if (!secret || Buffer.from(secret, 'base64').length !== 32 ||
-        process.env.OCPP_SINGLE_INSTANCE_GATEWAY_ACK !== 'true' ||
         process.env.OCPP_PERSISTENT_RUNTIME_ACK !== 'true') {
-      throw new Error('OCPP command worker requires a 32-byte key and explicit persistent, single-instance host acknowledgements');
+      throw new Error('OCPP command worker requires a 32-byte key and explicit persistent-host acknowledgement');
     }
     if (process.env.NODE_ENV === 'production' &&
         (!process.env.TLS_CERT_PATH || !process.env.TLS_KEY_PATH)) {
       throw new Error('Production OCPP worker requires a directly TLS-enabled WSS gateway');
     }
-    this.logger.warn('OCPP command worker enabled: single-instance connection affinity required');
+    this.logger.log('OCPP command worker enabled with Postgres-fenced local connection affinity');
     this.timer = setInterval(() => {
       void this.tick().catch((error: unknown) => {
         this.logger.error({message:'OCPP command worker tick failed',
