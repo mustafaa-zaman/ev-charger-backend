@@ -315,6 +315,10 @@ export class ReservationsService {
         if(active)return false;
         const status=row.status==='PENDING'?'EXPIRED':'NO_SHOW';
         await tx.reservation.update({where:{id},data:{status}});
+        const tokenId=(p as {chargingTokenId?:string}).chargingTokenId;
+        if(tokenId)await tx.chargingToken.updateMany({
+          where:{id:tokenId,status:'ACTIVE'},data:{status:'REVOKED'},
+        });
         await tx.reservationEvent.create({data:{
           reservation_id:id,event_type:status,previous_status:row.status,
           new_status:status,occurred_at:now,
