@@ -21,6 +21,8 @@ export class QrResolvedResponseDto {
   @ApiProperty() stationId!: string;
   @ApiPropertyOptional({ nullable: true }) evseId!: string | null;
   @ApiPropertyOptional({ nullable: true }) connectorId!: string | null;
+  @ApiPropertyOptional({ nullable: true, description: 'Only an eligible reservation belonging to this customer' })
+  reservationId!: string | null;
   @ApiProperty() canStart!: boolean;
   @ApiPropertyOptional({nullable:true}) reasonCode!:string|null;
 }
