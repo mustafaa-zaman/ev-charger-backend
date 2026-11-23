@@ -230,6 +230,8 @@ export class ReservationsService {
         noShowBehavior:policy.no_show_behavior,noShowFee:policy.no_show_fee.toFixed(6),
         lateCancellationFee:policy.late_cancellation_fee.toFixed(6),
         feeMode:policy.reservation_fee.isZero()?'FREE':'PAID',
+        reservationFee:policy.reservation_fee.toFixed(6),currency:policy.currency,
+        reservationRequired:policy.reservation_required,
         startsAt:start.toISOString(),endsAt:end.toISOString(),
         ocppReservationId:next.id,chargingTokenId:tokenId,
         sendNotBefore:sendAt.toISOString()};
