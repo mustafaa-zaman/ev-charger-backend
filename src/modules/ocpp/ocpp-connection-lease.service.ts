@@ -46,6 +46,8 @@ export class OcppConnectionLeaseService {
     return this.held.has(deviceId);
   }
 
+  localDeviceIds(): string[] { return [...this.held.keys()]; }
+
   localEpoch(deviceId: string): bigint | undefined {
     return this.held.get(deviceId);
   }
