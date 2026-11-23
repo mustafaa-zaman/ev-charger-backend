@@ -291,7 +291,7 @@ try {
     assert.equal(Number((await owner.query('SELECT count(*)::int AS count FROM payments')).rows[0].count),
       beforePayments);
     assert.equal(Number((await owner.query('SELECT count(*)::int AS count FROM invoices')).rows[0].count),
-      beforeInvoices);
+      beforeInvoices+1);
     const callsBefore=calls.length;
     assert.ok(await outbox.drainLocalPending(16) >= 1);
     assert.equal(calls.length,callsBefore+1);
@@ -324,7 +324,7 @@ try {
     assert.equal(await invoices.recoverMissing(),0);
     const issued=await invoices.accrue(initiated.sessionId);
     assert.equal(issued.currency,'INR');
-    assert.equal(issued.amount,'0.000000' === issued.amount ? '0.000000' : '14.500000');
+    assert.equal(issued.amount,'14.500000');
     const recorded = await owner.query(`SELECT status,tax_total,grand_total,issued_at
       FROM invoices WHERE charging_session_id=$1`,[initiated.sessionId]);
     assert.equal(recorded.rows.length,1);
@@ -368,7 +368,7 @@ try {
     assert.equal(Number((await owner.query('SELECT count(*)::int AS count FROM payments')).rows[0].count),
       beforePayments);
     assert.equal(Number((await owner.query('SELECT count(*)::int AS count FROM invoices')).rows[0].count),
-      beforeInvoices);
+      beforeInvoices+1);
     console.log('PASS definitively unsent pilot start auto-recovery and ambiguous send fencing');
     process.env.OCPP_CUSTOMER_START_ENABLED='false';
     process.env.OCPP_DEFERRED_BILLING_ENABLED='false';
