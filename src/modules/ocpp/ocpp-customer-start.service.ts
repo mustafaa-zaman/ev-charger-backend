@@ -3,7 +3,7 @@ import { Injectable } from '@nestjs/common';
 import { Prisma } from '../../generated/prisma/client.js';
 import { ApiException } from '../../common/api-exception.js';
 import { PrismaService } from '../../database/prisma.service.js';
-import { prepareDeferredBillingStartCommand } from './ocpp-command-outbox.service.js';
+import { prepareDeferredBillingStartCommand, decryptToken } from './ocpp-command-outbox.service.js';
 import { ChargingTariffSnapshotService } from '../charging/charging-tariff-snapshot.service.js';
 import { decideChargingTransition } from '../charging/lifecycle.js';
 
@@ -66,9 +66,6 @@ export class OcppCustomerStartService {
         return {sessionId:previous.charging_session_id!,commandId:previous.id,
           status:'START_REQUESTED' as const};
       }
-      if (connector.current_status !== 'AVAILABLE' || connector.evse.status !== 'AVAILABLE') {
-        throw new ApiException('CONNECTOR_UNAVAILABLE','Connector is not available',409);
-      }
       const device=await tx.chargingDevice.findUnique({
         where:{id:connector.charging_device_id},
         select:{protocol_version:true,commissioned_at:true,security_profile:true,
@@ -119,21 +116,59 @@ export class OcppCustomerStartService {
         });
         if (!vehicle) throw new ApiException('VEHICLE_NOT_FOUND','Active vehicle not found',404);
       }
-      const occupied = await tx.reservation.findFirst({where:{
-        evse_id:connector.evse_id,status:{in:['CONFIRMED','ACTIVE']},
-        user_id:{not:userId},starts_at:{lte:now},ends_at:{gt:now},
-      },select:{id:true}});
-      if (occupied) throw new ApiException('RESERVED_FOR_ANOTHER_USER',
-        'EVSE has a current reservation for another user',409);
+      const reserved=await tx.reservation.findMany({where:{
+        evse_id:connector.evse_id,status:{in:['PENDING','CONFIRMED','ACTIVE']},
+        starts_at:{lte:now},ends_at:{gt:now},
+      },select:{id:true,user_id:true,status:true,connector_id:true,
+        vehicle_id:true,policy_snapshot:true},take:2});
+      if (reserved.length>1 || reserved.some(r=>r.user_id!==userId))
+        throw new ApiException('RESERVED_FOR_ANOTHER_USER',
+          'EVSE is reserved for another customer',409);
+      const booking=reserved[0];
+      if (booking?.status==='PENDING')throw new ApiException(
+        'RESERVATION_PENDING','Wait for charger reservation acceptance',409);
+      if (booking && (booking.status!=='CONFIRMED' ||
+          booking.connector_id!==connector.id ||
+          booking.vehicle_id && booking.vehicle_id!==(input.vehicleId??null)))
+        throw new ApiException('RESERVATION_RESOURCE_CONFLICT',
+          'Reservation does not match customer vehicle or connector',409);
+      const allowedStates=booking?['AVAILABLE','RESERVED']:['AVAILABLE'];
+      if (!allowedStates.includes(connector.current_status) ||
+          !allowedStates.includes(connector.evse.status)) {
+        throw new ApiException('CONNECTOR_UNAVAILABLE','Connector not available',409);
+      }
 
       const version=device.protocol_version as '1.6J'|'2.0.1';
       if (version==='2.0.1' && !connector.evse.evse_numeric_id) {
         throw new ApiException('EVSE_NOT_CONFIGURED','OCPP 2.0.1 EVSE ID missing',409);
       }
-      const sessionId=randomUUID(), commandId=randomUUID(), tokenId=randomUUID();
+      const sessionId=randomUUID(), commandId=randomUUID();
       const authorizationId=randomUUID();
-      const token=randomBytes(10).toString('hex');
-      const expiresAt=new Date(now.getTime()+45*60_000);
+      let tokenId=randomUUID(),token=randomBytes(10).toString('hex');
+      let expiresAt=new Date(now.getTime()+45*60_000);
+      if(booking){
+        const reserveCommand=await tx.chargerCommand.findFirst({where:{
+          charging_device_id:connector.charging_device_id,
+          idempotency_key:'RESERVE:'+booking.id,status:'ACKNOWLEDGED',
+        },select:{id:true,command_payload:true}});
+        const snap=booking.policy_snapshot as {chargingTokenId?:string};
+        const envelope=reserveCommand?.command_payload as
+          {encryptedToken?:{nonce:string;ciphertext:string;tag:string}}|undefined;
+        if(!snap.chargingTokenId||!envelope?.encryptedToken||!reserveCommand)
+          throw new ApiException('RESERVATION_NOT_CONFIRMED',
+            'Charger booking credential not verified',409);
+        tokenId=snap.chargingTokenId;
+        token=decryptToken(envelope.encryptedToken,
+          reserveCommand.id+':'+booking.id);
+        const prior=await tx.chargingToken.findUnique({where:{id:tokenId},
+          select:{status:true,token_uid_hash:true,valid_until:true}});
+        if(!prior||prior.status!=='ACTIVE'||
+          prior.token_uid_hash!==createHash('sha256').update(token).digest('hex')||
+          !prior.valid_until||prior.valid_until<=now)
+          throw new ApiException('RESERVATION_TOKEN_EXPIRED',
+            'Reserved charger token expired',409);
+        expiresAt=prior.valid_until;
+      }
       const transactionRemoteId=version==='2.0.1' ?
         (await tx.$queryRaw<Array<{id:number}>>`SELECT nextval('ocpp201_remote_start_id_seq')::integer AS id`)[0]?.id
         : undefined;
@@ -142,7 +177,7 @@ export class OcppCustomerStartService {
         evseNumericId:connector.evse.evse_numeric_id,
         remoteStartId:transactionRemoteId,
       });
-      await tx.chargingToken.create({data:{
+      if(!booking)await tx.chargingToken.create({data:{
         id:tokenId,user_id:userId,token_uid_hash:createHash('sha256').update(token).digest('hex'),
         token_type:'APP',issuer_organization_id:connector.organization_id,
         status:'ACTIVE',valid_from:now,valid_until:expiresAt,
@@ -161,6 +196,7 @@ export class OcppCustomerStartService {
         charging_device_id:connector.charging_device_id,evse_id:connector.evse_id,
         connector_id:connector.id,charging_token_id:tokenId,
         authorization_id:authorizationId,status:'PENDING',start_source:'APP',
+        ...(booking?{reservation_id:booking.id}:{}),
       }});
       await this.tariffs.capture(tx, {
         sessionId,organizationId:connector.organization_id,stationId:connector.station_id,
@@ -190,6 +226,15 @@ export class OcppCustomerStartService {
         event_type:'CHARGER_COMMAND_QUEUED',payload:{commandId},
         occurred_at:now,
       }});
+      if(booking){
+        await tx.reservation.update({where:{id:booking.id},
+          data:{status:'ACTIVE'}});
+        await tx.reservationEvent.create({data:{
+          reservation_id:booking.id,event_type:'RESERVATION_CONSUMED',
+          previous_status:'CONFIRMED',new_status:'ACTIVE',
+          event_data:{sessionId},occurred_at:now,
+        }});
+      }
       return {sessionId,commandId,status:'START_REQUESTED' as const};
     });
     } catch (error) {
