@@ -101,6 +101,10 @@ export class ChargingEvidenceStore {
       } else if (evidence.type === 'TRANSACTION_ENDED') {
         updates.stopped_at = evidence.occurredAt;
         updates.completed_at = evidence.occurredAt;
+        // The charger-supplied Ended register is verified even when the
+        // opening register is missing; persist it, but NEVER bill until
+        // both boundaries are established from physical evidence.
+        if (meter !== undefined) updates.end_meter_wh = meter.toString();
         if (billableMeter) {
           const baseline = BigInt(session.start_meter_wh!.toFixed(0));
           const energyWh = meter! - baseline;
