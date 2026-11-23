@@ -376,9 +376,15 @@ try {
   assert.equal((await call('GET',`/reservations/${reservation}`,undefined,t2)).statusCode,404);
   await ownedRead(`/reservations/${reservation}`, '/reservations/{id}',
     'Customer B cannot read Customer A reservation');
-  assert.equal((await call('POST',`/reservations/${reservation}/cancel`,undefined,t1)).statusCode,503);
-  assert.equal((await call('POST','/reservations',{
-    evseId:e1,startsAt:'2026-11-20T10:00:00Z',endsAt:'2026-11-20T11:00:00Z' },t1)).statusCode,503);
+  const missingChargerReservation=await call('POST',
+    `/reservations/${reservation}/cancel`,undefined,t1);
+  assert.equal(missingChargerReservation.statusCode,409,
+    missingChargerReservation.body);
+  assert.equal(missingChargerReservation.json().error.code,'RESERVATION_OUTCOME_UNKNOWN');
+  const invalidBooking=await call('POST','/reservations',{
+    evseId:e1,startsAt:'2026-11-20T10:00:00Z',
+    endsAt:'2026-11-20T11:00:00Z',idempotencyKey:'invalid-past-booking-123'},t1);
+  assert.equal(invalidBooking.statusCode,400,invalidBooking.body);
   assert.equal((await call('GET','/promotions')).json().meta.total,2);
   assert.equal((await call('POST','/coupons/validate',{code:'PUBLIC10',stationId:near,currency:'INR'},t1)).json().data.valid,true);
   assert.equal((await call('POST','/coupons/validate',{code:'PRIVATE20',stationId:near,currency:'INR'},t1)).json().data.valid,false);
