@@ -28,6 +28,13 @@ one default per organization and one override per station. Existing rows
 remain defaults. The original organization policy is not overwritten by
 station configuration.
 
+A second migration `20261123006000_reservation_credit_note_rls/migration.sql`
+only adds tightly scoped platform RLS policies for reading and inserting
+existing reservation-linked `credit_notes`. It creates no business table
+and permits approved cancellation/no-show financial adjustments while
+remaining inaccessible to ordinary customers.
+
+
 ## Booking lifecycle
 
 Customer slots are based on station-local IANA timezone, operating hours,
@@ -73,7 +80,7 @@ for new organization onboarding/verification/settings, station
 create/update/status/hours/closures, secure charger credential
 provisioning/commissioning, EVSE/connector registration,
 capability attestation, QR issuance/revocation, energy tariff
-create/assignment, and per-station FREE/PAID reservation policy
+create/assignment, secure atomic QR rotation, and per-station FREE/PAID reservation policy
 configuration. An active station must be explicitly approved;
 provisioning a charger never enables high-voltage charging by itself.
 
@@ -86,12 +93,19 @@ Existing `outbox_events` can reliably **emit** reservation status,
 booking confirmation, billing and cancellation events for downstream
 email/push/integration processing.
 
-**An in-app notification inbox** with per-user unread/read state,
-delivery receipts, retention and querying **cannot be made durable
-with the current supplied business entities without a separate
-persistence design**. In compliance with Issue #7, no notifications
-table or duplicate service was created. This requires explicit
-architecture approval before adding a durable inbox.
+**A basic in-app notice feed now exists without a new table**:
+`GET /api/v1/reservations/notifications` reads owner-scoped confirmation,
+reminder, cancellation, expiry and no-show notices from existing
+`reservation_events`. `GET /api/v1/reservations/:id/events` exposes
+owner-only status history. The worker records an idempotent pre-arrival
+reminder event and matching outbox event, never an invented email/push
+delivery confirmation.
+
+**Unread/read state, provider delivery receipts, message retention policy
+and acknowledged delivery** do not exist in the current business schema.
+These cannot be represented reliably by the immutable reservation history
+alone. In compliance with Issue #7 no notification table was introduced.
+Additional durable inbox/receipt tracking requires separate approval.
 
 ## Release gates
 
