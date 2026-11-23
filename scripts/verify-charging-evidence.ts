@@ -357,6 +357,13 @@ try {
     await store.ingest({sessionId:initiated.sessionId,port:freePort,
       eventKey:'pilot-physical-meter-1',occurredAt:new Date(),source:'OCPP_1_6J',
       type:'METER_READING',protocolTransactionId:'1002',meterWh:'1450'});
+    process.env.OCPP_CUSTOMER_STOP_ENABLED='true';
+    const customerStop=await userStops.requestStop(ids.user,initiated.sessionId,
+      'qr-customer-stop-e2e-123');
+    assert.equal(customerStop.status,'STOP_REQUESTED');
+    assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
+      [initiated.sessionId])).rows[0].status,'STOP_REQUESTED');
+    process.env.OCPP_CUSTOMER_STOP_ENABLED='false';
     await store.ingest({sessionId:initiated.sessionId,port:freePort,
       eventKey:'pilot-physical-end-1',occurredAt:new Date(),source:'OCPP_1_6J',
       type:'TRANSACTION_ENDED',protocolTransactionId:'1002',meterWh:'1450'});
