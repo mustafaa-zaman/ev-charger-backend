@@ -9,6 +9,7 @@ export interface OcppOperationsSnapshot {
   pendingCommands: number;
   reconciliationBacklog: number;
   stalledChargingSessions: number;
+  completedUnbilledMeterSessions: number;
   sampledAt: string;
 }
 
@@ -18,7 +19,7 @@ export class OcppOperationsService {
 
   async snapshot(): Promise<OcppOperationsSnapshot> {
     return this.prisma.withPlatformTransaction(async (tx) => {
-      const [lease, commands, reconciliations, stalled] = await Promise.all([
+      const [lease, commands, reconciliations, stalled, missingMeters] = await Promise.all([
         tx.$queryRaw<Array<{ active: bigint; expired: bigint }>>`
           SELECT count(*) FILTER (WHERE expires_at > now()) AS active,
                  count(*) FILTER (WHERE expires_at <= now()) AS expired
@@ -28,11 +29,17 @@ export class OcppOperationsService {
           where: { status: { in: ['UNKNOWN','PENDING'] } }, _count: { _all: true } }),
         tx.outboxEvent.count({where:{
           event_type:{in:['OCPP_COMMAND_RECONCILIATION_REQUIRED',
-            'CHARGING_RECONCILIATION_REQUIRED']},published_at:null,
+            'CHARGING_RECONCILIATION_REQUIRED',
+            'CHARGING_METER_RECONCILIATION_REQUIRED',
+            'OCPP_SEQUENCE_GAP_DETECTED']},published_at:null,
         }}),
         tx.chargingSession.count({where: {
           status:{in:['START_REQUESTED','STOP_REQUESTED']},
           updated_at:{lt:new Date(Date.now()-180_000)},
+        }}),
+        tx.chargingSession.count({where:{
+          status:'COMPLETED',
+          OR:[{start_meter_wh:null},{end_meter_wh:null},{energy_kwh:null}],
         }}),
       ]);
       const toCount = (status: string) =>
@@ -43,6 +50,7 @@ export class OcppOperationsService {
         connectedDevices: Number(lease[0]?.active ?? 0n),
         unknownCommands: toCount('UNKNOWN'), pendingCommands: toCount('PENDING'),
         reconciliationBacklog: reconciliations, stalledChargingSessions: stalled,
+        completedUnbilledMeterSessions: missingMeters,
         sampledAt: new Date().toISOString(),
       };
     });
