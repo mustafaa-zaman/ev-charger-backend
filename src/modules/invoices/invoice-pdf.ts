@@ -12,13 +12,13 @@ export interface InvoicePdfData {
   items:Array<{description:string;quantity:string;price:string;total:string}>;
 }
 const latin=fileURLToPath(new URL(
-  '../../../node_modules/@fontsource/noto-sans/files/noto-sans-latin-400-normal.woff2',
+  '../../../node_modules/@fontsource/noto-sans/files/noto-sans-latin-400-normal.woff',
   import.meta.url));
 const latinExtended=fileURLToPath(new URL(
-  '../../../node_modules/@fontsource/noto-sans/files/noto-sans-latin-ext-400-normal.woff2',
+  '../../../node_modules/@fontsource/noto-sans/files/noto-sans-latin-ext-400-normal.woff',
   import.meta.url));
 const arabic=fileURLToPath(new URL(
-  '../../../node_modules/@fontsource/noto-naskh-arabic/files/noto-naskh-arabic-arabic-400-normal.woff2',
+  '../../../node_modules/@fontsource/noto-naskh-arabic/files/noto-naskh-arabic-arabic-400-normal.woff',
   import.meta.url));
 
 function clean(value:string):string {
