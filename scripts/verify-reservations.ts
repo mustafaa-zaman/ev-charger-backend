@@ -329,6 +329,39 @@ try{
     assert.equal((await owner.query(`SELECT count(*)::int AS count FROM invoices
       WHERE reservation_id=$1`,[uncertain.id])).rows[0].count,0);
     console.log('PASS ReserveNow rejection/timeout, CancelReservation acceptance/rejection/timeout and safe retry');
+
+    const activeId=randomUUID();
+    await owner.query(`INSERT INTO charging_sessions(id,organization_id,user_id,
+      station_id,charging_device_id,evse_id,connector_id,status,start_source,started_at)
+      VALUES($1,$2,$3,$4,$5,$6,$7,'CHARGING','APP',now())`,
+      [activeId,org,other,stations[0],devices[0],evses[0],connectors[0]]);
+    await owner.query(`UPDATE evses SET status='CHARGING' WHERE id=$1`,[evses[0]]);
+    await owner.query(`UPDATE connectors SET current_status='CHARGING' WHERE id=$1`,[connectors[0]]);
+    const tomorrow=new Date(Math.ceil((Date.now()+90000000)/300000)*300000);
+    const localDay=Object.fromEntries(new Intl.DateTimeFormat('en-US',{
+      timeZone:'Asia/Kolkata',year:'numeric',month:'2-digit',day:'2-digit',
+    }).formatToParts(tomorrow).map(p=>[p.type,p.value]));
+    const futureSlots=await reservations.slots(stations[0]!,
+      localDay.year+'-'+localDay.month+'-'+localDay.day);
+    const choice=futureSlots.slots.find(x=>x.evseId===evses[0]&&
+      x.startsAt===tomorrow.toISOString());
+    assert.ok(choice);
+    assert.equal(choice.provisional,true);
+    assert.equal(choice.physicalEndUnverified,true);
+    const deferred=await reservations.create(user,{
+      evseId:evses[0]!,startsAt:tomorrow.toISOString(),
+      endsAt:new Date(tomorrow.getTime()+300000).toISOString(),
+      idempotencyKey:'future-while-charging-123',
+    });
+    assert.equal(deferred.status,'PENDING');
+    assert.equal((await owner.query('SELECT status FROM reservations WHERE id=$1',
+      [deferred.id])).rows[0].status,'PENDING');
+    await assert.rejects(reservations.create(other,{
+      evseId:evses[0]!,startsAt:tomorrow.toISOString(),
+      endsAt:new Date(tomorrow.getTime()+300000).toISOString(),
+      idempotencyKey:'future-overlap-conflict-123',
+    }));
+    console.log('PASS active charger permits provisional future booking, forbids overlapping booking');
     const totals=await owner.query(`SELECT
       (SELECT count(*)::int FROM payments) AS payments,
       (SELECT count(*)::int FROM wallet_transactions) AS wallets,
