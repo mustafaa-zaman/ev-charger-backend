@@ -68,7 +68,6 @@ Routes: 101; anonymous denials: 81; admin role denials: 30.
 | GET | `/api/v1/promotions` | Public | — | — | — | — | — | — | BLOCKED: route-specific security cases incomplete |
 | POST | `/api/v1/coupons/validate` | JWT | Authenticated | PASS: 401 | — | Not assessed here | — | — | BLOCKED: route-specific security cases incomplete |
 | POST | `/api/v1/charging/qr/resolve` | JWT | Authenticated | PASS: 401 | — | Not assessed here | — | — | BLOCKED: route-specific security cases incomplete |
-| POST | `/api/v1/charging/sessions/start` | JWT | Authenticated | PASS: 401 | — | Not assessed here | — | — | BLOCKED: authenticated real charger command route unavailable |
 | GET | `/api/v1/charging/sessions` | JWT | Authenticated | PASS: 401 | — | PASS: Customer B sessions exclude Customer A session | — | scripts/verify-customer-http.ts | BLOCKED: route-specific security cases incomplete |
 | GET | `/api/v1/charging/sessions/{id}/meter-values` | JWT | Authenticated | PASS: 401 | — | PASS: Customer B cannot read Customer A meter evidence | — | scripts/verify-customer-http.ts | BLOCKED: route-specific security cases incomplete |
 | GET | `/api/v1/charging/sessions/{id}/events` | JWT | Authenticated | PASS: 401 | — | PASS: Customer B cannot read Customer A charging events | — | scripts/verify-customer-http.ts | BLOCKED: route-specific security cases incomplete |
@@ -80,6 +79,7 @@ Routes: 101; anonymous denials: 81; admin role denials: 30.
 | POST | `/api/v1/reservations` | JWT | Authenticated | PASS: 401 | — | Not assessed here | — | — | BLOCKED: hardware reservation capability/confirmation unavailable |
 | GET | `/api/v1/reservations/{id}` | JWT | Authenticated | PASS: 401 | — | PASS: Customer B cannot read Customer A reservation | — | scripts/verify-customer-http.ts | BLOCKED: route-specific security cases incomplete |
 | POST | `/api/v1/reservations/{id}/cancel` | JWT | Authenticated | PASS: 401 | — | Not assessed here | — | — | BLOCKED: hardware reservation capability/confirmation unavailable |
+| POST | `/api/v1/charging/sessions/start` | JWT | Authenticated | PASS: 401 | — | Not assessed here | — | — | BLOCKED: authenticated real charger command route unavailable |
 | POST | `/api/v1/charging/sessions/{id}/stop` | JWT | Authenticated | PASS: 401 | — | Not assessed here | — | — | BLOCKED: authenticated real charger command route unavailable |
 | GET | `/api/v1/admin/dashboard` | JWT | SUPER_ADMIN | PASS: 401 | PASS: customer 403 | Not assessed here | — | — | BLOCKED: route-specific security cases incomplete |
 | GET | `/api/v1/admin/stats` | JWT | SUPER_ADMIN | PASS: 401 | PASS: customer 403 | Not assessed here | — | — | BLOCKED: route-specific security cases incomplete |
