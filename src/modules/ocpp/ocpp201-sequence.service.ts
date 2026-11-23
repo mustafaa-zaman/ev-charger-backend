@@ -36,8 +36,13 @@ export class Ocpp201SequenceService {
 
   async record(deviceId:string,transactionId:string,sequence:number,raw:unknown):Promise<void>{
     const hash=createHash('sha256').update(JSON.stringify(raw)).digest('hex');
-    const rows=await this.prisma.withPlatformTransaction(tx =>
-      tx.$queryRaw<Array<{last_seq_no:number;last_payload_hash:string}>>`
+    const rows=await this.prisma.withPlatformTransaction(async tx=>{
+      const previous=await tx.$queryRaw<Array<{last_seq_no:number}>>`
+        SELECT last_seq_no FROM ocpp201_transaction_sequences
+        WHERE charging_device_id=${deviceId}::uuid AND transaction_id=${transactionId}
+        FOR UPDATE
+      `;
+      const inserted=await tx.$queryRaw<Array<{last_seq_no:number;last_payload_hash:string}>>`
         INSERT INTO ocpp201_transaction_sequences
           (charging_device_id,transaction_id,last_seq_no,last_payload_hash)
         VALUES(${deviceId}::uuid,${transactionId},${sequence},${hash})
@@ -46,7 +51,19 @@ export class Ocpp201SequenceService {
             updated_at=now()
         WHERE ocpp201_transaction_sequences.last_seq_no < EXCLUDED.last_seq_no
         RETURNING last_seq_no,last_payload_hash
-      `);
+      `;
+      if (inserted.length && sequence>(previous[0]?.last_seq_no ?? -1)+1) {
+        await tx.outboxEvent.create({data:{
+          aggregate_type:'CHARGING_DEVICE',aggregate_id:deviceId,
+          event_type:'OCPP_SEQUENCE_GAP_DETECTED',
+          occurred_at:new Date(),payload:{
+            deviceId,protocolTransactionId:transactionId,
+            expectedSeq:(previous[0]?.last_seq_no ?? -1)+1,receivedSeq:sequence,
+          },
+        }});
+      }
+      return inserted;
+    });
     if (!rows.length) {
       const state=await this.check(deviceId,transactionId,sequence,raw);
       if(state!=='REPLAY')throw new Ocpp201SequenceRejectedError('Sequence race lost');
