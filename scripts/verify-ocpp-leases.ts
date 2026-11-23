@@ -88,6 +88,23 @@ try {
     assert.equal(snapshot.active,0);
     assert.equal(snapshot.expired,0);
     assert.equal((await operations.snapshot()).activeGatewayLeases,0);
+    const { Ocpp201SequenceService, Ocpp201SequenceRejectedError } =
+      await import('../dist/modules/ocpp/ocpp201-sequence.service.js');
+    const sequences=new Ocpp201SequenceService(prisma);
+    const raw0={eventType:'Started',seqNo:0,transactionInfo:{transactionId:'seq-fixture'}};
+    const raw1={eventType:'Updated',seqNo:1,transactionInfo:{transactionId:'seq-fixture'}};
+    assert.equal(await sequences.check(device,'seq-fixture',0,raw0),'NEW');
+    await sequences.record(device,'seq-fixture',0,raw0);
+    assert.equal(await new Ocpp201SequenceService(prisma).check(device,'seq-fixture',0,raw0),'REPLAY');
+    await assert.rejects(sequences.check(device,'seq-fixture',0,
+      {...raw0,eventType:'Ended'}),Ocpp201SequenceRejectedError);
+    await sequences.record(device,'seq-fixture',2,
+      {...raw1,seqNo:2});
+    await assert.rejects(sequences.check(device,'seq-fixture',1,raw1),
+      Ocpp201SequenceRejectedError);
+    assert.equal(await sequences.check(device,'seq-fixture',3,
+      {...raw1,seqNo:3}),'NEW');
+    console.log('PASS OCPP 2.0.1 durable seqNo, replay fingerprint and stale frames');
     console.log('PASS Postgres multi-owner lease collision, epoch fencing, stale release, recovery and races');
   } finally {
     await prisma.onApplicationShutdown();
