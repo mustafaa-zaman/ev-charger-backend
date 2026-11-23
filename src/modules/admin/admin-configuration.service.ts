@@ -283,6 +283,37 @@ export class AdminConfigurationService {
       return {id:qr.id,code,stationId:b.stationId,issuedAt:qr.issued_at};
     });
   }
+  /** Rotate an existing QR atomically; old public code is immediately invalid. */
+  async rotateQr(actor:string,id:string){
+    return this.prisma.withVerifiedPlatformTransaction(actor,async tx=>{
+      await tx.$queryRaw`SELECT id FROM qr_codes WHERE id=${id}::uuid FOR UPDATE`;
+      const old=await tx.qrCode.findUnique({where:{id},select:{
+        id:true,organization_id:true,station_id:true,evse_id:true,
+        connector_id:true,status:true,revoked_at:true,
+      }});
+      if(!old)throw new ApiException('QR_NOT_FOUND','QR missing',404);
+      if(old.status!=='ACTIVE'||old.revoked_at)
+        throw new ApiException('QR_NOT_ACTIVE','Only active QR codes can be rotated',409);
+      const code=randomBytes(24).toString('base64url'),at=new Date();
+      await tx.qrCode.update({where:{id},data:{status:'REVOKED',revoked_at:at}});
+      const successor=await tx.qrCode.create({data:{
+        organization_id:old.organization_id,station_id:old.station_id,
+        evse_id:old.evse_id,connector_id:old.connector_id,
+        public_code_hash:createHash('sha256').update(code).digest('hex'),
+        status:'ACTIVE',issued_at:at,
+      }});
+      await this.audit(tx,actor,old.organization_id,'ADMIN_QR_ROTATED',
+        'QR_CODE',successor.id,{replacedQrId:id,stationId:old.station_id,
+          oneTimeCodeReturned:true});
+      await tx.outboxEvent.create({data:{
+        aggregate_type:'QR_CODE',aggregate_id:successor.id,
+        event_type:'QR_CODE_ROTATED',
+        payload:{qrCodeId:successor.id,revokedQrCodeId:id},occurred_at:at,
+      }});
+      return {id:successor.id,replacedQrId:id,stationId:old.station_id,
+        issuedAt:at,code};
+    });
+  }
   async revokeQr(actor:string,id:string){
     return this.prisma.withVerifiedPlatformTransaction(actor,async tx=>{
       const qr=await tx.qrCode.findUnique({where:{id},
