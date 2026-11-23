@@ -1,7 +1,7 @@
 import 'dotenv/config';
 import 'reflect-metadata';
 import assert from 'node:assert/strict';
-import {randomBytes,randomUUID} from 'node:crypto';
+import {createHash,randomBytes,randomUUID} from 'node:crypto';
 import pg from 'pg';
 
 if(process.env.DB_VERIFY_DATABASE!=='ev_charger_reservations_verify')
@@ -19,11 +19,12 @@ try{
   process.env.OCPP_COMMAND_WORKER_ENABLED='true';
   process.env.OCPP_COMMAND_KEY_BASE64=randomBytes(32).toString('base64');
   const [{PrismaService},{ReservationsService},{OcppCommandOutbox},
-    {WalletService}]=await Promise.all([
+    {WalletService},{ChargingService}]=await Promise.all([
       import('../dist/database/prisma.service.js'),
       import('../dist/modules/reservations/reservations.service.js'),
       import('../dist/modules/ocpp/ocpp-command-outbox.service.js'),
       import('../dist/modules/wallet/wallet.service.js'),
+      import('../dist/modules/charging/charging.service.js'),
     ]);
   const prisma=new PrismaService();
   try{
@@ -70,8 +71,9 @@ try{
         max_advance_days,grace_period_minutes,cancellation_cutoff_minutes,
         no_show_behavior,reservation_fee,currency,status,slot_minutes,
         late_cancellation_fee,no_show_fee)
-        VALUES($1,$2,$3,true,30,30,10,0,'CREDIT',$4,'INR','ACTIVE',5,0,0)`,
-        [randomUUID(),org,stations[i],i?'42.000000':'0.000000']);
+        VALUES($1,$2,$3,true,30,30,10,$5,'CREDIT',$4,'INR','ACTIVE',5,$6,0)`,
+        [randomUUID(),org,stations[i],i?'42.000000':'0.000000',
+          i?10:0,i?10:0]);
     }
     const reservations=new ReservationsService(prisma);
     const sent:Array<{device:string;version:string;action:string;payload:Record<string,unknown>}>=[];
@@ -99,6 +101,17 @@ try{
     };
     const commands=new OcppCommandOutbox(prisma,gateway as never);
     const wallet=new WalletService(prisma);
+    const qr=new ChargingService(prisma,{} as never);
+    const [freeQr,paidQr]=['qr-free-reservation-fixture-123',
+      'qr-paid-reservation-fixture-123'];
+    for(const [station,code] of [[stations[0],freeQr],[stations[1],paidQr]]){
+      await owner.query(`INSERT INTO qr_codes(
+        id,organization_id,station_id,public_code_hash,status,issued_at)
+        VALUES ($1,$2,$3,$4,'ACTIVE',now())`,
+        [randomUUID(),org,station,createHash('sha256').update(code).digest('hex')]);
+    }
+    process.env.OCPP_CUSTOMER_START_ENABLED='true';
+    process.env.OCPP_DEFERRED_BILLING_ENABLED='true';
     const start=new Date(Math.ceil((Date.now()+20000)/300000)*300000);
     const end=new Date(start.getTime()+300000);
     const create=(idx:number,who:string,key:string)=>reservations.create(who,{
@@ -124,6 +137,17 @@ try{
     assert.equal(sent.find(x=>x.version==='2.0.1')?.action,'ReserveNow');
     assert.equal((await reservations.get(user,free.id)).status,'CONFIRMED');
     assert.equal((await reservations.get(user,paid.id)).status,'CONFIRMED');
+    // With no currently active reservation, a policy-optional station permits
+    // direct charging; reservation-required station must not claim eligibility.
+    const directQr=await qr.resolveQr(other,freeQr);
+    assert.equal(directQr.canStart,true);
+    assert.equal(directQr.reservationId,null);
+    await owner.query(`UPDATE reservation_policies SET reservation_required=true
+      WHERE station_id=$1`,[stations[1]]);
+    const mandatoryQr=await qr.resolveQr(other,paidQr);
+    assert.equal(mandatoryQr.canStart,false);
+    assert.equal(mandatoryQr.reasonCode,'RESERVATION_REQUIRED');
+    console.log('PASS QR reservation-required policy prevents unbooked charging');
     assert.equal(await reservations.remind(40),2);
     assert.equal(await reservations.remind(40),0);
     const myNotices=await reservations.notifications(user);
@@ -149,6 +173,15 @@ try{
     assert.equal((await wallet.balances(user,{currency:'INR'})).outstandingBills[0]!.amountDue,
       '42.000000');
     assert.equal((await reservations.cancel(user,paid.id)).status,'CANCEL_REQUESTED');
+    // Simulate delayed charger response: user requested cancellation before
+    // the snapshotted 10-minute cutoff, but the worker processes it afterward.
+    // This fixture edits only the persisted request event timestamp.
+    const originalRequestAt=new Date(start.getTime()-11*60000);
+    await owner.query(`UPDATE reservation_events SET occurred_at=$1 WHERE
+      reservation_id=$2 AND event_type='CANCELLATION_REQUESTED'`,
+      [originalRequestAt,paid.id]);
+    assert.ok(Date.now()>start.getTime()-10*60000,
+      'Fixture requires current response to be after the cutoff');
     assert.equal((await commands.drainLocalPending(16)),1);
     assert.equal((await reservations.get(user,paid.id)).status,'CANCELLED');
     const credits=(await owner.query(`SELECT amount FROM credit_notes WHERE invoice_id=$1`,
@@ -194,6 +227,19 @@ try{
     process.env.OCPP_DEFERRED_BILLING_ENABLED='true';
     await owner.query(`UPDATE reservations SET starts_at=now()-interval '10 seconds',
       ends_at=now()+interval '5 minutes' WHERE id=$1`,[free.id]);
+    // The matching confirmed reservation must be eligible, including when
+    // the charger reports the reserved port as RESERVED rather than AVAILABLE.
+    await owner.query(`UPDATE connectors SET current_status='RESERVED' WHERE id=$1`,
+      [connectors[0]]);
+    await owner.query(`UPDATE evses SET status='RESERVED' WHERE id=$1`,
+      [evses[0]]);
+    const ownerQr=await qr.resolveQr(user,freeQr);
+    assert.equal(ownerQr.canStart,true);
+    assert.equal(ownerQr.reservationId,free.id);
+    const foreignQr=await qr.resolveQr(other,freeQr);
+    assert.equal(foreignQr.canStart,false);
+    assert.equal(foreignQr.reasonCode,'RESERVED_FOR_ANOTHER_USER');
+    console.log('PASS QR confirmed booking owner, RESERVED port and foreign-user denial');
     const [{OcppCustomerStartService},{ChargingTariffSnapshotService},
       {ChargingEvidenceStore},{ChargingDraftInvoiceService},
       {ChargingInvoiceAccrualService}]=await Promise.all([
