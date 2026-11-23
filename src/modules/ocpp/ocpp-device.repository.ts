@@ -4,6 +4,7 @@ import { PrismaService } from '../../database/prisma.service.js';
 import type { ChargerIdentity } from './ocpp.types.js';
 import type { StatusEvidence } from './status-evidence.js';
 import { InvalidStatusEvidenceError } from './status-evidence.js';
+import { sanitizedOcppAudit } from './ocpp-audit.js';
 
 @Injectable()
 export class OcppDeviceRepository {
@@ -70,6 +71,33 @@ export class OcppDeviceRepository {
         await tx.connector.update({ where: { id: connector.id },
           data: { current_status: evidence.status, last_status_at: evidence.reportedAt } });
       }
+    });
+  }
+
+  /** Protected transaction audit. No raw charger idTag/idToken is stored. */
+  async recordTransaction(identity: ChargerIdentity, action:string,
+    messageId:string, raw:unknown):Promise<void> {
+    const protectedPayload=sanitizedOcppAudit(raw);
+    await this.prisma.withPlatformTransaction(async tx=>{
+      await tx.$queryRaw`SELECT 1 FROM (
+        SELECT pg_advisory_xact_lock(hashtextextended(
+          ${identity.id+':audit:'+action+':'+messageId},0))
+      ) AS locked`;
+      const old=await tx.chargerEvent.findFirst({where:{
+        charging_device_id:identity.id,action,message_id:messageId,direction:'IN',
+      },select:{payload:true}});
+      if (old) {
+        const previous=old.payload as {fingerprint?:string};
+        if (previous.fingerprint!==(protectedPayload as {fingerprint:string}).fingerprint)
+          throw new Error('Raw OCPP event replay mismatch');
+        return;
+      }
+      await tx.chargerEvent.create({data:{
+        organization_id:identity.organizationId,charging_device_id:identity.id,
+        protocol_version:identity.version,action,message_id:messageId,
+        direction:'IN',payload:protectedPayload,received_at:new Date(),
+        processed_at:new Date(),processing_status:'PROCESSED',
+      }});
     });
   }
 
