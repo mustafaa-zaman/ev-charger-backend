@@ -6,11 +6,12 @@ import { OcppLifecycleService } from './ocpp-lifecycle.service.js';
 import { OcppCommandOutbox } from './ocpp-command-outbox.service.js';
 import { OcppCommandWorker } from './ocpp-command-worker.service.js';
 import { OcppConnectionLeaseService } from './ocpp-connection-lease.service.js';
+import { Ocpp201SequenceService } from './ocpp201-sequence.service.js';
 import { OcppOperationsService } from './ocpp-operations.service.js';
 import { OcppCustomerStopService } from './ocpp-customer-stop.service.js';
 import { OcppCustomerStartService } from './ocpp-customer-start.service.js';
 import { OcppCustomerStopController } from './ocpp-customer-stop.controller.js';
 import { ChargingModule } from '../charging/charging.module.js';
 
-@Module({ imports: [ChargingModule], controllers:[OcppCustomerStopController], providers: [OcppDeviceRepository, OcppTransactionRepository, OcppLifecycleService, OcppCommandOutbox, OcppCommandWorker, OcppConnectionLeaseService, OcppOperationsService, OcppCustomerStopService, OcppCustomerStartService, OcppGatewayService], exports: [OcppGatewayService] })
+@Module({ imports: [ChargingModule], controllers:[OcppCustomerStopController], providers: [OcppDeviceRepository, OcppTransactionRepository, OcppLifecycleService, OcppCommandOutbox, OcppCommandWorker, OcppConnectionLeaseService, Ocpp201SequenceService, OcppOperationsService, OcppCustomerStopService, OcppCustomerStartService, OcppGatewayService], exports: [OcppGatewayService] })
 export class OcppModule {}
