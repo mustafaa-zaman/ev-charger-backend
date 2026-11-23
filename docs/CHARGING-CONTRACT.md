@@ -26,15 +26,40 @@ The simulator has explicit `begin`, `meter`, `finish`, `fault` and online/offlin
 
 OCA's [OCPP 1.6/2.0.1 message mapping](https://openchargealliance.org/wp-content/uploads/2024/01/ocpp_and_filling_stations-v1_0.pdf) maps 1.6 `RemoteStartTransaction`, `StartTransaction`, `MeterValues`, `StopTransaction` to the corresponding 2.0.1 request and `TransactionEvent` flow. Adapters translate these wire messages into this contract; protocol message names never enter the customer API.
 
-## Implementation update — non-billable pilot (2026-11-23)
+## Current implementation — deferred billing (2026-11-23)
 
-This contract's opening historical description predates the authenticated OCPP lifecycle and free-pilot start implementation. The current PR provides inbound OCPP 1.6J/2.0.1 physical transaction evidence, persisted simulator lifecycle, durable encrypted command outbox, feature-gated customer stop, and a feature-gated **non-billable pilot customer start**.
+Preserve the original charging, wallet, payment, tariff, and invoice domain models.
+Charging is **not free** and card authorization is **not fabricated**.
 
-The non-billable pilot requires four flags to be enabled explicitly:
-`OCPP_NON_BILLABLE_PILOT_ENABLED`, `OCPP_CUSTOMER_START_ENABLED`,
-`OCPP_COMMAND_WORKER_ENABLED`, and the worker's persistent single-owner/TLS requirements. The charger itself must be commissioned, online and approved with `remoteStart` and `freeCharging` capabilities. The pilot starts a user-owned session with a short-lived hashed APP charger token and encrypted pending command in one database transaction, with **no payment or invoice creation**.
+1. Authenticated customer requests charging on a commissioned, eligible connector.
+   An already-registered OCPP 1.6J or 2.0.1 charger is selected based on
+   authenticated WebSocket subprotocol and its approved registry version.
+2. In one DB transaction, persist owner-verified authorization/token,
+   START_REQUESTED session, **immutable assigned tariff snapshot**, encrypted
+   OCPP remote-start command and durable outbox event. If the configured
+   tariff is absent, use a temporary rate of 10 per kWh in the organization's
+   configured currency. The tax fraction is temporarily 0, with the calculator
+   and TaxRule schema intact for subsequent admin configuration.
+3. Hardware confirmations alone are not physical energy. Only validated
+   transaction start/meter/stop evidence changes session lifecycle and kWh.
+4. Once the physical session is COMPLETED, an invoice accrual event is created.
+   The background worker idempotently prepares and issues a 0%-tax invoice
+   based on its immutable tariff and measured usage. A crashed worker can
+   retry missing or draft invoices; no duplicate bill must be issued.
+5. Wallet API exposes unpaid invoice **outstandingBills** alongside the
+   existing spendable balance. Unpaid charging debt is not a wallet top-up,
+   wallet debit or fake captured provider payment. The existing payment,
+   InvoiceSettlement, refund and ledger architecture remains unchanged
+   for later card integration and actual settlement.
 
-The commercial paid charging flow is not enabled. Never use free pilot activation on an installation requiring payment; a verified financial hold remains a separate requirement of the normal command path. Customer API acknowledges an enqueued request rather than energy transfer. State `COMPLETED` requires authenticated, matching physical stop evidence.
+The feature flags OCPP_CUSTOMER_START_ENABLED, OCPP_DEFERRED_BILLING_ENABLED
+and OCPP_COMMAND_WORKER_ENABLED are deployment safeguards; disabling them
+does not remove the payment domain. OCPP persistent WSS, trusted device
+commissioning and safe command worker ownership are still mandatory.
 
-See [OCPP pilot deployment & hardware acceptance](OCPP-PILOT-DEPLOYMENT.md) for WSS hosting and electrical acceptance prerequisites. Only a persistent single-owner host is supported for outbound command execution in this PR. Field hardware, reconnect/failover and electrical safety approval cannot be inferred from CI.
-
+Reference implementations are **architectural guidance**, not copied source:
+[mikuso/ocpp-rpc](https://github.com/mikuso/ocpp-rpc) for OCPP-J
+request/response correlation, JSON validation and connection lifecycle;
+[opencpo/opencpo-core](https://github.com/opencpo/opencpo-core) for
+version-specific handlers and charger profiles. See the reference coverage
+audit before claiming full OCPP command coverage.
