@@ -259,6 +259,21 @@ try {
   assert.equal(persisted201.rows.length,1);
   assert.equal(Number(persisted201.rows[0].value),1750);
   assert.equal(persisted201.rows[0].unit,'Wh');
+  const standaloneAt=new Date(Date.now()+10_000).toISOString();
+  assert.equal((await exchange(v201,[2,'standalone-meter-201','MeterValues',{
+    evseId:1,meterValue:[{timestamp:standaloneAt,
+      sampledValue:[{value:1.8,unitOfMeasure:{unit:'kWh'}}]}],
+  }]))[0],3);
+  assert.equal((await owner.query(`SELECT count(*)::int AS count FROM meter_values
+    WHERE charging_session_id=$1`,[activeSession201])).rows[0].count,2);
+  assert.equal((await exchange(v201,[2,'station-main-meter','MeterValues',{
+    evseId:0,meterValue:[{timestamp:new Date().toISOString(),
+      sampledValue:[{value:3120}]}],
+  }]))[0],3);
+  assert.equal((await owner.query(`SELECT count(*)::int AS count FROM charger_events
+    WHERE charging_device_id=$1 AND action='MeterValues'`,
+    [device201])).rows[0].count,2);
+
 
   assert.deepEqual((await exchange(v201,[2,'authorize-good-201','Authorize',{
     idToken:{idToken:authorizedToken,type:'Central'},
@@ -290,6 +305,51 @@ try {
     [session201])).rows[0];
   assert.equal(settled201.status,'COMPLETED');
   assert.equal(Number(settled201.energy),1.25);
+  // Optional fields are legitimately absent on some 2.0.1 chargers. The
+  // persisted authorized session is unique; no unowned session is created.
+  const meterlessSession=randomUUID();
+  await owner.query(`INSERT INTO charging_sessions(
+    id,organization_id,user_id,station_id,charging_device_id,evse_id,connector_id,
+    charging_token_id,authorization_id,status,start_source)
+    VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,'START_REQUESTED','APP')`,
+    [meterlessSession,organization,customer,station,device201,extraEvse201,
+      extraConnector201,tokenId,auth201]);
+  const optionalStart=await exchange(v201,[2,'optional-start-201','TransactionEvent',{
+    eventType:'Started',timestamp:new Date().toISOString(),
+    triggerReason:'CablePluggedIn',seqNo:0,
+    transactionInfo:{transactionId:'tx-optional-201'},
+  }]);
+  assert.equal(optionalStart[0],3);
+  assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
+    [meterlessSession])).rows[0].status,'CHARGING');
+  const optionalEnd=await exchange(v201,[2,'optional-end-201','TransactionEvent',{
+    eventType:'Ended',timestamp:new Date(Date.now()+1000).toISOString(),
+    triggerReason:'EVDeparted',seqNo:1,
+    transactionInfo:{transactionId:'tx-optional-201'},
+  }]);
+  assert.equal(optionalEnd[0],3);
+  const meterless=await owner.query(`SELECT status,start_meter_wh,end_meter_wh
+    FROM charging_sessions WHERE id=$1`,[meterlessSession]);
+  assert.equal(meterless.rows[0].status,'COMPLETED');
+  assert.equal(meterless.rows[0].start_meter_wh,null);
+  assert.equal(meterless.rows[0].end_meter_wh,null);
+  assert.equal((await owner.query(`SELECT count(*)::int AS count FROM invoices
+    WHERE charging_session_id=$1`,[meterlessSession])).rows[0].count,0);
+  assert.equal((await exchange(v201,[2,'out-of-order-201','TransactionEvent',{
+    eventType:'Updated',timestamp:new Date().toISOString(),
+    triggerReason:'MeterValuePeriodic',seqNo:0,
+    transactionInfo:{transactionId:'tx-optional-201'},
+  }]))[2],'PropertyConstraintViolation');
+  const protectedAudit=await owner.query(`SELECT action,payload FROM charger_events
+    WHERE message_id IN ('start-authorized-16','stop-authorized-16',
+      'optional-start-201','optional-end-201')`);
+  assert.equal(protectedAudit.rows.length,4);
+  for(const evt of protectedAudit.rows){
+    assert.ok(evt.payload.fingerprint);
+    assert.ok(!JSON.stringify(evt.payload).includes(authorizedToken));
+  }
+  console.log('PASS 2.0.1 meterless lifecycle, deferred billing and protected raw audits');
+
 
   // Transaction lifecycle is deliberately held until session state persistence is implemented.
   assert.equal((await exchange(v201,[2,'orphan-meter-201','TransactionEvent',{
