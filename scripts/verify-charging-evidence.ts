@@ -391,7 +391,7 @@ try {
     const chunks:Buffer[]=[];
     for await(const chunk of pdf.getStream()) chunks.push(Buffer.from(chunk as Buffer));
     const bytes=Buffer.concat(chunks);
-    assert.match(bytes.subarray(0,10).toString('ascii'),/^%PDF-1\\.4/);
+    assert.match(bytes.subarray(0,10).toString('ascii'),/^%PDF-1\.4/);
     assert.ok(bytes.includes(Buffer.from('CHARGING INVOICE','ascii')));
     await assert.rejects(invoiceDocuments.download(randomUUID(),issued.invoiceId),
       /Invoice not found/);
