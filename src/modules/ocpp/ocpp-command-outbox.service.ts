@@ -498,9 +498,16 @@ export class OcppCommandOutbox {
           (reservation.status==='NO_SHOW'?'NO_SHOW':accepted?'CANCELLED':'CONFIRMED');
         if(reservation.status!==expected)return;
         await tx.reservation.update({where:{id:reservation.id},data:{
-          status:next,...(!booking && accepted?
+          status:next,...(!booking && accepted && expected==='CONFIRMED'?
             {cancelled_at:new Date(),cancellation_reason:'CUSTOMER'}:{})
         }});
+        if(booking && !accepted || !booking && accepted){
+          const tokenId=(reservation.policy_snapshot as
+            {chargingTokenId?:string}).chargingTokenId;
+          if(tokenId)await tx.chargingToken.updateMany({
+            where:{id:tokenId,status:'ACTIVE'},data:{status:'REVOKED'},
+          });
+        }
         await tx.reservationEvent.create({data:{
           reservation_id:reservation.id,
           event_type:booking?(accepted?'CHARGER_ACCEPTED':'CHARGER_REJECTED'):
