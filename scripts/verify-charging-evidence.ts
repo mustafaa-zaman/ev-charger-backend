@@ -384,6 +384,18 @@ try {
     assert.equal(recorded.rows[0].status,'ISSUED');
     assert.equal(Number(recorded.rows[0].tax_total),0);
     assert.ok(recorded.rows[0].issued_at);
+    const { InvoicesService }=await import('../dist/modules/invoices/invoices.service.js');
+    const invoiceDocuments=new InvoicesService(prisma);
+    const pdf=await invoiceDocuments.download(ids.user,issued.invoiceId);
+    assert.equal(pdf.getHeaders().type,'application/pdf');
+    const chunks:Buffer[]=[];
+    for await(const chunk of pdf.getStream()) chunks.push(Buffer.from(chunk as Buffer));
+    const bytes=Buffer.concat(chunks);
+    assert.match(bytes.subarray(0,10).toString('ascii'),/^%PDF-1\\.4/);
+    assert.ok(bytes.includes(Buffer.from('CHARGING INVOICE','ascii')));
+    await assert.rejects(invoiceDocuments.download(randomUUID(),issued.invoiceId),
+      /Invoice not found/);
+    console.log('PASS issued invoice PDF renders and enforces owner-only download');
     const { WalletService } = await import('../dist/modules/wallet/wallet.service.js');
     const balances=await new WalletService(prisma).balances(ids.user,{currency:'INR'});
     const debt=balances.outstandingBills.find(x=>x.currency==='INR');
