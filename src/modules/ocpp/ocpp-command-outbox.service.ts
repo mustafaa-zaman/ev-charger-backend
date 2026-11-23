@@ -19,6 +19,7 @@ type PreparedCommand = {
   encryptedToken?: EncryptionEnvelope;
   tokenFingerprint?: string;
   remoteStartId?: number;
+  nonBillable?: boolean;
 };
 
 function commandKey(): Buffer {
@@ -40,6 +41,29 @@ function encryptToken(token: string, aad: string): EncryptionEnvelope {
     tag: cipher.getAuthTag().toString('base64'),
   };
 }
+/**
+ * Internal remote-start envelope for a deliberately non-billable pilot.
+ * The raw charger credential never appears in HTTP responses or command JSON.
+ */
+export function prepareNonBillableStartCommand(input: {
+  commandId: string; sessionId: string; version: OcppVersion; token: string;
+  connectorNumber: number; evseNumericId: number | null; remoteStartId?: number;
+}): Prisma.InputJsonValue {
+  if (!/^[a-f0-9]{20}$/.test(input.token) || input.connectorNumber < 1 ||
+      (input.version === '2.0.1' && (!input.evseNumericId || !input.remoteStartId))) {
+    throw new UnsafeOcppCommandError('Invalid non-billable pilot command target');
+  }
+  return {
+    action: input.version === '1.6J' ? 'RemoteStartTransaction' : 'RequestStartTransaction',
+    connectorNumber: input.connectorNumber,
+    ...(input.evseNumericId ? {evseNumericId:input.evseNumericId} : {}),
+    ...(input.remoteStartId ? {remoteStartId:input.remoteStartId} : {}),
+    tokenFingerprint: createHash('sha256').update(input.token).digest('hex'),
+    encryptedToken: encryptToken(input.token, `${input.commandId}:${input.sessionId}`),
+    nonBillable: true,
+  };
+}
+
 function decryptToken(envelope: EncryptionEnvelope, aad: string): string {
   const decipher = createDecipheriv('aes-256-gcm', commandKey(), Buffer.from(envelope.nonce, 'base64'));
   decipher.setAAD(Buffer.from(aad));
@@ -298,22 +322,41 @@ export class OcppCommandOutbox {
           }});
           return null;
         }
-        const intent = await tx.paymentIntent.findFirst({
-          where:{charging_session_id:row.charging_session_id!,purpose:'CHARGING',
-            organization_id:row.organization_id,status:'AUTHORIZED',
-            expires_at:{gt:now}},
-          select:{id:true,amount:true},
-        });
-        const funded = intent && await tx.payment.findFirst({
-          where:{payment_intent_id:intent.id,status:'AUTHORIZED',
-            authorized_at:{not:null},amount_authorized:{gte:intent.amount}},
-          select:{id:true},
-        });
-        if (!funded) {
-          await tx.chargerCommand.update({where:{id:row.id},data:{
-            status:'REJECTED',error_code:'FUNDING_HOLD_NO_LONGER_VALID',
-          }});
-          return null;
+        if (payload.nonBillable === true) {
+          // Payment/invoice systems are out of scope for this explicit free pilot.
+          // Both the operator's global flag AND this charger's certified free-mode
+          // capability must still be valid at physical dispatch time.
+          const approved = process.env.OCPP_NON_BILLABLE_PILOT_ENABLED === 'true' &&
+            !!(await tx.chargerCapability.findFirst({
+              where:{charging_device_id:row.charging_device_id,
+                capability_key:'freeCharging',is_supported:true,verified_at:{not:null}},
+              select:{id:true},
+            }));
+          if (!approved) {
+            await tx.chargerCommand.update({where:{id:row.id},data:{
+              status:'REJECTED',error_code:'FREE_PILOT_NO_LONGER_APPROVED',
+            }});
+            return null;
+          }
+        } else {
+          const intent = await tx.paymentIntent.findFirst({
+            where:{charging_session_id:row.charging_session_id!,purpose:'CHARGING',
+              organization_id:row.organization_id,status:'AUTHORIZED',
+              expires_at:{gt:now}},
+            select:{id:true,amount:true},
+          });
+          const funded = intent && await tx.payment.findFirst({
+            where:{payment_intent_id:intent.id,status:'AUTHORIZED',
+              authorized_at:{not:null},amount_authorized:{gte:intent.amount}},
+            select:{id:true},
+          });
+          if (!funded) {
+            await tx.chargerCommand.update({where:{id:row.id},data:{
+              status:'REJECTED',error_code:'FUNDING_HOLD_NO_LONGER_VALID',
+            }});
+            return null;
+          }
+  
         }
       }
       await tx.chargerCommand.update({where:{id:row.id},data:{
