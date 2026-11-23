@@ -170,6 +170,16 @@ try{
     assert.equal(bill[0].status,'ISSUED');
     assert.equal(Number(bill[0].grand_total),42);
     assert.equal(Number(bill[0].tax_total),0);
+    const {InvoicesService}=await import('../dist/modules/invoices/invoices.service.js');
+    const invoices=new InvoicesService(prisma);
+    const paidList=await invoices.list(user,{page:1,limit:20,sortOrder:'desc'});
+    const reservationInvoice=paidList.data.find(x=>x.id===bill[0].id);
+    assert.equal(reservationInvoice?.reservationId,paid.id);
+    assert.equal(reservationInvoice?.chargingSessionId,null);
+    assert.equal(reservationInvoice?.invoiceType,'RESERVATION');
+    const paidDetail=await invoices.get(user,bill[0].id);
+    assert.equal(paidDetail.reservationId,paid.id);
+    assert.equal(paidDetail.invoiceType,'RESERVATION');
     assert.equal((await wallet.balances(user,{currency:'INR'})).outstandingBills[0]!.amountDue,
       '42.000000');
     assert.equal((await reservations.cancel(user,paid.id)).status,'CANCEL_REQUESTED');
@@ -283,6 +293,11 @@ try{
       WHERE reservation_id=$1`,[free.id])).rows[0].count,0);
     assert.equal((await owner.query(`SELECT count(*)::int AS count FROM invoices
       WHERE charging_session_id=$1`,[started.sessionId])).rows[0].count,1);
+    const chargedInvoices=await invoices.list(user,{page:1,limit:20,sortOrder:'desc'});
+    const energyInvoice=chargedInvoices.data.find(x=>x.chargingSessionId===started.sessionId);
+    assert.equal(energyInvoice?.invoiceType,'CHARGING');
+    assert.equal(energyInvoice?.reservationId,null);
+    assert.equal((await invoices.get(user,energyInvoice!.id)).invoiceType,'CHARGING');
     assert.equal((await wallet.balances(user,{currency:'INR'})).outstandingBills[0]!.amountDue,
       '14.000000');
     console.log('PASS linked reservation idTag, physical completion, separate charging invoice and wallet debt');
