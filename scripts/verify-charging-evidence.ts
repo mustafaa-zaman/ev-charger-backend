@@ -258,9 +258,7 @@ try {
       charging_device_id,evse_id,connector_number,connector_standard,power_type,current_status)
       VALUES ($1,$2,$3,$4,$5,1,'IEC_62196_T2','AC_3_PHASE','AVAILABLE')`,
       [freeConnector,ids.org,ids.station,ids.device,freeEvse]);
-    await owner.query(`INSERT INTO charger_capabilities(
-      id,charging_device_id,capability_key,is_supported,verified_at)
-      VALUES ($1,$2,'freeCharging',true,now())`,[randomUUID(),ids.device]);
+    // No freeCharging capability: this is an invoiced, deferred paid session.
     process.env.OCPP_DEFERRED_BILLING_ENABLED='true';
     process.env.OCPP_CUSTOMER_START_ENABLED='true';
     process.env.OCPP_COMMAND_WORKER_ENABLED='true';
@@ -373,7 +371,7 @@ try {
       beforePayments);
     assert.equal(Number((await owner.query('SELECT count(*)::int AS count FROM invoices')).rows[0].count),
       beforeInvoices+1);
-    console.log('PASS definitively unsent pilot start auto-recovery and ambiguous send fencing');
+    console.log('PASS never-sent deferred start auto-recovery and ambiguous outcome fencing');
     process.env.OCPP_CUSTOMER_START_ENABLED='false';
     process.env.OCPP_DEFERRED_BILLING_ENABLED='false';
     process.env.OCPP_COMMAND_WORKER_ENABLED='false';
