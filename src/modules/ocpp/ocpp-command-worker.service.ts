@@ -59,7 +59,8 @@ export class OcppCommandWorker implements OnModuleInit, OnModuleDestroy {
         const stats = await this.operations.snapshot();
         this.lastMetricsAt = Date.now();
         if (stats.unknownCommands > 0 || stats.expiredGatewayLeases > 0 ||
-            stats.reconciliationBacklog > 0 || stats.stalledChargingSessions > 0) {
+            stats.reconciliationBacklog > 0 || stats.stalledChargingSessions > 0 ||
+            stats.completedUnbilledMeterSessions > 0) {
           this.logger.warn({ message: 'OCPP operational reconciliation required', ...stats });
         } else {
           this.logger.log({ message: 'OCPP operational heartbeat', ...stats });
