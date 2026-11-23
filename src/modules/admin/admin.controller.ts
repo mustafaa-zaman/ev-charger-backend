@@ -143,6 +143,24 @@ export class AdminController {
   @Get('stations/:id') station(@Req() r: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) { return this.reads.station(this.actor(r), id); }
   @Patch('stations/:id/status') stationStatus(@Req() r: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string,
     @Body() body: AdminStationStatusDto) { return this.actions.stationStatus(this.actor(r), id, body.status); }
+  @Get('stations/:id/reservation-policy')
+  @ApiOperation({summary:'Read effective station reservation policy and organization fallback'})
+  readStationReservationPolicy(@Req() r:AuthenticatedRequest,
+    @Param('id',ParseUUIDPipe) id:string){
+    return this.reads.stationReservationPolicy(this.actor(r),id);
+  }
+  @Get('reservations')
+  @ResponseMessage('Reservations fetched successfully')
+  listReservations(@Req() r:AuthenticatedRequest,@Query() q:AdminListQueryDto){
+    return this.reads.reservations(this.actor(r),q);
+  }
+  @Get('reservations/:id')
+  @ResponseMessage('Reservation fetched successfully')
+  adminReservation(@Req() r:AuthenticatedRequest,
+    @Param('id',ParseUUIDPipe) id:string){
+    return this.reads.reservation(this.actor(r),id);
+  }
+
   @Patch('stations/:id/reservation-policy')
   @ApiOperation({summary:'Set station-level FREE or PAID reservation policy'})
   reservationPolicy(@Req() r:AuthenticatedRequest,
