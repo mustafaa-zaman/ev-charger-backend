@@ -10,6 +10,73 @@ import { PrismaService } from '../../database/prisma.service.js';
 export class ChargingReconciliationService {
   constructor(private readonly prisma: PrismaService) {}
 
+  /**
+   * Safely release an abandoned pilot start ONLY when DB evidence proves that
+   * its remote command was never sent. Unknown post-send outcomes are excluded
+   * and continue through manual/charger-side reconciliation.
+   */
+  async recoverNeverSent(limit = 40): Promise<number> {
+    if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
+      throw new RangeError('Recovery batch size must be 1-100');
+    }
+    const candidates = await this.prisma.withPlatformTransaction(tx =>
+      tx.chargingSession.findMany({
+        where:{status:'START_REQUESTED',protocol_transaction_id:null,
+          updated_at:{lt:new Date(Date.now()-120_000)}},
+        select:{id:true},orderBy:[{updated_at:'asc'},{id:'asc'}],take:limit,
+      }));
+    let recovered=0;
+    for (const {id} of candidates) {
+      const changed = await this.prisma.withPlatformTransaction(async tx => {
+        await tx.$queryRaw`SELECT id FROM charging_sessions WHERE id = ${id}::uuid FOR UPDATE`;
+        const session=await tx.chargingSession.findUnique({where:{id},
+          select:{id:true,organization_id:true,status:true,updated_at:true,
+            protocol_transaction_id:true,charging_token_id:true,authorization_id:true,
+            charger_commands:{select:{status:true,error_code:true,command_type:true}},
+          }});
+        if (!session || session.status !== 'START_REQUESTED' ||
+            session.protocol_transaction_id !== null ||
+            session.updated_at.getTime() >= Date.now()-120_000) return false;
+        const commands=session.charger_commands.filter(c=>c.command_type==='REMOTE_START');
+        if (commands.length===0 || commands.some(c=>
+          !((c.status==='UNKNOWN' && c.error_code==='EXPIRED_BEFORE_SEND') ||
+            (c.status==='REJECTED' && c.error_code==='COMMAND_PRECONDITION_CHANGED')))) {
+          return false;
+        }
+        // A physical Started event is an absolute veto even if the session
+        // projection is delayed or inconsistent.
+        const physical=await tx.chargingSessionEvent.findFirst({where:{
+          charging_session_id:id,event_type:'TRANSACTION_STARTED'},select:{id:true},
+        });
+        if (physical) return false;
+        await tx.chargingSession.update({where:{id},data:{
+          status:'FAILED',failure_code:'REMOTE_START_NEVER_SENT',
+          failure_reason:'No remote command reached a charger',
+        }});
+        if (session.charging_token_id) await tx.chargingToken.update({
+          where:{id:session.charging_token_id},data:{status:'REVOKED'},
+        });
+        if (session.authorization_id) await tx.chargingAuthorization.update({
+          where:{id:session.authorization_id},data:{status:'EXPIRED'},
+        });
+        const now=new Date();
+        await tx.chargingSessionEvent.create({data:{
+          organization_id:session.organization_id,charging_session_id:id,
+          event_type:'START_REJECTED',previous_status:'START_REQUESTED',new_status:'FAILED',
+          event_data:{reason:'REMOTE_START_NEVER_SENT'},occurred_at:now,source:'SYSTEM',
+        }});
+        await tx.outboxEvent.create({data:{
+          aggregate_type:'CHARGING_SESSION',aggregate_id:id,
+          event_type:'CHARGING_UNSENT_START_RECOVERED',
+          payload:{sessionId:id,reason:'REMOTE_START_NEVER_SENT'},occurred_at:now,
+        }});
+        return true;
+      });
+      if (changed) recovered++;
+    }
+    return recovered;
+  }
+
   async scan(limit = 40): Promise<number> {
     if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
       throw new RangeError('Reconciliation batch size must be 1-100');
