@@ -30,6 +30,11 @@ export class ReservationsController {
   list(@Req() request: AuthenticatedRequest, @Query() query: ReservationListQueryDto) {
     return this.reservations.list(request.auth!.userId, query);
   }
+  @Get('notifications')
+  @ApiOperation({ summary: 'My reservation confirmations, reminders, cancellations and expiry notices' })
+  notifications(@Req() request:AuthenticatedRequest) {
+    return this.reservations.notifications(request.auth!.userId);
+  }
   @Get(':id') @ApiOperation({ summary: 'My reservation' }) @ApiDataResponse(ReservationResponseDto)
   get(@Req() request: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) {
     return this.reservations.get(request.auth!.userId, id);
