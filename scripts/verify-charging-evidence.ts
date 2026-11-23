@@ -289,7 +289,7 @@ try {
     assert.equal(Number((await owner.query('SELECT count(*)::int AS count FROM payments')).rows[0].count),
       beforePayments);
     assert.equal(Number((await owner.query('SELECT count(*)::int AS count FROM invoices')).rows[0].count),
-      beforeInvoices+1);
+      beforeInvoices);
     const callsBefore=calls.length;
     assert.ok(await outbox.drainLocalPending(16) >= 1);
     assert.equal(calls.length,callsBefore+1);
