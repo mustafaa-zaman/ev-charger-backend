@@ -8,6 +8,14 @@ import { paginated } from '../../common/api-response.js';
 import { PrismaService } from '../../database/prisma.service.js';
 import type { ReservationListQueryDto } from './reservations.dto.js';
 
+// Physical charge duration has no guaranteed end. Future requests can
+// remain PENDING until a near-arrival ReserveNow is accepted by hardware;
+// immediate slots must never race an unresolved physical transaction.
+const ARRIVAL_RESERVATION_HORIZON_MS = 15*60_000;
+const PHYSICALLY_BUSY = ['PREPARING','CHARGING','SUSPENDED_EV',
+  'SUSPENDED_EVSE','FINISHING'] as const;
+const ACTIVE_SESSION_STATES = ['PENDING','START_REQUESTED','CHARGING','STOP_REQUESTED'] as const;
+
 const select = { id: true, station_id: true, evse_id: true, status: true,
   starts_at: true, ends_at: true, reservation_fee: true, currency: true, created_at: true } as const;
 function response(r: { id: string; station_id: string; evse_id: string; status: string;
@@ -74,12 +82,14 @@ export class ReservationsService {
       if(!settings?.public_station_listing||!settings.reservation_enabled||
         !policy?.enabled||policy.status!=='ACTIVE')
         return {stationId,reservable:false,reasonCode:'RESERVATIONS_DISABLED',slots:[]};
-      const ports=await tx.evse.findMany({where:{station_id:stationId,status:'AVAILABLE'},
+      const ports=await tx.evse.findMany({where:{station_id:stationId,
+        status:{in:['AVAILABLE',...PHYSICALLY_BUSY]}},
         include:{charging_device:{select:{protocol_version:true,commissioned_at:true,
           connection_status:true,last_heartbeat_at:true,security_profile:true,
           charger_capabilities:{where:{capability_key:{in:['reserveNow','cancelReservation']},
             is_supported:true,verified_at:{not:null}},select:{capability_key:true}}}},
-          connectors:{where:{current_status:'AVAILABLE'},select:{id:true}},
+          connectors:{where:{current_status:{in:['AVAILABLE',...PHYSICALLY_BUSY]}},
+            select:{id:true,current_status:true},orderBy:{connector_number:'asc'}},
         }});
       const valid=ports.filter(p=>p.charging_device.commissioned_at&&
         p.charging_device.security_profile===2&&
@@ -103,11 +113,12 @@ export class ReservationsService {
           starts_at:{lt:upper},ends_at:{gt:lower}},
           select:{evse_id:true,starts_at:true,ends_at:true}}),
         tx.chargingSession.findMany({where:{station_id:stationId,
-          status:{in:['PENDING','START_REQUESTED','CHARGING','STOP_REQUESTED']}},
-          select:{evse_id:true}}),
+          status:{in:[...ACTIVE_SESSION_STATES]}},
+          select:{evse_id:true,status:true,started_at:true,stopped_at:true}}),
       ]);
       const slots:Array<{evseId:string;connectorId:string;startsAt:string;
-        endsAt:string;reservationFee:string;currency:string}>=[];
+        endsAt:string;reservationFee:string;currency:string;provisional:boolean;
+        physicalEndUnverified:boolean;reasonCode:string|null}>=[];
       const now=Date.now(),latest=now+policy.max_advance_days*86400000;
       // Iterate UTC instants and compare IANA local time: DST invalid/repeated
       // wall-clock slots are handled without fabricating unavailable times.
@@ -119,11 +130,26 @@ export class ReservationsService {
           !operating(station.opening_type,hours,at,end,station.timezone)||
           closures.some(c=>c.starts_at<end&&c.ends_at>at))continue;
         for(const port of valid){
-          if(charging.some(c=>c.evse_id===port.id)||
-            bookings.some(b=>b.evse_id===port.id&&b.starts_at<end&&b.ends_at>at))continue;
-          slots.push({evseId:port.id,connectorId:port.connectors[0]!.id,
+          if(bookings.some(b=>b.evse_id===port.id&&b.starts_at<end&&b.ends_at>at))continue;
+          const ongoing=charging.filter(c=>c.evse_id===port.id);
+          const uncertainEnd=ongoing.length>0;
+          const sufficientlyFuture=ms-now>ARRIVAL_RESERVATION_HORIZON_MS;
+          // A still-energized EVSE has no provable physical end time.
+          // Only offer distant future time as PROVISIONAL, never guarantee it.
+          if(uncertainEnd&&!sufficientlyFuture)continue;
+          const connector=port.connectors.find(c=>c.current_status==='AVAILABLE'&&
+            port.status==='AVAILABLE') ??
+            (uncertainEnd&&sufficientlyFuture?
+              port.connectors.find(c=>c.current_status==='AVAILABLE'||
+                PHYSICALLY_BUSY.some(state=>state===c.current_status)):undefined);
+          if(!connector)continue;
+          if(!uncertainEnd&&(port.status!=='AVAILABLE'||
+            connector.current_status!=='AVAILABLE'))continue;
+          slots.push({evseId:port.id,connectorId:connector.id,
             startsAt:at.toISOString(),endsAt:end.toISOString(),
-            reservationFee:policy.reservation_fee.toFixed(6),currency:policy.currency});
+            reservationFee:policy.reservation_fee.toFixed(6),currency:policy.currency,
+            provisional:true,physicalEndUnverified:uncertainEnd,
+            reasonCode:uncertainEnd?'ACTIVE_SESSION_END_UNKNOWN':null});
           if(slots.length>=500)return {stationId,reservable:true,reasonCode:null,slots};
         }
       }
@@ -189,10 +215,12 @@ export class ReservationsService {
           status:{in:['PENDING','CONFIRMED','ACTIVE']},
           starts_at:{lt:end},ends_at:{gt:start}},select:{id:true}}),
         tx.chargingSession.findFirst({where:{evse_id:evse.id,
-          status:{in:['PENDING','START_REQUESTED','CHARGING','STOP_REQUESTED']}},
-          select:{id:true}}),
-        tx.connector.findMany({where:{evse_id:evse.id,current_status:'AVAILABLE'},
-          select:{id:true,connector_number:true}}),
+          status:{in:[...ACTIVE_SESSION_STATES]}},
+          select:{id:true,status:true,started_at:true,stopped_at:true}}),
+        tx.connector.findMany({where:{evse_id:evse.id,
+          current_status:{in:['AVAILABLE',...PHYSICALLY_BUSY]}},
+          select:{id:true,connector_number:true,current_status:true},
+          orderBy:{connector_number:'asc'}}),
       ]);
       const device=await tx.chargingDevice.findUnique({where:{id:evse.charging_device_id},
         select:{commissioned_at:true,security_profile:true,connection_status:true,
@@ -200,19 +228,31 @@ export class ReservationsService {
           charger_capabilities:{where:{
             capability_key:{in:['reserveNow','cancelReservation']},
             is_supported:true,verified_at:{not:null}},select:{capability_key:true}}}});
+      const uncertainEnd=!!charging;
+      const sufficientlyFuture=start.getTime()-now.getTime()>ARRIVAL_RESERVATION_HORIZON_MS;
+      // Never treat a current physical session as a known future occupancy
+      // interval: its end is unverified. A future reservation is only PENDING
+      // and is confirmed solely after a later charger ReserveNow acceptance.
+      const availablePort=ports.find(p=>p.current_status==='AVAILABLE'&&
+        evse.status==='AVAILABLE');
+      const speculativePort=uncertainEnd&&sufficientlyFuture&&
+        ['AVAILABLE',...PHYSICALLY_BUSY].includes(evse.status)?
+          ports.find(p=>p.current_status==='AVAILABLE'||
+            PHYSICALLY_BUSY.some(state=>state===p.current_status)):undefined;
+      const connector=availablePort??speculativePort;
       if(!device||!device.commissioned_at||device.security_profile!==2||
         device.connection_status!=='CONNECTED'||!device.last_heartbeat_at||
         Date.now()-device.last_heartbeat_at.getTime()>180000||
         !['1.6J','2.0.1'].includes(device.protocol_version)||
         !['reserveNow','cancelReservation'].every(k=>
           device.charger_capabilities.some(x=>x.capability_key===k))||
-        evse.status!=='AVAILABLE'||!ports.length||closures||busy||charging||
+        !connector||closures||busy||(uncertainEnd&&!sufficientlyFuture)||
         !operating(station.opening_type,hours,start,end,station.timezone))
         throw new ApiException('RESERVATION_SLOT_UNAVAILABLE','Slot or charger unavailable',409);
       if(input.vehicleId&&!(await tx.vehicle.findFirst({where:{
         id:input.vehicleId,user_id:userId,status:'ACTIVE'},select:{id:true}})))
         throw new ApiException('VEHICLE_NOT_FOUND','Vehicle unavailable',404);
-      const connector=ports[0]!,reservationId=randomUUID(),commandId=randomUUID();
+      const reservationId=randomUUID(),commandId=randomUUID();
       const tokenId=randomUUID(),token=randomBytes(10).toString('hex');
       const [next]=await tx.$queryRaw<Array<{id:number}>>`
         SELECT nextval('ocpp201_remote_start_id_seq')::integer AS id`;
@@ -234,7 +274,9 @@ export class ReservationsService {
         reservationRequired:policy.reservation_required,
         startsAt:start.toISOString(),endsAt:end.toISOString(),
         ocppReservationId:next.id,chargingTokenId:tokenId,
-        sendNotBefore:sendAt.toISOString()};
+        sendNotBefore:sendAt.toISOString(),
+        physicalEndUnverifiedAtBooking:uncertainEnd,
+        hardwareAcceptanceRequired:true};
       await tx.chargingToken.create({data:{id:tokenId,user_id:userId,
         token_uid_hash:createHash('sha256').update(token).digest('hex'),
         token_type:'APP',issuer_organization_id:evse.organization_id,
