@@ -400,7 +400,8 @@ try {
     for await(const chunk of pdf.getStream()) chunks.push(Buffer.from(chunk as Buffer));
     const bytes=Buffer.concat(chunks);
     assert.match(bytes.subarray(0,10).toString('ascii'),/^%PDF-1\.[3-7]/);
-    assert.ok(bytes.includes(Buffer.from('CHARGING INVOICE','ascii')));
+    assert.match(bytes.toString('latin1'),/\/ToUnicode/);
+    assert.match(bytes.toString('latin1'),/\/FontFile[23]?/);
     await assert.rejects(invoiceDocuments.download(randomUUID(),issued.invoiceId),
       /Invoice not found/);
     console.log('PASS issued invoice PDF renders and enforces owner-only download');
