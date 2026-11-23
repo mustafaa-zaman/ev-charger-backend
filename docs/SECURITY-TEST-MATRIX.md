@@ -6,7 +6,7 @@ The ownership and negative-input entries include database side-effect snapshots.
 Other route-specific and concurrency coverage remains unproven;
 BLOCKED means the full security gate is incomplete.
 
-Routes: 102; anonymous denials: 82; admin role denials: 31.
+Routes: 119; anonymous denials: 99; admin role denials: 48.
 
 | Method | Route | Auth | Role | Anonymous test | Role test | Ownership | Negative input | Test reference | Full gate |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -74,13 +74,13 @@ Routes: 102; anonymous denials: 82; admin role denials: 31.
 | GET | `/api/v1/charging/sessions/{id}/live` | JWT | Authenticated | PASS: 401 | — | Not assessed here | — | — | BLOCKED: route-specific security cases incomplete |
 | GET | `/api/v1/charging/sessions/{id}/summary` | JWT | Authenticated | PASS: 401 | — | PASS: Customer B cannot read Customer A charging summary | — | scripts/verify-customer-http.ts | BLOCKED: route-specific security cases incomplete |
 | GET | `/api/v1/charging/sessions/{id}` | JWT | Authenticated | PASS: 401 | — | PASS: Customer B cannot read Customer A charging session | — | scripts/verify-customer-http.ts | BLOCKED: route-specific security cases incomplete |
-| GET | `/api/v1/stations/{stationId}/reservation-slots` | Public | — | — | — | — | — | — | BLOCKED: hardware reservation capability/confirmation unavailable |
+| GET | `/api/v1/stations/{stationId}/reservation-slots` | Public | — | — | — | — | — | — | BLOCKED: physical charger reservation acceptance not field-tested |
 | GET | `/api/v1/reservations` | JWT | Authenticated | PASS: 401 | — | PASS: Customer B reservations exclude Customer A reservation | — | scripts/verify-customer-http.ts | BLOCKED: route-specific security cases incomplete |
-| POST | `/api/v1/reservations` | JWT | Authenticated | PASS: 401 | — | Not assessed here | — | — | BLOCKED: hardware reservation capability/confirmation unavailable |
+| POST | `/api/v1/reservations` | JWT | Authenticated | PASS: 401 | — | Not assessed here | — | — | BLOCKED: physical charger reservation acceptance not field-tested |
 | GET | `/api/v1/reservations/{id}` | JWT | Authenticated | PASS: 401 | — | PASS: Customer B cannot read Customer A reservation | — | scripts/verify-customer-http.ts | BLOCKED: route-specific security cases incomplete |
-| POST | `/api/v1/reservations/{id}/cancel` | JWT | Authenticated | PASS: 401 | — | Not assessed here | — | — | BLOCKED: hardware reservation capability/confirmation unavailable |
-| POST | `/api/v1/charging/sessions/start` | JWT | Authenticated | PASS: 401 | — | Not assessed here | — | — | BLOCKED: authenticated real charger command route unavailable |
-| POST | `/api/v1/charging/sessions/{id}/stop` | JWT | Authenticated | PASS: 401 | — | Not assessed here | — | — | BLOCKED: authenticated real charger command route unavailable |
+| POST | `/api/v1/reservations/{id}/cancel` | JWT | Authenticated | PASS: 401 | — | Not assessed here | — | — | BLOCKED: physical charger reservation acceptance not field-tested |
+| POST | `/api/v1/charging/sessions/start` | JWT | Authenticated | PASS: 401 | — | Not assessed here | — | — | BLOCKED: real charger hardware acceptance not field-tested |
+| POST | `/api/v1/charging/sessions/{id}/stop` | JWT | Authenticated | PASS: 401 | — | Not assessed here | — | — | BLOCKED: real charger hardware acceptance not field-tested |
 | GET | `/api/v1/admin/dashboard` | JWT | SUPER_ADMIN | PASS: 401 | PASS: customer 403 | Not assessed here | — | — | BLOCKED: route-specific security cases incomplete |
 | GET | `/api/v1/admin/stats` | JWT | SUPER_ADMIN | PASS: 401 | PASS: customer 403 | Not assessed here | — | — | BLOCKED: route-specific security cases incomplete |
 | GET | `/api/v1/admin/ocpp/operations` | JWT | SUPER_ADMIN | PASS: 401 | PASS: customer 403 | Not assessed here | — | — | BLOCKED: route-specific security cases incomplete |
@@ -91,12 +91,29 @@ Routes: 102; anonymous denials: 82; admin role denials: 31.
 | GET | `/api/v1/admin/users` | JWT | SUPER_ADMIN | PASS: 401 | PASS: customer 403 | Not assessed here | PASS: Overflow pagination limit rejected before read | scripts/verify-customer-http.ts | BLOCKED: route-specific security cases incomplete |
 | GET | `/api/v1/admin/users/{id}` | JWT | SUPER_ADMIN | PASS: 401 | PASS: customer 403 | Not assessed here | PASS: Invalid resource UUID rejected before action | scripts/verify-customer-http.ts | BLOCKED: route-specific security cases incomplete |
 | PATCH | `/api/v1/admin/users/{id}/status` | JWT | SUPER_ADMIN | PASS: 401 | PASS: customer 403 | Not assessed here | PASS: Invalid resource UUID rejected before action | scripts/verify-customer-http.ts | BLOCKED: route-specific security cases incomplete |
+| POST | `/api/v1/admin/organizations` | JWT | SUPER_ADMIN | PASS: 401 | PASS: customer 403 | Not assessed here | — | — | BLOCKED: route-specific security cases incomplete |
+| PATCH | `/api/v1/admin/organizations/{id}/verify` | JWT | SUPER_ADMIN | PASS: 401 | PASS: customer 403 | Not assessed here | PASS: Invalid resource UUID rejected before action | scripts/verify-customer-http.ts | BLOCKED: route-specific security cases incomplete |
+| PATCH | `/api/v1/admin/organizations/{id}/settings` | JWT | SUPER_ADMIN | PASS: 401 | PASS: customer 403 | Not assessed here | PASS: Invalid resource UUID rejected before action | scripts/verify-customer-http.ts | BLOCKED: route-specific security cases incomplete |
+| POST | `/api/v1/admin/stations` | JWT | SUPER_ADMIN | PASS: 401 | PASS: customer 403 | Not assessed here | — | — | BLOCKED: route-specific security cases incomplete |
+| PATCH | `/api/v1/admin/stations/{id}` | JWT | SUPER_ADMIN | PASS: 401 | PASS: customer 403 | Not assessed here | PASS: Invalid resource UUID rejected before action | scripts/verify-customer-http.ts | BLOCKED: route-specific security cases incomplete |
+| POST | `/api/v1/admin/stations/{id}/hours` | JWT | SUPER_ADMIN | PASS: 401 | PASS: customer 403 | Not assessed here | PASS: Invalid resource UUID rejected before action | scripts/verify-customer-http.ts | BLOCKED: route-specific security cases incomplete |
+| POST | `/api/v1/admin/stations/{id}/closures` | JWT | SUPER_ADMIN | PASS: 401 | PASS: customer 403 | Not assessed here | PASS: Invalid resource UUID rejected before action | scripts/verify-customer-http.ts | BLOCKED: route-specific security cases incomplete |
+| POST | `/api/v1/admin/chargers` | JWT | SUPER_ADMIN | PASS: 401 | PASS: customer 403 | Not assessed here | — | — | BLOCKED: route-specific security cases incomplete |
+| POST | `/api/v1/admin/chargers/{id}/commission` | JWT | SUPER_ADMIN | PASS: 401 | PASS: customer 403 | Not assessed here | PASS: Invalid resource UUID rejected before action | scripts/verify-customer-http.ts | BLOCKED: route-specific security cases incomplete |
+| POST | `/api/v1/admin/chargers/{id}/capabilities` | JWT | SUPER_ADMIN | PASS: 401 | PASS: customer 403 | Not assessed here | PASS: Invalid resource UUID rejected before action | scripts/verify-customer-http.ts | BLOCKED: route-specific security cases incomplete |
+| POST | `/api/v1/admin/chargers/{id}/evses` | JWT | SUPER_ADMIN | PASS: 401 | PASS: customer 403 | Not assessed here | PASS: Invalid resource UUID rejected before action | scripts/verify-customer-http.ts | BLOCKED: route-specific security cases incomplete |
+| POST | `/api/v1/admin/chargers/{id}/connectors` | JWT | SUPER_ADMIN | PASS: 401 | PASS: customer 403 | Not assessed here | PASS: Invalid resource UUID rejected before action | scripts/verify-customer-http.ts | BLOCKED: route-specific security cases incomplete |
+| POST | `/api/v1/admin/qr` | JWT | SUPER_ADMIN | PASS: 401 | PASS: customer 403 | Not assessed here | — | — | BLOCKED: route-specific security cases incomplete |
+| POST | `/api/v1/admin/qr/{id}/revoke` | JWT | SUPER_ADMIN | PASS: 401 | PASS: customer 403 | Not assessed here | PASS: Invalid resource UUID rejected before action | scripts/verify-customer-http.ts | BLOCKED: route-specific security cases incomplete |
+| POST | `/api/v1/admin/tariffs` | JWT | SUPER_ADMIN | PASS: 401 | PASS: customer 403 | Not assessed here | — | — | BLOCKED: route-specific security cases incomplete |
+| POST | `/api/v1/admin/tariffs/assignments` | JWT | SUPER_ADMIN | PASS: 401 | PASS: customer 403 | Not assessed here | — | — | BLOCKED: route-specific security cases incomplete |
 | GET | `/api/v1/admin/organizations` | JWT | SUPER_ADMIN | PASS: 401 | PASS: customer 403 | Not assessed here | PASS: Overflow pagination limit rejected before read | scripts/verify-customer-http.ts | BLOCKED: route-specific security cases incomplete |
 | GET | `/api/v1/admin/organizations/{id}` | JWT | SUPER_ADMIN | PASS: 401 | PASS: customer 403 | Not assessed here | PASS: Invalid resource UUID rejected before action | scripts/verify-customer-http.ts | BLOCKED: route-specific security cases incomplete |
 | PATCH | `/api/v1/admin/organizations/{id}/status` | JWT | SUPER_ADMIN | PASS: 401 | PASS: customer 403 | Not assessed here | PASS: Invalid resource UUID rejected before action | scripts/verify-customer-http.ts | BLOCKED: route-specific security cases incomplete |
 | GET | `/api/v1/admin/stations` | JWT | SUPER_ADMIN | PASS: 401 | PASS: customer 403 | Not assessed here | PASS: Overflow pagination limit rejected before read | scripts/verify-customer-http.ts | BLOCKED: route-specific security cases incomplete |
 | GET | `/api/v1/admin/stations/{id}` | JWT | SUPER_ADMIN | PASS: 401 | PASS: customer 403 | Not assessed here | PASS: Invalid resource UUID rejected before action | scripts/verify-customer-http.ts | BLOCKED: route-specific security cases incomplete |
 | PATCH | `/api/v1/admin/stations/{id}/status` | JWT | SUPER_ADMIN | PASS: 401 | PASS: customer 403 | Not assessed here | PASS: Invalid resource UUID rejected before action | scripts/verify-customer-http.ts | BLOCKED: route-specific security cases incomplete |
+| PATCH | `/api/v1/admin/stations/{id}/reservation-policy` | JWT | SUPER_ADMIN | PASS: 401 | PASS: customer 403 | Not assessed here | PASS: Invalid resource UUID rejected before action | scripts/verify-customer-http.ts | BLOCKED: route-specific security cases incomplete |
 | GET | `/api/v1/admin/chargers` | JWT | SUPER_ADMIN | PASS: 401 | PASS: customer 403 | Not assessed here | PASS: Overflow pagination limit rejected before read | scripts/verify-customer-http.ts | BLOCKED: route-specific security cases incomplete |
 | GET | `/api/v1/admin/chargers/{id}` | JWT | SUPER_ADMIN | PASS: 401 | PASS: customer 403 | Not assessed here | PASS: Invalid resource UUID rejected before action | scripts/verify-customer-http.ts | BLOCKED: route-specific security cases incomplete |
 | GET | `/api/v1/admin/chargers/{id}/status` | JWT | SUPER_ADMIN | PASS: 401 | PASS: customer 403 | Not assessed here | PASS: Invalid resource UUID rejected before action | scripts/verify-customer-http.ts | BLOCKED: route-specific security cases incomplete |
