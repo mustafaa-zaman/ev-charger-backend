@@ -29,3 +29,9 @@ export class WalletTransactionResponseDto {
   @ApiPropertyOptional({ nullable: true }) postedAt!: Date | null;
   @ApiProperty() createdAt!: Date;
 }
+
+export class WalletOutstandingBillDto {
+  @ApiProperty({ example: 'INR' }) currency!: string;
+  @ApiProperty({ example: '14.500000' }) amountDue!: string;
+  @ApiProperty({ example: 1 }) invoiceCount!: number;
+}
