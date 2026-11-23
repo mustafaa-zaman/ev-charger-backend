@@ -377,6 +377,51 @@ try{
       idempotencyKey:'future-overlap-conflict-123',
     }));
     console.log('PASS active charger permits provisional future booking, forbids overlapping booking');
+    // After the synthetic physical session ends, test only selected EVSE +
+    // active/near-future reservations, never the entire future calendar.
+    await owner.query(`UPDATE charging_sessions SET status='COMPLETED' WHERE id=$1`,
+      [activeId]);
+    await owner.query(`UPDATE evses SET status='AVAILABLE' WHERE id=$1`,[evses[0]]);
+    await owner.query(`UPDATE connectors SET current_status='AVAILABLE' WHERE id=$1`,
+      [connectors[0]]);
+    const closeId=randomUUID(),closeFrom=new Date(Date.now()+5*60000),
+      closeUntil=new Date(closeFrom.getTime()+5*60000);
+    await owner.query(`INSERT INTO reservations(
+      id,organization_id,user_id,station_id,charging_device_id,evse_id,
+      connector_id,reservation_code,status,starts_at,ends_at,
+      policy_snapshot,reservation_fee,currency)
+      VALUES($1,$2,$3,$4,$5,$6,$7,$8,'PENDING',$9,$10,'{}',0,'INR')`,
+      [closeId,org,user,stations[0],devices[0],evses[0],connectors[0],
+        'soon-lookup-'+closeId.slice(0,12),closeFrom,closeUntil]);
+    const { findRelevantChargingReservations,CHARGING_RESERVATION_LOOKAHEAD_MS } =
+      await import('../dist/modules/reservations/charging-reservation-lookup.js');
+    assert.equal(CHARGING_RESERVATION_LOOKAHEAD_MS,15*60000);
+    const relevant=await prisma.withPlatformTransaction(tx=>
+      findRelevantChargingReservations(tx,evses[0]!,new Date()));
+    assert.deepEqual(relevant.map(x=>x.id),[closeId]);
+    const otherEvseBookings=await prisma.withPlatformTransaction(tx=>
+      findRelevantChargingReservations(tx,evses[1]!,new Date()));
+    assert.ok(!otherEvseBookings.some(x=>x.id===closeId));
+    const soonQr=await qr.resolveQr(other,freeQr);
+    assert.equal(soonQr.canStart,false);
+    assert.equal(soonQr.reasonCode,'UPCOMING_RESERVATION');
+    await assert.rejects(starts.requestStart(other,{
+      connectorId:connectors[0]!,idempotencyKey:'start-near-future-booking-123',
+    }),/reservation starting soon/);
+    // Mark the near-term booking inactive: distant (>15min) reservations
+    // must remain invisible to the charging-start lookup.
+    await owner.query(`UPDATE reservations SET status='EXPIRED' WHERE id=$1`,[closeId]);
+    const after=await prisma.withPlatformTransaction(tx=>
+      findRelevantChargingReservations(tx,evses[0]!,new Date()));
+    assert.equal(after.length,0);
+    const distantQr=await qr.resolveQr(other,freeQr);
+    assert.equal(distantQr.canStart,true);
+    assert.equal(distantQr.reservationId,null);
+    const relevantIndex=await owner.query(`SELECT indexname FROM pg_indexes
+      WHERE tablename='reservations' AND
+        indexname='ix_reservations_evse_relevant_time'`);
+    assert.equal(relevantIndex.rows.length,1);
+    console.log('PASS selected-EVSE DB filtering, bounded upcoming blocker, distant booking excluded, partial index');
     const totals=await owner.query(`SELECT
       (SELECT count(*)::int FROM payments) AS payments,
       (SELECT count(*)::int FROM wallet_transactions) AS wallets,
