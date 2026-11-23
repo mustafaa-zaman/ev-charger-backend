@@ -3,7 +3,7 @@ import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { ApiStandardResponse, ResponseMessage } from '../../common/api-response.js';
 import type { AuthenticatedRequest } from '../auth/access.guard.js';
 import { AdminListQueryDto, AdminOrganizationStatusDto, AdminReviewStatusDto,
-  AdminStationStatusDto, AdminSupportMessageDto, AdminTicketStatusDto,
+  AdminStationStatusDto, AdminReservationPolicyDto, AdminSupportMessageDto, AdminTicketStatusDto,
   AdminUserStatusDto } from './admin.dto.js';
 import { AdminReadService } from './admin-read.service.js';
 import { AdminActionsService } from './admin-actions.service.js';
@@ -45,6 +45,14 @@ export class AdminController {
   @Get('stations/:id') station(@Req() r: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) { return this.reads.station(this.actor(r), id); }
   @Patch('stations/:id/status') stationStatus(@Req() r: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string,
     @Body() body: AdminStationStatusDto) { return this.actions.stationStatus(this.actor(r), id, body.status); }
+  @Patch('stations/:id/reservation-policy')
+  @ApiOperation({summary:'Set station-level FREE or PAID reservation policy'})
+  reservationPolicy(@Req() r:AuthenticatedRequest,
+    @Param('id',ParseUUIDPipe) id:string,
+    @Body() body:AdminReservationPolicyDto){
+    return this.actions.stationReservationPolicy(this.actor(r),id,body);
+  }
+
   @Get('chargers') @ResponseMessage('Records fetched successfully')
   chargers(@Req() r: AuthenticatedRequest, @Query() q: AdminListQueryDto) { return this.reads.chargers(this.actor(r), q); }
   @Get('chargers/:id') charger(@Req() r: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) { return this.reads.charger(this.actor(r), id); }
