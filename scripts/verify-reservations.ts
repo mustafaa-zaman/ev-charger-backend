@@ -112,6 +112,17 @@ try{
     }
     process.env.OCPP_CUSTOMER_START_ENABLED='true';
     process.env.OCPP_DEFERRED_BILLING_ENABLED='true';
+    // Test optional vs mandatory reservation policies BEFORE creating bookings,
+    // so upcoming reservations cannot mask a policy-only decision.
+    const initiallyDirect=await qr.resolveQr(other,freeQr);
+    assert.equal(initiallyDirect.canStart,true);
+    assert.equal(initiallyDirect.reservationId,null);
+    await owner.query(`UPDATE reservation_policies SET reservation_required=true
+      WHERE station_id=$1`,[stations[1]]);
+    const initiallyMandatory=await qr.resolveQr(other,paidQr);
+    assert.equal(initiallyMandatory.canStart,false);
+    assert.equal(initiallyMandatory.reasonCode,'RESERVATION_REQUIRED');
+    console.log('PASS reservation-optional direct charging and reservation-mandatory policy');
     const start=new Date(Math.ceil((Date.now()+20000)/300000)*300000);
     const end=new Date(start.getTime()+300000);
     const create=(idx:number,who:string,key:string)=>reservations.create(who,{
@@ -137,17 +148,15 @@ try{
     assert.equal(sent.find(x=>x.version==='2.0.1')?.action,'ReserveNow');
     assert.equal((await reservations.get(user,free.id)).status,'CONFIRMED');
     assert.equal((await reservations.get(user,paid.id)).status,'CONFIRMED');
-    // With no currently active reservation, a policy-optional station permits
-    // direct charging; reservation-required station must not claim eligibility.
+    // These two confirmed bookings start within the short protection window.
+    // Other customers must not start unbounded charging immediately on either EVSE.
     const directQr=await qr.resolveQr(other,freeQr);
-    assert.equal(directQr.canStart,true);
-    assert.equal(directQr.reservationId,null);
-    await owner.query(`UPDATE reservation_policies SET reservation_required=true
-      WHERE station_id=$1`,[stations[1]]);
+    assert.equal(directQr.canStart,false);
+    assert.equal(directQr.reasonCode,'UPCOMING_RESERVATION');
     const mandatoryQr=await qr.resolveQr(other,paidQr);
     assert.equal(mandatoryQr.canStart,false);
-    assert.equal(mandatoryQr.reasonCode,'RESERVATION_REQUIRED');
-    console.log('PASS QR reservation-required policy prevents unbooked charging');
+    assert.equal(mandatoryQr.reasonCode,'UPCOMING_RESERVATION');
+    console.log('PASS near-future reservations block direct charging on selected EVSE');
     assert.equal(await reservations.remind(40),2);
     assert.equal(await reservations.remind(40),0);
     const myNotices=await reservations.notifications(user);
