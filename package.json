@@ -7,7 +7,7 @@
     "node": ">=20.19"
   },
   "scripts": {
-    "dev": "node init && npm run build && node scripts/dev.mjs",
+    "dev": "npm run build && node scripts/dev.mjs",
     "generate": "prisma generate",
     "typecheck": "tsc --noEmit",
     "lint": "eslint src tests scripts",
@@ -16,8 +16,8 @@
     "test:ocpp-schema": "node --import tsx --test tests/ocpp-schema.test.ts",
     "test:ocpp-adapters": "node --import tsx --test tests/ocpp-status-adapters.test.ts",
     "test:auth": "node --import tsx --test tests/social-verifier.test.ts tests/resend-otp.test.ts",
-    "build": "node init && npm run generate && tsc -p tsconfig.build.json",
-    "start": "node init && node dist/main.js"
+    "build": "npm run generate && tsc -p tsconfig.build.json",
+    "start": "node dist/main.js"
   },
   "dependencies": {
     "@fastify/helmet": "^13.0.0",
