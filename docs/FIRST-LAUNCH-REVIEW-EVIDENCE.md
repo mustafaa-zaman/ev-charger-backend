@@ -19,6 +19,8 @@ The existing `reservations`, `reservation_policies`, `reservation_events`, `char
 | `20261123004000_ocpp201_transaction_sequences` | OCPP-only durable transaction seqNo tracking | No; protocol metadata table |
 | `20261123005000_reservation_station_policy_override` | Adds station_id/slots/cancellation/no-show fields and two partial unique indexes on the **existing reservation_policies** | No |
 | `20261123006000_reservation_credit_note_rls` | Restrictive internal RLS SELECT/INSERT for existing reservation-linked credit_notes | No |
+| `20261123007000_reservation_relevant_time_index` | EVSE/end-time booking lookup index on existing reservations | No |
+| `20261128001000_credit_note_cumulative_cap` | Reject cumulative credits above invoice total and make issued credit notes immutable | No |
 
 Run `npx prisma migrate deploy` **only on isolated staging** after owner reviews migration SQL and backups. Reverting schema indexes requires data-aware migration; never drop existing overrides or business data without an approved rollback plan.
 
@@ -27,6 +29,8 @@ Run `npx prisma migrate deploy` **only on isolated staging** after owner reviews
 Customer slot discovery checks public access, station-local IANA timezone, opening schedule, closures, active charging/booking exclusions, hardware heartbeat/commissioning and verified ReserveNow/CancelReservation capability. Booking creates PENDING + immutable station policy snapshot + encrypted outbound ReserveNow and event/outbox. A hardware Accepted response confirms; Rejected/UNKNOWN does not. Cancellation/no-show/expiry records events, revokes unused tokens, and uses existing CreditNote for policy adjustments.
 
 FREE => no positive reservation invoice. PAID => exactly one invoice and invoice item linked through `invoices.reservation_id`, 0% temporary tax, amount shown as wallet `outstandingBills`; spendable wallet and settlement/payment ledger unchanged. Physically completed charging receives a **separate** energy invoice. `charging_sessions.reservation_id` links charged usage with the original booking. Direct charging remains possible where reservation policy allows.
+
+Invoice PDF rendering uses the supplier identity captured at issue time, not current organization data or current settlement state. Legacy issued rows without that supplier snapshot return `INVOICE_DOCUMENT_UNAVAILABLE` until their historical details are verified and restored. Cumulative credit notes cannot exceed the original invoice total; existing overcredited data stops the additive migration for reconciliation.
 
 Customer in-app status history and notifications are served from the **existing reservation_events**, with a one-time pre-arrival reminder plus durable outbox event; there is **no new notifications table**. Read/unread flags, external email/push delivery receipts and retention are not persisted without an approved schema extension. The worker must never assert external delivery success without a real provider response.
 
@@ -279,6 +283,8 @@ This is extracted from the actual OpenAPI route-security matrix. **Registered is
 - `prisma/migrations/20261123004000_ocpp201_transaction_sequences/migration.sql`
 - `prisma/migrations/20261123005000_reservation_station_policy_override/migration.sql`
 - `prisma/migrations/20261123006000_reservation_credit_note_rls/migration.sql`
+- `prisma/migrations/20261123007000_reservation_relevant_time_index/migration.sql`
+- `prisma/migrations/20261128001000_credit_note_cumulative_cap/migration.sql`
 - `prisma/models/organizations.prisma`
 - `prisma/models/reservations.prisma`
 - `prisma/models/stations.prisma`

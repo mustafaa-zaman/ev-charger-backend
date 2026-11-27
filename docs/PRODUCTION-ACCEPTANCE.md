@@ -65,9 +65,13 @@ must be reviewed/merged manually, and must not be deployed automatically.
 ## Billing documents, monitoring, backups — outstanding operator dependencies
 - [x] `GET /api/v1/invoices/:id/download` now streams an issued invoice
   as an on-demand PDF rendered from existing immutable database invoice lines,
-  totals, tax and applied settlements, authorized to the invoice owner.
+  issue-time supplier snapshot, totals and tax, authorized to the invoice owner.
   Automated checks validate file signature and foreign-user access denial.
   No object-storage key, fake payment or extra finance table is invented.
+- [ ] Reconcile legacy issued invoices without a verified supplier snapshot;
+  their downloads return `INVOICE_DOCUMENT_UNAVAILABLE` instead of using mutable
+  organization data. Verify any existing overcredited invoices before applying
+  the cumulative credit-note cap migration.
 - [ ] **Archival, external document delivery and legal compliance remain unverified.**
   Configure private object storage, retention, encrypted archival, email/app
   delivery confirmation, jurisdictional tax invoice fields and retries before

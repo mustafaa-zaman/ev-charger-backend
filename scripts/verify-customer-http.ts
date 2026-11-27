@@ -82,7 +82,7 @@ await owner.query(`INSERT INTO charging_session_events(id,organization_id,chargi
   VALUES ($1,$2,$3,'TRANSACTION_ENDED','CHARGING','COMPLETED','{"privateEvidence":"fixture secret"}',now()-interval '30 minutes','SIMULATOR')`,
   [sessionEvent,org,completedSession]);
 await owner.query(`INSERT INTO invoices(id,organization_id,user_id,charging_session_id,invoice_number,currency,subtotal,tax_total,grand_total,status,issued_at,billing_snapshot)
-  VALUES ($1,$2,$3,$4,'INV-FIXTURE','INR',7.123456,0,7.123456,'ISSUED',now(),'{}')`,
+  VALUES ($1,$2,$3,$4,'INV-FIXTURE','INR',7.123456,0,7.123456,'ISSUED',now(),'{"legal":{"supplierName":"Fixture Supplier"}}')`,
   [invoice,org,u1,completedSession]);
 await owner.query(`INSERT INTO invoice_items(id,invoice_id,description,item_type,quantity,unit_price,tax_amount,line_total)
   VALUES ($1,$2,'Fixture energy','ENERGY',1.25,5.6987648,0,7.123456)`,[invoiceItem,invoice]);
@@ -396,6 +396,12 @@ try {
   assert.equal(invoicePdf.statusCode,200,invoicePdf.body);
   assert.match(invoicePdf.headers['content-type']??'',/application\/pdf/);
   assert.match(invoicePdf.body,/^%PDF-1\.[3-7]/);
+  await owner.query(`UPDATE invoices SET billing_snapshot='{}'::jsonb WHERE id=$1`,[invoice]);
+  const missingSupplier=await call('GET',`/invoices/${invoice}/download`,undefined,t1);
+  assert.equal(missingSupplier.statusCode,503);
+  assert.equal(missingSupplier.json().error.code,'INVOICE_DOCUMENT_UNAVAILABLE');
+  await owner.query(`UPDATE invoices SET billing_snapshot=
+    '{"legal":{"supplierName":"Fixture Supplier"}}'::jsonb WHERE id=$1`,[invoice]);
   assert.equal((await call('GET',`/invoices/${invoice}/download`,undefined,t2)).statusCode,404);
   assert.equal((await call('GET','/charging/sessions')).statusCode,401);
   assert.equal((await call('GET','/charging/sessions',undefined,t1)).json().meta.total,2);
@@ -550,6 +556,12 @@ try {
   assert.equal((await call('PATCH',`/admin/organizations/${org}/status`,{status:'ACTIVE'},adminToken)).statusCode,200);
   assert.equal((await call('PATCH',`/admin/stations/${near}/status`,{status:'ACTIVE'},adminToken)).statusCode,200);
   assert.equal((await owner.query('SELECT status FROM stations WHERE id=$1',[near])).rows[0].status,'ACTIVE');
+  await invalidWithoutEffects('PATCH',`/admin/stations/${near}`,{name:null},adminToken,400,
+    'SELECT name,address_line_1,city,latitude,longitude,is_public,opening_type FROM stations WHERE id=$1',[near],
+    '/admin/stations/{id}','Admin station PATCH rejects null required fields without audit or data changes');
+  await invalidWithoutEffects('PATCH',`/admin/stations/${near}`,{latitude:null},adminToken,400,
+    'SELECT name,address_line_1,city,latitude,longitude,is_public,opening_type FROM stations WHERE id=$1',[near],
+    '/admin/stations/{id}','Admin station PATCH rejects null coordinates without audit or data changes');
   assert.equal((await call('GET','/stations/favorites')).statusCode,401);
   assert.equal((await call('POST',`/stations/${near}/favorite`)).statusCode,401);
   const badVehicle = await call('POST','/vehicles',{ brand:'',model:'X' },t1);

@@ -522,6 +522,10 @@ export class OcppCommandOutbox {
           const existing=await tx.invoice.findFirst({
             where:{reservation_id:reservation.id},select:{id:true}});
           if(!existing){
+            const supplier=await tx.organization.findUnique({
+              where:{id:reservation.organization_id},
+              select:{name:true,legal_name:true}});
+            if(!supplier)throw new Error('Reservation invoice supplier missing');
             const invoice=await tx.invoice.create({data:{
               organization_id:reservation.organization_id,user_id:reservation.user_id,
               reservation_id:reservation.id,
@@ -530,7 +534,9 @@ export class OcppCommandOutbox {
               subtotal:reservation.reservation_fee,tax_total:0,
               grand_total:reservation.reservation_fee,status:'DRAFT',
               billing_snapshot:{
-                source:'RESERVATION',policy:reservation.policy_snapshot,taxRatePercent:0},
+                source:'RESERVATION',
+                legal:{supplierName:supplier.legal_name??supplier.name},
+                policy:reservation.policy_snapshot,taxRatePercent:0},
             }});
             await tx.invoiceItem.create({data:{
               invoice_id:invoice.id,description:'Reservation fee',item_type:'RESERVATION',

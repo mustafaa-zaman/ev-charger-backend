@@ -15,7 +15,7 @@ export class ChargingTariffSnapshotService {
     connectorId:string;at:Date;
   }): Promise<void> {
     const org=await tx.organization.findUnique({
-      where:{id:input.organizationId},select:{name:true,default_currency:true},
+      where:{id:input.organizationId},select:{name:true,legal_name:true,default_currency:true},
     });
     if (!org) throw new Error('Organization currency missing for session tariff');
     const assignments=await tx.tariffAssignment.findMany({where:{
@@ -79,7 +79,7 @@ export class ChargingTariffSnapshotService {
       charging_session_id:input.sessionId,organization_id:input.organizationId,
       ...(tariffId?{tariff_id:tariffId}:{}),currency,
       calculated_at:input.at,snapshot:{
-        version:1,legal:{supplierName:org.name},components,
+        version:1,legal:{supplierName:org.legal_name??org.name},components,
       } as Prisma.InputJsonValue,
     }});
   }

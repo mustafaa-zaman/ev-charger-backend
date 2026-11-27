@@ -4,11 +4,11 @@ import assert from 'node:assert/strict';
 import {createHash,randomBytes,randomUUID} from 'node:crypto';
 import pg from 'pg';
 
-if(process.env.DB_VERIFY_DATABASE!=='ev_charger_reservations_verify')
+if(!/^ev_charger_reservations_verify(?:_[a-z0-9]+)?$/.test(process.env.DB_VERIFY_DATABASE??''))
   throw new Error('Use disposable reservation verification database');
 const ownerUrl=new URL(process.env.MIGRATION_DATABASE_URL!);
 const appUrl=new URL(process.env.DATABASE_URL!);
-ownerUrl.pathname=appUrl.pathname='/ev_charger_reservations_verify';
+ownerUrl.pathname=appUrl.pathname=`/${process.env.DB_VERIFY_DATABASE}`;
 const owner=new pg.Client({connectionString:ownerUrl.toString()});
 await owner.connect();
 try{
@@ -173,12 +173,13 @@ try{
     console.log('PASS owner-scoped reminder feed, durable outbox and idempotent reminders');
     assert.equal((await owner.query(`SELECT count(*)::int AS count FROM invoices WHERE
       reservation_id=$1`,[free.id])).rows[0].count,0);
-    const bill=(await owner.query(`SELECT id,status,grand_total,tax_total FROM invoices
+    const bill=(await owner.query(`SELECT id,status,grand_total,tax_total,billing_snapshot FROM invoices
       WHERE reservation_id=$1`,[paid.id])).rows;
     assert.equal(bill.length,1);
     assert.equal(bill[0].status,'ISSUED');
     assert.equal(Number(bill[0].grand_total),42);
     assert.equal(Number(bill[0].tax_total),0);
+    assert.equal(bill[0].billing_snapshot.legal.supplierName,'Reservations Fixture');
     const {InvoicesService}=await import('../dist/modules/invoices/invoices.service.js');
     const invoices=new InvoicesService(prisma);
     const paidList=await invoices.list(user,{page:1,limit:20,sortOrder:'desc'});
@@ -189,6 +190,13 @@ try{
     const paidDetail=await invoices.get(user,bill[0].id);
     assert.equal(paidDetail.reservationId,paid.id);
     assert.equal(paidDetail.invoiceType,'RESERVATION');
+    await owner.query('UPDATE organizations SET legal_name=$2 WHERE id=$1',
+      [org,'Renamed Supplier Must Not Change Issued Invoice']);
+    assert.equal((await owner.query('SELECT billing_snapshot FROM invoices WHERE id=$1',
+      [bill[0].id])).rows[0].billing_snapshot.legal.supplierName,
+      'Reservations Fixture');
+    assert.equal((await invoices.download(user,bill[0].id)).getHeaders().type,
+      'application/pdf');
     assert.equal((await wallet.balances(user,{currency:'INR'})).outstandingBills[0]!.amountDue,
       '42.000000');
     assert.equal((await reservations.cancel(user,paid.id)).status,'CANCEL_REQUESTED');
@@ -208,6 +216,15 @@ try{
       [bill[0].id])).rows;
     assert.equal(credits.length,1);
     assert.equal(Number(credits[0].amount),42);
+    await assert.rejects(owner.query(`INSERT INTO credit_notes(
+      id,invoice_id,credit_note_number,amount,currency,reason,issued_at)
+      VALUES ($1,$2,$3,1,'INR','Excess fixture credit',now())`,
+      [randomUUID(),bill[0].id,'RES-EXCESS-'+randomUUID()]),
+    /Cumulative credit notes exceed invoice total/);
+    assert.equal((await owner.query('SELECT count(*)::int AS n FROM credit_notes WHERE invoice_id=$1',
+      [bill[0].id])).rows[0].n,1);
+    await assert.rejects(owner.query(`UPDATE credit_notes SET amount=1 WHERE invoice_id=$1`,
+      [bill[0].id]), /credit_notes records are immutable/);
     assert.equal((await wallet.balances(user,{currency:'INR'})).outstandingBills.length,0);
     const race=await Promise.allSettled([
       create(1,user,'race-reservation-A-123'),

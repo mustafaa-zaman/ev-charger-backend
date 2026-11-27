@@ -1,5 +1,5 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { IsBoolean, IsIn, IsInt, IsNumber, IsNumberString, IsOptional,
+import { IsBoolean, IsIn, IsInt, IsNumber, IsNumberString, IsOptional, ValidateIf,
   IsString, IsUUID, Length, Matches, Max, Min } from 'class-validator';
 
 export class AdminOrganizationCreateDto {
@@ -33,13 +33,13 @@ export class AdminStationCreateDto {
   @ApiProperty() @IsIn(['24_HOURS','SCHEDULED']) openingType!:'24_HOURS'|'SCHEDULED';
 }
 export class AdminStationUpdateDto {
-  @ApiPropertyOptional() @IsOptional() @IsString() @Length(2,200) name?:string;
-  @ApiPropertyOptional() @IsOptional() @IsString() @Length(1,255) addressLine1?:string;
-  @ApiPropertyOptional() @IsOptional() @IsString() @Length(1,120) city?:string;
-  @ApiPropertyOptional() @IsOptional() @IsNumber() @Min(-90) @Max(90) latitude?:number;
-  @ApiPropertyOptional() @IsOptional() @IsNumber() @Min(-180) @Max(180) longitude?:number;
-  @ApiPropertyOptional() @IsOptional() @IsBoolean() isPublic?:boolean;
-  @ApiPropertyOptional() @IsOptional() @IsIn(['24_HOURS','SCHEDULED']) openingType?:'24_HOURS'|'SCHEDULED';
+  @ApiPropertyOptional() @ValidateIf((_, value) => value !== undefined) @IsString() @Length(2,200) name?:string;
+  @ApiPropertyOptional() @ValidateIf((_, value) => value !== undefined) @IsString() @Length(1,255) addressLine1?:string;
+  @ApiPropertyOptional() @ValidateIf((_, value) => value !== undefined) @IsString() @Length(1,120) city?:string;
+  @ApiPropertyOptional() @ValidateIf((_, value) => value !== undefined) @IsNumber() @Min(-90) @Max(90) latitude?:number;
+  @ApiPropertyOptional() @ValidateIf((_, value) => value !== undefined) @IsNumber() @Min(-180) @Max(180) longitude?:number;
+  @ApiPropertyOptional() @ValidateIf((_, value) => value !== undefined) @IsBoolean() isPublic?:boolean;
+  @ApiPropertyOptional() @ValidateIf((_, value) => value !== undefined) @IsIn(['24_HOURS','SCHEDULED']) openingType?:'24_HOURS'|'SCHEDULED';
 }
 export class AdminStationHourDto {
   @ApiProperty() @IsInt() @Min(0) @Max(6) dayOfWeek!:number;

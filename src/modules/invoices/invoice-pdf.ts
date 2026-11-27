@@ -72,7 +72,7 @@ export async function renderInvoicePdf(data:InvoicePdfData):Promise<Buffer> {
       line('Subtotal: '+data.subtotal+' '+data.currency);
       line('Tax: '+data.tax+' '+data.currency);
       line('Total: '+data.total+' '+data.currency,{emphasis:true});
-      line('Outstanding: '+data.due+' '+data.currency,{emphasis:true});
+      line('Amount due at issue: '+data.due+' '+data.currency,{emphasis:true});
       doc.moveDown(.5);
       line('This invoice records the applicable reservation or measured charging service.');
       doc.end();

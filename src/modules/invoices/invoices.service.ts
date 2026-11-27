@@ -74,36 +74,28 @@ export class InvoicesService {
     const row = await this.prisma.withRlsContext({ userId }, (tx) => tx.invoice.findFirst({
       where:{id,user_id:userId},select:{
         invoice_number:true,currency:true,status:true,issued_at:true,
-        organization_id:true,subtotal:true,tax_total:true,grand_total:true,
+        subtotal:true,tax_total:true,grand_total:true,
         billing_snapshot:true,
         invoice_items:{select:{description:true,quantity:true,unit_price:true,
           line_total:true},orderBy:{id:'asc'}},
-        invoice_settlements:{select:{amount_applied:true}},
-        credit_notes:{select:{amount:true}},
       },
     }));
     if(!row)throw new ApiException('INVOICE_NOT_FOUND','Invoice not found',404);
     if(!row.issued_at||row.status==='DRAFT')throw new ApiException(
       'INVOICE_NOT_ISSUED','Only issued invoices can be downloaded',409);
-    let due=new Prisma.Decimal(row.grand_total);
-    for(const applied of row.invoice_settlements)due=due.minus(applied.amount_applied);
-    for(const credit of row.credit_notes)due=due.minus(credit.amount);
     const snapshot=row.billing_snapshot as {
-      tariff?:{legal?:{supplierName?:string}}
+      legal?:{supplierName?:unknown};tariff?:{legal?:{supplierName?:unknown}}
     }|null;
-    // Ownership was checked under user RLS above. Load the legal supplier
-    // separately so an unrelated org read-policy cannot break PDF delivery.
-    const supplier=await this.prisma.withPlatformTransaction(tx=>
-      tx.organization.findUnique({where:{id:row.organization_id},
-        select:{name:true,legal_name:true}}));
-    if(!supplier)throw new ApiException('INVOICE_SUPPLIER_NOT_FOUND',
-      'Invoice supplier unavailable',503);
+    const supplierName=snapshot?.legal?.supplierName??snapshot?.tariff?.legal?.supplierName;
+    if(typeof supplierName!=='string'||!supplierName.trim())
+      throw new ApiException('INVOICE_DOCUMENT_UNAVAILABLE',
+        'Issued invoice supplier snapshot is unavailable',503);
     const bytes=await renderInvoicePdf({
       number:row.invoice_number,issuedAt:row.issued_at,
-      supplier:snapshot?.tariff?.legal?.supplierName??supplier.legal_name??supplier.name,
+      supplier:supplierName,
       currency:row.currency,subtotal:row.subtotal.toFixed(6),
       tax:row.tax_total.toFixed(6),total:row.grand_total.toFixed(6),
-      due:due.toFixed(6),status:row.status,
+      due:row.grand_total.toFixed(6),status:'ISSUED',
       items:row.invoice_items.map(item=>({
         description:item.description,quantity:item.quantity.toString(),
         price:item.unit_price.toFixed(6),total:item.line_total.toFixed(6),
