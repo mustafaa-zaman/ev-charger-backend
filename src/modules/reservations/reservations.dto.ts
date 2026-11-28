@@ -1,6 +1,6 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
-import { IsDateString, IsInt, IsOptional, IsString, IsUUID, Length, Max, Min } from 'class-validator';
+import { IsDateString, IsInt, IsString, IsUUID, Length, Max, Min, ValidateIf } from 'class-validator';
 
 export class ReservationSlotsQueryDto {
   @ApiProperty() @IsDateString() date!: string;
@@ -10,7 +10,7 @@ export class CreateReservationDto {
   @ApiProperty({ format: 'uuid' }) @IsUUID() evseId!: string;
   @ApiProperty() @IsDateString() startsAt!: string;
   @ApiProperty() @IsDateString() endsAt!: string;
-  @ApiPropertyOptional({ format: 'uuid' }) @IsOptional() @IsUUID() vehicleId?: string;
+  @ApiPropertyOptional({ format: 'uuid' }) @ValidateIf((_object, value) => value !== undefined) @IsUUID() vehicleId?: string;
 }
 export class ReservationListQueryDto {
   @ApiPropertyOptional({ default: 1 }) @Type(() => Number) @IsInt() @Min(1) @Max(1000000) page = 1;

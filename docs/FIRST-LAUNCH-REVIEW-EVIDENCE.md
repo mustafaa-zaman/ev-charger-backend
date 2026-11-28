@@ -21,6 +21,7 @@ The existing `reservations`, `reservation_policies`, `reservation_events`, `char
 | `20261123006000_reservation_credit_note_rls` | Restrictive internal RLS SELECT/INSERT for existing reservation-linked credit_notes | No |
 | `20261123007000_reservation_relevant_time_index` | EVSE/end-time booking lookup index on existing reservations | No |
 | `20261128001000_credit_note_cumulative_cap` | Reject cumulative credits above invoice total and make issued credit notes immutable | No |
+| `20261128003000_admin_configuration_child_rls` | Verified platform-admin policies for station hours/closures and tariff child writes | No |
 
 Run `npx prisma migrate deploy` **only on isolated staging** after owner reviews migration SQL and backups. Reverting schema indexes requires data-aware migration; never drop existing overrides or business data without an approved rollback plan.
 
@@ -37,6 +38,8 @@ Customer in-app status history and notifications are served from the **existing 
 ## Test and release status
 
 Automated CI checks TypeScript, lint, build, schema/migrations, API route auth/RLS, OCPP 1.6J/2.0.1 real WebSocket simulation, free/paid station booking, ReserveNow/CancelReservation Accepted/Rejected/UNKNOWN, overlap races, charging reservation_id, exactly-one reservation/charging invoice, wallet debt, cancellation credit-note, command fencing and zero fake payment/wallet ledger movement. **Check CI on the exact PR head**; previous passing commits are not proof of later edits. The generated security matrix labels many routes BLOCKED for **individual deep ownership/negative-input coverage**, even if registration/basic role checks pass.
+
+Security SQA regression additions verify the connected Super Admin organization/station/charger/EVSE/connector/QR/tariff path, forbidden cross-organization links, protected write denials against full-table digests, mass assignment, invalid UUIDs, bounded fees, ISO weekday 1–7 and customer inability to write station hours through RLS. The station-hours and tariff-child policy migration is required before those Admin writes work; older migrated databases returned a server error. OCPP 1.6 remote stop now validates positive numeric transaction IDs consistently. These checks improve coverage but do not, by themselves, clear every route in `SECURITY-TEST-MATRIX.md`.
 
 No claim of production readiness: physical charger make/model/firmware, TLS/WSS staging cluster, electrical emergency-stop, payment collection/credit-risk limits, tax compliance, archive delivery, on-call alerting and backup/PITR restore need operator evidence and signoff. Card provider integration, CPO self-service and OCPI are deferred.
 
@@ -285,6 +288,7 @@ This is extracted from the actual OpenAPI route-security matrix. **Registered is
 - `prisma/migrations/20261123006000_reservation_credit_note_rls/migration.sql`
 - `prisma/migrations/20261123007000_reservation_relevant_time_index/migration.sql`
 - `prisma/migrations/20261128001000_credit_note_cumulative_cap/migration.sql`
+- `prisma/migrations/20261128003000_admin_configuration_child_rls/migration.sql`
 - `prisma/models/organizations.prisma`
 - `prisma/models/reservations.prisma`
 - `prisma/models/stations.prisma`

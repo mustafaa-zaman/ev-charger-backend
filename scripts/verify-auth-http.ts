@@ -99,6 +99,12 @@ try {
   });
   assert.equal(missingName.statusCode, 400, missingName.body);
   assert.equal(missingName.json().error.code, 'FIRST_NAME_REQUIRED');
+  const nullName = await call('POST', '/auth/otp/verify', {
+    channel: 'EMAIL', destination: 'http-test@example.com', challengeId,
+    code: deliveredCode, firstName: null,
+  });
+  assert.equal(nullName.statusCode, 400, nullName.body);
+  assert.equal(nullName.json().error.code, 'VALIDATION_ERROR');
   const verified = await call('POST', '/auth/otp/verify', {
     channel: 'EMAIL', destination: 'http-test@example.com', challengeId,
     code: deliveredCode, firstName: 'HTTP', deviceId: 'test-phone',

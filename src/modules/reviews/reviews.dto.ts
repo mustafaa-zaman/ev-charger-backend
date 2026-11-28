@@ -8,7 +8,8 @@ export class ReviewListQueryDto {
 }
 export class CreateReviewDto {
   @ApiProperty({ minimum: 1, maximum: 5 }) @IsInt() @Min(1) @Max(5) rating!: number;
-  @ApiPropertyOptional() @IsOptional() @IsString() @Length(1, 2000) reviewText?: string;
+  @ApiPropertyOptional() @ValidateIf((_object, value) => value !== undefined)
+  @IsString() @Length(1, 2000) reviewText?: string;
 }
 export class UpdateReviewDto {
   @ApiPropertyOptional({ minimum: 1, maximum: 5 }) @ValidateIf((_object, value) => value !== undefined)

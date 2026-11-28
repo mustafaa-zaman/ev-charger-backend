@@ -1,5 +1,5 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { IsBoolean, IsIn, IsInt, IsNumber, IsNumberString, IsOptional, ValidateIf,
+import { IsBoolean, IsIn, IsInt, IsNumber, ValidateIf,
   IsString, IsUUID, Length, Matches, Max, Min } from 'class-validator';
 
 export class AdminOrganizationCreateDto {
@@ -12,7 +12,7 @@ export class AdminOrganizationCreateDto {
 export class AdminOrganizationVerificationDto {
   @ApiProperty() @IsString() @Length(2,255) legalName!:string;
   @ApiProperty() @IsString() @Length(2,100) registrationNumber!:string;
-  @ApiPropertyOptional() @IsOptional() @IsString() @Length(2,100) taxNumber?:string;
+  @ApiPropertyOptional() @ValidateIf((_, value) => value !== undefined) @IsString() @Length(2,100) taxNumber?:string;
 }
 export class AdminOrganizationSettingsDto {
   @ApiProperty() @IsBoolean() publicStationListing!:boolean;
@@ -42,7 +42,8 @@ export class AdminStationUpdateDto {
   @ApiPropertyOptional() @ValidateIf((_, value) => value !== undefined) @IsIn(['24_HOURS','SCHEDULED']) openingType?:'24_HOURS'|'SCHEDULED';
 }
 export class AdminStationHourDto {
-  @ApiProperty() @IsInt() @Min(0) @Max(6) dayOfWeek!:number;
+  @ApiProperty({ minimum:1, maximum:7, description:'ISO weekday: Monday 1 through Sunday 7' })
+  @IsInt() @Min(1) @Max(7) dayOfWeek!:number;
   @ApiProperty() @Matches(/^([01]\d|2[0-3]):[0-5]\d$/) opensAt!:string;
   @ApiProperty() @Matches(/^([01]\d|2[0-3]):[0-5]\d$/) closesAt!:string;
   @ApiProperty() @IsBoolean() isClosed!:boolean;
@@ -50,15 +51,15 @@ export class AdminStationHourDto {
 export class AdminStationClosureDto {
   @ApiProperty() @IsString() startsAt!:string;
   @ApiProperty() @IsString() endsAt!:string;
-  @ApiPropertyOptional() @IsOptional() @IsString() @Length(1,255) reason?:string;
+  @ApiPropertyOptional() @ValidateIf((_, value) => value !== undefined) @IsString() @Length(1,255) reason?:string;
 }
 export class AdminChargerCreateDto {
   @ApiProperty() @IsUUID() stationId!:string;
   @ApiProperty() @IsString() @Length(1,255) identity!:string;
   @ApiProperty() @IsIn(['1.6J','2.0.1']) protocolVersion!:'1.6J'|'2.0.1';
   @ApiProperty() @Matches(/^[A-Z][A-Z0-9_]{0,99}$/) credentialEnvKey!:string;
-  @ApiPropertyOptional() @IsOptional() @IsString() @Length(1,120) manufacturer?:string;
-  @ApiPropertyOptional() @IsOptional() @IsString() @Length(1,120) model?:string;
+  @ApiPropertyOptional() @ValidateIf((_, value) => value !== undefined) @IsString() @Length(1,120) manufacturer?:string;
+  @ApiPropertyOptional() @ValidateIf((_, value) => value !== undefined) @IsString() @Length(1,120) model?:string;
 }
 export class AdminHardwareCapabilityDto {
   @ApiProperty() @IsString() @Length(2,100) capabilityKey!:string;
@@ -76,18 +77,18 @@ export class AdminConnectorCreateDto {
 }
 export class AdminQrIssueDto {
   @ApiProperty() @IsUUID() stationId!:string;
-  @ApiPropertyOptional() @IsOptional() @IsUUID() evseId?:string;
-  @ApiPropertyOptional() @IsOptional() @IsUUID() connectorId?:string;
+  @ApiPropertyOptional() @ValidateIf((_, value) => value !== undefined) @IsUUID() evseId?:string;
+  @ApiPropertyOptional() @ValidateIf((_, value) => value !== undefined) @IsUUID() connectorId?:string;
 }
 export class AdminTariffCreateDto {
   @ApiProperty() @IsUUID() organizationId!:string;
   @ApiProperty() @IsString() @Length(2,150) name!:string;
   @ApiProperty() @Matches(/^[A-Z]{3}$/) currency!:string;
-  @ApiProperty() @IsNumberString() pricePerKwh!:string;
+  @ApiProperty() @Matches(/^(0|[1-9]\d{0,13})(\.\d{1,6})?$/) pricePerKwh!:string;
 }
 export class AdminTariffAssignmentDto {
   @ApiProperty() @IsUUID() stationId!:string;
   @ApiProperty() @IsUUID() tariffId!:string;
-  @ApiPropertyOptional() @IsOptional() @IsUUID() evseId?:string;
-  @ApiPropertyOptional() @IsOptional() @IsUUID() connectorId?:string;
+  @ApiPropertyOptional() @ValidateIf((_, value) => value !== undefined) @IsUUID() evseId?:string;
+  @ApiPropertyOptional() @ValidateIf((_, value) => value !== undefined) @IsUUID() connectorId?:string;
 }

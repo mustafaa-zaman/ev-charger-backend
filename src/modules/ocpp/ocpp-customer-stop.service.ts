@@ -2,6 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../../database/prisma.service.js';
 import { ApiException } from '../../common/api-exception.js';
 import { Prisma } from '../../generated/prisma/client.js';
+import { validOcpp16TransactionId } from './ocpp16-transaction-id.js';
 
 /**
  * Authenticated stop requests are accepted only for already physically active,
@@ -70,8 +71,7 @@ export class OcppCustomerStopService {
       });
       if (!capability) throw new ApiException('STOP_UNSUPPORTED','Remote stop not verified for charger',503);
       if (device.protocol_version === '1.6J' &&
-          (!/^[1-9]\d*$/.test(session.protocol_transaction_id) ||
-            !Number.isSafeInteger(Number(session.protocol_transaction_id)))) {
+          !validOcpp16TransactionId(session.protocol_transaction_id)) {
         throw new ApiException('INVALID_CHARGER_TRANSACTION','Physical transaction ID invalid',409);
       }
       const now=new Date();

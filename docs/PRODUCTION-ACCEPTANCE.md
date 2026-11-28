@@ -29,6 +29,8 @@ must be reviewed/merged manually, and must not be deployed automatically.
 
 ## Software acceptance — gated by latest CI
 - [ ] Latest PR head CI green (typecheck, lint, build, schema, Postgres migrations)
+- [ ] Clear every applicable route in `SECURITY-TEST-MATRIX.md` with authenticated
+  ownership, adverse input and rejected-write database integrity evidence.
 - [ ] Synthetic customer route security and private/cross-tenant denial
 - [ ] Authenticated 1.6J & 2.0.1 Boot, status, authorize, metering, remote start/stop
 - [ ] 2.0.1 transaction Updated missing EVSE/connector on multi-port charger:

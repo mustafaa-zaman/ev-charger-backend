@@ -26,13 +26,13 @@ function response(r: { id: string; station_id: string; evse_id: string; status: 
     currency: r.currency, createdAt: r.created_at };
 }
 
-function slotClock(at:Date,timeZone:string){
+export function slotClock(at:Date,timeZone:string){
   const fields=Object.fromEntries(new Intl.DateTimeFormat('en-US',{
     timeZone,year:'numeric',month:'2-digit',day:'2-digit',
     weekday:'short',hour:'2-digit',minute:'2-digit',hourCycle:'h23',
   }).formatToParts(at).map(p=>[p.type,p.value]));
   return {day:fields.year+'-'+fields.month+'-'+fields.day,
-    weekday:['Sun','Mon','Tue','Wed','Thu','Fri','Sat'].indexOf(fields.weekday),
+    weekday:['Mon','Tue','Wed','Thu','Fri','Sat','Sun'].indexOf(fields.weekday)+1,
     minute:Number(fields.hour)*60+Number(fields.minute)};
 }
 function operating(openingType:string,hours:Array<{

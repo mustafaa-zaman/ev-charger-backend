@@ -32,9 +32,9 @@ export class AdminActionsService {
         body.feeMode==='FREE' && body.reservationFee!=='0' &&
           Number(body.reservationFee)!==0 ||
         body.feeMode==='PAID' && Number(body.reservationFee)<=0 ||
-        !/^(0|[1-9]\\d*)(\\.\\d{1,6})?$/.test(body.reservationFee) ||
-        !/^(0|[1-9]\\d*)(\\.\\d{1,6})?$/.test(body.lateCancellationFee) ||
-        !/^(0|[1-9]\\d*)(\\.\\d{1,6})?$/.test(body.noShowFee) ||
+        !/^(0|[1-9]\d*)(\.\d{1,6})?$/.test(body.reservationFee) ||
+        !/^(0|[1-9]\d*)(\.\d{1,6})?$/.test(body.lateCancellationFee) ||
+        !/^(0|[1-9]\d*)(\.\d{1,6})?$/.test(body.noShowFee) ||
         body.currency!==station.organization.default_currency){
         throw new ApiException('INVALID_RESERVATION_POLICY',
           'Invalid station reservation policy or organization currency',400);

@@ -4,6 +4,7 @@ import { Prisma } from '../../generated/prisma/client.js';
 import { PrismaService } from '../../database/prisma.service.js';
 import { OcppGatewayService } from './ocpp-gateway.service.js';
 import type { OcppVersion } from './schema-validator.js';
+import { validOcpp16TransactionId } from './ocpp16-transaction-id.js';
 
 export class UnsafeOcppCommandError extends Error {}
 
@@ -208,8 +209,7 @@ export class OcppCommandOutbox {
       } else {
         payload.protocolTransactionId = session.protocol_transaction_id!;
         if (version === '1.6J' &&
-            (!/^[1-9]\\d*$/.test(session.protocol_transaction_id!) ||
-              !Number.isSafeInteger(Number(session.protocol_transaction_id)))) {
+            !validOcpp16TransactionId(session.protocol_transaction_id!)) {
           throw new UnsafeOcppCommandError('Invalid 1.6 physical transaction ID');
         }
       }
