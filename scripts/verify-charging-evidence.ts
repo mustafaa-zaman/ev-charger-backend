@@ -561,6 +561,115 @@ try {
     assert.equal((await owner.query(`SELECT count(*)::int AS count FROM charging_session_events
       WHERE charging_session_id=$1 AND event_type='METER_EVIDENCE_RECOVERED'`,
       [gapSession])).rows[0].count,1);
+    for(let index=0;index<41;index++){
+      await owner.query(`INSERT INTO charger_commands(id,organization_id,charging_device_id,
+        charging_session_id,command_type,protocol_version,command_payload,status,
+        idempotency_key,requested_at,error_code)
+        VALUES($1,$2,$3,$4,'REMOTE_START','2.0.1','{}','REJECTED',$5,
+          now()-interval '2 hours','CHARGER_REJECTED')`,
+        [randomUUID(),ids.org,ids.device,gapSession,`historic-rejection-${index}`]);
+    }
+    const newRejectedSession=randomUUID(),newRejectedCommand=randomUUID();
+    await owner.query(`INSERT INTO charging_sessions(id,organization_id,user_id,
+      station_id,charging_device_id,evse_id,connector_id,authorization_id,
+      status,start_source)
+      VALUES($1,$2,$3,$4,$5,$6,$7,$8,'START_REQUESTED','APP')`,
+      [newRejectedSession,ids.org,ids.user,ids.station,ids.device,
+        gapEvse,gapConnector,gapAuth]);
+    await owner.query(`INSERT INTO charger_commands(id,organization_id,charging_device_id,
+      charging_session_id,command_type,protocol_version,command_payload,status,
+      idempotency_key,requested_at,error_code)
+      VALUES($1,$2,$3,$4,'REMOTE_START','2.0.1','{}','REJECTED',
+        'new-rejected-after-history',now(),'CHARGER_REJECTED')`,
+      [newRejectedCommand,ids.org,ids.device,newRejectedSession]);
+    const anotherWorker=new RejectRecovery(prisma);
+    const rejectedRace=await Promise.all([
+      rejected.reconcileRejected(40),anotherWorker.reconcileRejected(40)]);
+    assert.equal(rejectedRace.reduce((sum,count)=>sum+count,0),1);
+    assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
+      [newRejectedSession])).rows[0].status,'FAILED');
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM charging_session_events
+      WHERE charging_session_id=$1 AND event_type='START_REJECTED'`,
+      [newRejectedSession])).rows[0].n,1);
+    assert.equal(await new RejectRecovery(prisma).reconcileRejected(40),0);
+    console.log('PASS 41 historic rejected commands cannot starve new rejection; concurrent workers reconcile once');
+
+    const missingHistory:string[]=[];
+    for(let index=0;index<41;index++){
+      const oldId=randomUUID();missingHistory.push(oldId);
+      await owner.query(`INSERT INTO charging_sessions(id,organization_id,user_id,
+        station_id,charging_device_id,evse_id,connector_id,status,start_source,
+        protocol_transaction_id,started_at,stopped_at,completed_at)
+        VALUES($1,$2,$3,$4,$5,$6,$7,'COMPLETED','APP',$8,
+          now()-interval '30 minutes',now()-interval '29 minutes',
+          now()-interval '29 minutes')`,
+        [oldId,ids.org,ids.user,ids.station,ids.device,gapEvse,gapConnector,
+          `unresolved-meter-${index}`]);
+    }
+    const fairSession=randomUUID(),fairAuth=randomUUID(),fairTx='meter-fair-201';
+    await owner.query(`INSERT INTO charging_authorizations(id,user_id,organization_id,
+      station_id,charging_device_id,evse_id,connector_id,authorization_method,
+      status,authorized_at,expires_at)
+      VALUES($1,$2,$3,$4,$5,$6,$7,'APP','AUTHORIZED',
+        now()-interval '2 minutes',now()+interval '1 hour')`,
+      [fairAuth,ids.user,ids.org,ids.station,ids.device,gapEvse,gapConnector]);
+    await owner.query(`INSERT INTO charging_sessions(id,organization_id,user_id,
+      station_id,charging_device_id,evse_id,connector_id,authorization_id,
+      status,start_source)
+      VALUES($1,$2,$3,$4,$5,$6,$7,$8,'START_REQUESTED','APP')`,
+      [fairSession,ids.org,ids.user,ids.station,ids.device,
+        gapEvse,gapConnector,fairAuth]);
+    await owner.query(`INSERT INTO session_tariff_snapshots(id,organization_id,
+      charging_session_id,currency,snapshot,calculated_at)
+      VALUES($1,$2,$3,'INR',$4::jsonb,now())`,
+      [randomUUID(),ids.org,fairSession,JSON.stringify(approvedSnapshot)]);
+    const fairStart=new Date(Date.now()-5000),fairEnd=new Date(Date.now()-1000);
+    await store.ingest({sessionId:fairSession,port:gapPort,eventKey:'fair-start',
+      occurredAt:fairStart,source:'OCPP_2_0_1',type:'TRANSACTION_STARTED',
+      protocolTransactionId:fairTx});
+    await store.ingest({sessionId:fairSession,port:gapPort,eventKey:'fair-end',
+      occurredAt:fairEnd,source:'OCPP_2_0_1',type:'TRANSACTION_ENDED',
+      protocolTransactionId:fairTx});
+    const fairMeter=(at:Date,wh:number,context:string)=>({
+      ...meterRaw(at,wh,context),transactionInfo:{transactionId:fairTx},
+    });
+    for(const [key,at,wh,context] of [
+      ['fair-boundary-begin',fairStart,0,'Transaction.Begin'],
+      ['fair-boundary-end',fairEnd,1000,'Transaction.End'],
+    ] as const){
+      await meterRepo.recordMeterEvidence(gapIdentity,key,'TransactionEvent',
+        fairMeter(at,wh,context),{protocolTransactionId:fairTx,
+          samples:[{reportedAt:at,meterWh:BigInt(wh)}]});
+    }
+    const meterRace=await Promise.all([
+      rejected.recoverMissingMeters(40),
+      new RejectRecovery(prisma).recoverMissingMeters(40),
+    ]);
+    assert.equal(meterRace.reduce((sum,count)=>sum+count,0),1);
+    assert.equal(await new RejectRecovery(prisma).recoverMissingMeters(40),0);
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM charging_session_events
+      WHERE charging_session_id=$1 AND event_type='METER_EVIDENCE_RECOVERED'`,
+      [fairSession])).rows[0].n,1);
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM invoices
+      WHERE charging_session_id=$1`,[fairSession])).rows[0].n,0);
+    console.log('PASS 41 unresolved meter sessions cannot starve later verified boundary evidence');
+    await owner.query(`UPDATE charging_sessions SET start_meter_wh=0,end_meter_wh=1,
+      energy_kwh=0.001,duration_seconds=60,completed_at=now()
+      WHERE id=ANY($1::uuid[])`,[missingHistory]);
+    assert.equal(await accrual.recoverMissing(30),0);
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM outbox_events
+      WHERE event_type='CHARGING_INVOICE_RECOVERY_DEFERRED'`)).rows[0].n,30);
+    const restartedAccrual=new ChargingInvoiceAccrualService(prisma,
+      new ChargingDraftInvoiceService(prisma));
+    assert.equal(await restartedAccrual.recoverMissing(30),1);
+    assert.equal(await restartedAccrual.recoverMissing(30),0);
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM outbox_events
+      WHERE event_type='CHARGING_INVOICE_RECOVERY_DEFERRED'`)).rows[0].n,41);
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM invoices
+      WHERE charging_session_id=$1`,[fairSession])).rows[0].n,1);
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM wallet_transactions
+      WHERE charging_session_id=$1`,[fairSession])).rows[0].n,0);
+    console.log('PASS 41 unresolved invoices defer durably across worker restart; valid invoice issued once');
     console.log('PASS delayed 2.0.1 boundary meters recover once; missing or periodic meters never bill');
     console.log('PASS concurrent start race: one winner and one customer EVSE_BUSY error');
     console.log('PASS never-sent deferred start auto-recovery and ambiguous outcome fencing');

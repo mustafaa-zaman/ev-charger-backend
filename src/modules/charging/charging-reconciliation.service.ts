@@ -20,10 +20,20 @@ export class ChargingReconciliationService {
     if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
       throw new RangeError('Recovery batch size must be 1-100');
     }
+    const neverSent = { OR: [
+      { status:'UNKNOWN',error_code:'EXPIRED_BEFORE_SEND' },
+      { status:'REJECTED',error_code:{in:[
+        'COMMAND_PRECONDITION_CHANGED','AUTHORIZATION_NO_LONGER_VALID',
+        'FUNDING_HOLD_NO_LONGER_VALID','DEFERRED_BILLING_SNAPSHOT_MISSING',
+      ]} },
+    ] };
     const candidates = await this.prisma.withPlatformTransaction(tx =>
       tx.chargingSession.findMany({
         where:{status:'START_REQUESTED',protocol_transaction_id:null,
-          updated_at:{lt:new Date(Date.now()-120_000)}},
+          updated_at:{lt:new Date(Date.now()-120_000)},
+          charger_commands:{some:{command_type:'REMOTE_START',...neverSent},
+            none:{command_type:'REMOTE_START',NOT:neverSent}},
+          charging_session_events:{none:{event_type:'TRANSACTION_STARTED'}}},
         select:{id:true},orderBy:[{updated_at:'asc'},{id:'asc'}],take:limit,
       }));
     let recovered=0;
@@ -33,6 +43,7 @@ export class ChargingReconciliationService {
         const session=await tx.chargingSession.findUnique({where:{id},
           select:{id:true,organization_id:true,status:true,updated_at:true,
             protocol_transaction_id:true,charging_token_id:true,authorization_id:true,
+            reservation_id:true,
             charger_commands:{select:{status:true,error_code:true,command_type:true}},
           }});
         if (!session || session.status !== 'START_REQUESTED' ||
@@ -58,7 +69,7 @@ export class ChargingReconciliationService {
           status:'FAILED',failure_code:'REMOTE_START_NEVER_SENT',
           failure_reason:'No remote command reached a charger',
         }});
-        if (session.charging_token_id) await tx.chargingToken.update({
+        if (session.charging_token_id && !session.reservation_id) await tx.chargingToken.update({
           where:{id:session.charging_token_id},data:{status:'REVOKED'},
         });
         if (session.authorization_id) await tx.chargingAuthorization.update({
@@ -89,13 +100,34 @@ export class ChargingReconciliationService {
    * Unknown network outcomes are excluded entirely from this transition.
    */
   async reconcileRejected(limit = 40): Promise<number> {
+    if (!Number.isInteger(limit) || limit < 1 || limit > 100)
+      throw new RangeError('Rejected command batch size must be 1-100');
+    // Keep completed history out of the batch in PostgreSQL. An older
+    // rejection superseded by an unresolved retry cannot starve new work.
     const candidates = await this.prisma.withPlatformTransaction(tx =>
-      tx.chargerCommand.findMany({where:{status:'REJECTED',
-        error_code:'CHARGER_REJECTED',command_type:{in:['REMOTE_START','REMOTE_STOP']},
-        charging_session_id:{not:null}},
-        select:{id:true,charging_session_id:true,command_type:true,requested_at:true},
-        orderBy:[{updated_at:'asc'},{id:'asc'}],take:limit,
-      }));
+      tx.$queryRaw<Array<{id:string;charging_session_id:string;
+        command_type:string;requested_at:Date}>>`
+        SELECT c.id,c.charging_session_id,c.command_type,c.requested_at
+        FROM charger_commands c
+        JOIN charging_sessions s ON s.id=c.charging_session_id
+        WHERE c.status='REJECTED' AND c.error_code='CHARGER_REJECTED'
+          AND ((c.command_type='REMOTE_START' AND s.status='START_REQUESTED'
+                AND s.protocol_transaction_id IS NULL)
+            OR (c.command_type='REMOTE_STOP' AND s.status='STOP_REQUESTED'
+                AND s.protocol_transaction_id IS NOT NULL))
+          AND NOT EXISTS (SELECT 1 FROM charging_session_events e
+            WHERE e.charging_session_id=s.id
+              AND e.event_data->>'eventKey'='rejected-command:'||c.id::text)
+          AND NOT EXISTS (SELECT 1 FROM charging_session_events physical
+            WHERE c.command_type='REMOTE_START'
+              AND physical.charging_session_id=s.id
+              AND physical.event_type='TRANSACTION_STARTED')
+          AND NOT EXISTS (SELECT 1 FROM charger_commands later
+            WHERE later.charging_session_id=s.id
+              AND later.command_type=c.command_type
+              AND later.requested_at>c.requested_at
+              AND later.status IN ('PENDING','SENDING','ACKNOWLEDGED','UNKNOWN'))
+        ORDER BY c.updated_at,c.id LIMIT ${limit}`);
     let changed=0;
     for (const command of candidates) {
       if (!command.charging_session_id) continue;
@@ -104,7 +136,7 @@ export class ChargingReconciliationService {
         await tx.$queryRaw`SELECT id FROM charging_sessions WHERE id=${id}::uuid FOR UPDATE`;
         const session=await tx.chargingSession.findUnique({where:{id},
           select:{id:true,status:true,organization_id:true,protocol_transaction_id:true,
-            charging_token_id:true,authorization_id:true}});
+            charging_token_id:true,authorization_id:true,reservation_id:true}});
         if (!session) return false;
         // A rejected earlier attempt must never revert a newer stop/start
         // command while the customer is already retrying.
@@ -127,7 +159,7 @@ export class ChargingReconciliationService {
             failure_code:'CHARGER_REJECTED_START',
             failure_reason:'Charger explicitly rejected remote start',
           }:{})}});
-        if (isStart && session.charging_token_id) await tx.chargingToken.update({
+        if (isStart && session.charging_token_id && !session.reservation_id) await tx.chargingToken.update({
           where:{id:session.charging_token_id},data:{status:'REVOKED'}});
         if (isStart && session.authorization_id) await tx.chargingAuthorization.update({
           where:{id:session.authorization_id},data:{status:'EXPIRED'}});
@@ -165,9 +197,32 @@ export class ChargingReconciliationService {
     if(!Number.isInteger(limit)||limit<1||limit>100)
       throw new RangeError('Meter reconciliation batch size must be 1-100');
     const candidates=await this.prisma.withPlatformTransaction(tx=>
-      tx.chargingSession.findMany({where:{
-        status:'COMPLETED',OR:[{start_meter_wh:null},{end_meter_wh:null}],
-      },select:{id:true},orderBy:[{completed_at:'asc'},{id:'asc'}],take:limit}));
+      tx.$queryRaw<Array<{id:string}>>`
+        SELECT s.id FROM charging_sessions s
+        WHERE s.status='COMPLETED' AND s.started_at IS NOT NULL
+          AND s.stopped_at IS NOT NULL AND s.protocol_transaction_id IS NOT NULL
+          AND s.energy_kwh IS NULL
+          AND (s.start_meter_wh IS NULL OR s.end_meter_wh IS NULL)
+          AND NOT EXISTS (SELECT 1 FROM invoices i WHERE i.charging_session_id=s.id)
+          AND (s.start_meter_wh IS NOT NULL OR EXISTS (
+            SELECT 1 FROM meter_values m WHERE m.charging_session_id=s.id
+              AND m.context='Transaction.Begin' AND m.raw_event_id IS NOT NULL
+              AND m.measurand='Energy.Active.Import.Register' AND m.unit='Wh'
+              AND m.source_protocol IN ('2.0.1','OCPP_2_0_1')))
+          AND (s.end_meter_wh IS NOT NULL OR EXISTS (
+            SELECT 1 FROM meter_values m WHERE m.charging_session_id=s.id
+              AND m.context='Transaction.End' AND m.raw_event_id IS NOT NULL
+              AND m.measurand='Energy.Active.Import.Register' AND m.unit='Wh'
+              AND m.source_protocol IN ('2.0.1','OCPP_2_0_1')))
+          AND NOT EXISTS (SELECT 1 FROM outbox_events deferred
+            WHERE deferred.aggregate_type='CHARGING_SESSION'
+              AND deferred.aggregate_id=s.id
+              AND deferred.event_type='CHARGING_METER_RECOVERY_DEFERRED'
+              AND deferred.occurred_at>now()-interval '5 minutes'
+              AND NOT EXISTS (SELECT 1 FROM meter_values newer
+                WHERE newer.charging_session_id=s.id
+                  AND newer.created_at>deferred.occurred_at))
+        ORDER BY s.completed_at DESC,s.id DESC LIMIT ${limit}`);
     let recovered=0;
     for(const candidate of candidates){
       const changed=await this.prisma.withPlatformTransaction(async tx=>{
@@ -244,6 +299,26 @@ export class ChargingReconciliationService {
         return true;
       });
       if(changed)recovered++;
+      else await this.prisma.withPlatformTransaction(async tx=>{
+        await tx.$queryRaw`SELECT id FROM charging_sessions
+          WHERE id=${candidate.id}::uuid FOR UPDATE`;
+        const session=await tx.chargingSession.findUnique({where:{id:candidate.id},
+          select:{status:true,energy_kwh:true}});
+        if(!session||session.status!=='COMPLETED'||session.energy_kwh!==null)return;
+        const recent=await tx.outboxEvent.findFirst({where:{
+          aggregate_type:'CHARGING_SESSION',aggregate_id:candidate.id,
+          event_type:'CHARGING_METER_RECOVERY_DEFERRED',
+          occurred_at:{gt:new Date(Date.now()-5*60_000)},
+        },select:{id:true,occurred_at:true}});
+        const fresh=recent&&await tx.meterValue.findFirst({where:{
+          charging_session_id:candidate.id,created_at:{gt:recent.occurred_at},
+        },select:{id:true}});
+        if(!recent||fresh)await tx.outboxEvent.create({data:{
+          aggregate_type:'CHARGING_SESSION',aggregate_id:candidate.id,
+          event_type:'CHARGING_METER_RECOVERY_DEFERRED',
+          payload:{sessionId:candidate.id},occurred_at:new Date(),
+        }});
+      });
     }
     return recovered;
   }
@@ -254,20 +329,18 @@ export class ChargingReconciliationService {
     }
     const now = Date.now();
     const candidates = await this.prisma.withPlatformTransaction((tx) =>
-      tx.chargingSession.findMany({
-        where: { OR: [
-          { status: { in: ['START_REQUESTED','STOP_REQUESTED'] },
-            updated_at: { lt: new Date(now - 120_000) } },
-          { status: 'CHARGING', updated_at: { lt: new Date(now - 180_000) },
-            connector: { evse: { charging_device: { OR: [
-              { connection_status: { not: 'CONNECTED' } },
-              { last_heartbeat_at: { lt: new Date(now - 180_000) } },
-              { last_heartbeat_at: null },
-            ] } } } },
-        ] },
-        select: { id:true },
-        orderBy: [{updated_at:'asc'},{id:'asc'}],take:limit,
-      }));
+      tx.$queryRaw<Array<{id:string}>>`
+        SELECT s.id FROM charging_sessions s
+        JOIN charging_devices d ON d.id=s.charging_device_id
+        WHERE ((s.status IN ('START_REQUESTED','STOP_REQUESTED')
+                  AND s.updated_at<${new Date(now-120_000)})
+          OR (s.status='CHARGING' AND s.updated_at<${new Date(now-180_000)}
+            AND (d.connection_status<>'CONNECTED' OR d.last_heartbeat_at IS NULL
+              OR d.last_heartbeat_at<${new Date(now-180_000)})))
+          AND NOT EXISTS (SELECT 1 FROM outbox_events o
+            WHERE o.aggregate_type='CHARGING_SESSION' AND o.aggregate_id=s.id
+              AND o.event_type='CHARGING_RECONCILIATION_REQUIRED')
+        ORDER BY s.updated_at,s.id LIMIT ${limit}`);
     let inserted = 0;
     for (const row of candidates) {
       const didInsert = await this.prisma.withPlatformTransaction(async (tx) => {

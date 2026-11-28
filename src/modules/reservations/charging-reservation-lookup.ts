@@ -25,7 +25,7 @@ export function findRelevantChargingReservations(
     },
     select: {
       id: true, user_id: true, status: true, connector_id: true,
-      vehicle_id: true, policy_snapshot: true, starts_at: true,
+      vehicle_id: true, policy_snapshot: true, starts_at: true, ends_at: true,
     },
     orderBy: [{ starts_at: 'asc' }, { id: 'asc' }],
     take: 2, // A second overlapping match signals ambiguity: fail closed.

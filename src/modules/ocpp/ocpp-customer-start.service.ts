@@ -132,6 +132,23 @@ export class OcppCustomerStartService {
       // A booking starting shortly must block a new unbounded direct session,
       // including the customer's OWN future reservation (not yet startable).
       const reserved=await findRelevantChargingReservations(tx,connector.evse_id,now);
+      // Cancellation and start both serialize on the booking row. Re-read
+      // after locking so an earlier cancellation cannot be overlooked.
+      if(reserved.length===1){
+        await tx.$queryRaw`SELECT id FROM reservations WHERE id=${reserved[0]!.id}::uuid FOR UPDATE`;
+        const current=await tx.reservation.findUnique({where:{id:reserved[0]!.id},
+          select:{status:true,ends_at:true}});
+        if(!current||current.status!==reserved[0]!.status||current.ends_at<=now)
+          throw new ApiException('RESERVATION_RESOURCE_CONFLICT',
+            'Reservation changed or expired while starting charging',409);
+        const cancelling=await tx.chargerCommand.findFirst({where:{
+          charging_device_id:connector.charging_device_id,
+          idempotency_key:{startsWith:'CANCEL_RES:'+reserved[0]!.id},
+          status:{in:['PENDING','SENDING','ACKNOWLEDGED','UNKNOWN']},
+        },select:{id:true}});
+        if(cancelling)throw new ApiException('RESERVATION_CANCELLATION_PENDING',
+          'Reservation cancellation must be resolved before charging',409);
+      }
       if (reserved.some(r=>r.starts_at>now))
         throw new ApiException('UPCOMING_RESERVATION',
           'EVSE has a reservation starting soon',409);
@@ -251,15 +268,6 @@ export class OcppCustomerStartService {
         event_type:'CHARGER_COMMAND_QUEUED',payload:{commandId},
         occurred_at:now,
       }});
-      if(booking){
-        await tx.reservation.update({where:{id:booking.id},
-          data:{status:'ACTIVE'}});
-        await tx.reservationEvent.create({data:{
-          reservation_id:booking.id,event_type:'RESERVATION_CONSUMED',
-          previous_status:'CONFIRMED',new_status:'ACTIVE',
-          event_data:{sessionId},occurred_at:now,
-        }});
-      }
       return {sessionId,commandId,status:'START_REQUESTED' as const};
     });
     } catch (error) {

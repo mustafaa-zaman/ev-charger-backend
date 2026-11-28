@@ -355,7 +355,8 @@ export class ReservationsService {
     const now=new Date(),horizon=new Date(now.getTime()+30*60000);
     const due=await this.prisma.withPlatformTransaction(tx=>
       tx.reservation.findMany({where:{status:'CONFIRMED',
-        starts_at:{gt:now,lte:horizon}},
+        starts_at:{gt:now,lte:horizon},
+        reservation_events:{none:{event_type:'RESERVATION_REMINDER'}}},
         select:{id:true},orderBy:[{starts_at:'asc'},{id:'asc'}],take:limit,
       }));
     let sent=0;
@@ -429,6 +430,8 @@ export class ReservationsService {
       tx.reservation.findMany({where:{
         status:{in:['PENDING','CONFIRMED']},
         OR:[{ends_at:{lt:now}},{starts_at:{lt:new Date(now.getTime()-60000)}}],
+        charging_sessions:{none:{status:{in:['PENDING','START_REQUESTED',
+          'CHARGING','STOP_REQUESTED','COMPLETED']}}},
       },select:{id:true},orderBy:[{starts_at:'asc'},{id:'asc'}],take:limit}));
     let completed=0;
     for(const {id} of due){
@@ -520,6 +523,11 @@ export class ReservationsService {
       if(booking.status==='CANCELLED')return {reservationId:id,status:'CANCELLED'};
       if(['ACTIVE','COMPLETED','EXPIRED','NO_SHOW'].includes(booking.status))
         throw new ApiException('RESERVATION_NOT_CANCELLABLE','Booking no longer cancellable',409);
+      if(await tx.chargingSession.findFirst({where:{reservation_id:id,
+        status:{in:['PENDING','START_REQUESTED','CHARGING','STOP_REQUESTED']}},
+        select:{id:true}}))
+        throw new ApiException('RESERVATION_START_UNRESOLVED',
+          'Charging request or physical transaction must resolve before cancellation',409);
       const cancellations=await tx.chargerCommand.findMany({where:{
         charging_device_id:booking.charging_device_id,
         idempotency_key:{startsWith:'CANCEL_RES:'+id},

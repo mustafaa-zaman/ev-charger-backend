@@ -23,8 +23,9 @@ export class ChargingEvidenceStore {
       await tx.$queryRaw`SELECT id FROM charging_sessions WHERE id = ${evidence.sessionId}::uuid FOR UPDATE`;
       const session = await tx.chargingSession.findUnique({
         where: { id: evidence.sessionId },
-        select: { id: true, status: true, organization_id: true, station_id: true,
-          charging_device_id: true, evse_id: true, connector_id: true, authorization_id: true,
+        select: { id: true, user_id: true, status: true, organization_id: true, station_id: true,
+          charging_device_id: true, evse_id: true, connector_id: true,
+          authorization_id: true, charging_token_id: true,
           reservation_id: true,
           protocol_transaction_id: true, started_at: true, start_meter_wh: true },
       });
@@ -64,8 +65,31 @@ export class ChargingEvidenceStore {
             !authorization.authorized_at || authorization.expires_at <= evidence.occurredAt) {
           throw new UnmatchedChargingEvidenceError('Session authorization is invalid');
         }
+        if(session.charging_token_id){
+          const token=await tx.chargingToken.findUnique({where:{id:session.charging_token_id},
+            select:{status:true,valid_from:true,valid_until:true}});
+          if(!token||token.status!=='ACTIVE'||!token.valid_from||
+             token.valid_from>evidence.occurredAt||
+             !token.valid_until||token.valid_until<=evidence.occurredAt)
+            throw new UnmatchedChargingEvidenceError('Charging credential is revoked or expired');
+        }
         if (session.protocol_transaction_id && session.protocol_transaction_id !== transactionId) {
           throw new UnmatchedChargingEvidenceError('Transaction identity conflict');
+        }
+        if(session.reservation_id){
+          await tx.$queryRaw`SELECT id FROM reservations WHERE id=${session.reservation_id}::uuid FOR UPDATE`;
+          const booking=await tx.reservation.findUnique({where:{id:session.reservation_id},
+            select:{status:true,user_id:true,evse_id:true}});
+          if(!booking||booking.status!=='CONFIRMED'||
+             booking.user_id!==session.user_id||booking.evse_id!==session.evse_id)
+            throw new UnmatchedChargingEvidenceError('Reservation is not confirmed for physical start');
+          await tx.reservation.update({where:{id:session.reservation_id},
+            data:{status:'ACTIVE'}});
+          await tx.reservationEvent.create({data:{
+            reservation_id:session.reservation_id,event_type:'RESERVATION_CONSUMED',
+            previous_status:'CONFIRMED',new_status:'ACTIVE',
+            event_data:{sessionId:session.id},occurred_at:evidence.occurredAt,
+          }});
         }
       } else if (transactionId && session.protocol_transaction_id !== transactionId) {
         throw new UnmatchedChargingEvidenceError('Transaction identity conflict');
