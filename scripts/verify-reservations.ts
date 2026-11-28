@@ -624,6 +624,18 @@ try{
       [retriedStart.sessionId])).rows[0].status,'AUTHORIZED');
     assert.equal((await bookingState(rejectedStartBooking.id)).status,'CONFIRMED');
     const retryStartAt=new Date();
+    const reservationToken=credentials[0].charging_token_id as string;
+    const originalExpiry=(await owner.query(`SELECT valid_until FROM charging_tokens
+      WHERE id=$1`,[reservationToken])).rows[0].valid_until as Date;
+    await owner.query(`UPDATE charging_tokens SET valid_until=$2 WHERE id=$1`,
+      [reservationToken,new Date(retryStartAt.getTime()-1000)]);
+    await assert.rejects(store.ingest({sessionId:retriedStart.sessionId,port,
+      source:'OCPP_1_6J',eventKey:'retry-booking-physical-start',
+      type:'TRANSACTION_STARTED',occurredAt:retryStartAt,
+      protocolTransactionId:'9101',meterWh:'0'}),/credential is revoked or expired/);
+    assert.equal((await bookingState(rejectedStartBooking.id)).status,'CONFIRMED');
+    await owner.query('UPDATE charging_tokens SET valid_until=$2 WHERE id=$1',
+      [reservationToken,originalExpiry]);
     await store.ingest({sessionId:retriedStart.sessionId,port,source:'OCPP_1_6J',
       eventKey:'retry-booking-physical-start',type:'TRANSACTION_STARTED',
       occurredAt:retryStartAt,protocolTransactionId:'9101',meterWh:'0'});

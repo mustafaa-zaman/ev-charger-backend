@@ -68,9 +68,9 @@ export class ChargingEvidenceStore {
         if(session.charging_token_id){
           const token=await tx.chargingToken.findUnique({where:{id:session.charging_token_id},
             select:{status:true,valid_from:true,valid_until:true}});
-          if(!token||token.status!=='ACTIVE'||!token.valid_from||
-             token.valid_from>evidence.occurredAt||
-             !token.valid_until||token.valid_until<=evidence.occurredAt)
+          if(!token||token.status!=='ACTIVE'||
+             (token.valid_from!==null&&token.valid_from>evidence.occurredAt)||
+             (token.valid_until!==null&&token.valid_until<=evidence.occurredAt))
             throw new UnmatchedChargingEvidenceError('Charging credential is revoked or expired');
         }
         if (session.protocol_transaction_id && session.protocol_transaction_id !== transactionId) {
