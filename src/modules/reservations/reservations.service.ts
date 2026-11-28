@@ -7,6 +7,7 @@ import { ApiException } from '../../common/api-exception.js';
 import { paginated } from '../../common/api-response.js';
 import { PrismaService } from '../../database/prisma.service.js';
 import type { ReservationListQueryDto } from './reservations.dto.js';
+import { vehicleConnectorMatches } from '../vehicles/vehicle-compatibility.js';
 
 // Physical charge duration has no guaranteed end. Future requests can
 // remain PENDING until a near-arrival ReserveNow is accepted by hardware;
@@ -219,7 +220,8 @@ export class ReservationsService {
           select:{id:true,status:true,started_at:true,stopped_at:true}}),
         tx.connector.findMany({where:{evse_id:evse.id,
           current_status:{in:['AVAILABLE',...PHYSICALLY_BUSY]}},
-          select:{id:true,connector_number:true,current_status:true},
+          select:{id:true,connector_number:true,connector_standard:true,power_type:true,
+            current_status:true},
           orderBy:{connector_number:'asc'}}),
       ]);
       const device=await tx.chargingDevice.findUnique({where:{id:evse.charging_device_id},
@@ -249,9 +251,20 @@ export class ReservationsService {
         !connector||closures||busy||(uncertainEnd&&!sufficientlyFuture)||
         !operating(station.opening_type,hours,start,end,station.timezone))
         throw new ApiException('RESERVATION_SLOT_UNAVAILABLE','Slot or charger unavailable',409);
-      if(input.vehicleId&&!(await tx.vehicle.findFirst({where:{
-        id:input.vehicleId,user_id:userId,status:'ACTIVE'},select:{id:true}})))
-        throw new ApiException('VEHICLE_NOT_FOUND','Vehicle unavailable',404);
+      if(input.vehicleId){
+        // Read owner-only vehicle tables under this transaction's verified
+        // caller identity; keep the platform context for charger orchestration.
+        await tx.$queryRaw`SELECT set_config('app.user_id', ${userId}, true)`;
+        const vehicle=await tx.vehicle.findFirst({where:{
+          id:input.vehicleId,user_id:userId,status:'ACTIVE'},
+          select:{vehicle_connectors:{select:{connector_standard:true,
+            charging_type:true}}}});
+        await tx.$queryRaw`SELECT set_config('app.user_id', '', true)`;
+        if(!vehicle)throw new ApiException('VEHICLE_NOT_FOUND','Vehicle unavailable',404);
+        if(!vehicleConnectorMatches(vehicle.vehicle_connectors,connector))
+          throw new ApiException('VEHICLE_CONNECTOR_INCOMPATIBLE',
+            'Selected vehicle connector is not compatible with this charger',409);
+      }
       const reservationId=randomUUID(),commandId=randomUUID();
       const tokenId=randomUUID(),token=randomBytes(10).toString('hex');
       const [next]=await tx.$queryRaw<Array<{id:number}>>`

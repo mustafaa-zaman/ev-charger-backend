@@ -7,6 +7,7 @@ import { prepareDeferredBillingStartCommand, decryptToken } from './ocpp-command
 import { ChargingTariffSnapshotService } from '../charging/charging-tariff-snapshot.service.js';
 import { decideChargingTransition } from '../charging/lifecycle.js';
 import { findRelevantChargingReservations } from '../reservations/charging-reservation-lookup.js';
+import { vehicleConnectorMatches } from '../vehicles/vehicle-compatibility.js';
 
 /**
  * Deferred charging: capture an immutable tariff when creating the session,
@@ -40,7 +41,8 @@ export class OcppCustomerStartService {
       // Lock charger target to serialize pilot starts for the same physical port.
       const connector = await tx.connector.findUnique({where:{id:input.connectorId},
         select:{id:true,organization_id:true,station_id:true,charging_device_id:true,
-          evse_id:true,connector_number:true,current_status:true,
+          evse_id:true,connector_number:true,connector_standard:true,power_type:true,
+          current_status:true,
           evse:{select:{evse_numeric_id:true,status:true}},
         },
       });
@@ -112,10 +114,19 @@ export class OcppCustomerStartService {
       });
       if (conflict) throw new ApiException('EVSE_BUSY','EVSE is already reserved for active charging',409);
       if (input.vehicleId) {
+        // vehicles and vehicle_connectors use owner-only RLS even in the
+        // internal platform transaction. Scope this lookup to the caller.
+        await tx.$queryRaw`SELECT set_config('app.user_id', ${userId}, true)`;
         const vehicle=await tx.vehicle.findFirst({
-          where:{id:input.vehicleId,user_id:userId,status:'ACTIVE'},select:{id:true},
+          where:{id:input.vehicleId,user_id:userId,status:'ACTIVE'},
+          select:{id:true,vehicle_connectors:{select:{connector_standard:true,
+            charging_type:true}}},
         });
+        await tx.$queryRaw`SELECT set_config('app.user_id', '', true)`;
         if (!vehicle) throw new ApiException('VEHICLE_NOT_FOUND','Active vehicle not found',404);
+        if (!vehicleConnectorMatches(vehicle.vehicle_connectors,connector))
+          throw new ApiException('VEHICLE_CONNECTOR_INCOMPATIBLE',
+            'Selected vehicle connector is not compatible with this charger',409);
       }
       // Query only selected EVSE + short timestamp window in PostgreSQL.
       // A booking starting shortly must block a new unbounded direct session,

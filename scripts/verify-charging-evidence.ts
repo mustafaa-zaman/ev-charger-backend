@@ -575,6 +575,14 @@ try {
       charging_device_id,evse_id,connector_number,connector_standard,power_type,current_status)
       VALUES($1,$2,$3,$4,$5,1,'IEC_62196_T2','AC_3_PHASE','AVAILABLE')`,
       [httpConnector,ids.org,ids.station,ids.device,httpEvse]);
+    const compatibleVehicle=randomUUID(),incompatibleVehicle=randomUUID();
+    await owner.query(`INSERT INTO vehicles(id,user_id,brand,model) VALUES
+      ($1,$3,'Test','Compatible'),($2,$3,'Test','Incompatible')`,
+      [compatibleVehicle,incompatibleVehicle,ids.user]);
+    await owner.query(`INSERT INTO vehicle_connectors(
+      vehicle_id,connector_standard,charging_type) VALUES
+      ($1,'IEC_62196_T2','AC'),($2,'CCS2','DC')`,
+      [compatibleVehicle,incompatibleVehicle]);
     process.env.OCPP_CUSTOMER_STOP_ENABLED='true';
     const [{AppModule},{OcppCommandWorker},{SessionTokenService},
       {HttpExceptionFilter},{RejectNulPipe},{OTP_DELIVERY}]=await Promise.all([
@@ -612,14 +620,19 @@ try {
         (SELECT count(*)::int FROM payments) AS payments,
         (SELECT count(*)::int FROM wallet_transactions) AS wallet,
         (SELECT count(*)::int FROM invoices) AS invoices`);
-      const startBody={connectorId:httpConnector,idempotencyKey:'http-charging-start-123'};
+      const startBody={connectorId:httpConnector,vehicleId:compatibleVehicle,
+        idempotencyKey:'http-charging-start-123'};
       const beforeDenied=(await snapshot()).rows[0];
       const invalid=await request('/charging/sessions/start',ownerToken,
         {...startBody,vehicleId:null});
       assert.equal(invalid.statusCode,400,invalid.body);
       const foreignVehicle=await request('/charging/sessions/start',otherToken,
-        {...startBody,vehicleId:randomUUID()});
+        {...startBody,vehicleId:compatibleVehicle});
       assert.equal(foreignVehicle.statusCode,404,foreignVehicle.body);
+      const incompatible=await request('/charging/sessions/start',ownerToken,
+        {...startBody,vehicleId:incompatibleVehicle});
+      assert.equal(incompatible.statusCode,409,incompatible.body);
+      assert.equal(incompatible.json().error.code,'VEHICLE_CONNECTOR_INCOMPATIBLE');
       assert.deepEqual((await snapshot()).rows[0],beforeDenied);
       const startedHttp=await request('/charging/sessions/start',ownerToken,startBody);
       assert.equal(startedHttp.statusCode,201,startedHttp.body);

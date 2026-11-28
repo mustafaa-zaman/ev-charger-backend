@@ -981,13 +981,13 @@ try {
   const routeRows: string[] = [];
   const reservationHttpProof = new Map<string,string>([
     ['GET /api/v1/stations/{stationId}/reservation-slots','Public slots 200 with migrated hardware fixture'],
-    ['POST /api/v1/reservations','Owner 201; foreign overlap 409; counts unchanged'],
+    ['POST /api/v1/reservations','Owner 201; incompatible vehicle 409; foreign overlap 409; counts unchanged'],
     ['GET /api/v1/reservations/{id}','Owner 200; foreign user 404'],
     ['POST /api/v1/reservations/{id}/cancel','Owner 200; foreign user 404; charger outcome persisted'],
   ]);
   const chargingHttpProof = new Map<string,string>([
     ['POST /api/v1/charging/sessions/start',
-      'Owner 201; invalid input 400; foreign vehicle 404; foreign key replay 409; no denied DB writes'],
+      'Owner 201; invalid input 400; foreign vehicle 404; incompatible vehicle 409; key replay 409; no denied DB writes'],
     ['POST /api/v1/charging/sessions/{id}/stop',
       'Owner 201; foreign user 404; retries idempotent; physical status separate from command ACK'],
   ]);

@@ -498,9 +498,29 @@ try{
       assert.equal(slots.statusCode,200,slots.body);
       assert.equal(slots.json().data.stationId,stations[0]);
       assert.ok(Array.isArray(slots.json().data.slots));
+      const compatibleVehicle=randomUUID(),incompatibleVehicle=randomUUID();
+      await owner.query(`INSERT INTO vehicles(id,user_id,brand,model) VALUES
+        ($1,$3,'Test','Compatible'),($2,$3,'Test','Incompatible')`,
+        [compatibleVehicle,incompatibleVehicle,user]);
+      await owner.query(`INSERT INTO vehicle_connectors(
+        vehicle_id,connector_standard,charging_type) VALUES
+        ($1,'IEC_62196_T2','AC'),($2,'CCS2','DC')`,
+        [compatibleVehicle,incompatibleVehicle]);
       const bookingBody={evseId:evses[0]!,startsAt:new Date(startMs).toISOString(),
         endsAt:new Date(startMs+300000).toISOString(),
-        idempotencyKey:'http-reservation-owner-123'};
+        vehicleId:compatibleVehicle,idempotencyKey:'http-reservation-owner-123'};
+      const beforeIncompatible=(await owner.query(`SELECT
+        (SELECT count(*)::int FROM reservations) AS reservations,
+        (SELECT count(*)::int FROM charger_commands) AS commands,
+        (SELECT count(*)::int FROM outbox_events) AS outbox`)).rows[0];
+      const incompatible=await request('POST','/reservations',ownerToken,
+        {...bookingBody,vehicleId:incompatibleVehicle});
+      assert.equal(incompatible.statusCode,409,incompatible.body);
+      assert.equal(incompatible.json().error.code,'VEHICLE_CONNECTOR_INCOMPATIBLE');
+      assert.deepEqual((await owner.query(`SELECT
+        (SELECT count(*)::int FROM reservations) AS reservations,
+        (SELECT count(*)::int FROM charger_commands) AS commands,
+        (SELECT count(*)::int FROM outbox_events) AS outbox`)).rows[0],beforeIncompatible);
       const booked=await request('POST','/reservations',ownerToken,bookingBody);
       assert.equal(booked.statusCode,201,booked.body);
       const bookedId=booked.json().data.id as string;
