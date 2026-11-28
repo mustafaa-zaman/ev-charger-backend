@@ -20,6 +20,14 @@ const owner = new pg.Client({ connectionString: ownerUrl.toString() });
 await owner.connect();
 await owner.query('GRANT USAGE ON SCHEMA public TO ev_charger_app');
 await owner.query('GRANT SELECT,INSERT,UPDATE,DELETE ON ALL TABLES IN SCHEMA public TO ev_charger_app');
+const auditedTables=(await owner.query(`SELECT tablename FROM pg_tables
+  WHERE schemaname='public' AND tablename NOT IN ('spatial_ref_sys','_prisma_migrations')
+  ORDER BY tablename`)).rows.map((row:{tablename:string})=>row.tablename);
+const digestQuery=`SELECT jsonb_object_agg(tablename,digest) AS state FROM (${auditedTables
+  .map((name:string)=>`SELECT '${name.replaceAll("'","''")}' AS tablename,
+    (SELECT md5(COALESCE(string_agg(t::text,chr(10) ORDER BY t::text),chr(1)))
+     FROM "${name.replaceAll('"','""')}" t) AS digest`).join(' UNION ALL ')}) audited`;
+const databaseDigest=async ()=>(await owner.query(digestQuery)).rows[0].state;
 
 process.env.DATABASE_URL = appUrl.toString();
 process.env.AUTH_SIGNING_KEY_BASE64 = randomBytes(32).toString('base64');
@@ -70,10 +78,13 @@ try {
   assert.deepEqual(Object.keys(unauthenticated.json()).sort(), ['data', 'error', 'message', 'success']);
   assert.equal(unauthenticated.json().success, false);
   assert.equal(unauthenticated.json().data, null);
+  const beforeInvalidAuth=await databaseDigest();
   const invalidRequest = await call('POST', '/auth/otp/request', { channel: 'EMAIL' });
   assert.equal(invalidRequest.statusCode, 400);
   assert.equal(invalidRequest.json().error.code, 'VALIDATION_ERROR');
   assert.equal((await call('POST', '/auth/social', { provider: 'APPLE', idToken: 'x', nonce: 'x' })).statusCode, 400);
+  assert.deepEqual(await databaseDigest(),beforeInvalidAuth,
+    'Invalid OTP/social requests changed database state');
   const health = await call('GET', '/health/live');
   assert.deepEqual(health.json(), { status: 'ok' });
   const ready = await call('GET', '/health/ready');
@@ -94,26 +105,44 @@ try {
   const challengeId = requested.json().data.challengeId;
   assert.match(deliveredCode, /^\d{6}$/);
   const wrong = deliveredCode === '000000' ? '000001' : '000000';
+  const beforeWrong=(await owner.query(`SELECT verified_at,attempts FROM otp_challenges
+    WHERE id=$1`,[challengeId])).rows[0];
   assert.equal((await call('POST', '/auth/otp/verify', {
     channel: 'EMAIL', destination: 'http-test@example.com', challengeId, code: wrong, firstName: 'HTTP',
   })).statusCode, 401);
+  const afterWrong=(await owner.query(`SELECT verified_at,attempts FROM otp_challenges
+    WHERE id=$1`,[challengeId])).rows[0];
+  assert.equal(afterWrong.verified_at,beforeWrong.verified_at);
+  assert.equal(afterWrong.attempts,beforeWrong.attempts+1);
+  const beforeFailedCreation=await databaseDigest();
   const missingName = await call('POST', '/auth/otp/verify', {
     channel: 'EMAIL', destination: 'http-test@example.com', challengeId, code: deliveredCode,
   });
   assert.equal(missingName.statusCode, 400, missingName.body);
   assert.equal(missingName.json().error.code, 'FIRST_NAME_REQUIRED');
+  assert.deepEqual(await databaseDigest(),beforeFailedCreation,
+    'Failed user creation consumed OTP or wrote partial auth state');
   const nullName = await call('POST', '/auth/otp/verify', {
     channel: 'EMAIL', destination: 'http-test@example.com', challengeId,
     code: deliveredCode, firstName: null,
   });
   assert.equal(nullName.statusCode, 400, nullName.body);
   assert.equal(nullName.json().error.code, 'VALIDATION_ERROR');
+  assert.deepEqual(await databaseDigest(),beforeFailedCreation,
+    'Null firstName consumed OTP or wrote partial auth state');
   const verified = await call('POST', '/auth/otp/verify', {
     channel: 'EMAIL', destination: 'http-test@example.com', challengeId,
     code: deliveredCode, firstName: 'HTTP', deviceId: 'test-phone',
   });
   assert.equal(verified.statusCode, 200, verified.body);
   const { accessToken, refreshToken, userId } = verified.json().data;
+  const beforeOtpReplay=await databaseDigest();
+  assert.equal((await call('POST', '/auth/otp/verify', {
+    channel: 'EMAIL', destination: 'http-test@example.com', challengeId,
+    code: deliveredCode, firstName: 'HTTP',
+  })).statusCode,401);
+  assert.deepEqual(await databaseDigest(),beforeOtpReplay,
+    'Consumed OTP replay changed database state');
   assert.equal((await call('GET', '/users/me', undefined, accessToken)).json().data.email, 'http-test@example.com');
   const updated = await call('PATCH', '/users/me', { firstName: 'Updated' }, accessToken);
   assert.equal(updated.statusCode, 200, updated.body);
@@ -134,12 +163,19 @@ try {
     undefined, accessToken)).json().data, []);
   assert.equal((await call('GET', '/users/me/sessions?sortBy=invalid', undefined, accessToken)).statusCode, 400);
   assert.equal(sessions.json().data[0].deviceId, 'test-phone');
+  const beforeInvalidRefresh=await databaseDigest();
+  assert.equal((await call('POST', '/auth/refresh', { refreshToken: 'bad-token' })).statusCode,401);
+  assert.deepEqual(await databaseDigest(),beforeInvalidRefresh,
+    'Malformed refresh token changed database state');
   const rotated = await call('POST', '/auth/refresh', { refreshToken });
   assert.equal(rotated.statusCode, 200, rotated.body);
   assert.notEqual(rotated.json().data.refreshToken, refreshToken);
+  const beforeConcurrent=await databaseDigest();
   const concurrent = await call('POST', '/auth/refresh', { refreshToken });
   assert.equal(concurrent.statusCode, 409);
   assert.equal(concurrent.json().error.code, 'REFRESH_IN_PROGRESS');
+  assert.deepEqual(await databaseDigest(),beforeConcurrent,
+    'Concurrent refresh rejection revoked or changed a valid session');
   const socialNonce = await call('POST', '/auth/social/nonce');
   assert.equal(socialNonce.statusCode, 201, socialNonce.body);
   const idToken = await signGoogle(socialNonce.json().data.nonce);
@@ -151,18 +187,28 @@ try {
     'google-http@example.com');
   const socialSessions = await call('GET', '/users/me/sessions', undefined, socialLogin.json().data.accessToken);
   const socialSessionId = socialSessions.json().data[0].id;
+  assert.equal(socialSessions.json().data.some((session:{id:string})=>session.id===sessions.json().data[0].id),false);
+  assert.equal((await call('GET', '/users/me/sessions',undefined,accessToken)).json().data
+    .some((session:{id:string})=>session.id===socialSessionId),false);
+  assert.equal((await call('GET', '/users/me',undefined,accessToken)).json().data.id,userId);
+  const beforeNonceReplay=await databaseDigest();
   const reused = await call('POST', '/auth/social', {
     provider: 'GOOGLE', idToken, nonce: socialNonce.json().data.nonce, firstName: 'Google',
   });
   assert.equal(reused.statusCode, 401);
   assert.equal(reused.json().error.code, 'INVALID_SOCIAL_NONCE');
+  assert.deepEqual(await databaseDigest(),beforeNonceReplay,
+    'Social nonce replay changed database state');
   const linkNonce = await call('POST', '/auth/social/nonce');
   const linkIdToken = await signGoogle(linkNonce.json().data.nonce, 'http-test@example.com', 'link-subject');
+  const beforeUnsafeLogin=await databaseDigest();
   const unsafeLogin = await call('POST', '/auth/social', {
     provider: 'GOOGLE', idToken: linkIdToken, nonce: linkNonce.json().data.nonce,
   });
   assert.equal(unsafeLogin.statusCode, 409, unsafeLogin.body);
   assert.equal(unsafeLogin.json().error.code, 'ACCOUNT_LINK_REQUIRED');
+  assert.deepEqual(await databaseDigest(),beforeUnsafeLogin,
+    'Rejected email-based Google auto-link changed database state');
   assert.equal((await call('POST', '/auth/social/link', {
     idToken: linkIdToken, nonce: linkNonce.json().data.nonce,
   })).statusCode, 401);
@@ -179,19 +225,25 @@ try {
   assert.equal(linkedLogin.statusCode, 200, linkedLogin.body);
   assert.equal(linkedLogin.json().data.userId, userId);
   const inUseNonce = await call('POST', '/auth/social/nonce');
+  const beforeInUseLink=await databaseDigest();
   const inUseLink = await call('POST', '/auth/social/link', {
     idToken: await signGoogle(inUseNonce.json().data.nonce), nonce: inUseNonce.json().data.nonce,
   }, accessToken);
   assert.equal(inUseLink.statusCode, 409);
   assert.equal(inUseLink.json().error.code, 'GOOGLE_IDENTITY_IN_USE');
+  assert.deepEqual(await databaseDigest(),beforeInUseLink,
+    'Rejected Google identity takeover changed database state');
   const beforeForeignRevoke = (await owner.query(`SELECT user_id,revoked_at,
     refresh_token_hash FROM user_sessions WHERE id=$1`, [socialSessionId])).rows[0];
+  const beforeForeignDigest=await databaseDigest();
   const crossUserRevoke = await call('DELETE', `/users/me/sessions/${socialSessionId}`, undefined, accessToken);
   assert.equal(crossUserRevoke.statusCode, 404);
   assert.equal(crossUserRevoke.json().error.code, 'SESSION_NOT_FOUND');
   assert.deepEqual((await owner.query(`SELECT user_id,revoked_at,
     refresh_token_hash FROM user_sessions WHERE id=$1`, [socialSessionId])).rows[0],
     beforeForeignRevoke, 'Cross-user revoke changed the target session');
+  assert.deepEqual(await databaseDigest(),beforeForeignDigest,
+    'Cross-user session revoke changed another database record');
   const ownRevoke = await call('DELETE', `/users/me/sessions/${socialSessionId}`,
     undefined, socialLogin.json().data.accessToken);
   assert.equal(ownRevoke.statusCode, 200, ownRevoke.body);
@@ -223,12 +275,15 @@ try {
   });
   assert.equal(phoneRequest.statusCode, 503, phoneRequest.body);
   assert.equal(phoneRequest.json().error.code, 'SMS_OTP_UNAVAILABLE');
+  const beforePhoneVerify=await databaseDigest();
   const phoneLogin = await call('POST', '/auth/otp/verify', {
     channel: 'SMS', destination: '+919876543210',
     challengeId, code: deliveredCode, firstName: 'Phone',
   });
   assert.equal(phoneLogin.statusCode, 503, phoneLogin.body);
   assert.equal(phoneLogin.json().error.code, 'SMS_OTP_UNAVAILABLE');
+  assert.deepEqual(await databaseDigest(),beforePhoneVerify,
+    'Disabled SMS login wrote authentication state');
   for (let index = 0; index < 1; index++) {
     const limited = await call('POST', '/auth/otp/request', {
       channel: 'EMAIL', destination: `limit-${index}@example.com`,
@@ -240,6 +295,8 @@ try {
   });
   assert.equal(limitedFinal.statusCode, 429);
   assert.equal(limitedFinal.json().error.code, 'RATE_LIMITED');
+  assert.equal((await owner.query(`SELECT count(*)::int AS total FROM otp_challenges
+    WHERE destination='limit-final@example.com'`)).rows[0].total,0);
 
   const unconfiguredModule = await Test.createTestingModule({ imports: [AppModule] }).compile();
   const unconfiguredApp = unconfiguredModule.createNestApplication<NestFastifyApplication>(new FastifyAdapter());
