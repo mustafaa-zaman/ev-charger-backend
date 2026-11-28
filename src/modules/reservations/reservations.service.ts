@@ -241,7 +241,7 @@ export class ReservationsService {
         ['AVAILABLE',...PHYSICALLY_BUSY].includes(evse.status)?
           ports.find(p=>p.current_status==='AVAILABLE'||
             PHYSICALLY_BUSY.some(state=>state===p.current_status)):undefined;
-      const connector=availablePort??speculativePort;
+      let connector=availablePort??speculativePort;
       if(!device||!device.commissioned_at||device.security_profile!==2||
         device.connection_status!=='CONNECTED'||!device.last_heartbeat_at||
         Date.now()-device.last_heartbeat_at.getTime()>180000||
@@ -261,7 +261,12 @@ export class ReservationsService {
             charging_type:true}}}});
         await tx.$queryRaw`SELECT set_config('app.user_id', '', true)`;
         if(!vehicle)throw new ApiException('VEHICLE_NOT_FOUND','Vehicle unavailable',404);
-        if(!vehicleConnectorMatches(vehicle.vehicle_connectors,connector))
+        connector=ports.find(p=>p.current_status==='AVAILABLE'&&
+          evse.status==='AVAILABLE'&&vehicleConnectorMatches(vehicle.vehicle_connectors,p))??
+          (uncertainEnd&&sufficientlyFuture?ports.find(p=>
+            (p.current_status==='AVAILABLE'||PHYSICALLY_BUSY.some(state=>state===p.current_status))&&
+            vehicleConnectorMatches(vehicle.vehicle_connectors,p)):undefined);
+        if(!connector)
           throw new ApiException('VEHICLE_CONNECTOR_INCOMPATIBLE',
             'Selected vehicle connector is not compatible with this charger',409);
       }

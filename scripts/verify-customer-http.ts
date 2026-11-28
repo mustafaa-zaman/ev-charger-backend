@@ -981,7 +981,7 @@ try {
   const routeRows: string[] = [];
   const reservationHttpProof = new Map<string,string>([
     ['GET /api/v1/stations/{stationId}/reservation-slots','Public slots 200 with migrated hardware fixture'],
-    ['POST /api/v1/reservations','Owner 201; incompatible vehicle 409; foreign overlap 409; counts unchanged'],
+    ['POST /api/v1/reservations','Owner 201; incompatible vehicle 409; compatible second port selected; foreign overlap 409; counts unchanged'],
     ['GET /api/v1/reservations/{id}','Owner 200; foreign user 404'],
     ['POST /api/v1/reservations/{id}/cancel','Owner 200; foreign user 404; charger outcome persisted'],
   ]);

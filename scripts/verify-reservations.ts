@@ -498,14 +498,20 @@ try{
       assert.equal(slots.statusCode,200,slots.body);
       assert.equal(slots.json().data.stationId,stations[0]);
       assert.ok(Array.isArray(slots.json().data.slots));
-      const compatibleVehicle=randomUUID(),incompatibleVehicle=randomUUID();
+      const compatibleVehicle=randomUUID(),incompatibleVehicle=randomUUID(),
+        dcVehicle=randomUUID(),dcConnector=randomUUID();
       await owner.query(`INSERT INTO vehicles(id,user_id,brand,model) VALUES
-        ($1,$3,'Test','Compatible'),($2,$3,'Test','Incompatible')`,
-        [compatibleVehicle,incompatibleVehicle,user]);
+        ($1,$4,'Test','Compatible'),($2,$4,'Test','Incompatible'),
+        ($3,$4,'Test','DC Compatible')`,
+        [compatibleVehicle,incompatibleVehicle,dcVehicle,user]);
       await owner.query(`INSERT INTO vehicle_connectors(
         vehicle_id,connector_standard,charging_type) VALUES
-        ($1,'IEC_62196_T2','AC'),($2,'CCS2','DC')`,
-        [compatibleVehicle,incompatibleVehicle]);
+        ($1,'IEC_62196_T2','AC'),($2,'CHADEMO','DC'),($3,'CCS2','DC')`,
+        [compatibleVehicle,incompatibleVehicle,dcVehicle]);
+      await owner.query(`INSERT INTO connectors(id,organization_id,station_id,
+        charging_device_id,evse_id,connector_number,connector_standard,power_type,current_status)
+        VALUES($1,$2,$3,$4,$5,2,'CCS2','DC','AVAILABLE')`,
+        [dcConnector,org,stations[0],devices[0],evses[0]]);
       const bookingBody={evseId:evses[0]!,startsAt:new Date(startMs).toISOString(),
         endsAt:new Date(startMs+300000).toISOString(),
         vehicleId:compatibleVehicle,idempotencyKey:'http-reservation-owner-123'};
@@ -525,6 +531,13 @@ try{
       assert.equal(booked.statusCode,201,booked.body);
       const bookedId=booked.json().data.id as string;
       assert.equal(booked.json().data.status,'PENDING');
+      const dcBooking=await request('POST','/reservations',ownerToken,{
+        ...bookingBody,startsAt:new Date(startMs+600000).toISOString(),
+        endsAt:new Date(startMs+900000).toISOString(),vehicleId:dcVehicle,
+        idempotencyKey:'http-reservation-dc-port-123'});
+      assert.equal(dcBooking.statusCode,201,dcBooking.body);
+      assert.equal((await owner.query('SELECT connector_id FROM reservations WHERE id=$1',
+        [dcBooking.json().data.id])).rows[0].connector_id,dcConnector);
       const commandId=(await owner.query(`SELECT id FROM charger_commands
         WHERE command_type='RESERVE' AND command_payload->>'reservationId'=$1`,
         [bookedId])).rows[0].id as string;
