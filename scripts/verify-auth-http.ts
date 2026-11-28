@@ -76,6 +76,9 @@ try {
   assert.equal((await call('POST', '/auth/social', { provider: 'APPLE', idToken: 'x', nonce: 'x' })).statusCode, 400);
   const health = await call('GET', '/health/live');
   assert.deepEqual(health.json(), { status: 'ok' });
+  const ready = await call('GET', '/health/ready');
+  assert.equal(ready.statusCode,200,ready.body);
+  assert.deepEqual(ready.json(), { status: 'ready' });
   const openApi = SwaggerModule.createDocument(app, new DocumentBuilder().setTitle('Test API')
     .setVersion('1').addBearerAuth().build());
   const loginResponse = openApi.paths['/api/v1/auth/otp/verify']?.post?.responses?.['200'];
@@ -181,9 +184,21 @@ try {
   }, accessToken);
   assert.equal(inUseLink.statusCode, 409);
   assert.equal(inUseLink.json().error.code, 'GOOGLE_IDENTITY_IN_USE');
+  const beforeForeignRevoke = (await owner.query(`SELECT user_id,revoked_at,
+    refresh_token_hash FROM user_sessions WHERE id=$1`, [socialSessionId])).rows[0];
   const crossUserRevoke = await call('DELETE', `/users/me/sessions/${socialSessionId}`, undefined, accessToken);
   assert.equal(crossUserRevoke.statusCode, 404);
   assert.equal(crossUserRevoke.json().error.code, 'SESSION_NOT_FOUND');
+  assert.deepEqual((await owner.query(`SELECT user_id,revoked_at,
+    refresh_token_hash FROM user_sessions WHERE id=$1`, [socialSessionId])).rows[0],
+    beforeForeignRevoke, 'Cross-user revoke changed the target session');
+  const ownRevoke = await call('DELETE', `/users/me/sessions/${socialSessionId}`,
+    undefined, socialLogin.json().data.accessToken);
+  assert.equal(ownRevoke.statusCode, 200, ownRevoke.body);
+  assert.ok((await owner.query('SELECT revoked_at FROM user_sessions WHERE id=$1',
+    [socialSessionId])).rows[0].revoked_at);
+  assert.equal((await call('GET', '/users/me',undefined,
+    socialLogin.json().data.accessToken)).statusCode,401);
   const logout = await call('POST', '/auth/logout', {}, rotated.json().data.accessToken);
   assert.equal(logout.statusCode, 200, logout.body);
   assert.deepEqual(logout.json(), { success: true, message: 'Operation successful', data: null });
@@ -242,6 +257,22 @@ try {
       payload: { provider: 'GOOGLE', idToken: 'fake', nonce: 'test-nonce' } });
     assert.equal(unavailableSocial.statusCode, 503, unavailableSocial.body);
   } finally { await unconfiguredApp.close(); }
+  const { PrismaService } = await import('../dist/database/prisma.service.js');
+  const unavailableDbModule = await Test.createTestingModule({ imports: [AppModule] })
+    .overrideProvider(PrismaService).useValue({
+      checkDatabase: async () => ({ connected: false, postgis: false }),
+    }).compile();
+  const unavailableDbApp = unavailableDbModule.createNestApplication<NestFastifyApplication>(new FastifyAdapter());
+  unavailableDbApp.setGlobalPrefix('api');
+  unavailableDbApp.enableVersioning({ type: VersioningType.URI, defaultVersion: '1' });
+  unavailableDbApp.useGlobalFilters(new HttpExceptionFilter());
+  try {
+    await unavailableDbApp.init();
+    await unavailableDbApp.getHttpAdapter().getInstance().ready();
+    const notReady = await unavailableDbApp.inject({ method: 'GET', url: '/api/v1/health/ready' });
+    assert.equal(notReady.statusCode,503,notReady.body);
+    assert.ok(!notReady.body.includes('postgresql://'));
+  } finally { await unavailableDbApp.close(); }
   console.log('PASS: HTTP OTP rollback, Google login/linking, JWT protection, camelCase responses, sessions, replay, rate limit and closure');
 } finally {
   await app.close();

@@ -316,9 +316,12 @@ export class AdminConfigurationService {
   }
   async revokeQr(actor:string,id:string){
     return this.prisma.withVerifiedPlatformTransaction(actor,async tx=>{
+      await tx.$queryRaw`SELECT id FROM qr_codes WHERE id=${id}::uuid FOR UPDATE`;
       const qr=await tx.qrCode.findUnique({where:{id},
         select:{id:true,organization_id:true,status:true}});
       if(!qr)throw new ApiException('QR_NOT_FOUND','QR missing',404);
+      if(qr.status!=='ACTIVE')throw new ApiException('QR_NOT_ACTIVE',
+        'Only active QR codes can be revoked',409);
       await tx.qrCode.update({where:{id},data:{
         status:'REVOKED',revoked_at:new Date()}});
       await this.audit(tx,actor,qr.organization_id,'ADMIN_QR_REVOKED',
