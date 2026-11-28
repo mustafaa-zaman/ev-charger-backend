@@ -41,6 +41,8 @@ Automated CI checks TypeScript, lint, build, schema/migrations, API route auth/R
 
 Security SQA regression additions verify the connected Super Admin organization/station/charger/EVSE/connector/QR/tariff path, forbidden cross-organization links, protected write denials against full-table digests, mass assignment, invalid UUIDs, bounded fees, ISO weekday 1–7 and customer inability to write station hours through RLS. The station-hours and tariff-child policy migration is required before those Admin writes work; older migrated databases returned a server error. OCPP 1.6 remote stop now validates positive numeric transaction IDs consistently. These checks improve coverage but do not, by themselves, clear every route in `SECURITY-TEST-MATRIX.md`.
 
+The disposable reservation suite additionally exercises real authenticated HTTP slot discovery, booking, overlapping User B denial, owner-only detail/cancellation, charger Accepted transition and cancellation completion. The concurrently submitted QR rotation test proves one successor, one audit entry and one outbox event. These use synthetic fixtures only in automated tests.
+
 No claim of production readiness: physical charger make/model/firmware, TLS/WSS staging cluster, electrical emergency-stop, payment collection/credit-risk limits, tax compliance, archive delivery, on-call alerting and backup/PITR restore need operator evidence and signoff. Card provider integration, CPO self-service and OCPI are deferred.
 
 ## Error-code and state references
@@ -346,3 +348,4 @@ This is extracted from the actual OpenAPI route-security matrix. **Registered is
 - `tests/ocpp-transaction-evidence.test.ts`
 
 **CI review required:** only the exact latest PR head may be marked ready. Owner manually merges after reviewing all SQL, code, tests and hardware acceptance.
+- Enabled charging HTTP integration now tests an authenticated owner start and stop, cross-user denial, invalid input, idempotent retries, command persistence, and the separation of command acceptance from physical charging evidence on a disposable database. The charger evidence is synthetic only inside the test suite.

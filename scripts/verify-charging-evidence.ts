@@ -4,13 +4,16 @@ import 'reflect-metadata';
 import assert from 'node:assert/strict';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import pg from 'pg';
+import { Test } from '@nestjs/testing';
+import { ValidationPipe, VersioningType } from '@nestjs/common';
+import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
 
-if (process.env.DB_VERIFY_DATABASE !== 'ev_charger_charging_verify') {
+if (!/^ev_charger_charging_verify(?:_[a-z0-9]+)?$/.test(process.env.DB_VERIFY_DATABASE ?? '')) {
   throw new Error('Use the disposable charging verification database');
 }
 const ownerUrl = new URL(process.env.MIGRATION_DATABASE_URL!);
 const appUrl = new URL(process.env.DATABASE_URL!);
-ownerUrl.pathname = appUrl.pathname = '/ev_charger_charging_verify';
+ownerUrl.pathname = appUrl.pathname = `/${process.env.DB_VERIFY_DATABASE}`;
 const owner = new pg.Client({ connectionString: ownerUrl.toString() });
 await owner.connect();
 try {
@@ -45,6 +48,8 @@ try {
     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'START_REQUESTED','APP')`,
     [ids.session,ids.org,ids.user,ids.station,ids.device,ids.evse,ids.connector,ids.authorization]);
   process.env.DATABASE_URL = appUrl.toString();
+  process.env.AUTH_SIGNING_KEY_BASE64 = randomBytes(32).toString('base64');
+  process.env.OTP_HASH_KEY_BASE64 = randomBytes(32).toString('base64');
   const [{ PrismaService },{ ChargingEvidenceStore },{ SimulatorAdapter }] = await Promise.all([
     import('../dist/database/prisma.service.js'),
     import('../dist/modules/charging/charging-evidence.store.js'),
@@ -559,6 +564,103 @@ try {
     console.log('PASS delayed 2.0.1 boundary meters recover once; missing or periodic meters never bill');
     console.log('PASS concurrent start race: one winner and one customer EVSE_BUSY error');
     console.log('PASS never-sent deferred start auto-recovery and ambiguous outcome fencing');
+    // Exercise the enabled customer HTTP boundary with real authorization and
+    // durable database writes. The synthetic charger evidence stays test-only.
+    const httpEvse=randomUUID(),httpConnector=randomUUID();
+    await owner.query(`INSERT INTO evses(id,organization_id,station_id,
+      charging_device_id,evse_uid,evse_numeric_id,status)
+      VALUES($1,$2,$3,$4,'http-evse-fixture',3,'AVAILABLE')`,
+      [httpEvse,ids.org,ids.station,ids.device]);
+    await owner.query(`INSERT INTO connectors(id,organization_id,station_id,
+      charging_device_id,evse_id,connector_number,connector_standard,power_type,current_status)
+      VALUES($1,$2,$3,$4,$5,1,'IEC_62196_T2','AC_3_PHASE','AVAILABLE')`,
+      [httpConnector,ids.org,ids.station,ids.device,httpEvse]);
+    process.env.OCPP_CUSTOMER_STOP_ENABLED='true';
+    const [{AppModule},{OcppCommandWorker},{SessionTokenService},
+      {HttpExceptionFilter},{RejectNulPipe},{OTP_DELIVERY}]=await Promise.all([
+      import('../dist/app.module.js'),
+      import('../dist/modules/ocpp/ocpp-command-worker.service.js'),
+      import('../dist/modules/auth/session-tokens.js'),
+      import('../dist/common/http-exception.filter.js'),
+      import('../dist/common/reject-nul.pipe.js'),
+      import('../dist/modules/auth/auth.service.js'),
+    ]);
+    const module=await Test.createTestingModule({imports:[AppModule]})
+      .overrideProvider(OcppCommandWorker).useValue({})
+      .overrideProvider(OTP_DELIVERY).useValue({send:async()=>{throw new Error('OTP not used')}})
+      .compile();
+    const app=module.createNestApplication<NestFastifyApplication>(new FastifyAdapter());
+    app.setGlobalPrefix('api');
+    app.enableVersioning({type:VersioningType.URI,defaultVersion:'1'});
+    app.useGlobalPipes(new RejectNulPipe(),new ValidationPipe({whitelist:true,
+      forbidNonWhitelisted:true,transform:true}));
+    app.useGlobalFilters(new HttpExceptionFilter());
+    try{
+      await app.init();await app.getHttpAdapter().getInstance().ready();
+      const tokens=new SessionTokenService(prisma,
+        Buffer.from(process.env.AUTH_SIGNING_KEY_BASE64,'base64'));
+      const ownerToken=(await tokens.issue(ids.user)).accessToken;
+      const otherToken=(await tokens.issue(otherUser)).accessToken;
+      const request=(path:string,token:string,payload:object)=>app.inject({
+        method:'POST',url:`/api/v1${path}`,payload,
+        headers:{authorization:`Bearer ${token}`},
+      });
+      const snapshot=()=>owner.query(`SELECT
+        (SELECT count(*)::int FROM charging_sessions) AS sessions,
+        (SELECT count(*)::int FROM charger_commands) AS commands,
+        (SELECT count(*)::int FROM outbox_events) AS outbox,
+        (SELECT count(*)::int FROM payments) AS payments,
+        (SELECT count(*)::int FROM wallet_transactions) AS wallet,
+        (SELECT count(*)::int FROM invoices) AS invoices`);
+      const startBody={connectorId:httpConnector,idempotencyKey:'http-charging-start-123'};
+      const beforeDenied=(await snapshot()).rows[0];
+      const invalid=await request('/charging/sessions/start',ownerToken,
+        {...startBody,vehicleId:null});
+      assert.equal(invalid.statusCode,400,invalid.body);
+      const foreignVehicle=await request('/charging/sessions/start',otherToken,
+        {...startBody,vehicleId:randomUUID()});
+      assert.equal(foreignVehicle.statusCode,404,foreignVehicle.body);
+      assert.deepEqual((await snapshot()).rows[0],beforeDenied);
+      const startedHttp=await request('/charging/sessions/start',ownerToken,startBody);
+      assert.equal(startedHttp.statusCode,201,startedHttp.body);
+      const httpSessionId=startedHttp.json().data.sessionId as string;
+      const httpCommandId=startedHttp.json().data.commandId as string;
+      assert.equal(startedHttp.json().data.status,'START_REQUESTED');
+      const afterStart=(await snapshot()).rows[0];
+      const duplicate=await request('/charging/sessions/start',ownerToken,startBody);
+      assert.equal(duplicate.statusCode,201,duplicate.body);
+      assert.deepEqual(duplicate.json().data,startedHttp.json().data);
+      const replayOther=await request('/charging/sessions/start',otherToken,startBody);
+      assert.equal(replayOther.statusCode,409,replayOther.body);
+      assert.deepEqual((await snapshot()).rows[0],afterStart);
+      assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
+        [httpSessionId])).rows[0].status,'START_REQUESTED');
+      assert.equal((await owner.query('SELECT status FROM charger_commands WHERE id=$1',
+        [httpCommandId])).rows[0].status,'PENDING');
+      const httpPort={...port,evseId:httpEvse,connectorId:httpConnector};
+      await store.ingest({sessionId:httpSessionId,port:httpPort,
+        eventKey:'http-physical-begin-1',occurredAt:new Date(),source:'OCPP_1_6J',
+        type:'TRANSACTION_STARTED',protocolTransactionId:'1003',meterWh:'0'});
+      const beforeForeignStop=(await snapshot()).rows[0];
+      const stopBody={idempotencyKey:'http-charging-stop-123'};
+      const foreignStop=await request(`/charging/sessions/${httpSessionId}/stop`,
+        otherToken,stopBody);
+      assert.equal(foreignStop.statusCode,404,foreignStop.body);
+      assert.deepEqual((await snapshot()).rows[0],beforeForeignStop);
+      const stoppedHttp=await request(`/charging/sessions/${httpSessionId}/stop`,
+        ownerToken,stopBody);
+      assert.equal(stoppedHttp.statusCode,201,stoppedHttp.body);
+      assert.equal(stoppedHttp.json().data.status,'STOP_REQUESTED');
+      const afterStop=(await snapshot()).rows[0];
+      const duplicateStop=await request(`/charging/sessions/${httpSessionId}/stop`,
+        ownerToken,stopBody);
+      assert.equal(duplicateStop.statusCode,201,duplicateStop.body);
+      assert.deepEqual(duplicateStop.json().data,stoppedHttp.json().data);
+      assert.deepEqual((await snapshot()).rows[0],afterStop);
+      assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
+        [httpSessionId])).rows[0].status,'STOP_REQUESTED');
+      console.log('PASS authenticated HTTP charging start/stop, ownership, idempotency and ACK separation');
+    }finally{await app.close();}
     process.env.OCPP_CUSTOMER_START_ENABLED='false';
     process.env.OCPP_DEFERRED_BILLING_ENABLED='false';
     process.env.OCPP_COMMAND_WORKER_ENABLED='false';

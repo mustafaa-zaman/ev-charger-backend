@@ -900,7 +900,12 @@ try {
   // Rotating the existing QR must be an admin-only, atomic credential change.
   const deniedRotate=await call('POST',`/admin/qr/${qrId}/rotate`,{},t1);
   assert.equal(deniedRotate.statusCode,403,deniedRotate.body);
-  const rotated=await call('POST',`/admin/qr/${qrId}/rotate`,{},adminToken);
+  const rotateRace=await Promise.all([
+    call('POST',`/admin/qr/${qrId}/rotate`,{},adminToken),
+    call('POST',`/admin/qr/${qrId}/rotate`,{},adminToken),
+  ]);
+  assert.deepEqual(rotateRace.map(response=>response.statusCode).sort(),[201,409]);
+  const rotated=rotateRace.find(response=>response.statusCode===201)!;
   assert.equal(rotated.statusCode,201,rotated.body);
   const replacement=rotated.json().data as {code:string;id:string;replacedQrId:string};
   assert.equal(replacement.replacedQrId,qrId);
@@ -913,6 +918,10 @@ try {
   assert.equal((await call('POST',`/admin/qr/${qrId}/rotate`,{},adminToken)).statusCode,409);
   assert.equal((await owner.query(`SELECT count(*)::int AS count FROM qr_codes
     WHERE id IN ($1,$2) AND status='ACTIVE'`,[qrId,replacement.id])).rows[0].count,1);
+  assert.equal((await owner.query(`SELECT count(*)::int AS n FROM audit_logs
+    WHERE action='ADMIN_QR_ROTATED' AND resource_id=$1`,[replacement.id])).rows[0].n,1);
+  assert.equal((await owner.query(`SELECT count(*)::int AS n FROM outbox_events
+    WHERE event_type='QR_CODE_ROTATED' AND aggregate_id=$1`,[replacement.id])).rows[0].n,1);
   console.log('PASS Super Admin QR rotation, old token revoke and customer role denial');
   const beforeUnavailableStart = await sideEffects();
   const journeyStart = await call('POST','/charging/sessions/start',
@@ -970,6 +979,40 @@ try {
   let adminRoleChecks = 0;
   const foundPublic = new Set<string>();
   const routeRows: string[] = [];
+  const reservationHttpProof = new Map<string,string>([
+    ['GET /api/v1/stations/{stationId}/reservation-slots','Public slots 200 with migrated hardware fixture'],
+    ['POST /api/v1/reservations','Owner 201; foreign overlap 409; counts unchanged'],
+    ['GET /api/v1/reservations/{id}','Owner 200; foreign user 404'],
+    ['POST /api/v1/reservations/{id}/cancel','Owner 200; foreign user 404; charger outcome persisted'],
+  ]);
+  const chargingHttpProof = new Map<string,string>([
+    ['POST /api/v1/charging/sessions/start',
+      'Owner 201; invalid input 400; foreign vehicle 404; foreign key replay 409; no denied DB writes'],
+    ['POST /api/v1/charging/sessions/{id}/stop',
+      'Owner 201; foreign user 404; retries idempotent; physical status separate from command ACK'],
+  ]);
+  const authHttpProof = new Map<string,string>([
+    ['GET /api/v1/health/live','Public health returns unwrapped status'],
+    ['POST /api/v1/auth/otp/request','Email challenge 202; invalid 400; SMS/provider unavailable 503; throttle 429'],
+    ['POST /api/v1/auth/otp/verify','Wrong code 401; failed validation retains OTP; valid login 200'],
+    ['POST /api/v1/auth/social/nonce','Nonce issued and replay rejected'],
+    ['POST /api/v1/auth/social','Google 200; unsafe email auto-link 409; nonce replay 401'],
+    ['POST /api/v1/auth/social/link','Owner link 200; unauthenticated 401; identity already used 409'],
+    ['POST /api/v1/auth/refresh','Rotation 200; concurrent old-token reuse 409'],
+    ['POST /api/v1/auth/logout','Owner logout 200; old access token invalidated'],
+    ['GET /api/v1/users/me','Owner profile 200; revoked token 401'],
+    ['PATCH /api/v1/users/me','Owner update 200; public response camelCase'],
+    ['DELETE /api/v1/users/me','Owner closure 202; stored CLOSED; token invalidated'],
+    ['GET /api/v1/users/me/sessions','Owner list 200; filters/sort/pagination and invalid query'],
+  ]);
+  const externalOwnership = new Map<string,string>([
+    ['DELETE /api/v1/users/me/sessions/{id}',
+      'scripts/verify-auth-http.ts: other user session revoke 404'],
+  ]);
+  const integrationProof = new Map([...reservationHttpProof,...chargingHttpProof,...authHttpProof]);
+  const integrationScript = (key:string) => chargingHttpProof.has(key) ?
+    'scripts/verify-charging-evidence.ts' : reservationHttpProof.has(key) ?
+    'scripts/verify-reservations.ts' : 'scripts/verify-auth-http.ts';
   const adminListRoutes = new Set([
     '/api/v1/admin/users', '/api/v1/admin/organizations', '/api/v1/admin/stations',
     '/api/v1/admin/chargers', '/api/v1/admin/reservations',
@@ -978,12 +1021,19 @@ try {
     '/api/v1/admin/invoices', '/api/v1/admin/reviews',
     '/api/v1/admin/support/tickets', '/api/v1/admin/audit-logs',
   ]);
+  const customerListRoutes = new Set([
+    '/api/v1/users/me/sessions','/api/v1/vehicles',
+    '/api/v1/stations/favorites','/api/v1/users/me/favorites',
+    '/api/v1/wallet/transactions','/api/v1/payments/history',
+    '/api/v1/invoices','/api/v1/charging/sessions',
+    '/api/v1/reservations','/api/v1/support/tickets',
+  ]);
   const blockedReason = (key: string) => {
     if (key === 'POST /api/v1/charging/sessions/start' || key === 'POST /api/v1/charging/sessions/{id}/stop')
-      return 'BLOCKED: enabled HTTP command path needs ownership, retry and concurrency cases';
+      return 'BLOCKED: further failure recovery and protocol-boundary adversarial cases remain';
     if (key === 'POST /api/v1/reservations' || key === 'POST /api/v1/reservations/{id}/cancel'
       || key === 'GET /api/v1/stations/{stationId}/reservation-slots')
-      return 'BLOCKED: enabled HTTP reservation lifecycle cases incomplete';
+      return 'BLOCKED: further expiry, no-show and failure recovery cases remain';
     if (key === 'POST /api/v1/payments/intents')
       return 'BLOCKED: verified provider adapter unavailable';
     return 'BLOCKED: route-specific security cases incomplete';
@@ -993,9 +1043,18 @@ try {
       if (!methods?.[method]) continue;
       routeCount++;
       const key = `${method.toUpperCase()} ${path}`;
+      if(method==='get'&&customerListRoutes.has(path)&&!negativeProof.has(key)){
+        const before=await databaseDigest();
+        const invalid=await app.inject({method:'GET',url:`${path}?limit=101`,
+          headers:{authorization:`Bearer ${t1}`}});
+        assert.equal(invalid.statusCode,400,`${key} overflow pagination: ${invalid.body}`);
+        assert.deepEqual(await databaseDigest(),before,
+          `${key} overflow pagination changed database`);
+        negativeProof.set(key,'Overflow limit 101 rejected without database changes');
+      }
       if (path.includes('{') && ['get','delete'].includes(method) &&
           !negativeProof.has(key)) {
-        const before = await sideEffects();
+        const before = await databaseDigest();
         const invalid = await app.inject({
           method:method.toUpperCase() as 'GET'|'DELETE',
           url:path.replace(/\{[^}]+\}/g,'not-a-uuid'),
@@ -1005,14 +1064,14 @@ try {
         });
         assert.equal(invalid.statusCode,400,`${key} malformed UUID: ${invalid.body}`);
         assert.match(invalid.body,/uuid/i,`${key} malformed UUID did not reach path validation`);
-        assert.deepEqual(await sideEffects(),before,
+        assert.deepEqual(await databaseDigest(),before,
           `${key} malformed UUID changed database state`);
         negativeProof.set(key,'Malformed resource UUID rejected without side effects');
       }
       if (publicRoutes.has(key)) {
         foundPublic.add(key);
         const negative = negativeProof.get(key);
-        routeRows.push(`| ${method.toUpperCase()} | \`${path}\` | Public | — | — | — | ${authorizedProof.has(key) ? `PASS: ${authorizedProof.get(key)}` : '—'} | — | ${negative ? `PASS: ${negative}` : '—'} | ${negative ? 'scripts/verify-customer-http.ts' : '—'} | ${blockedReason(key)} |`);
+        routeRows.push(`| ${method.toUpperCase()} | \`${path}\` | Public | — | — | — | ${authorizedProof.has(key) ? `PASS: ${authorizedProof.get(key)}` : integrationProof.has(key) ? `CI: ${integrationProof.get(key)}` : '—'} | — | ${negative ? `PASS: ${negative}` : '—'} | ${integrationProof.has(key) ? `${integrationScript(key)}; scripts/verify-customer-http.ts` : negative ? 'scripts/verify-customer-http.ts' : '—'} | ${blockedReason(key)} |`);
         continue;
       }
       const url = path.replace(/\{[^}]+\}/g, id());
@@ -1037,19 +1096,19 @@ try {
         const invalidUrl = path.includes('{id}') ? path.replace(/\{[^}]+\}/g,'not-a-uuid') :
           method === 'get' && adminListRoutes.has(path) ? `${path}?limit=101` : null;
         if (invalidUrl) {
-          const before = await sideEffects();
+          const before = await databaseDigest();
           const invalid = await app.inject({ method: method.toUpperCase() as 'GET'|'POST'|'PATCH'|'PUT'|'DELETE',
             url: invalidUrl, payload: ['post', 'patch', 'put'].includes(method) ? {} : undefined,
             headers: { authorization: `Bearer ${adminToken}` } });
           assert.equal(invalid.statusCode,400,`${key} invalid parameter: ${invalid.body}`);
-          assert.deepEqual(await sideEffects(),before,`${key} invalid parameter caused side effects`);
+          assert.deepEqual(await databaseDigest(),before,`${key} invalid parameter caused side effects`);
           negativeProof.set(key,path.includes('{id}') ? 'Invalid resource UUID rejected before action' :
             'Overflow pagination limit rejected before read');
         }
       }
       const proof = routeProof.get(key);
       const negative = negativeProof.get(key);
-      routeRows.push(`| ${method.toUpperCase()} | \`${path}\` | JWT | ${path.startsWith('/api/v1/admin/') ? 'SUPER_ADMIN' : 'Authenticated'} | ${isMutation ? 'PASS: 401; no DB change' : 'PASS: 401'} | ${roleResult} | ${authorizedProof.has(key) ? `PASS: ${authorizedProof.get(key)}` : proof ? 'PASS: owner 200' : '—'} | ${proof ? `PASS: ${proof}` : 'Not assessed here'} | ${negative ? `PASS: ${negative}` : '—'} | scripts/verify-customer-http.ts | ${blockedReason(key)} |`);
+      routeRows.push(`| ${method.toUpperCase()} | \`${path}\` | JWT | ${path.startsWith('/api/v1/admin/') ? 'SUPER_ADMIN' : 'Authenticated'} | ${isMutation ? 'PASS: 401; no DB change' : 'PASS: 401'} | ${roleResult} | ${authorizedProof.has(key) ? `PASS: ${authorizedProof.get(key)}` : integrationProof.has(key) ? `CI: ${integrationProof.get(key)}` : proof ? 'PASS: owner 200' : '—'} | ${proof ? `PASS: ${proof}` : externalOwnership.has(key) ? `CI: ${externalOwnership.get(key)}` : integrationProof.has(key) && (chargingHttpProof.has(key) || reservationHttpProof.has(key)) ? `CI: ${integrationProof.get(key)}` : 'Not assessed here'} | ${negative ? `PASS: ${negative}` : '—'} | scripts/verify-customer-http.ts${integrationProof.has(key) ? `; ${integrationScript(key)}` : externalOwnership.has(key) ? '; scripts/verify-auth-http.ts' : ''} | ${blockedReason(key)} |`);
     }
   }
   assert.deepEqual(foundPublic, publicRoutes, 'Public route inventory differs from the approved list');
@@ -1057,6 +1116,7 @@ try {
     writeFileSync(process.env.SECURITY_MATRIX_OUTPUT, [
       '# Route Security Test Matrix', '',
       'Generated from the actual NestJS OpenAPI document by `scripts/verify-customer-http.ts`.',
+      'CI evidence references require the cited integration script to pass in the same workflow.',
       'PASS records only an assertion executed by the cited verification script.',
       'Rejected mutations compare digests of every application table before and after.',
       'Ownership and negative-input entries include route-specific database side-effect assertions.',

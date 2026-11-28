@@ -3,6 +3,9 @@ import 'reflect-metadata';
 import assert from 'node:assert/strict';
 import {createHash,randomBytes,randomUUID} from 'node:crypto';
 import pg from 'pg';
+import {Test} from '@nestjs/testing';
+import {ValidationPipe,VersioningType} from '@nestjs/common';
+import {FastifyAdapter,type NestFastifyApplication} from '@nestjs/platform-fastify';
 
 if(!/^ev_charger_reservations_verify(?:_[a-z0-9]+)?$/.test(process.env.DB_VERIFY_DATABASE??''))
   throw new Error('Use disposable reservation verification database');
@@ -16,6 +19,8 @@ try{
   await owner.query('GRANT SELECT,INSERT,UPDATE,DELETE ON ALL TABLES IN SCHEMA public TO ev_charger_app');
   await owner.query('GRANT USAGE,SELECT ON ALL SEQUENCES IN SCHEMA public TO ev_charger_app');
   process.env.DATABASE_URL=appUrl.toString();
+  process.env.AUTH_SIGNING_KEY_BASE64=randomBytes(32).toString('base64');
+  process.env.OTP_HASH_KEY_BASE64=randomBytes(32).toString('base64');
   process.env.OCPP_COMMAND_WORKER_ENABLED='true';
   process.env.OCPP_COMMAND_KEY_BASE64=randomBytes(32).toString('base64');
   const [{PrismaService},{ReservationsService},{OcppCommandOutbox},
@@ -458,6 +463,84 @@ try{
       (SELECT count(*)::int FROM wallet_transactions) AS wallets,
       (SELECT count(*)::int FROM invoice_settlements) AS settlements`);
     assert.deepEqual(totals.rows[0],{payments:0,wallets:0,settlements:0});
+    const [{AppModule},{OcppCommandWorker},{SessionTokenService},
+      {HttpExceptionFilter},{RejectNulPipe},{OTP_DELIVERY}]=await Promise.all([
+      import('../dist/app.module.js'),
+      import('../dist/modules/ocpp/ocpp-command-worker.service.js'),
+      import('../dist/modules/auth/session-tokens.js'),
+      import('../dist/common/http-exception.filter.js'),
+      import('../dist/common/reject-nul.pipe.js'),
+      import('../dist/modules/auth/auth.service.js'),
+    ]);
+    const module=await Test.createTestingModule({imports:[AppModule]})
+      .overrideProvider(OcppCommandWorker).useValue({})
+      .overrideProvider(OTP_DELIVERY).useValue({send:async()=>{throw new Error('OTP not used')}})
+      .compile();
+    const app=module.createNestApplication<NestFastifyApplication>(new FastifyAdapter());
+    app.setGlobalPrefix('api');
+    app.enableVersioning({type:VersioningType.URI,defaultVersion:'1'});
+    app.useGlobalPipes(new RejectNulPipe(),new ValidationPipe({whitelist:true,
+      forbidNonWhitelisted:true,transform:true}));
+    app.useGlobalFilters(new HttpExceptionFilter());
+    try{
+      await app.init();await app.getHttpAdapter().getInstance().ready();
+      const tokens=new SessionTokenService(prisma,
+        Buffer.from(process.env.AUTH_SIGNING_KEY_BASE64,'base64'));
+      const ownerToken=(await tokens.issue(user)).accessToken;
+      const otherToken=(await tokens.issue(other)).accessToken;
+      const request=(method:'GET'|'POST',path:string,token:string,payload?:object)=>
+        app.inject({method,url:`/api/v1${path}`,payload,
+          headers:{authorization:`Bearer ${token}`}});
+      const startMs=Math.ceil((Date.now()+5*60000)/300000)*300000;
+      const stationDate=new Date(startMs+330*60000).toISOString().slice(0,10);
+      const slots=await app.inject({method:'GET',url:
+        `/api/v1/stations/${stations[0]}/reservation-slots?date=${stationDate}`});
+      assert.equal(slots.statusCode,200,slots.body);
+      assert.equal(slots.json().data.stationId,stations[0]);
+      assert.ok(Array.isArray(slots.json().data.slots));
+      const bookingBody={evseId:evses[0]!,startsAt:new Date(startMs).toISOString(),
+        endsAt:new Date(startMs+300000).toISOString(),
+        idempotencyKey:'http-reservation-owner-123'};
+      const booked=await request('POST','/reservations',ownerToken,bookingBody);
+      assert.equal(booked.statusCode,201,booked.body);
+      const bookedId=booked.json().data.id as string;
+      assert.equal(booked.json().data.status,'PENDING');
+      const commandId=(await owner.query(`SELECT id FROM charger_commands
+        WHERE command_type='RESERVE' AND command_payload->>'reservationId'=$1`,
+        [bookedId])).rows[0].id as string;
+      const beforeDenied=(await owner.query(`SELECT
+        (SELECT count(*)::int FROM reservations) AS reservations,
+        (SELECT count(*)::int FROM charger_commands) AS commands,
+        (SELECT count(*)::int FROM outbox_events) AS outbox,
+        (SELECT count(*)::int FROM invoice_settlements) AS settlements`)).rows[0];
+      const overlap=await request('POST','/reservations',otherToken,
+        {...bookingBody,idempotencyKey:'http-reservation-overlap-123'});
+      assert.equal(overlap.statusCode,409,overlap.body);
+      assert.equal((await request('GET',`/reservations/${bookedId}`,otherToken)).statusCode,404);
+      assert.equal((await request('POST',`/reservations/${bookedId}/cancel`,otherToken)).statusCode,404);
+      assert.deepEqual((await owner.query(`SELECT
+        (SELECT count(*)::int FROM reservations) AS reservations,
+        (SELECT count(*)::int FROM charger_commands) AS commands,
+        (SELECT count(*)::int FROM outbox_events) AS outbox,
+        (SELECT count(*)::int FROM invoice_settlements) AS settlements`)).rows[0],beforeDenied);
+      assert.equal((await request('GET',`/reservations/${bookedId}`,ownerToken))
+        .json().data.status,'PENDING');
+      await commands.dispatch(commandId);
+      assert.equal((await request('GET',`/reservations/${bookedId}`,ownerToken))
+        .json().data.status,'CONFIRMED');
+      const cancelled=await request('POST',`/reservations/${bookedId}/cancel`,ownerToken);
+      assert.equal(cancelled.statusCode,200,cancelled.body);
+      assert.equal(cancelled.json().data.status,'CANCEL_REQUESTED');
+      const cancelId=(await owner.query(`SELECT id FROM charger_commands WHERE
+        command_type='CANCEL_RESERVATION' AND command_payload->>'reservationId'=$1`,
+        [bookedId])).rows[0].id as string;
+      await commands.dispatch(cancelId);
+      assert.equal((await request('GET',`/reservations/${bookedId}`,ownerToken))
+        .json().data.status,'CANCELLED');
+      assert.equal((await owner.query('SELECT count(*)::int AS n FROM invoices WHERE reservation_id=$1',
+        [bookedId])).rows[0].n,0);
+      console.log('PASS authenticated HTTP reservation booking, overlap, ownership and cancellation');
+    }finally{await app.close();}
     console.log('PASS FREE/PAID station reservations, 1.6/2.0.1 ReserveNow, fees, cancellation credit and concurrency');
   }finally{await prisma.onApplicationShutdown();}
 }finally{await owner.end();}
