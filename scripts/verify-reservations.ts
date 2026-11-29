@@ -84,7 +84,7 @@ try{
     const sent:Array<{device:string;version:string;action:string;payload:Record<string,unknown>}>=[];
     let rejectNextReserve=false,rejectNextCancel=false,
       timeoutNextReserve=false,timeoutNextCancel=false;
-    const gateway={localDeviceIds:()=>devices,
+    const gateway={localDeviceIds:()=>devices,readyLocalDeviceIds:()=>devices,
       isLocalChargerReady:()=>true,isLocalLeaseValid:async()=>true,
       sendCommand:async(device:string,version:string,action:string,
         payload:Record<string,unknown>)=>{

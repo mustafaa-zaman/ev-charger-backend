@@ -3,6 +3,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { Prisma } from '../../generated/prisma/client.js';
 import { PrismaService } from '../../database/prisma.service.js';
 import { OcppGatewayService } from './ocpp-gateway.service.js';
+import { OcppCommandNotSentError } from './ocpp-command-router.js';
 import type { OcppVersion } from './schema-validator.js';
 import { validOcpp16TransactionId } from './ocpp16-transaction-id.js';
 
@@ -239,15 +240,27 @@ export class OcppCommandOutbox {
     if (!Number.isInteger(limit) || limit < 1 || limit > 64) {
       throw new RangeError('Worker batch size must be 1-64');
     }
-    const localDeviceIds = this.gateway.localDeviceIds();
+    const localDeviceIds = this.gateway.readyLocalDeviceIds();
     if (!localDeviceIds.length) return 0;
-    const rows = await this.prisma.withPlatformTransaction((tx) =>
-      tx.chargerCommand.findMany({
-        where: {status:'PENDING',charging_device_id:{in:localDeviceIds}},
-        select: {id:true,charging_device_id:true,protocol_version:true},
-        orderBy: [{requested_at:'asc'},{id:'asc'}],
-        take: Math.min(limit * 8, 128),
-      }));
+    const devices=Prisma.join(localDeviceIds.map(id=>Prisma.sql`${id}::uuid`));
+    const perDevice=Math.max(1,Math.ceil(limit/localDeviceIds.length));
+    const rows=await this.prisma.withPlatformTransaction(tx=>tx.$queryRaw<Array<{
+      id:string;charging_device_id:string;protocol_version:string;
+    }>>`WITH pending AS (
+        SELECT id,charging_device_id,protocol_version,requested_at,
+          row_number() OVER (PARTITION BY charging_device_id ORDER BY requested_at,id) AS rn
+        FROM charger_commands WHERE status='PENDING'
+          AND charging_device_id IN (${devices})
+      ), last_work AS (
+        SELECT charging_device_id,max(updated_at) AS processed_at
+        FROM charger_commands WHERE status<>'PENDING'
+          AND charging_device_id IN (${devices}) GROUP BY charging_device_id
+      )
+      SELECT p.id,p.charging_device_id,p.protocol_version FROM pending p
+      LEFT JOIN last_work w ON w.charging_device_id=p.charging_device_id
+      WHERE p.rn<=${perDevice}
+      ORDER BY w.processed_at NULLS FIRST,p.rn,p.requested_at,p.id
+      LIMIT ${limit}`);
     let total = 0;
     for (const row of rows) {
       if (total >= limit) break;
@@ -405,19 +418,20 @@ export class OcppCommandOutbox {
         }});
       });
     } catch (error) {
+      const neverSent=error instanceof OcppCommandNotSentError;
       this.logger.warn({message:'Remote charger command requires reconciliation',
         errorType:error instanceof Error?error.name:'UnknownError'});
       await this.prisma.withPlatformTransaction(async (tx) => {
         const updated = await tx.chargerCommand.updateMany({
           where:{id:command.id,status:'SENDING'},data:{
-            status:'UNKNOWN', error_code:'COMMAND_OUTCOME_UNKNOWN',
+            status:'UNKNOWN', error_code:neverSent?'EXPIRED_BEFORE_SEND':'COMMAND_OUTCOME_UNKNOWN',
           },
         });
         if (updated.count) {
           await tx.outboxEvent.create({data:{
             aggregate_type:'CHARGER_COMMAND',aggregate_id:command.id,
             event_type:'OCPP_COMMAND_RECONCILIATION_REQUIRED',
-            payload:{commandId:command.id,reason:'COMMAND_OUTCOME_UNKNOWN'},
+            payload:{commandId:command.id,reason:neverSent?'EXPIRED_BEFORE_SEND':'COMMAND_OUTCOME_UNKNOWN'},
             occurred_at:new Date(),
           }});
         }
@@ -595,18 +609,20 @@ export class OcppCommandOutbox {
         }});
       });
     }catch(error){
+      const neverSent=error instanceof OcppCommandNotSentError;
       this.logger.warn({message:'Reservation command outcome uncertain',
         commandId,errorType:error instanceof Error?error.name:'UnknownError'});
       await this.prisma.withPlatformTransaction(async tx=>{
         const updated=await tx.chargerCommand.updateMany({
           where:{id:commandId,status:'SENDING'},
-          data:{status:'UNKNOWN',error_code:'COMMAND_OUTCOME_UNKNOWN'},
+          data:{status:'UNKNOWN',error_code:neverSent?'EXPIRED_BEFORE_SEND':'COMMAND_OUTCOME_UNKNOWN'},
         });
         if(updated.count)await tx.outboxEvent.create({data:{
           aggregate_type:'CHARGER_COMMAND',aggregate_id:commandId,
           event_type:'OCPP_COMMAND_RECONCILIATION_REQUIRED',
           payload:{commandId,reservationId:payload.reservationId,
-            reason:'RESERVATION_COMMAND_OUTCOME_UNKNOWN'},occurred_at:new Date(),
+            reason:neverSent?'EXPIRED_BEFORE_SEND':'RESERVATION_COMMAND_OUTCOME_UNKNOWN'},
+          occurred_at:new Date(),
         }});
       });
     }
@@ -620,6 +636,7 @@ export class OcppCommandOutbox {
           {status:'SENDING',sent_at:{lt:new Date(now.getTime()-60_000)}},
           {status:'PENDING',expires_at:{lt:now}},
         ]},
+        orderBy:[{requested_at:'asc'},{id:'asc'}],
         take:100,select:{id:true,status:true},
       });
       for (const row of stale) {

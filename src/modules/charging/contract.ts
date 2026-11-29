@@ -41,7 +41,10 @@ interface ChargerEvidenceBase {
   sessionId: string;
   port: ChargingPort;
   occurredAt: Date;
+  meterMeasuredAt?: Date;
   source: 'SIMULATOR' | 'OCPP_1_6J' | 'OCPP_2_0_1';
+  /** Digest of the authenticated raw protocol request, never the credential itself. */
+  requestFingerprint?: string;
 }
 
 export type ChargerEvidence =

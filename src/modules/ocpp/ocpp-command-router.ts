@@ -26,6 +26,7 @@ const centralActions: Record<OcppVersion, ReadonlySet<string>> = {
 };
 
 export class OcppCommandUnavailableError extends Error {}
+export class OcppCommandNotSentError extends OcppCommandUnavailableError {}
 export class OcppCommandTimeoutError extends Error {}
 export class OcppCommandProtocolError extends Error {}
 export class OcppRemoteCommandError extends Error {
@@ -39,11 +40,22 @@ interface PendingCommand {
   reject(reason: Error): void;
 }
 
+interface QueuedCommand {
+  id: string;
+  action: string;
+  frame: string;
+  timeoutMs: number;
+  timeout: ReturnType<typeof setTimeout>;
+  resolve(value: Record<string, unknown>): void;
+  reject(reason: Error): void;
+}
+
 interface ConnectionState {
   socket: WebSocket;
   version: OcppVersion;
   booted: boolean;
   pending: Map<string, PendingCommand>;
+  queue: QueuedCommand[];
   expired: Set<string>;
 }
 
@@ -56,13 +68,19 @@ export class OcppCommandRouter {
   connected(deviceId: string, version: OcppVersion, socket: WebSocket): void {
     const previous = this.states.get(deviceId);
     if (previous) this.rejectAll(previous, new OcppCommandUnavailableError('Charger connection replaced'));
-    this.states.set(deviceId, { socket, version, booted: false, pending: new Map(), expired: new Set() });
+    this.states.set(deviceId, { socket, version, booted: false,
+      pending: new Map(), queue: [], expired: new Set() });
   }
 
   ready(deviceId: string, version: OcppVersion): boolean {
     const state = this.states.get(deviceId);
     return !!state && state.booted && state.version === version &&
       state.socket.readyState === WebSocket.OPEN;
+  }
+
+  readyDeviceIds(): string[] {
+    return [...this.states].filter(([id,state])=>this.ready(id,state.version))
+      .map(([id])=>id);
   }
 
   bootAccepted(deviceId: string, socket: WebSocket): void {
@@ -96,7 +114,7 @@ export class OcppCommandRouter {
     if (!Number.isInteger(timeoutMs) || timeoutMs < 50 || timeoutMs > 60_000) {
       throw new RangeError('Command timeout must be 50-60000 milliseconds');
     }
-    if (state.pending.size >= MAX_PENDING_PER_CHARGER) {
+    if (state.pending.size + state.queue.length >= MAX_PENDING_PER_CHARGER) {
       throw new OcppCommandUnavailableError('Too many outstanding charger commands');
     }
     // Strict version-specific validation before anything is sent to the charger.
@@ -105,22 +123,43 @@ export class OcppCommandRouter {
     const frame = JSON.stringify([2, messageId, action, payload]);
     return new Promise<Record<string, unknown>>((resolve, reject) => {
       const timeout = setTimeout(() => {
-        if (!state.pending.delete(messageId)) return;
-        this.rememberExpired(state, messageId);
-        reject(new OcppCommandTimeoutError('Charger command timed out; physical outcome is unknown'));
-      }, timeoutMs);
+        const index=state.queue.findIndex(job=>job.id===messageId);
+        if(index<0)return;
+        state.queue.splice(index,1);
+        reject(new OcppCommandNotSentError('Charger command expired in queue before sending'));
+      },timeoutMs);
       timeout.unref();
-      state.pending.set(messageId, { action, timeout, resolve, reject });
-      try {
-        state.socket.send(frame, (error?: Error) => {
-          if (error) this.failOne(state, messageId,
-            new OcppCommandUnavailableError('Charger command could not be sent'));
-        });
-      } catch {
-        this.failOne(state, messageId,
-          new OcppCommandUnavailableError('Charger command could not be sent'));
-      }
+      state.queue.push({id:messageId,action,frame,timeoutMs,timeout,resolve,reject});
+      this.pump(state);
     });
+  }
+
+  private pump(state: ConnectionState): void {
+    if(state.pending.size || !state.queue.length)return;
+    const job=state.queue.shift()!;
+    clearTimeout(job.timeout);
+    if(!state.booted || state.socket.readyState!==WebSocket.OPEN){
+      job.reject(new OcppCommandNotSentError('Charger disconnected before command was sent'));
+      this.pump(state);
+      return;
+    }
+    const timeout=setTimeout(()=>{
+      if(!state.pending.delete(job.id))return;
+      this.rememberExpired(state,job.id);
+      job.reject(new OcppCommandTimeoutError('Charger command timed out; physical outcome is unknown'));
+      this.pump(state);
+    },job.timeoutMs);
+    timeout.unref();
+    state.pending.set(job.id,{action:job.action,timeout,resolve:job.resolve,reject:job.reject});
+    try{
+      state.socket.send(job.frame,(error?:Error)=>{
+        if(error)this.failOne(state,job.id,
+          new OcppCommandUnavailableError('Charger command write outcome is unknown'));
+      });
+    }catch{
+      this.failOne(state,job.id,
+        new OcppCommandUnavailableError('Charger command write outcome is unknown'));
+    }
   }
 
   receiveResponse(deviceId: string, socket: WebSocket, frame: ResponseFrame): boolean {
@@ -132,6 +171,7 @@ export class OcppCommandRouter {
     clearTimeout(pending.timeout);
     if (frame.type === 'CALLERROR') {
       pending.reject(new OcppRemoteCommandError(frame.code));
+      this.pump(state);
       return true;
     }
     try {
@@ -142,6 +182,7 @@ export class OcppCommandRouter {
       return true;
     }
     pending.resolve(frame.payload as Record<string, unknown>);
+    this.pump(state);
     return true;
   }
 
@@ -151,9 +192,14 @@ export class OcppCommandRouter {
     state.pending.delete(id);
     clearTimeout(pending.timeout);
     pending.reject(reason);
+    this.pump(state);
   }
 
   private rejectAll(state: ConnectionState, reason: Error): void {
+    for(const job of state.queue.splice(0)){
+      clearTimeout(job.timeout);
+      job.reject(new OcppCommandNotSentError(reason.message));
+    }
     for (const id of [...state.pending.keys()]) this.failOne(state, id, reason);
     state.expired.clear();
     state.booted = false;

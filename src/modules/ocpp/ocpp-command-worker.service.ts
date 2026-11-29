@@ -5,6 +5,7 @@ import { ChargingInvoiceAccrualService } from '../charging/charging-invoice-accr
 import { ReservationsService } from '../reservations/reservations.service.js';
 import { OcppOperationsService } from './ocpp-operations.service.js';
 import { OcppConnectionLeaseService } from './ocpp-connection-lease.service.js';
+import { OcppGatewayService } from './ocpp-gateway.service.js';
 
 // Opt-in to avoid multiple instances sending on a shared queue before
 // production-grade per-charger ownership and worker coordination is configured.
@@ -21,6 +22,7 @@ export class OcppCommandWorker implements OnModuleInit, OnModuleDestroy {
     private readonly invoices: ChargingInvoiceAccrualService,
     private readonly operations: OcppOperationsService,
     private readonly leases: OcppConnectionLeaseService,
+    private readonly gateway: OcppGatewayService,
     private readonly reservations: ReservationsService) {}
 
   onModuleInit(): void {
@@ -56,6 +58,7 @@ export class OcppCommandWorker implements OnModuleInit, OnModuleDestroy {
       await this.outbox.drainLocalPending(16);
       await this.sessions.scan(40);
       await this.sessions.recoverMissingMeters(40);
+      await this.gateway.reconcilePending201(40);
       await this.invoices.recoverMissing(30);
       await this.reservations.reconcile(40);
       await this.reservations.remind(40);

@@ -14,7 +14,8 @@ export class ChargingEvidenceStore {
 
   async ingest(evidence: ChargerEvidence): Promise<void> {
     if (!evidence.eventKey || evidence.eventKey.length > 200 ||
-        !Number.isFinite(evidence.occurredAt.getTime())) {
+        !Number.isFinite(evidence.occurredAt.getTime()) ||
+        (evidence.meterMeasuredAt && !Number.isFinite(evidence.meterMeasuredAt.getTime()))) {
       throw new UnmatchedChargingEvidenceError('Invalid evidence key or timestamp');
     }
     const meter = 'meterWh' in evidence && evidence.meterWh !== undefined ?
@@ -39,14 +40,16 @@ export class ChargingEvidenceStore {
       const prior = await tx.chargingSessionEvent.findMany({
         where: { charging_session_id: session.id, event_data: {
           path: ['eventKey'], equals: evidence.eventKey,
-        } }, select: { event_data: true }, take: 2,
+        } }, select: { event_data: true, occurred_at:true }, take: 2,
       });
       if (prior.length) {
         if (prior.length > 1) throw new UnmatchedChargingEvidenceError('Ambiguous evidence replay');
         const data = prior[0]!.event_data as Record<string, unknown>;
         if (data.type !== evidence.type || data.protocolTransactionId !==
           ('protocolTransactionId' in evidence ? evidence.protocolTransactionId ?? null : null) ||
-          data.meterWh !== (meter?.toString() ?? null)) {
+          data.meterWh !== (meter?.toString() ?? null) ||
+          (evidence.requestFingerprint && data.requestFingerprint !== evidence.requestFingerprint) ||
+          prior[0]!.occurred_at.getTime() !== evidence.occurredAt.getTime()) {
           throw new UnmatchedChargingEvidenceError('Evidence key reused with changed data');
         }
         return;
@@ -104,20 +107,19 @@ export class ChargingEvidenceStore {
         select: { measured_at: true, value: true },
         orderBy: [{ measured_at: 'desc' }, { id: 'desc' }],
       });
-      if ((prev && !prev.value.isInteger()) ||
-          (session.start_meter_wh && !session.start_meter_wh.isInteger())) {
-        throw new UnmatchedChargingEvidenceError('Fractional Wh register is unsupported');
-      }
-      if (meter !== undefined && (meter < 0n ||
-          (prev && (meter < BigInt(prev.value.toFixed(0)) ||
-            evidence.occurredAt < prev.measured_at)) ||
-          (session.start_meter_wh && meter < BigInt(session.start_meter_wh.toFixed(0))))) {
+      if (meter !== undefined && (meter.lt(0) ||
+          (prev && (meter.lt(prev.value) ||
+            (evidence.meterMeasuredAt ?? evidence.occurredAt) < prev.measured_at)) ||
+          (session.start_meter_wh && meter.lt(session.start_meter_wh)))) {
         throw new UnmatchedChargingEvidenceError('Stale or decreasing energy reading');
       }
       // A valid OCPP transaction end does not necessarily contain a meter.
       // Physically complete the session but keep its billing evidence NULL
       // until a verified final register can be reconciled.
-      const billableMeter = session.start_meter_wh !== null && meter !== undefined;
+      const energyDifference=session.start_meter_wh !== null && meter !== undefined ?
+        meter.minus(session.start_meter_wh) : undefined;
+      const billableMeter=energyDifference!==undefined &&
+        energyDifference.gte(0) && energyDifference.decimalPlaces()<=3;
       const updates: Prisma.ChargingSessionUpdateInput = { status: decision.status };
       if (evidence.type === 'TRANSACTION_STARTED') {
         updates.protocol_transaction_id = evidence.protocolTransactionId;
@@ -131,11 +133,10 @@ export class ChargingEvidenceStore {
         // both boundaries are established from physical evidence.
         if (meter !== undefined) updates.end_meter_wh = meter.toString();
         if (billableMeter) {
-          const baseline = BigInt(session.start_meter_wh!.toFixed(0));
-          const energyWh = meter! - baseline;
-          if (energyWh < 0n) throw new UnmatchedChargingEvidenceError('Negative delivered energy');
+          const energyWh=energyDifference!;
+          if (energyWh.lt(0)) throw new UnmatchedChargingEvidenceError('Negative delivered energy');
           updates.end_meter_wh = meter!.toString();
-          updates.energy_kwh = new Prisma.Decimal(energyWh.toString()).div(1000);
+          updates.energy_kwh = energyWh.div(1000);
         }
         if (session.started_at) {
           const duration = evidence.occurredAt.getTime() - session.started_at.getTime();
@@ -189,6 +190,7 @@ export class ChargingEvidenceStore {
         new_status: decision.status,
         event_data: { eventKey: evidence.eventKey, type: evidence.type,
           protocolTransactionId: transactionId ?? null, meterWh: meter?.toString() ?? null,
+          requestFingerprint: evidence.requestFingerprint ?? null,
           requiresReconciliation: decision.requiresReconciliation } as Prisma.InputJsonValue,
         occurred_at: evidence.occurredAt, source: evidence.source,
       } });
@@ -197,7 +199,8 @@ export class ChargingEvidenceStore {
           organization_id: session.organization_id, charging_session_id: session.id,
           charging_device_id: session.charging_device_id, station_id: session.station_id,
           evse_id: session.evse_id, connector_id: session.connector_id,
-          measured_at: evidence.occurredAt, measurand: 'Energy.Active.Import.Register',
+          measured_at: evidence.meterMeasuredAt ?? evidence.occurredAt,
+          measurand: 'Energy.Active.Import.Register',
           value: meter.toString(), unit: 'Wh', source_protocol: evidence.source,
           source_message_key: evidence.eventKey,
         } });
@@ -205,10 +208,13 @@ export class ChargingEvidenceStore {
     });
   }
 
-  private parseWh(value: string): bigint {
-    if (!/^(0|[1-9]\d*)$/.test(value)) {
-      throw new UnmatchedChargingEvidenceError('Cumulative meter must be whole nonnegative Wh');
+  private parseWh(value: string): Prisma.Decimal {
+    if (!/^(0|[1-9]\d*)(?:\.\d+)?$/.test(value)) {
+      throw new UnmatchedChargingEvidenceError('Invalid cumulative meter');
     }
-    return BigInt(value);
+    const meter=new Prisma.Decimal(value);
+    if(meter.decimalPlaces()>6 || meter.gte('100000000000000'))
+      throw new UnmatchedChargingEvidenceError('Cumulative meter exceeds storage precision');
+    return meter;
   }
 }

@@ -252,19 +252,16 @@ export class ChargingReconciliationService {
             (m.source_protocol==='2.0.1'||m.source_protocol==='OCPP_2_0_1') &&
             m.measured_at.getTime()>=session.started_at!.getTime() &&
             m.measured_at.getTime()<=session.stopped_at!.getTime() &&
-            m.value.isInteger() && m.value.gte(0));
-          const distinct=[...new Set(eligible.map(m=>m.value.toFixed(0)))];
-          return distinct.length===1?BigInt(distinct[0]!):null;
+            m.value.gte(0));
+          const distinct=[...new Set(eligible.map(m=>m.value.toString()))];
+          return distinct.length===1?new Prisma.Decimal(distinct[0]!):null;
         };
         const start=missingStart?candidatesFor('Transaction.Begin'):
-          (session.start_meter_wh!.isInteger()?
-            BigInt(session.start_meter_wh!.toFixed(0)):null);
+          session.start_meter_wh;
         const end=missingEnd?candidatesFor('Transaction.End'):
-          (session.end_meter_wh!.isInteger()?
-            BigInt(session.end_meter_wh!.toFixed(0)):null);
-        if(start===null || end===null || end<start)return false;
-        if(meters.some(m=>!m.value.isInteger() || m.value.lt(start.toString()) ||
-          m.value.gt(end.toString()) ||
+          session.end_meter_wh;
+        if(start===null || end===null || end.lt(start))return false;
+        if(meters.some(m=>m.value.lt(start) || m.value.gt(end) ||
           m.measured_at < session.started_at! ||
           m.measured_at > session.stopped_at!))return false;
         // A prior invoice or issued settlement is never silently repriced.
@@ -272,7 +269,8 @@ export class ChargingReconciliationService {
           charging_session_id:session.id,
         },select:{id:true}});
         if(invoice)return false;
-        const energyWh=end-start;
+        const energyWh=end.minus(start);
+        if(energyWh.decimalPlaces()>3)return false;
         const duration=Math.floor((session.stopped_at.getTime()-
           session.started_at.getTime())/1000);
         if(duration<0)return false;
@@ -280,7 +278,7 @@ export class ChargingReconciliationService {
           ...(missingStart?{start_meter_wh:start.toString()}:{}),
           ...(missingEnd?{end_meter_wh:end.toString()}:{}),
           ...(session.duration_seconds===null?{duration_seconds:BigInt(duration)}:{}),
-          energy_kwh:new Prisma.Decimal(energyWh.toString()).div(1000),
+          energy_kwh:energyWh.div(1000),
         }});
         const now=new Date();
         await tx.chargingSessionEvent.create({data:{

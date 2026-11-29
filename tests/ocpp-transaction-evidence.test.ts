@@ -1,17 +1,19 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
-  energyWh, InvalidMeterEvidenceError, normalizeMeterValues16, normalizeMeterValues201, normalizeTransactionEvent201,
+  energyWh, InvalidMeterEvidenceError, normalizeMeterValues16, normalizeMeterValues201,
+  normalizeTransactionEvent201, transactionBoundary201,
 } from '../src/modules/ocpp/transaction-evidence.js';
 
 test('energy values preserve Wh exactly and reject unsupported precision', () => {
-  assert.equal(energyWh('1.234', 'kWh'), 1234n);
-  assert.equal(energyWh('1234', 'Wh'), 1234n);
-  assert.equal(energyWh('0.1230', 'kWh'), 123n);
-  for (const value of ['-1', 'NaN', '0.0001', 'Infinity']) {
+  assert.equal(energyWh('1.234', 'kWh').toString(), '1234');
+  assert.equal(energyWh('1234', 'Wh').toString(), '1234');
+  assert.equal(energyWh('0.1230', 'kWh').toString(), '123');
+  for (const value of ['-1', 'NaN', 'Infinity']) {
     assert.throws(() => energyWh(value, 'Wh'), InvalidMeterEvidenceError);
   }
-  assert.throws(() => energyWh('0.0001', 'kWh'), InvalidMeterEvidenceError);
+  assert.equal(energyWh('0.0001', 'kWh').toString(),'0.1');
+  assert.throws(() => energyWh('0.0000001', 'Wh'), InvalidMeterEvidenceError);
   assert.throws(() => energyWh('1', 'J'), InvalidMeterEvidenceError);
 });
 
@@ -24,9 +26,45 @@ test('1.6 MeterValues selects only cumulative energy and retains transaction ide
     ] }],
   });
   assert.equal(event.transactionId, '42');
-  assert.deepEqual(event.samples.map((v) => v.meterWh), [1250n]);
-  assert.throws(() => normalizeMeterValues16({ connectorId: 0, meterValue: [] }),
+  assert.deepEqual(event.samples.map((v) => v.meterWh.toString()), ['1250']);
+  assert.equal(normalizeMeterValues16({connectorId:0,meterValue:[]}).connectorNumber,0);
+  assert.equal(normalizeMeterValues16({connectorId:1,meterValue:[]}).transactionId,undefined);
+  assert.throws(() => normalizeMeterValues16({ connectorId: -1, meterValue: [] }),
     InvalidMeterEvidenceError);
+  assert.throws(() => normalizeMeterValues16({ connectorId: 1,transactionId:0,meterValue: [] }),
+    InvalidMeterEvidenceError);
+});
+
+test('2.0.1 energy multipliers normalize to exact whole Wh within storage bounds',()=>{
+  assert.equal(energyWh('25','Wh',3).toString(),'25000');
+  assert.equal(energyWh('12.5','kWh').toString(),'12500');
+  assert.equal(energyWh('12500','Wh',-2).toString(),'125');
+  assert.equal(energyWh('12500','Wh',-3).toString(),'12.5');
+  assert.throws(()=>energyWh('1','Wh',13),InvalidMeterEvidenceError);
+  assert.throws(()=>energyWh('100000000000000','Wh'),InvalidMeterEvidenceError);
+});
+
+test('2.0.1 boundary selection uses context, not array order or phase registers',()=>{
+  const at=new Date('2026-11-23T00:00:00Z');
+  const later=new Date('2026-11-23T01:00:00Z');
+  const samples=[
+    {reportedAt:later,meterWh:energyWh('2000'),context:'Sample.Periodic'},
+    {reportedAt:at,meterWh:energyWh('1000'),context:'Transaction.Begin'},
+  ];
+  assert.equal(transactionBoundary201(samples,'Started'),samples[1]);
+  assert.equal(transactionBoundary201(samples,'Ended'),undefined);
+  assert.throws(()=>transactionBoundary201([
+    {reportedAt:at,meterWh:energyWh('1000'),context:'Transaction.End'},
+    {reportedAt:later,meterWh:energyWh('2000'),context:'Transaction.End'},
+  ],'Ended'),InvalidMeterEvidenceError);
+  const normalized=normalizeTransactionEvent201({
+    eventType:'Started',timestamp:at.toISOString(),triggerReason:'RemoteStart',seqNo:0,
+    transactionInfo:{transactionId:'tx-boundary'},meterValue:[{timestamp:at.toISOString(),
+      sampledValue:[{value:1,context:'Transaction.Begin'},
+        {value:2,phase:'L1',context:'Sample.Periodic'}]}],
+  });
+  assert.equal(normalized.samples.length,1);
+  assert.equal(normalized.samples[0]!.context,'Transaction.Begin');
 });
 
 test('2.0.1 TransactionEvent extracts stable transaction, sequence and meter evidence', () => {
@@ -40,7 +78,7 @@ test('2.0.1 TransactionEvent extracts stable transaction, sequence and meter evi
   assert.equal(event.transactionId, 'tx-17');
   assert.equal(event.sequenceNumber, 3);
   assert.equal(event.evseNumericId, 2);
-  assert.equal(event.samples[0]!.meterWh, 12345n);
+  assert.equal(event.samples[0]!.meterWh.toString(), '12345');
   assert.throws(() => normalizeTransactionEvent201({
     eventType: 'Updated', timestamp: '2026-11-23T00:00:00Z', triggerReason: 'MeterValuePeriodic',
     seqNo: 4, transactionInfo: { transactionId: 'tx-17' },
@@ -76,7 +114,7 @@ test('2.0.1 standalone MeterValues accepts EVSE 0 as non-session telemetry', () 
       sampledValue:[{value:1.45,unitOfMeasure:{unit:'kWh'}}]}],
   });
   assert.equal(measured.evseNumericId,0);
-  assert.equal(measured.samples[0]!.meterWh,1450n);
+  assert.equal(measured.samples[0]!.meterWh.toString(),'1450');
   assert.throws(()=>normalizeMeterValues201({evseId:-1,meterValue:[]}),
     InvalidMeterEvidenceError);
 });

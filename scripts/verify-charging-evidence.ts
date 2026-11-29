@@ -7,6 +7,7 @@ import pg from 'pg';
 import { Test } from '@nestjs/testing';
 import { ValidationPipe, VersioningType } from '@nestjs/common';
 import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
+import { Prisma } from '../src/generated/prisma/client.js';
 
 if (!/^ev_charger_charging_verify(?:_[a-z0-9]+)?$/.test(process.env.DB_VERIFY_DATABASE ?? '')) {
   throw new Error('Use the disposable charging verification database');
@@ -197,7 +198,7 @@ try {
     process.env.OCPP_COMMAND_KEY_BASE64=randomBytes(32).toString('base64');
     const { OcppCommandOutbox } = await import('../dist/modules/ocpp/ocpp-command-outbox.service.js');
     const calls:{action:string;payload:unknown}[]=[];
-    const gateway={localDeviceIds:()=>[ids.device],
+    const gateway={localDeviceIds:()=>[ids.device],readyLocalDeviceIds:()=>[ids.device],
       isLocalChargerReady:(_device:string,_version:string)=>true,
       isLocalLeaseValid:async (_device:string,_version:string)=>true,
       sendCommand:async (_device:string,_version:string,action:string,payload:unknown)=>{
@@ -537,18 +538,18 @@ try {
     });
     const endRaw=meterRaw(gapEnd,1250,'Transaction.End');
     await meterRepo.recordMeterEvidence(gapIdentity,'late-end-201','TransactionEvent',
-      endRaw,{protocolTransactionId:gapTx,samples:[{reportedAt:gapEnd,meterWh:1250n}]});
+      endRaw,{protocolTransactionId:gapTx,samples:[{reportedAt:gapEnd,meterWh:new Prisma.Decimal(1250)}]});
     assert.equal(await rejected.recoverMissingMeters(),0);
     assert.equal((await owner.query('SELECT count(*)::int AS count FROM invoices WHERE charging_session_id=$1',
       [gapSession])).rows[0].count,0);
     const badRaw=meterRaw(gapStart,200,'Sample.Periodic');
     await assert.rejects(meterRepo.recordMeterEvidence(
       gapIdentity,'unverified-boundary-201','TransactionEvent',badRaw,{
-        protocolTransactionId:gapTx,samples:[{reportedAt:gapStart,meterWh:200n}],
+        protocolTransactionId:gapTx,samples:[{reportedAt:gapStart,meterWh:new Prisma.Decimal(200)}],
       }),/boundary evidence/);
     const beginRaw=meterRaw(gapStart,100,'Transaction.Begin');
     await meterRepo.recordMeterEvidence(gapIdentity,'late-begin-201','TransactionEvent',
-      beginRaw,{protocolTransactionId:gapTx,samples:[{reportedAt:gapStart,meterWh:100n}]});
+      beginRaw,{protocolTransactionId:gapTx,samples:[{reportedAt:gapStart,meterWh:new Prisma.Decimal(100)}]});
     assert.equal(await rejected.recoverMissingMeters(),1);
     assert.equal(await rejected.recoverMissingMeters(),0);
     assert.equal((await metrics.snapshot()).completedUnbilledMeterSessions,0);
@@ -639,7 +640,7 @@ try {
     ] as const){
       await meterRepo.recordMeterEvidence(gapIdentity,key,'TransactionEvent',
         fairMeter(at,wh,context),{protocolTransactionId:fairTx,
-          samples:[{reportedAt:at,meterWh:BigInt(wh)}]});
+          samples:[{reportedAt:at,meterWh:new Prisma.Decimal(wh)}]});
     }
     const meterRace=await Promise.all([
       rejected.recoverMissingMeters(40),

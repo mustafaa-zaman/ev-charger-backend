@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import WebSocket from 'ws';
 import { OcppSchemaValidator } from '../src/modules/ocpp/schema-validator.js';
-import { OcppCommandRouter, OcppCommandUnavailableError } from
+import { OcppCommandRouter, OcppCommandNotSentError, OcppCommandUnavailableError } from
   '../src/modules/ocpp/ocpp-command-router.js';
 
 function fakeSocket(): WebSocket {
@@ -46,5 +46,55 @@ test('replacing a charger socket invalidates old pending commands and requires n
   assert.equal(router.ready('charger-b','1.6J'),true);
   router.disconnected('charger-b',original); // displaced close must not tear down successor.
   assert.equal(router.ready('charger-b','1.6J'),true);
+  router.shutdown();
+});
+
+test('outgoing CALLs serialize per charger while independent chargers progress', async()=>{
+  const router=new OcppCommandRouter(new OcppSchemaValidator());
+  const sentA:string[]=[],sentB:string[]=[];
+  const socketA={readyState:WebSocket.OPEN,
+    send:(raw:string,done:(error?:Error)=>void)=>{sentA.push(raw);done();},close:()=>{}} as unknown as WebSocket;
+  const socketB={readyState:WebSocket.OPEN,
+    send:(raw:string,done:(error?:Error)=>void)=>{sentB.push(raw);done();},close:()=>{}} as unknown as WebSocket;
+  router.connected('a','1.6J',socketA);router.bootAccepted('a',socketA);
+  router.connected('b','1.6J',socketB);router.bootAccepted('b',socketB);
+  const first=router.sendCommand('a','1.6J','Reset',{type:'Soft'});
+  const second=router.sendCommand('a','1.6J','Reset',{type:'Hard'});
+  const independent=router.sendCommand('b','1.6J','Reset',{type:'Soft'});
+  assert.equal(sentA.length,1);
+  assert.equal(sentB.length,1);
+  assert.deepEqual(router.readyDeviceIds().sort(),['a','b']);
+  const firstId=JSON.parse(sentA[0]!)[1] as string;
+  assert.equal(router.receiveResponse('a',socketA,{type:'CALLRESULT',messageId:firstId,
+    payload:{status:'Accepted'}}),true);
+  assert.deepEqual(await first,{status:'Accepted'});
+  assert.equal(sentA.length,2);
+  const secondId=JSON.parse(sentA[1]!)[1] as string;
+  assert.equal(router.receiveResponse('a',socketA,{type:'CALLERROR',messageId:secondId,
+    code:'NotSupported',description:'No',details:{}}),true);
+  await assert.rejects(second,/CALLERROR/);
+  const otherId=JSON.parse(sentB[0]!)[1] as string;
+  router.receiveResponse('b',socketB,{type:'CALLRESULT',messageId:otherId,
+    payload:{status:'Accepted'}});
+  assert.deepEqual(await independent,{status:'Accepted'});
+  router.shutdown();
+});
+
+test('a queued CALL can expire before any socket write and is never sent',async()=>{
+  const router=new OcppCommandRouter(new OcppSchemaValidator());
+  const sent:string[]=[];
+  const socket={readyState:WebSocket.OPEN,
+    send:(raw:string,done:(error?:Error)=>void)=>{sent.push(raw);done();},
+    close:()=>{}} as unknown as WebSocket;
+  router.connected('charger','1.6J',socket);router.bootAccepted('charger',socket);
+  const first=router.sendCommand('charger','1.6J','Reset',{type:'Soft'},500);
+  const queued=router.sendCommand('charger','1.6J','Reset',{type:'Hard'},50);
+  await assert.rejects(queued,OcppCommandNotSentError);
+  assert.equal(sent.length,1);
+  const id=JSON.parse(sent[0]!)[1] as string;
+  router.receiveResponse('charger',socket,{type:'CALLRESULT',messageId:id,
+    payload:{status:'Accepted'}});
+  assert.deepEqual(await first,{status:'Accepted'});
+  assert.equal(sent.length,1);
   router.shutdown();
 });

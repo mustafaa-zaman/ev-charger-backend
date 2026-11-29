@@ -76,8 +76,9 @@ export class OcppDeviceRepository {
 
   /** Protected transaction audit. No raw charger idTag/idToken is stored. */
   async recordTransaction(identity: ChargerIdentity, action:string,
-    messageId:string, raw:unknown):Promise<void> {
-    const protectedPayload=sanitizedOcppAudit(raw);
+    messageId:string, raw:unknown, fromPending=false,
+    response:Record<string,unknown>={},status:'PROCESSED'|'REJECTED'='PROCESSED'):Promise<void> {
+    const protectedPayload={...(sanitizedOcppAudit(raw) as {fingerprint:string}),response};
     await this.prisma.withPlatformTransaction(async tx=>{
       await tx.$queryRaw`SELECT 1 FROM (
         SELECT pg_advisory_xact_lock(hashtextextended(
@@ -85,18 +86,24 @@ export class OcppDeviceRepository {
       ) AS locked`;
       const old=await tx.chargerEvent.findFirst({where:{
         charging_device_id:identity.id,action,message_id:messageId,direction:'IN',
-      },select:{payload:true}});
+      },select:{id:true,payload:true,processing_status:true}});
       if (old) {
+        if(fromPending){
+          if(old.processing_status==='PENDING')await tx.chargerEvent.update({where:{id:old.id},
+            data:{processing_status:'PROCESSED',processed_at:new Date(),error:null}});
+          return;
+        }
         const previous=old.payload as {fingerprint?:string};
-        if (previous.fingerprint!==(protectedPayload as {fingerprint:string}).fingerprint)
+        if (previous.fingerprint!==protectedPayload.fingerprint)
           throw new Error('Raw OCPP event replay mismatch');
         return;
       }
       await tx.chargerEvent.create({data:{
         organization_id:identity.organizationId,charging_device_id:identity.id,
         protocol_version:identity.version,action,message_id:messageId,
-        direction:'IN',payload:protectedPayload,received_at:new Date(),
-        processed_at:new Date(),processing_status:'PROCESSED',
+        direction:'IN',payload:protectedPayload as Prisma.InputJsonValue,received_at:new Date(),
+        processed_at:new Date(),processing_status:status,
+        ...(status==='REJECTED'?{error:'INVALID_OR_UNAUTHORIZED_TRANSACTION_EVIDENCE'}:{}),
       }});
     });
   }
