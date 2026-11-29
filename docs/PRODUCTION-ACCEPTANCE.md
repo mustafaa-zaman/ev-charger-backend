@@ -28,6 +28,9 @@ must be reviewed/merged manually, and must not be deployed automatically.
   capture remain future integrations; existing schema is retained.
 
 ## Software acceptance — gated by latest CI
+- [x] Local disposable PostGIS regression: 1.6J/2.0.1 replay, UNKNOWN start,
+  out-of-order and late transaction evidence, boundary meters, multiplier,
+  reservation physical activation and recovery. See the [12-finding audit](OCPP-REFERENCE-COVERAGE.md#final-audit-of-pr-6-transaction-handling).
 - [ ] Latest PR head CI green (typecheck, lint, build, schema, Postgres migrations)
 - [ ] Clear every applicable route in `SECURITY-TEST-MATRIX.md` with authenticated
   ownership, adverse input and rejected-write database integrity evidence.

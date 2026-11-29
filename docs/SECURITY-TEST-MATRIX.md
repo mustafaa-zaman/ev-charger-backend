@@ -143,3 +143,8 @@ Routes: 125; anonymous denials: 105; admin role denials: 52; full gate PASS: 125
 | PATCH | `/api/v1/admin/support/tickets/{id}` | JWT | SUPER_ADMIN | PASS: 401; no DB change | PASS: customer 403; no DB change | PASS: Super Admin action persisted with 1 attributed audit row(s) | PASS: Customer role denied without database or audit changes | PASS: Invalid resource UUID rejected before action | scripts/verify-customer-http.ts | PASS: Admin mutation, role denial, adversarial input and audit integrity |
 | POST | `/api/v1/admin/support/tickets/{id}/messages` | JWT | SUPER_ADMIN | PASS: 401; no DB change | PASS: customer 403; no DB change | PASS: Super Admin action persisted with 1 attributed audit row(s) | PASS: Customer role denied without database or audit changes | PASS: Invalid resource UUID rejected before action | scripts/verify-customer-http.ts | PASS: Admin mutation, role denial, adversarial input and audit integrity |
 | GET | `/api/v1/admin/audit-logs` | JWT | SUPER_ADMIN | PASS: 401 | PASS: customer 403 | PASS: Super Admin 200; response safe; no DB change | Not assessed here | PASS: Overflow pagination limit rejected before read | scripts/verify-customer-http.ts | PASS: Super Admin control, customer denial, input and DB integrity |
+
+OCPP WebSocket actions are not REST routes in this matrix. Their 12-finding
+protocol/authorization/billing regression evidence is maintained in
+[OCPP reference coverage](OCPP-REFERENCE-COVERAGE.md#final-audit-of-pr-6-transaction-handling).
+Hardware interoperability and OCA certification remain unverified.

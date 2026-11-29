@@ -5,12 +5,12 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import pg from 'pg';
 
-if (process.env.DB_VERIFY_DATABASE !== 'ev_charger_lease_verify') {
+if (!/^ev_charger_lease_verify(?:_[a-z0-9]+)?$/.test(process.env.DB_VERIFY_DATABASE ?? '')) {
   throw new Error('Use only the disposable lease verification database');
 }
 const ownerUrl = new URL(process.env.MIGRATION_DATABASE_URL!);
 const appUrl = new URL(process.env.DATABASE_URL!);
-ownerUrl.pathname = appUrl.pathname = '/ev_charger_lease_verify';
+ownerUrl.pathname = appUrl.pathname = `/${process.env.DB_VERIFY_DATABASE}`;
 const owner = new pg.Client({ connectionString: ownerUrl.toString() });
 await owner.connect();
 try {
@@ -106,11 +106,10 @@ try {
     assert.equal(gaps.rows.length,1);
     assert.equal(gaps.rows[0].payload.expectedSeq,1);
     assert.equal(gaps.rows[0].payload.receivedSeq,2);
-    await assert.rejects(sequences.check(device,'seq-fixture',1,raw1),
-      Ocpp201SequenceRejectedError);
+    assert.equal(await sequences.check(device,'seq-fixture',1,raw1),'HISTORICAL');
     assert.equal(await sequences.check(device,'seq-fixture',3,
       {...raw1,seqNo:3}),'NEW');
-    console.log('PASS OCPP 2.0.1 durable seqNo, replay fingerprint and stale frames');
+    console.log('PASS OCPP 2.0.1 durable seqNo, replay fingerprint and unseen historical frames');
     console.log('PASS Postgres multi-owner lease collision, epoch fencing, stale release, recovery and races');
   } finally {
     await prisma.onApplicationShutdown();

@@ -1493,6 +1493,10 @@ try {
       '| Method | Route | Auth | Role | Anonymous test | Role test | Authorized control | Ownership | Negative input | Test reference | Full gate |',
       '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |',
       ...routeRows, '',
+      'OCPP WebSocket actions are not REST routes in this matrix. Their 12-finding',
+      'protocol/authorization/billing regression evidence is maintained in',
+      '[OCPP reference coverage](OCPP-REFERENCE-COVERAGE.md#final-audit-of-pr-6-transaction-handling).',
+      'Hardware interoperability and OCA certification remain unverified.', '',
     ].join('\n'));
   }
   console.log(`Route security: ${routeCount} routes, ${protectedRouteCount} anonymous denials, ${adminRoleChecks} admin role denials, ${fullGatePassCount} full-gate PASS`);
