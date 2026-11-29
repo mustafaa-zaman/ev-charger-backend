@@ -87,9 +87,13 @@ test('a queued CALL can expire before any socket write and is never sent',async(
     send:(raw:string,done:(error?:Error)=>void)=>{sent.push(raw);done();},
     close:()=>{}} as unknown as WebSocket;
   router.connected('charger','1.6J',socket);router.bootAccepted('charger',socket);
-  const first=router.sendCommand('charger','1.6J','Reset',{type:'Soft'},500);
+  const first=router.sendCommand('charger','1.6J','Reset',{type:'Soft'},5_000);
   const queued=router.sendCommand('charger','1.6J','Reset',{type:'Hard'},50);
-  await assert.rejects(queued,OcppCommandNotSentError);
+  const expired=assert.rejects(queued,OcppCommandNotSentError);
+  // The router deliberately unrefs production timeouts. Keep this synthetic
+  // socket test alive long enough for the queued deadline to execute.
+  await new Promise(resolve=>setTimeout(resolve,100));
+  await expired;
   assert.equal(sent.length,1);
   const id=JSON.parse(sent[0]!)[1] as string;
   router.receiveResponse('charger',socket,{type:'CALLRESULT',messageId:id,
