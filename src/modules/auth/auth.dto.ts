@@ -1,5 +1,5 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { IsEnum, IsOptional, IsString, IsUUID, Length, MaxLength, Matches } from 'class-validator';
+import { IsEnum, IsString, IsUUID, Length, MaxLength, Matches, ValidateIf } from 'class-validator';
 import type { OtpChannel } from './otp-delivery.js';
 
 export class OtpRequestDto {
@@ -23,13 +23,13 @@ export class OtpVerifyDto extends OtpRequestDto {
   code!: string;
 
   @ApiPropertyOptional({ description: 'Required when this contact has no existing user' })
-  @IsOptional()
+  @ValidateIf((_object, value) => value !== undefined)
   @IsString()
   @Length(1, 100)
   firstName?: string;
 
   @ApiPropertyOptional()
-  @IsOptional()
+  @ValidateIf((_object, value) => value !== undefined)
   @IsString()
   @MaxLength(255)
   deviceId?: string;
@@ -58,7 +58,7 @@ export class SocialLoginDto {
   nonce!: string;
 
   @ApiPropertyOptional({ description: 'Required for a new user when provider does not supply a name' })
-  @IsOptional()
+  @ValidateIf((_object, value) => value !== undefined)
   @IsString()
   @Length(1, 100)
   firstName?: string;

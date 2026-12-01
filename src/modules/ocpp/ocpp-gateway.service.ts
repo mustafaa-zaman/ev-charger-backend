@@ -13,6 +13,11 @@ import type { ChargerIdentity } from './ocpp.types.js';
 import { normalizeStatus16 } from './ocpp16.adapter.js';
 import { normalizeStatus201 } from './ocpp201.adapter.js';
 import { InvalidStatusEvidenceError } from './status-evidence.js';
+import { InvalidMeterEvidenceError, normalizeMeterValues16, normalizeTransactionEvent201, normalizeMeterValues201 } from './transaction-evidence.js';
+import { OcppTransactionRepository, UnmatchedTransactionEvidenceError } from './ocpp-transaction.repository.js';
+import { OcppLifecycleService, OcppLifecycleRejectedError } from './ocpp-lifecycle.service.js';
+import { OcppConnectionLeaseService } from './ocpp-connection-lease.service.js';
+import { Ocpp201SequenceService, Ocpp201SequenceRejectedError } from './ocpp201-sequence.service.js';
 type UpgradeRequest = IncomingMessage & { ocppProtocol?: string };
 const MAX_FRAME_BYTES = 64 * 1024;
 const HEARTBEAT_INTERVAL_SECONDS = 60;
@@ -25,7 +30,9 @@ export class OcppGatewayService implements OnModuleDestroy {
   private readonly schemas = new OcppSchemaValidator();
   private readonly commands = new OcppCommandRouter(this.schemas);
   private readonly connections = new Map<string, WebSocket>();
+  private readonly connectionEpochs = new Map<string, bigint>();
   private readonly disconnectWrites = new Set<Promise<void>>();
+  private readonly connectWrites = new Set<Promise<void>>();
   private readonly wss = new WebSocketServer({ noServer: true, maxPayload: MAX_FRAME_BYTES,
     perMessageDeflate: false,
     handleProtocols: (_protocols, request) => (request as UpgradeRequest).ocppProtocol ?? false });
@@ -38,10 +45,30 @@ export class OcppGatewayService implements OnModuleDestroy {
     });
   };
 
-  constructor(private readonly devices: OcppDeviceRepository) {}
+  constructor(private readonly devices: OcppDeviceRepository,
+    private readonly transactions: OcppTransactionRepository,
+    private readonly lifecycle: OcppLifecycleService,
+    private readonly leases: OcppConnectionLeaseService,
+    private readonly sequences: Ocpp201SequenceService) {}
 
   // Internal boundary only: authorization, capability checks and durable command
   // creation belong to the charging/orchestration layer added in a later stage.
+  isLocalChargerReady(deviceId: string, version: OcppVersion): boolean {
+    return this.commands.ready(deviceId, version) && this.leases.hasLocalLease(deviceId);
+  }
+
+  localDeviceIds(): string[] { return this.leases.localDeviceIds(); }
+
+  readyLocalDeviceIds(): string[] {
+    return this.commands.readyDeviceIds().filter(id=>this.leases.hasLocalLease(id));
+  }
+
+  async isLocalLeaseValid(deviceId: string, version: OcppVersion): Promise<boolean> {
+    const epoch = this.leases.localEpoch(deviceId);
+    return epoch !== undefined && this.commands.ready(deviceId, version) &&
+      this.leases.renew(deviceId, epoch);
+  }
+
   sendCommand(deviceId: string, version: OcppVersion, action: string,
     payload: Record<string, unknown>, timeoutMs?: number): Promise<Record<string, unknown>> {
     return this.commands.sendCommand(deviceId, version, action, payload, timeoutMs);
@@ -97,10 +124,10 @@ export class OcppGatewayService implements OnModuleDestroy {
   }
 
   private connected(identity: ChargerIdentity, ws: WebSocket): void {
-    const previous = this.connections.get(identity.id);
-    this.connections.set(identity.id, ws);
-    this.commands.connected(identity.id, identity.version, ws);
-    if (previous && previous !== ws) previous.close(1012, 'Replaced by new connection');
+    // Before accepting any protocol frame, acquire DB-backed ownership.
+    // A charger on another healthy node is not displaced; its successor
+    // retries after the lease has actually expired.
+    let epoch: bigint | null = null;
     let booted = false;
     const connectedAt = Date.now();
     let lastHeartbeatAt = connectedAt;
@@ -113,11 +140,50 @@ export class OcppGatewayService implements OnModuleDestroy {
     }, 15_000);
     idleCheck.unref();
     const seen = new Map<string, { fingerprint: string; response: string }>();
-    let chain = this.devices.markConnected(identity.id);
+    let connectionReady = false;
+    const connectWrite = this.leases.acquire(identity.id).then(async (owned) => {
+      if (owned === null) {
+        ws.close(1013, 'Charger belongs to another gateway');
+        return;
+      }
+      epoch = owned;
+      if (this.leases.localEpoch(identity.id) !== owned || ws.readyState !== WebSocket.OPEN) {
+        await this.leases.release(identity.id, owned);
+        return;
+      }
+      const previous = this.connections.get(identity.id);
+      this.connections.set(identity.id, ws);
+      this.connectionEpochs.set(identity.id, owned);
+      this.commands.connected(identity.id, identity.version, ws);
+      if (previous && previous !== ws) previous.close(1012, 'Replaced by newer epoch');
+      connectionReady = true;
+    }).catch((error: unknown) => {
+      this.logger.error({ message: 'Charger lease acquisition failed',
+        errorType: error instanceof Error ? error.name : 'UnknownError' });
+      ws.close(1011, 'Connection ownership unavailable');
+    });
+    this.connectWrites.add(connectWrite);
+    void connectWrite.finally(() => this.connectWrites.delete(connectWrite));
+    const leaseCheck = setInterval(() => {
+      if (!connectionReady || epoch === null || ws.readyState !== WebSocket.OPEN) return;
+      void this.leases.renew(identity.id, epoch).then((ok) => {
+        if (!ok) ws.close(1012, 'Charger lease lost');
+      }).catch((error: unknown) => {
+        this.logger.error({ message: 'Charger lease renewal failed',
+          errorType: error instanceof Error ? error.name : 'UnknownError' });
+        ws.close(1011, 'Charger lease unavailable');
+      });
+    }, 10_000);
+    leaseCheck.unref();
+    let chain = connectWrite;
     ws.on('message', (data: RawData, isBinary: boolean) => {
       chain = chain.then(async () => {
         // A displaced socket must never commit evidence after its successor connects.
-        if (this.connections.get(identity.id) !== ws) return;
+        if (this.connections.get(identity.id) !== ws || !connectionReady || epoch === null) return;
+        if (!await this.leases.renew(identity.id, epoch)) {
+          ws.close(1012, 'Charger lease lost');
+          return;
+        }
         if (isBinary) { ws.close(1003, 'Text frames required'); return; }
         const raw = data.toString();
         let frame;
@@ -172,13 +238,144 @@ export class OcppGatewayService implements OnModuleDestroy {
               this.schemas.validate(identity.version, frame.action, 'Response', payload);
               response = JSON.stringify([3, frame.messageId, payload]);
             }
+          } else if (booted && frame.action === 'Authorize') {
+            const p = frame.payload as { idTag?: string; idToken?: {idToken:string;type:string} };
+            const token = identity.version === '1.6J'
+              ? { value: p.idTag ?? '', type: 'APP' }
+              : { value: p.idToken?.idToken ?? '', type: p.idToken?.type ?? '' };
+            const accepted = await this.lifecycle.authorize(identity, token);
+            const payload = identity.version === '1.6J'
+              ? { idTagInfo: { status: accepted ? 'Accepted' : 'Invalid' } }
+              : { idTokenInfo: { status: accepted ? 'Accepted' : 'Invalid' } };
+            this.schemas.validate(identity.version, frame.action, 'Response', payload);
+            response = JSON.stringify([3, frame.messageId, payload]);
+          } else if (booted && identity.version === '1.6J' && frame.action === 'StartTransaction') {
+            const payload = await this.lifecycle.start16(identity, frame.messageId,
+              frame.payload as Parameters<OcppLifecycleService['start16']>[2]);
+            this.schemas.validate(identity.version, frame.action, 'Response', payload);
+            response = JSON.stringify([3, frame.messageId, payload]);
+          } else if (booted && identity.version === '1.6J' && frame.action === 'StopTransaction') {
+            const payload = await this.lifecycle.stop16(identity, frame.messageId,
+              frame.payload as Parameters<OcppLifecycleService['stop16']>[2]);
+            this.schemas.validate(identity.version, frame.action, 'Response', payload);
+            response = JSON.stringify([3, frame.messageId, payload]);
+          } else if (booted && identity.version === '1.6J' && frame.action === 'MeterValues') {
+            const evidence = normalizeMeterValues16(frame.payload as Parameters<typeof normalizeMeterValues16>[0]);
+            if (!evidence.transactionId || evidence.connectorNumber === 0) {
+              await this.transactions.recordUnattributed16(identity,frame.messageId,
+                frame.payload,evidence.transactionId);
+            } else if(evidence.samples.length===0){
+              await this.transactions.recordUnmetered16(identity,frame.messageId,frame.payload,
+                evidence.transactionId,evidence.connectorNumber);
+            } else {
+              await this.transactions.recordMeterEvidence(identity, frame.messageId, frame.action, frame.payload, {
+                protocolTransactionId: evidence.transactionId,
+                connectorNumber: evidence.connectorNumber, samples: evidence.samples,
+              });
+            }
+            const payload = {};
+            this.schemas.validate(identity.version, frame.action, 'Response', payload);
+            response = JSON.stringify([3, frame.messageId, payload]);
+          } else if (booted && identity.version === '2.0.1' && frame.action === 'MeterValues') {
+            const meters=normalizeMeterValues201(
+              frame.payload as Parameters<typeof normalizeMeterValues201>[0]);
+            await this.transactions.recordStandalone201(identity,frame.messageId,frame.payload,
+              meters.evseNumericId,meters.samples);
+            const payload={};
+            this.schemas.validate(identity.version,frame.action,'Response',payload);
+            response=JSON.stringify([3,frame.messageId,payload]);
+          } else if (booted && identity.version === '2.0.1' && frame.action === 'TransactionEvent') {
+            const evidence = normalizeTransactionEvent201(
+              frame.payload as Parameters<typeof normalizeTransactionEvent201>[0]);
+            const state=await this.sequences.check(identity.id,evidence.transactionId,
+              evidence.sequenceNumber,frame.payload,identity.organizationId);
+            let transactionResponse:Record<string,unknown>={};
+            let replayError:{code:string;description:string}|undefined;
+            if(state==='PENDING'){
+              // The original frame has only been durably staged. Its empty
+              // acknowledgement is not a completed physical outcome.
+              await this.sequences.record(identity.id,evidence.transactionId,
+                evidence.sequenceNumber,frame.payload);
+            }else if (state!=='REPLAY') {
+              try {
+                if (evidence.eventType !== 'Updated') {
+                  transactionResponse=await this.lifecycle.event201(identity, frame.messageId,
+                    frame.payload as Parameters<OcppLifecycleService['event201']>[2]);
+                } else {
+                  const token=(frame.payload as {idToken?:{idToken:string;type:string}}).idToken;
+                  const approved=token && await this.lifecycle.authorizeTransaction(identity,
+                    evidence.transactionId,{value:token.idToken,type:token.type},
+                    new Date((frame.payload as {timestamp:string}).timestamp),
+                    evidence.evseNumericId,evidence.connectorNumber);
+                  transactionResponse=token ? {idTokenInfo:{status:approved?'Accepted':'Invalid'}}:{};
+                  if(evidence.samples.length) {
+                  await this.transactions.recordMeterEvidence(identity,frame.messageId,
+                    frame.action,frame.payload,{
+                      protocolTransactionId:evidence.transactionId,
+                      ...(evidence.connectorNumber!==undefined?
+                        {connectorNumber:evidence.connectorNumber}:{}),
+                      ...(evidence.evseNumericId!==undefined?
+                        {evseNumericId:evidence.evseNumericId}:{}),
+                      samples:evidence.samples,
+                    },false,transactionResponse);
+                  }else{
+                    await this.transactions.recordUnmetered201(identity,frame.messageId,
+                      frame.payload,evidence.transactionId,
+                      evidence.evseNumericId,evidence.connectorNumber,false,transactionResponse);
+                  }
+                }
+              } catch(error) {
+                if(evidence.eventType==='Started' ||
+                    !(error instanceof UnmatchedTransactionEvidenceError ||
+                      error instanceof OcppLifecycleRejectedError) ||
+                    !await this.transactions.stageUnmatched201(identity,frame.messageId,
+                      frame.payload,evidence.transactionId))throw error;
+                transactionResponse={};
+              }
+              await this.sequences.record(identity.id,evidence.transactionId,
+                evidence.sequenceNumber,frame.payload);
+              if(evidence.eventType==='Started' &&
+                  (transactionResponse.idTokenInfo as {status?:string}|undefined)?.status!=='Invalid')
+                await this.recoverPending201(identity,evidence.transactionId);
+            }else {
+              // Lifecycle and sequence writes are separate idempotent operations.
+              // A crash between them must heal the durable sequence on replay.
+              await this.sequences.record(identity.id,evidence.transactionId,
+                evidence.sequenceNumber,frame.payload);
+              const replay=await this.sequences.replayOutcome(identity.id,
+                evidence.transactionId,evidence.sequenceNumber);
+              transactionResponse=replay.response;
+              replayError=replay.callError;
+            }
+            if(replayError){
+              response=JSON.stringify([4,frame.messageId,replayError.code,
+                replayError.description,{}]);
+            }else{
+              const payload=transactionResponse;
+              this.schemas.validate(identity.version,frame.action,'Response',payload);
+              response=JSON.stringify([3,frame.messageId,payload]);
+            }
           } else {
             response = JSON.stringify([4, frame.messageId, 'NotImplemented', 'Action is not implemented', {}]);
           }
         } catch (error) {
           const code = error instanceof OcppPayloadError ? 'FormationViolation' :
             error instanceof OcppUnsupportedActionError ? 'NotImplemented' :
-              error instanceof InvalidStatusEvidenceError ? 'PropertyConstraintViolation' : 'InternalError';
+              error instanceof InvalidStatusEvidenceError || error instanceof InvalidMeterEvidenceError ||
+                error instanceof UnmatchedTransactionEvidenceError ||
+                error instanceof OcppLifecycleRejectedError ||
+                error instanceof Ocpp201SequenceRejectedError ? 'PropertyConstraintViolation' : 'InternalError';
+          if(error instanceof InvalidMeterEvidenceError &&
+              ['MeterValues','TransactionEvent','StopTransaction','StartTransaction']
+                .includes(frame.action)){
+            try{
+              await this.devices.recordTransaction(identity,frame.action,frame.messageId,
+                frame.payload,false,{callError:{code,
+                  description:'Request could not be processed'}},'REJECTED');
+            }catch{
+              this.logger.error({message:'Invalid meter evidence audit failed',action:frame.action});
+            }
+          }
           if (code === 'InternalError') this.logger.error({ message: 'OCPP action failed',
             action: frame.action, errorType: error instanceof Error ? error.name : 'UnknownError' });
           response = JSON.stringify([4, frame.messageId, code, 'Request could not be processed', {}]);
@@ -194,11 +391,16 @@ export class OcppGatewayService implements OnModuleDestroy {
     });
     ws.on('close', () => {
       clearInterval(idleCheck);
+      clearInterval(leaseCheck);
       this.commands.disconnected(identity.id, ws);
       if (this.connections.get(identity.id) !== ws) return;
       this.connections.delete(identity.id);
-      const write = this.devices.markDisconnected([identity.id]).catch((error: unknown) => this.logger.error({ message: 'Charger disconnect update failed',
-        errorType: error instanceof Error ? error.name : 'UnknownError' }));
+      this.connectionEpochs.delete(identity.id);
+      if (epoch === null) return;
+      const write = this.leases.release(identity.id, epoch).then(() => {}).catch((error: unknown) => {
+        this.logger.error({ message: 'Charger lease release failed',
+          errorType: error instanceof Error ? error.name : 'UnknownError' });
+      });
       this.disconnectWrites.add(write);
       void write.finally(() => this.disconnectWrites.delete(write));
     });
@@ -207,6 +409,49 @@ export class OcppGatewayService implements OnModuleDestroy {
       if (error instanceof RangeError) this.logger.warn(detail);
       else this.logger.error(detail);
     });
+  }
+
+  private async recoverPending201(identity:ChargerIdentity,transactionId:string):Promise<void>{
+    for(const pending of await this.transactions.pending201(identity,transactionId)){
+      try{
+        const frame=pending.frame as Parameters<typeof normalizeTransactionEvent201>[0];
+        const normalized=normalizeTransactionEvent201(frame);
+        if(normalized.eventType==='Updated'){
+          const approved=pending.tokenHash && pending.tokenType &&
+            await this.lifecycle.authorizeTransactionDigest(identity,normalized.transactionId,
+              pending.tokenHash,pending.tokenType,new Date(frame.timestamp),
+              normalized.evseNumericId,normalized.connectorNumber);
+          const response=pending.tokenHash ?
+            {idTokenInfo:{status:approved?'Accepted':'Invalid'}}:{};
+          if(normalized.samples.length)await this.transactions.recordMeterEvidence(identity,
+            pending.messageId,'TransactionEvent',frame,{
+              protocolTransactionId:normalized.transactionId,
+              ...(normalized.connectorNumber!==undefined?
+                {connectorNumber:normalized.connectorNumber}:{}),
+              ...(normalized.evseNumericId!==undefined?
+                {evseNumericId:normalized.evseNumericId}:{}),
+              samples:normalized.samples,
+            },true,response);
+          else await this.transactions.recordUnmetered201(identity,pending.messageId,frame,
+            normalized.transactionId,normalized.evseNumericId,normalized.connectorNumber,true,response);
+        }else if(normalized.eventType==='Ended'){
+          await this.lifecycle.event201(identity,pending.messageId,frame,true,pending);
+        }
+      }catch(error){
+        await this.transactions.deferPending201(pending.id);
+        this.logger.warn({message:'Pending OCPP transaction evidence awaits reconciliation',
+          chargerId:identity.id,errorType:error instanceof Error?error.name:'UnknownError'});
+      }
+    }
+  }
+
+  async reconcilePending201(limit=40):Promise<number>{
+    const candidates=await this.transactions.recoverablePending201(limit);
+    for(const item of candidates){
+      await this.recoverPending201({id:item.id,organizationId:item.organizationId,
+        version:'2.0.1',protocol:'ocpp2.0.1'},item.transactionId);
+    }
+    return candidates.length;
   }
 
   private send(ws: WebSocket, response: string): void {
@@ -219,14 +464,15 @@ export class OcppGatewayService implements OnModuleDestroy {
 
   async onModuleDestroy(): Promise<void> {
     this.server?.off('upgrade', this.upgrade);
-    const remainingIds = [...this.connections.keys()];
+    const owned = [...this.connectionEpochs.entries()];
     const sockets = [...this.connections.values()];
     this.connections.clear();
+    this.connectionEpochs.clear();
     this.commands.shutdown();
     for (const ws of sockets) ws.terminate();
-    if (remainingIds.length) {
-      await this.devices.markDisconnected(remainingIds);
-    }
+    // Drain connection acquisitions before releasing only our epochs.
+    await Promise.allSettled([...this.connectWrites]);
+    await Promise.allSettled(owned.map(([id, token]) => this.leases.release(id, token)));
     await Promise.allSettled([...this.disconnectWrites]);
     await new Promise<void>((resolve) => this.wss.close(() => resolve()));
   }

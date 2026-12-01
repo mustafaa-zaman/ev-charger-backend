@@ -1,0 +1,657 @@
+import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from 'node:crypto';
+import { Injectable, Logger } from '@nestjs/common';
+import { Prisma } from '../../generated/prisma/client.js';
+import { PrismaService } from '../../database/prisma.service.js';
+import { OcppGatewayService } from './ocpp-gateway.service.js';
+import { OcppCommandNotSentError } from './ocpp-command-router.js';
+import type { OcppVersion } from './schema-validator.js';
+import { validOcpp16TransactionId } from './ocpp16-transaction-id.js';
+
+export class UnsafeOcppCommandError extends Error {}
+
+type CommandKind = 'REMOTE_START' | 'REMOTE_STOP';
+type EncryptionEnvelope = {
+  nonce: string; ciphertext: string; tag: string;
+};
+type PreparedCommand = {
+  action: string;
+  connectorNumber?: number;
+  evseNumericId?: number;
+  protocolTransactionId?: string;
+  encryptedToken?: EncryptionEnvelope;
+  tokenFingerprint?: string;
+  remoteStartId?: number;
+  deferredBilling?: boolean;
+};
+
+function commandKey(): Buffer {
+  const raw = process.env.OCPP_COMMAND_KEY_BASE64;
+  const key = raw && /^[A-Za-z0-9+/]+={0,2}$/.test(raw) ? Buffer.from(raw, 'base64') : Buffer.alloc(0);
+  if (key.length !== 32) {
+    throw new UnsafeOcppCommandError('OCPP command encryption key must be a 32-byte base64 secret');
+  }
+  return key;
+}
+export function encryptToken(token: string, aad: string): EncryptionEnvelope {
+  if (!token || token.length > 36) throw new UnsafeOcppCommandError('Invalid short-lived remote token');
+  const iv = randomBytes(12);
+  const cipher = createCipheriv('aes-256-gcm', commandKey(), iv);
+  cipher.setAAD(Buffer.from(aad));
+  const ciphertext = Buffer.concat([cipher.update(token, 'utf8'), cipher.final()]);
+  return {
+    nonce: iv.toString('base64'), ciphertext: ciphertext.toString('base64'),
+    tag: cipher.getAuthTag().toString('base64'),
+  };
+}
+/**
+ * Internal remote-start envelope for a deliberately deferred-billing session.
+ * The raw charger credential never appears in HTTP responses or command JSON.
+ */
+export function prepareDeferredBillingStartCommand(input: {
+  commandId: string; sessionId: string; version: OcppVersion; token: string;
+  connectorNumber: number; evseNumericId: number | null; remoteStartId?: number;
+}): Prisma.InputJsonValue {
+  if (!/^[a-f0-9]{20}$/.test(input.token) || input.connectorNumber < 1 ||
+      (input.version === '2.0.1' && (!input.evseNumericId || !input.remoteStartId))) {
+    throw new UnsafeOcppCommandError('Invalid deferred-billing session command target');
+  }
+  return {
+    action: input.version === '1.6J' ? 'RemoteStartTransaction' : 'RequestStartTransaction',
+    connectorNumber: input.connectorNumber,
+    ...(input.evseNumericId ? {evseNumericId:input.evseNumericId} : {}),
+    ...(input.remoteStartId ? {remoteStartId:input.remoteStartId} : {}),
+    tokenFingerprint: createHash('sha256').update(input.token).digest('hex'),
+    encryptedToken: encryptToken(input.token, `${input.commandId}:${input.sessionId}`),
+    deferredBilling: true,
+  };
+}
+
+export function decryptToken(envelope: EncryptionEnvelope, aad: string): string {
+  const decipher = createDecipheriv('aes-256-gcm', commandKey(), Buffer.from(envelope.nonce, 'base64'));
+  decipher.setAAD(Buffer.from(aad));
+  decipher.setAuthTag(Buffer.from(envelope.tag, 'base64'));
+  return Buffer.concat([decipher.update(Buffer.from(envelope.ciphertext, 'base64')),
+    decipher.final()]).toString('utf8');
+}
+
+@Injectable()
+export class OcppCommandOutbox {
+  private readonly logger = new Logger(OcppCommandOutbox.name);
+  constructor(private readonly prisma: PrismaService,
+    private readonly gateway: OcppGatewayService) {}
+
+  // Internal orchestration only. A public caller must never be permitted to
+  // send arbitrary commands or supply arbitrary charger IDs.
+  async enqueue(input: {
+    sessionId: string;
+    action: CommandKind;
+    idempotencyKey: string;
+    requestedByUserId: string;
+    token?: string;
+  }): Promise<string> {
+    if (!/^[a-zA-Z0-9:_-]{8,120}$/.test(input.idempotencyKey)) {
+      throw new UnsafeOcppCommandError('Invalid scoped idempotency key');
+    }
+    // Fail closed if the encryption key is missing (even for stop), so all
+    // command envelopes use an unambiguous deployment security contract.
+    commandKey();
+    const now = new Date();
+    return this.prisma.withPlatformTransaction(async (tx) => {
+      // Serialize duplicate/competing command requests for the same session.
+      await tx.$queryRaw`SELECT id FROM charging_sessions
+        WHERE id = ${input.sessionId}::uuid FOR UPDATE`;
+      const session = await tx.chargingSession.findUnique({ where: { id: input.sessionId },
+        select: { id: true, organization_id: true, user_id: true, charging_device_id: true,
+          connector_id: true, protocol_transaction_id: true, status: true,
+          charging_token: {select:{ token_uid_hash:true, status:true,
+            valid_from:true, valid_until:true }},
+          authorization: {select:{ status:true, authorized_at:true, expires_at:true }},
+          connector: {select:{connector_number:true, evse:{select:{evse_numeric_id:true}}}},
+          },
+      });
+      if (!session || session.user_id !== input.requestedByUserId ||
+          (input.action === 'REMOTE_START' ? session.status !== 'START_REQUESTED' :
+            session.status !== 'STOP_REQUESTED')) {
+        throw new UnsafeOcppCommandError('No owned session in the required command state');
+      }
+      const device = await tx.chargingDevice.findUnique({
+        where: { id: session.charging_device_id },
+        select: { protocol_version: true, commissioned_at: true, connection_status: true,
+          security_profile: true, last_heartbeat_at: true,
+          station: {select:{status:true,organization:{select:{status:true}}}},
+        },
+      });
+      if (!device || !device.commissioned_at || device.security_profile !== 2 ||
+          device.station.status !== 'ACTIVE' || device.station.organization.status !== 'ACTIVE' ||
+          device.connection_status !== 'CONNECTED' || !device.last_heartbeat_at ||
+          now.getTime() - device.last_heartbeat_at.getTime() > 180_000 ||
+          (device.protocol_version !== '1.6J' && device.protocol_version !== '2.0.1')) {
+        throw new UnsafeOcppCommandError('Charger not verified and ready');
+      }
+      const capability = await tx.chargerCapability.findFirst({ where: {
+        charging_device_id: session.charging_device_id,
+        capability_key: input.action === 'REMOTE_START' ? 'remoteStart' : 'remoteStop',
+        is_supported: true, verified_at: { not: null },
+      }, select: { id: true } });
+      if (!capability) throw new UnsafeOcppCommandError('Remote command capability is not verified');
+      if (input.action === 'REMOTE_START') {
+        const auth = session.authorization, token = session.charging_token;
+        const tokenFingerprint = input.token ?
+          createHash('sha256').update(input.token).digest('hex') : '';
+        if (!auth || auth.status !== 'AUTHORIZED' || !auth.authorized_at ||
+            auth.authorized_at > now || auth.expires_at <= now ||
+            !token || token.status !== 'ACTIVE' || token.token_uid_hash !== tokenFingerprint ||
+            (token.valid_from && token.valid_from > now) ||
+            (token.valid_until && token.valid_until <= now)) {
+          throw new UnsafeOcppCommandError('Funding/authorization or registered token missing');
+        }
+        // An authorization token is not a payment authorization. Fail closed
+        // until a provider-backed charging intent exists for this exact session.
+        const intent = await tx.paymentIntent.findFirst({
+          where: {
+            charging_session_id: session.id, user_id: session.user_id,
+            organization_id: session.organization_id, purpose: 'CHARGING',
+            status: 'AUTHORIZED', expires_at: { gt: now },
+          },
+          select: { id: true, amount: true },
+        });
+        if (!intent || !(await tx.payment.findFirst({
+          where: { payment_intent_id: intent.id, user_id: session.user_id,
+            status: 'AUTHORIZED', authorized_at: { not: null },
+            amount_authorized: { gte: intent.amount } },
+          select: { id: true },
+        }))) {
+          throw new UnsafeOcppCommandError('Verified, unexpired payment hold is required');
+        }
+      } else if (!session.protocol_transaction_id) {
+        throw new UnsafeOcppCommandError('Physical transaction ID required before stop');
+      }
+      const idempotency = `${input.action}:${input.idempotencyKey}`;
+      const existing = await tx.chargerCommand.findFirst({ where: {
+        charging_device_id: session.charging_device_id, idempotency_key: idempotency,
+      }, select: { id:true,charging_session_id:true,command_type:true,command_payload:true } });
+      if (existing) {
+        const previous = existing.command_payload as Record<string, unknown>;
+        const hash = input.token ? createHash('sha256').update(input.token).digest('hex') : undefined;
+        if (existing.charging_session_id !== session.id || existing.command_type !== input.action ||
+            (hash !== undefined && previous.tokenFingerprint !== hash)) {
+          throw new UnsafeOcppCommandError('Idempotency key reused for different action or session');
+        }
+        return existing.id;
+      }
+      const other = await tx.chargerCommand.findFirst({ where: {
+        charging_session_id: session.id, command_type: input.action,
+        status: { in: ['PENDING', 'SENDING', 'ACKNOWLEDGED', 'UNKNOWN'] },
+      }, select:{id:true} });
+      if (other) throw new UnsafeOcppCommandError(
+        'Another unresolved or acknowledged command already exists for this action and session');
+      if (input.action === 'REMOTE_START' && device.protocol_version === '1.6J' &&
+          (!input.token || input.token.length > 20)) {
+        throw new UnsafeOcppCommandError('OCPP 1.6 remote token exceeds protocol limit');
+      }
+      const commandId = randomUUID();
+      const version = device.protocol_version as OcppVersion;
+      const payload: PreparedCommand = {
+        action: version === '1.6J'
+          ? (input.action === 'REMOTE_START' ? 'RemoteStartTransaction' : 'RemoteStopTransaction')
+          : (input.action === 'REMOTE_START' ? 'RequestStartTransaction' : 'RequestStopTransaction'),
+      };
+      if (input.action === 'REMOTE_START') {
+        payload.connectorNumber = session.connector.connector_number;
+        payload.evseNumericId = session.connector.evse.evse_numeric_id ?? undefined;
+        payload.tokenFingerprint = createHash('sha256').update(input.token!).digest('hex');
+        payload.encryptedToken = encryptToken(input.token!, `${commandId}:${session.id}`);
+        if (version === '2.0.1') {
+          const number = await tx.$queryRaw<Array<{ id: number }>>`
+            SELECT nextval('ocpp201_remote_start_id_seq')::integer AS id`;
+          if (!number[0]?.id) throw new UnsafeOcppCommandError('Remote start identifier exhausted');
+          payload.remoteStartId = number[0].id;
+        }
+      } else {
+        payload.protocolTransactionId = session.protocol_transaction_id!;
+        if (version === '1.6J' &&
+            !validOcpp16TransactionId(session.protocol_transaction_id!)) {
+          throw new UnsafeOcppCommandError('Invalid 1.6 physical transaction ID');
+        }
+      }
+      await tx.chargerCommand.create({ data: {
+        id: commandId, organization_id: session.organization_id,
+        charging_device_id: session.charging_device_id,
+        charging_session_id: session.id, command_type: input.action, protocol_version: version,
+        command_payload: payload as unknown as Prisma.InputJsonValue,
+        status: 'PENDING', idempotency_key: idempotency,
+        requested_by_user_id: session.user_id, requested_at: now,
+        expires_at: new Date(now.getTime() + 30_000),
+      } });
+      await tx.outboxEvent.create({ data: {
+        aggregate_type: 'CHARGER_COMMAND', aggregate_id: commandId,
+        event_type: 'CHARGER_COMMAND_QUEUED',
+        payload: { commandId }, occurred_at: now,
+      } });
+      return commandId;
+    });
+  }
+
+  /**
+   * A worker dispatches only commands for chargers booted on THIS process.
+   * Unknown outcomes are fenced and reconciled rather than replayed.
+   */
+  async drainLocalPending(limit = 16): Promise<number> {
+    if (!Number.isInteger(limit) || limit < 1 || limit > 64) {
+      throw new RangeError('Worker batch size must be 1-64');
+    }
+    const localDeviceIds = this.gateway.readyLocalDeviceIds();
+    if (!localDeviceIds.length) return 0;
+    const devices=Prisma.join(localDeviceIds.map(id=>Prisma.sql`${id}::uuid`));
+    const perDevice=Math.max(1,Math.ceil(limit/localDeviceIds.length));
+    const rows=await this.prisma.withPlatformTransaction(tx=>tx.$queryRaw<Array<{
+      id:string;charging_device_id:string;protocol_version:string;
+    }>>`WITH pending AS (
+        SELECT id,charging_device_id,protocol_version,requested_at,
+          row_number() OVER (PARTITION BY charging_device_id ORDER BY requested_at,id) AS rn
+        FROM charger_commands WHERE status='PENDING'
+          AND charging_device_id IN (${devices})
+      ), last_work AS (
+        SELECT charging_device_id,max(updated_at) AS processed_at
+        FROM charger_commands WHERE status<>'PENDING'
+          AND charging_device_id IN (${devices}) GROUP BY charging_device_id
+      )
+      SELECT p.id,p.charging_device_id,p.protocol_version FROM pending p
+      LEFT JOIN last_work w ON w.charging_device_id=p.charging_device_id
+      WHERE p.rn<=${perDevice}
+      ORDER BY w.processed_at NULLS FIRST,p.rn,p.requested_at,p.id
+      LIMIT ${limit}`);
+    let total = 0;
+    for (const row of rows) {
+      if (total >= limit) break;
+      const version = row.protocol_version as OcppVersion;
+      if ((version === '1.6J' || version === '2.0.1') &&
+          this.gateway.isLocalChargerReady(row.charging_device_id, version)) {
+        await this.dispatch(row.id);
+        total++;
+      }
+    }
+    return total;
+  }
+
+  /**
+   * Claims a command *before* the network write. A crash between claim and
+   * response leaves it in SENDING until reconcileExpired(), never auto-resends.
+   */
+  async dispatch(commandId: string): Promise<void> {
+    const readiness = await this.prisma.withPlatformTransaction((tx) =>
+      tx.chargerCommand.findUnique({where:{id:commandId},
+        select:{charging_device_id:true,protocol_version:true,status:true}}));
+    if (readiness && ['RESERVE','CANCEL_RESERVATION'].includes(
+      (await this.prisma.withPlatformTransaction(tx => tx.chargerCommand.findUnique({
+        where:{id:commandId},select:{command_type:true},
+      })))?.command_type ?? '')) {
+      await this.dispatchReservation(commandId);
+      return;
+    }
+    if (!readiness || readiness.status !== 'PENDING' ||
+        !this.gateway.isLocalChargerReady(
+          readiness.charging_device_id, readiness.protocol_version as OcppVersion)) return;
+    const command = await this.prisma.withPlatformTransaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM charger_commands
+        WHERE id = ${commandId}::uuid FOR UPDATE`;
+      const row = await tx.chargerCommand.findUnique({where:{id:commandId}});
+      if (!row || row.status !== 'PENDING') return null;
+      const now = new Date();
+      if (row.expires_at && row.expires_at <= now) {
+        await tx.chargerCommand.update({where:{id:row.id},data:{
+          status:'UNKNOWN', error_code:'EXPIRED_BEFORE_SEND',
+        }});
+        await tx.outboxEvent.create({data:{
+          aggregate_type:'CHARGER_COMMAND',aggregate_id:row.id,
+          event_type:'OCPP_COMMAND_RECONCILIATION_REQUIRED',
+          payload:{commandId:row.id,reason:'EXPIRED_BEFORE_SEND'},occurred_at:now,
+        }});
+        return null;
+      }
+      const session = row.charging_session_id ? await tx.chargingSession.findUnique({
+        where:{id:row.charging_session_id},
+        select:{status:true,protocol_transaction_id:true,organization_id:true,
+          charging_token:{select:{token_uid_hash:true,status:true,valid_from:true,valid_until:true}},
+          authorization:{select:{status:true,authorized_at:true,expires_at:true}},
+        },
+      }) : null;
+      const payload = row.command_payload as PreparedCommand;
+      const active = !!session &&
+        session.organization_id === row.organization_id &&
+        (row.command_type === 'REMOTE_START' ? session.status === 'START_REQUESTED' :
+          session.status === 'STOP_REQUESTED' &&
+          session.protocol_transaction_id === payload.protocolTransactionId);
+      if (!active || !this.gateway.isLocalChargerReady(
+        row.charging_device_id, row.protocol_version as OcppVersion)) {
+        // State change or socket replacement before claim: never send.
+        await tx.chargerCommand.update({where:{id:row.id},data:{
+          status:'REJECTED',error_code:'COMMAND_PRECONDITION_CHANGED',
+        }});
+        return null;
+      }
+      if (row.command_type === 'REMOTE_START') {
+        const token=session?.charging_token, auth=session?.authorization;
+        const tokenFingerprint=payload.tokenFingerprint;
+        if (!token || token.status !== 'ACTIVE' ||
+            token.token_uid_hash !== tokenFingerprint ||
+            (token.valid_from && token.valid_from > now) ||
+            (token.valid_until && token.valid_until <= now) ||
+            !auth || auth.status !== 'AUTHORIZED' ||
+            !auth.authorized_at || auth.authorized_at > now || auth.expires_at <= now) {
+          await tx.chargerCommand.update({where:{id:row.id},data:{
+            status:'REJECTED',error_code:'AUTHORIZATION_NO_LONGER_VALID',
+          }});
+          return null;
+        }
+        if (payload.deferredBilling === true) {
+          // Charging usage is billable later. Require an immutable tariff before
+          // energizing, but do not misrepresent this as card authorization.
+          const approved = process.env.OCPP_DEFERRED_BILLING_ENABLED === 'true' &&
+            !!(await tx.sessionTariffSnapshot.findUnique({
+              where:{charging_session_id:row.charging_session_id!},
+              select:{id:true},
+            }));
+          if (!approved) {
+            await tx.chargerCommand.update({where:{id:row.id},data:{
+              status:'REJECTED',error_code:'DEFERRED_BILLING_SNAPSHOT_MISSING',
+            }});
+            return null;
+          }
+        } else {
+          const intent = await tx.paymentIntent.findFirst({
+            where:{charging_session_id:row.charging_session_id!,purpose:'CHARGING',
+              organization_id:row.organization_id,status:'AUTHORIZED',
+              expires_at:{gt:now}},
+            select:{id:true,amount:true},
+          });
+          const funded = intent && await tx.payment.findFirst({
+            where:{payment_intent_id:intent.id,status:'AUTHORIZED',
+              authorized_at:{not:null},amount_authorized:{gte:intent.amount}},
+            select:{id:true},
+          });
+          if (!funded) {
+            await tx.chargerCommand.update({where:{id:row.id},data:{
+              status:'REJECTED',error_code:'FUNDING_HOLD_NO_LONGER_VALID',
+            }});
+            return null;
+          }
+  
+        }
+      }
+      await tx.chargerCommand.update({where:{id:row.id},data:{
+        status:'SENDING', sent_at:now,
+      }});
+      return row;
+    });
+    if (!command) return;
+    const payload = command.command_payload as PreparedCommand;
+    const version = command.protocol_version as OcppVersion;
+    try {
+      let outbound: Record<string, unknown>;
+      if (command.command_type === 'REMOTE_START') {
+        if (!payload.encryptedToken || !command.charging_session_id) {
+          throw new UnsafeOcppCommandError('Missing encrypted token');
+        }
+        const token = decryptToken(payload.encryptedToken,
+          `${command.id}:${command.charging_session_id}`);
+        outbound = version === '1.6J'
+          ? {idTag:token,connectorId:payload.connectorNumber}
+          : {idToken:{idToken:token,type:'Central'},remoteStartId:payload.remoteStartId,
+              evseId:payload.evseNumericId};
+      } else {
+        outbound = version === '1.6J'
+          ? {transactionId:Number(payload.protocolTransactionId)}
+          : {transactionId:payload.protocolTransactionId};
+      }
+      if (!await this.gateway.isLocalLeaseValid(command.charging_device_id, version)) {
+        throw new UnsafeOcppCommandError('Local charger ownership lost before dispatch');
+      }
+      const result = await this.gateway.sendCommand(
+        command.charging_device_id, version, payload.action, outbound, 15_000);
+      const accepted = result.status === 'Accepted';
+      await this.prisma.withPlatformTransaction(async (tx) => {
+        await tx.chargerCommand.updateMany({where:{id:command.id,status:'SENDING'},data:{
+          status:accepted?'ACKNOWLEDGED':'REJECTED',
+          acknowledged_at:new Date(),
+          ...(accepted?{}:{error_code:'CHARGER_REJECTED'}),
+        }});
+      });
+    } catch (error) {
+      const neverSent=error instanceof OcppCommandNotSentError;
+      this.logger.warn({message:'Remote charger command requires reconciliation',
+        errorType:error instanceof Error?error.name:'UnknownError'});
+      await this.prisma.withPlatformTransaction(async (tx) => {
+        const updated = await tx.chargerCommand.updateMany({
+          where:{id:command.id,status:'SENDING'},data:{
+            status:'UNKNOWN', error_code:neverSent?'EXPIRED_BEFORE_SEND':'COMMAND_OUTCOME_UNKNOWN',
+          },
+        });
+        if (updated.count) {
+          await tx.outboxEvent.create({data:{
+            aggregate_type:'CHARGER_COMMAND',aggregate_id:command.id,
+            event_type:'OCPP_COMMAND_RECONCILIATION_REQUIRED',
+            payload:{commandId:command.id,reason:neverSent?'EXPIRED_BEFORE_SEND':'COMMAND_OUTCOME_UNKNOWN'},
+            occurred_at:new Date(),
+          }});
+        }
+      });
+    }
+  }
+
+  /** Reservation commands reuse the existing encrypted command/outbox model.
+   * ReserveNow is sent only close to booking start; future bookings must never
+   * block a physical EVSE days in advance. Unknown outcomes never confirm.
+   */
+  private async dispatchReservation(commandId:string):Promise<void>{
+    const row=await this.prisma.withPlatformTransaction(tx=>tx.chargerCommand.findUnique({
+      where:{id:commandId},select:{id:true,charging_device_id:true,organization_id:true,
+        command_type:true,command_payload:true,protocol_version:true,status:true,requested_at:true},
+    }));
+    if(!row || row.status!=='PENDING')return;
+    const payload=row.command_payload as {
+      reservationId:string;ocppReservationId:number;action:string;
+      connectorNumber:number;evseNumericId:number|null;encryptedToken?:EncryptionEnvelope;
+      expiresAt:string;sendNotBefore?:string;
+    };
+    if (!payload.reservationId || !['RESERVE','CANCEL_RESERVATION'].includes(row.command_type) ||
+        payload.sendNotBefore && new Date(payload.sendNotBefore)>new Date())return;
+    const version=row.protocol_version as OcppVersion;
+    if (!this.gateway.isLocalChargerReady(row.charging_device_id,version) ||
+        !await this.gateway.isLocalLeaseValid(row.charging_device_id,version))return;
+    const claimed=await this.prisma.withPlatformTransaction(async tx=>{
+      await tx.$queryRaw`SELECT id FROM charger_commands WHERE id=${commandId}::uuid FOR UPDATE`;
+      const current=await tx.chargerCommand.findUnique({where:{id:commandId},
+        select:{status:true}});
+      const reservation=await tx.reservation.findUnique({
+        where:{id:payload.reservationId},select:{status:true,ends_at:true}});
+      if(current?.status!=='PENDING' || !reservation ||
+          (row.command_type==='RESERVE' ? reservation.status!=='PENDING' ||
+            reservation.ends_at<=new Date() : !['CONFIRMED','NO_SHOW'].includes(reservation.status)))return false;
+      await tx.chargerCommand.update({where:{id:commandId},data:{
+        status:'SENDING',sent_at:new Date(),
+      }});
+      return true;
+    });
+    if(!claimed)return;
+    let wire:Record<string,unknown>;
+    if(row.command_type==='RESERVE'){
+      if(!payload.encryptedToken)throw new UnsafeOcppCommandError('Reservation token missing');
+      const token=decryptToken(payload.encryptedToken,
+        `${commandId}:${payload.reservationId}`);
+      wire=version==='1.6J'?
+        {connectorId:payload.connectorNumber,expiryDate:payload.expiresAt,
+          idTag:token,reservationId:payload.ocppReservationId}:
+        {id:payload.ocppReservationId,expiryDateTime:payload.expiresAt,
+          idToken:{idToken:token,type:'Central'},
+          ...(payload.evseNumericId?{evseId:payload.evseNumericId}:{})};
+    }else{
+      wire={reservationId:payload.ocppReservationId};
+    }
+    try{
+      const result=await this.gateway.sendCommand(row.charging_device_id,version,
+        payload.action,wire,15_000);
+      const accepted=result.status==='Accepted';
+      await this.prisma.withPlatformTransaction(async tx=>{
+        await tx.$queryRaw`SELECT id FROM reservations WHERE id=${payload.reservationId}::uuid FOR UPDATE`;
+        const reservation=await tx.reservation.findUnique({
+          where:{id:payload.reservationId},
+          select:{id:true,user_id:true,organization_id:true,status:true,
+            reservation_fee:true,currency:true,policy_snapshot:true},
+        });
+        const updated=await tx.chargerCommand.updateMany({
+          where:{id:commandId,status:'SENDING'},data:{
+            status:accepted?'ACKNOWLEDGED':'REJECTED',
+            acknowledged_at:new Date(),...(accepted?{}:{error_code:'CHARGER_REJECTED'}),
+          },
+        });
+        if(!updated.count || !reservation)return;
+        const booking=row.command_type==='RESERVE';
+        const expected=booking?'PENDING':reservation.status;
+        const next=booking?(accepted?'CONFIRMED':'EXPIRED'):
+          (reservation.status==='NO_SHOW'?'NO_SHOW':accepted?'CANCELLED':'CONFIRMED');
+        if(reservation.status!==expected)return;
+        await tx.reservation.update({where:{id:reservation.id},data:{
+          status:next,...(!booking && accepted && expected==='CONFIRMED'?
+            {cancelled_at:new Date(),cancellation_reason:'CUSTOMER'}:{})
+        }});
+        if(booking && !accepted || !booking && accepted){
+          const tokenId=(reservation.policy_snapshot as
+            {chargingTokenId?:string}).chargingTokenId;
+          if(tokenId)await tx.chargingToken.updateMany({
+            where:{id:tokenId,status:'ACTIVE'},data:{status:'REVOKED'},
+          });
+        }
+        await tx.reservationEvent.create({data:{
+          reservation_id:reservation.id,
+          event_type:booking?(accepted?'CHARGER_ACCEPTED':'CHARGER_REJECTED'):
+            (accepted?'CANCELLATION_ACCEPTED':'CANCELLATION_REJECTED'),
+          previous_status:expected,new_status:next,
+          event_data:{commandId,ocppReservationId:payload.ocppReservationId},
+          occurred_at:new Date(),
+        }});
+        if(booking && accepted && reservation.reservation_fee.gt(0)){
+          // One reservation fee invoice. Existing invoices_reservation_uq
+          // provides a second database-level idempotency boundary.
+          const existing=await tx.invoice.findFirst({
+            where:{reservation_id:reservation.id},select:{id:true}});
+          if(!existing){
+            const supplier=await tx.organization.findUnique({
+              where:{id:reservation.organization_id},
+              select:{name:true,legal_name:true}});
+            if(!supplier)throw new Error('Reservation invoice supplier missing');
+            const invoice=await tx.invoice.create({data:{
+              organization_id:reservation.organization_id,user_id:reservation.user_id,
+              reservation_id:reservation.id,
+              invoice_number:`RES-${reservation.id}`,
+              currency:reservation.currency,
+              subtotal:reservation.reservation_fee,tax_total:0,
+              grand_total:reservation.reservation_fee,status:'DRAFT',
+              billing_snapshot:{
+                source:'RESERVATION',
+                legal:{supplierName:supplier.legal_name??supplier.name},
+                policy:reservation.policy_snapshot,taxRatePercent:0},
+            }});
+            await tx.invoiceItem.create({data:{
+              invoice_id:invoice.id,description:'Reservation fee',item_type:'RESERVATION',
+              quantity:1,unit_price:reservation.reservation_fee,tax_rate:0,
+              tax_amount:0,line_total:reservation.reservation_fee,
+            }});
+            // Existing RLS permits invoice_items insertion ONLY while the
+            // parent invoice is DRAFT. Issue atomically after lines exist.
+            await tx.invoice.update({where:{id:invoice.id},data:{
+              status:'ISSUED',issued_at:new Date(),
+            }});
+            await tx.outboxEvent.create({data:{
+              aggregate_type:'INVOICE',aggregate_id:invoice.id,
+              event_type:'RESERVATION_INVOICE_ISSUED',
+              payload:{reservationId:reservation.id,invoiceId:invoice.id},
+              occurred_at:new Date(),
+            }});
+          }
+        }
+        if(!booking && accepted && reservation.status==='CONFIRMED'){
+          const policy=reservation.policy_snapshot as {lateCancellationFee?:string;
+            cancellationCutoffMinutes?:number;startsAt?:string};
+          const invoice=await tx.invoice.findFirst({
+            where:{reservation_id:reservation.id,status:{in:['ISSUED','PARTIALLY_PAID']}},
+            select:{id:true,grand_total:true,currency:true}});
+          if(invoice){
+            const now=new Date(),cutoff=Number(policy.cancellationCutoffMinutes??0);
+            // The policy depends on the customer's FIRST durable cancellation
+            // request, not the charger's eventual response (or a later retry).
+            const originalRequest=await tx.reservationEvent.findFirst({where:{
+              reservation_id:reservation.id,event_type:'CANCELLATION_REQUESTED',
+            },select:{occurred_at:true},orderBy:[{occurred_at:'asc'},{id:'asc'}]});
+            const requestedAt=originalRequest?.occurred_at??row.requested_at;
+            const onTime=!policy.startsAt ||
+              requestedAt.getTime()<=new Date(policy.startsAt).getTime()-cutoff*60_000;
+            const retained=onTime?new Prisma.Decimal(0):
+              Prisma.Decimal.min(invoice.grand_total,
+                new Prisma.Decimal(policy.lateCancellationFee??'0'));
+            const credit=invoice.grand_total.minus(retained);
+            if(credit.gt(0)&&!(await tx.creditNote.findFirst({
+              where:{invoice_id:invoice.id},select:{id:true}}))){
+              await tx.creditNote.create({data:{
+                invoice_id:invoice.id,credit_note_number:`RES-CN-${reservation.id}`,
+                amount:credit,currency:invoice.currency,
+                reason:onTime?'Timely reservation cancellation':'Late cancellation adjustment',
+                issued_at:now,
+              }});
+            }
+          }
+        }
+        await tx.outboxEvent.create({data:{
+          aggregate_type:'RESERVATION',aggregate_id:reservation.id,
+          event_type:booking?(accepted?'RESERVATION_CONFIRMED':'RESERVATION_REJECTED'):
+            (accepted?'RESERVATION_CANCELLED':'RESERVATION_CANCEL_REJECTED'),
+          payload:{reservationId:reservation.id,commandId},occurred_at:new Date(),
+        }});
+      });
+    }catch(error){
+      const neverSent=error instanceof OcppCommandNotSentError;
+      this.logger.warn({message:'Reservation command outcome uncertain',
+        commandId,errorType:error instanceof Error?error.name:'UnknownError'});
+      await this.prisma.withPlatformTransaction(async tx=>{
+        const updated=await tx.chargerCommand.updateMany({
+          where:{id:commandId,status:'SENDING'},
+          data:{status:'UNKNOWN',error_code:neverSent?'EXPIRED_BEFORE_SEND':'COMMAND_OUTCOME_UNKNOWN'},
+        });
+        if(updated.count)await tx.outboxEvent.create({data:{
+          aggregate_type:'CHARGER_COMMAND',aggregate_id:commandId,
+          event_type:'OCPP_COMMAND_RECONCILIATION_REQUIRED',
+          payload:{commandId,reservationId:payload.reservationId,
+            reason:neverSent?'EXPIRED_BEFORE_SEND':'RESERVATION_COMMAND_OUTCOME_UNKNOWN'},
+          occurred_at:new Date(),
+        }});
+      });
+    }
+  }
+
+  async reconcileExpired(): Promise<number> {
+    return this.prisma.withPlatformTransaction(async (tx) => {
+      const now = new Date();
+      const stale = await tx.chargerCommand.findMany({
+        where: {OR:[
+          {status:'SENDING',sent_at:{lt:new Date(now.getTime()-60_000)}},
+          {status:'PENDING',expires_at:{lt:now}},
+        ]},
+        orderBy:[{requested_at:'asc'},{id:'asc'}],
+        take:100,select:{id:true,status:true},
+      });
+      for (const row of stale) {
+        const updated = await tx.chargerCommand.updateMany({
+          where:{id:row.id,status:row.status},data:{status:'UNKNOWN',
+            error_code:row.status==='PENDING'?'EXPIRED_BEFORE_SEND':'SENDING_STALE'},
+        });
+        if (updated.count) await tx.outboxEvent.create({data:{
+          aggregate_type:'CHARGER_COMMAND',aggregate_id:row.id,
+          event_type:'OCPP_COMMAND_RECONCILIATION_REQUIRED',
+          payload:{commandId:row.id,reason:row.status==='PENDING'?
+            'EXPIRED_BEFORE_SEND':'SENDING_STALE'},occurred_at:now,
+        }});
+      }
+      return stale.length;
+    });
+  }
+}

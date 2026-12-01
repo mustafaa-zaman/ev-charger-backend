@@ -1,13 +1,13 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
-import { IsIn, IsInt, IsOptional, IsString, IsUUID, Length, Max, Min } from 'class-validator';
+import { IsIn, IsInt, IsString, IsUUID, Length, Max, Min, ValidateIf } from 'class-validator';
 
 export class CreateTicketDto {
   @ApiProperty() @IsString() @Length(1, 200) subject!: string;
   @ApiProperty({ enum: ['GENERAL', 'CHARGING', 'PAYMENT', 'STATION', 'OTHER'] })
   @IsIn(['GENERAL', 'CHARGING', 'PAYMENT', 'STATION', 'OTHER']) category!: string;
-  @ApiPropertyOptional({ format: 'uuid' }) @IsOptional() @IsUUID() stationId?: string;
-  @ApiPropertyOptional({ format: 'uuid' }) @IsOptional() @IsUUID() chargingSessionId?: string;
+  @ApiPropertyOptional({ format: 'uuid' }) @ValidateIf((_object, value) => value !== undefined) @IsUUID() stationId?: string;
+  @ApiPropertyOptional({ format: 'uuid' }) @ValidateIf((_object, value) => value !== undefined) @IsUUID() chargingSessionId?: string;
   @ApiProperty() @IsString() @Length(1, 5000) message!: string;
 }
 export class TicketMessageDto {

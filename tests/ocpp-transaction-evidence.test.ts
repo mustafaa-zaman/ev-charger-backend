@@ -1,0 +1,154 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import {
+  boundarySampleWithinEvent, boundarySamplesChronological, energyWh,
+  InvalidMeterEvidenceError, normalizeMeterValues16, normalizeMeterValues201,
+  normalizeTransactionEvent201, transactionBoundary201,
+} from '../src/modules/ocpp/transaction-evidence.js';
+
+test('energy values preserve Wh exactly and reject unsupported precision', () => {
+  assert.equal(energyWh('1.234', 'kWh').toString(), '1234');
+  assert.equal(energyWh('1234', 'Wh').toString(), '1234');
+  assert.equal(energyWh('0.1230', 'kWh').toString(), '123');
+  for (const value of ['-1', 'NaN', 'Infinity']) {
+    assert.throws(() => energyWh(value, 'Wh'), InvalidMeterEvidenceError);
+  }
+  assert.equal(energyWh('0.0001', 'kWh').toString(),'0.1');
+  assert.throws(() => energyWh('0.0000001', 'Wh'), InvalidMeterEvidenceError);
+  assert.throws(() => energyWh('1', 'J'), InvalidMeterEvidenceError);
+});
+
+test('1.6 MeterValues selects only cumulative energy and retains transaction identity', () => {
+  const event = normalizeMeterValues16({
+    connectorId: 1, transactionId: 42,
+    meterValue: [{ timestamp: '2026-11-23T00:00:00Z', sampledValue: [
+      { value: '20', measurand: 'Power.Active.Import', unit: 'W' },
+      { value: '1.25', measurand: 'Energy.Active.Import.Register', unit: 'kWh' },
+    ] }],
+  });
+  assert.equal(event.transactionId, '42');
+  assert.deepEqual(event.samples.map((v) => v.meterWh.toString()), ['1250']);
+  assert.equal(normalizeMeterValues16({connectorId:0,meterValue:[]}).connectorNumber,0);
+  assert.equal(normalizeMeterValues16({connectorId:1,meterValue:[]}).transactionId,undefined);
+  assert.throws(() => normalizeMeterValues16({ connectorId: -1, meterValue: [] }),
+    InvalidMeterEvidenceError);
+  assert.throws(() => normalizeMeterValues16({ connectorId: 1,transactionId:0,meterValue: [] }),
+    InvalidMeterEvidenceError);
+});
+
+test('2.0.1 energy multipliers normalize to exact whole Wh within storage bounds',()=>{
+  assert.equal(energyWh('25','Wh',3).toString(),'25000');
+  assert.equal(energyWh('12.5','kWh').toString(),'12500');
+  assert.equal(energyWh('12500','Wh',-2).toString(),'125');
+  assert.equal(energyWh('12500','Wh',-3).toString(),'12.5');
+  assert.throws(()=>energyWh('1','Wh',13),InvalidMeterEvidenceError);
+  assert.throws(()=>energyWh('100000000000000','Wh'),InvalidMeterEvidenceError);
+});
+
+test('2.0.1 boundary selection uses context, not array order or phase registers',()=>{
+  const at=new Date('2026-11-23T00:00:00Z');
+  const later=new Date('2026-11-23T01:00:00Z');
+  const samples=[
+    {reportedAt:later,meterWh:energyWh('2000'),context:'Sample.Periodic'},
+    {reportedAt:at,meterWh:energyWh('1000'),context:'Transaction.Begin'},
+  ];
+  assert.equal(transactionBoundary201(samples,'Started'),samples[1]);
+  assert.equal(transactionBoundary201(samples,'Ended'),undefined);
+  assert.throws(()=>transactionBoundary201([
+    {reportedAt:at,meterWh:energyWh('1000'),context:'Transaction.End'},
+    {reportedAt:later,meterWh:energyWh('2000'),context:'Transaction.End'},
+  ],'Ended'),InvalidMeterEvidenceError);
+  const normalized=normalizeTransactionEvent201({
+    eventType:'Started',timestamp:at.toISOString(),triggerReason:'RemoteStart',seqNo:0,
+    transactionInfo:{transactionId:'tx-boundary'},meterValue:[{timestamp:at.toISOString(),
+      sampledValue:[{value:1,context:'Transaction.Begin'},
+        {value:2,phase:'L1',context:'Sample.Periodic'}]}],
+  });
+  assert.equal(normalized.samples.length,1);
+  assert.equal(normalized.samples[0]!.context,'Transaction.Begin');
+});
+
+test('transaction boundary timestamps allow bounded skew and offline history',()=>{
+  const at=new Date(Date.now()-60_000);
+  const sample=(offset:number)=>[{reportedAt:new Date(at.getTime()+offset),
+    meterWh:energyWh('1000'),context:'Transaction.Begin'}];
+  assert.ok(transactionBoundary201(sample(-4*60_000),'Started',at));
+  assert.ok(transactionBoundary201(sample(4*60_000),'Started',at));
+  assert.throws(()=>transactionBoundary201(sample(-6*60_000),'Started',at),
+    InvalidMeterEvidenceError);
+  assert.throws(()=>transactionBoundary201(sample(6*60_000),'Started',at),
+    InvalidMeterEvidenceError);
+  const offline=new Date('2026-01-01T00:00:00Z');
+  assert.ok(transactionBoundary201([{reportedAt:offline,meterWh:energyWh('1'),
+    context:'Transaction.Begin'}],'Started',offline));
+  const start=new Date('2026-01-01T10:00:00Z');
+  const stop=new Date('2026-01-01T12:00:00Z');
+  assert.equal(boundarySampleWithinEvent(new Date('2026-01-01T10:04:00Z'),start),true);
+  assert.equal(boundarySampleWithinEvent(new Date('2026-01-01T11:56:00Z'),stop),true);
+  assert.equal(boundarySampleWithinEvent(new Date('2026-01-01T11:00:00Z'),start),false);
+  assert.equal(boundarySampleWithinEvent(new Date('2026-01-01T11:00:00Z'),stop),false);
+  assert.equal(boundarySampleWithinEvent(new Date('2026-01-01T10:00:00Z'),start),true);
+});
+
+test('overlapping clock-skew windows still require actual meter chronology',()=>{
+  const start=new Date('2026-01-01T10:00:00Z');
+  const stop=new Date('2026-01-01T10:06:00Z');
+  const opening=new Date('2026-01-01T10:04:00Z');
+  const closing=new Date('2026-01-01T10:02:00Z');
+  assert.equal(boundarySampleWithinEvent(opening,start),true);
+  assert.equal(boundarySampleWithinEvent(closing,stop),true);
+  assert.equal(boundarySamplesChronological(opening,closing),false);
+  assert.equal(boundarySamplesChronological(closing,opening),true);
+});
+
+test('2.0.1 TransactionEvent extracts stable transaction, sequence and meter evidence', () => {
+  const event = normalizeTransactionEvent201({
+    eventType: 'Updated', timestamp: '2026-11-23T00:00:00Z', triggerReason: 'MeterValuePeriodic',
+    seqNo: 3, transactionInfo: { transactionId: 'tx-17' }, evse: { id: 2, connectorId: 1 },
+    meterValue: [{ timestamp: '2026-11-23T00:00:01Z',
+      sampledValue: [{ value: 12.345, measurand: 'Energy.Active.Import.Register',
+        unitOfMeasure: { unit: 'kWh' } }] }],
+  });
+  assert.equal(event.transactionId, 'tx-17');
+  assert.equal(event.sequenceNumber, 3);
+  assert.equal(event.evseNumericId, 2);
+  assert.equal(event.samples[0]!.meterWh.toString(), '12345');
+  assert.throws(() => normalizeTransactionEvent201({
+    eventType: 'Updated', timestamp: '2026-11-23T00:00:00Z', triggerReason: 'MeterValuePeriodic',
+    seqNo: 4, transactionInfo: { transactionId: 'tx-17' },
+    meterValue: [{ timestamp: '2026-11-23T00:00:01Z',
+      sampledValue: [{ value: '12.345', measurand: 'Energy.Active.Import.Register' }] }],
+  }), InvalidMeterEvidenceError);
+  assert.throws(() => normalizeTransactionEvent201({
+    eventType: 'Started', timestamp: 'bad', triggerReason: 'Authorized',
+    seqNo: 0, transactionInfo: { transactionId: 'tx' },
+  }), InvalidMeterEvidenceError);
+});
+
+test('2.0.1 allows Started/Ended without optional EVSE, idToken and meterValue', () => {
+  const started=normalizeTransactionEvent201({
+    eventType:'Started',timestamp:'2026-11-23T00:00:00Z',
+    triggerReason:'RemoteStart',seqNo:0,
+    transactionInfo:{transactionId:'tx-optional',remoteStartId:81},
+  });
+  assert.equal(started.remoteStartId,81);
+  assert.equal(started.evseNumericId,undefined);
+  assert.deepEqual(started.samples,[]);
+  const ended=normalizeTransactionEvent201({
+    eventType:'Ended',timestamp:'2026-11-23T01:00:00Z',
+    triggerReason:'RemoteStop',seqNo:1,
+    transactionInfo:{transactionId:'tx-optional'},
+  });
+  assert.equal(ended.samples.length,0);
+});
+
+test('2.0.1 standalone MeterValues accepts EVSE 0 as non-session telemetry', () => {
+  const measured=normalizeMeterValues201({
+    evseId:0,meterValue:[{timestamp:'2026-11-23T00:00:00Z',
+      sampledValue:[{value:1.45,unitOfMeasure:{unit:'kWh'}}]}],
+  });
+  assert.equal(measured.evseNumericId,0);
+  assert.equal(measured.samples[0]!.meterWh.toString(),'1450');
+  assert.throws(()=>normalizeMeterValues201({evseId:-1,meterValue:[]}),
+    InvalidMeterEvidenceError);
+});

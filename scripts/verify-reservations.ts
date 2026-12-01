@@ -1,0 +1,744 @@
+import 'dotenv/config';
+import 'reflect-metadata';
+import assert from 'node:assert/strict';
+import {createHash,randomBytes,randomUUID} from 'node:crypto';
+import pg from 'pg';
+import {Test} from '@nestjs/testing';
+import {ValidationPipe,VersioningType} from '@nestjs/common';
+import {FastifyAdapter,type NestFastifyApplication} from '@nestjs/platform-fastify';
+
+if(!/^ev_charger_reservations_verify(?:_[a-z0-9]+)?$/.test(process.env.DB_VERIFY_DATABASE??''))
+  throw new Error('Use disposable reservation verification database');
+const ownerUrl=new URL(process.env.MIGRATION_DATABASE_URL!);
+const appUrl=new URL(process.env.DATABASE_URL!);
+ownerUrl.pathname=appUrl.pathname=`/${process.env.DB_VERIFY_DATABASE}`;
+const owner=new pg.Client({connectionString:ownerUrl.toString()});
+await owner.connect();
+try{
+  await owner.query('GRANT USAGE ON SCHEMA public TO ev_charger_app');
+  await owner.query('GRANT SELECT,INSERT,UPDATE,DELETE ON ALL TABLES IN SCHEMA public TO ev_charger_app');
+  await owner.query('GRANT USAGE,SELECT ON ALL SEQUENCES IN SCHEMA public TO ev_charger_app');
+  process.env.DATABASE_URL=appUrl.toString();
+  process.env.AUTH_SIGNING_KEY_BASE64=randomBytes(32).toString('base64');
+  process.env.OTP_HASH_KEY_BASE64=randomBytes(32).toString('base64');
+  process.env.OCPP_COMMAND_WORKER_ENABLED='true';
+  process.env.OCPP_COMMAND_KEY_BASE64=randomBytes(32).toString('base64');
+  const [{PrismaService},{ReservationsService},{OcppCommandOutbox},
+    {WalletService},{ChargingService}]=await Promise.all([
+      import('../dist/database/prisma.service.js'),
+      import('../dist/modules/reservations/reservations.service.js'),
+      import('../dist/modules/ocpp/ocpp-command-outbox.service.js'),
+      import('../dist/modules/wallet/wallet.service.js'),
+      import('../dist/modules/charging/charging.service.js'),
+    ]);
+  const prisma=new PrismaService();
+  try{
+    const org=randomUUID(),user=randomUUID(),other=randomUUID();
+    const stations=[randomUUID(),randomUUID()],devices=[randomUUID(),randomUUID()];
+    const evses=[randomUUID(),randomUUID()],connectors=[randomUUID(),randomUUID()];
+    await owner.query(`INSERT INTO users(id,first_name,email,status) VALUES
+      ($1,'Reservation Customer','reservation-one@example.test','ACTIVE'),
+      ($2,'Second Customer','reservation-two@example.test','ACTIVE')`,[user,other]);
+    await owner.query(`INSERT INTO organizations(
+      id,name,slug,country_code,default_currency,default_timezone,status)
+      VALUES($1,'Reservations Fixture','reservations-fixture','IN','INR','Asia/Kolkata','ACTIVE')`,[org]);
+    await owner.query(`INSERT INTO organization_settings(
+      id,organization_id,public_station_listing,reservation_enabled)
+      VALUES($1,$2,true,true)`,[randomUUID(),org]);
+    for(let i=0;i<2;i++){
+      await owner.query(`INSERT INTO stations(id,organization_id,name,slug,
+        address_line_1,city,country_code,latitude,longitude,timezone,status,
+        opening_type,is_public) VALUES(
+        $1,$2,$3,$4,'Test Road','Delhi','IN',28.6,77.2,'Asia/Kolkata',
+        'ACTIVE','24_HOURS',true)`,
+        [stations[i],org,i?'Paid Station':'Free Station',i?'paid-fixture':'free-fixture']);
+      await owner.query(`INSERT INTO charging_devices(id,organization_id,station_id,
+        protocol_version,charge_point_identity,connection_status,
+        commissioned_at,security_profile,last_heartbeat_at)
+        VALUES($1,$2,$3,$4,$5,'CONNECTED',now(),2,now())`,
+        [devices[i],org,stations[i],i?'2.0.1':'1.6J','reservation-charger-'+i]);
+      await owner.query(`INSERT INTO evses(id,organization_id,station_id,
+        charging_device_id,evse_uid,evse_numeric_id,status)
+        VALUES($1,$2,$3,$4,$5,1,'AVAILABLE')`,
+        [evses[i],org,stations[i],devices[i],'reservation-evse-'+i]);
+      await owner.query(`INSERT INTO connectors(id,organization_id,station_id,
+        charging_device_id,evse_id,connector_number,connector_standard,
+        power_type,current_status) VALUES(
+        $1,$2,$3,$4,$5,1,'IEC_62196_T2','AC_3_PHASE','AVAILABLE')`,
+        [connectors[i],org,stations[i],devices[i],evses[i]]);
+      for(const key of ['reserveNow','cancelReservation','remoteStart']){
+        await owner.query(`INSERT INTO charger_capabilities(
+          id,charging_device_id,capability_key,is_supported,verified_at)
+          VALUES($1,$2,$3,true,now())`,[randomUUID(),devices[i],key]);
+      }
+      await owner.query(`INSERT INTO reservation_policies(
+        id,organization_id,station_id,enabled,max_duration_minutes,
+        max_advance_days,grace_period_minutes,cancellation_cutoff_minutes,
+        no_show_behavior,reservation_fee,currency,status,slot_minutes,
+        late_cancellation_fee,no_show_fee)
+        VALUES($1,$2,$3,true,30,30,10,$5,'CREDIT',$4,'INR','ACTIVE',5,$6,0)`,
+        [randomUUID(),org,stations[i],i?'42.000000':'0.000000',
+          i?10:0,i?10:0]);
+    }
+    const reservations=new ReservationsService(prisma);
+    const sent:Array<{device:string;version:string;action:string;payload:Record<string,unknown>}>=[];
+    let rejectNextReserve=false,rejectNextCancel=false,
+      timeoutNextReserve=false,timeoutNextCancel=false;
+    const gateway={localDeviceIds:()=>devices,readyLocalDeviceIds:()=>devices,
+      isLocalChargerReady:()=>true,isLocalLeaseValid:async()=>true,
+      sendCommand:async(device:string,version:string,action:string,
+        payload:Record<string,unknown>)=>{
+        sent.push({device,version,action,payload});
+        if(action==='ReserveNow'&&rejectNextReserve){
+          rejectNextReserve=false;return {status:'Rejected'};
+        }
+        if(action==='CancelReservation'&&rejectNextCancel){
+          rejectNextCancel=false;return {status:'Rejected'};
+        }
+        if(action==='ReserveNow'&&timeoutNextReserve){
+          timeoutNextReserve=false;throw new Error('Synthetic OCPP reservation timeout');
+        }
+        if(action==='CancelReservation'&&timeoutNextCancel){
+          timeoutNextCancel=false;throw new Error('Synthetic OCPP cancellation timeout');
+        }
+        return {status:'Accepted'};
+      },
+    };
+    const commands=new OcppCommandOutbox(prisma,gateway as never);
+    const wallet=new WalletService(prisma);
+    const qr=new ChargingService(prisma,{} as never);
+    const [freeQr,paidQr]=['qr-free-reservation-fixture-123',
+      'qr-paid-reservation-fixture-123'];
+    for(const [station,code] of [[stations[0],freeQr],[stations[1],paidQr]]){
+      await owner.query(`INSERT INTO qr_codes(
+        id,organization_id,station_id,public_code_hash,status,issued_at)
+        VALUES ($1,$2,$3,$4,'ACTIVE',now())`,
+        [randomUUID(),org,station,createHash('sha256').update(code).digest('hex')]);
+    }
+    process.env.OCPP_CUSTOMER_START_ENABLED='true';
+    process.env.OCPP_DEFERRED_BILLING_ENABLED='true';
+    // Test optional vs mandatory reservation policies BEFORE creating bookings,
+    // so upcoming reservations cannot mask a policy-only decision.
+    const initiallyDirect=await qr.resolveQr(other,freeQr);
+    assert.equal(initiallyDirect.canStart,true);
+    assert.equal(initiallyDirect.reservationId,null);
+    await owner.query(`UPDATE reservation_policies SET reservation_required=true
+      WHERE station_id=$1`,[stations[1]]);
+    const initiallyMandatory=await qr.resolveQr(other,paidQr);
+    assert.equal(initiallyMandatory.canStart,false);
+    assert.equal(initiallyMandatory.reasonCode,'RESERVATION_REQUIRED');
+    console.log('PASS reservation-optional direct charging and reservation-mandatory policy');
+    const start=new Date(Math.ceil((Date.now()+20000)/300000)*300000);
+    const end=new Date(start.getTime()+300000);
+    const create=(idx:number,who:string,key:string)=>reservations.create(who,{
+      evseId:evses[idx]!,startsAt:start.toISOString(),
+      endsAt:end.toISOString(),idempotencyKey:key,
+    });
+    const free=await create(0,user,'free-booking-fixture-123');
+    const paid=await create(1,user,'paid-booking-fixture-123');
+    assert.equal(free.status,'PENDING');
+    assert.equal(paid.status,'PENDING');
+    assert.equal((await wallet.balances(user,{currency:'INR'})).outstandingBills.length,0);
+    const localDate=Object.fromEntries(
+      new Intl.DateTimeFormat('en-US',{timeZone:'Asia/Kolkata',
+        year:'numeric',month:'2-digit',day:'2-digit'})
+        .formatToParts(start).map(x=>[x.type,x.value]));
+    const slots=await reservations.slots(stations[1]!,
+      localDate.year+'-'+localDate.month+'-'+localDate.day);
+    assert.equal(slots.reservable,true);
+    assert.equal(slots.slots.some(x=>x.evseId===evses[1]&&x.startsAt===start.toISOString()),false);
+    assert.equal((await commands.drainLocalPending(16)),2);
+    assert.equal(sent.length,2);
+    assert.equal(sent.find(x=>x.version==='1.6J')?.action,'ReserveNow');
+    assert.equal(sent.find(x=>x.version==='2.0.1')?.action,'ReserveNow');
+    assert.equal((await reservations.get(user,free.id)).status,'CONFIRMED');
+    assert.equal((await reservations.get(user,paid.id)).status,'CONFIRMED');
+    // These two confirmed bookings start within the short protection window.
+    // Other customers must not start unbounded charging immediately on either EVSE.
+    const directQr=await qr.resolveQr(other,freeQr);
+    assert.equal(directQr.canStart,false);
+    assert.equal(directQr.reasonCode,'UPCOMING_RESERVATION');
+    const mandatoryQr=await qr.resolveQr(other,paidQr);
+    assert.equal(mandatoryQr.canStart,false);
+    assert.equal(mandatoryQr.reasonCode,'UPCOMING_RESERVATION');
+    console.log('PASS near-future reservations block direct charging on selected EVSE');
+    assert.equal(await reservations.remind(40),2);
+    assert.equal(await reservations.remind(40),0);
+    const myNotices=await reservations.notifications(user);
+    assert.equal(myNotices.filter(x=>x.event_type==='RESERVATION_REMINDER').length,2);
+    assert.equal((await reservations.notifications(other)).length,0);
+    const history=await reservations.history(user,free.id);
+    assert.equal(history.reservationId,free.id);
+    assert.ok(history.events.some(x=>x.type==='CHARGER_ACCEPTED'));
+    assert.ok(history.events.some(x=>x.type==='RESERVATION_REMINDER'));
+    await assert.rejects(reservations.history(other,free.id),
+      /Reservation not found/);
+    assert.equal((await owner.query(`SELECT count(*)::int AS count FROM outbox_events
+      WHERE event_type='RESERVATION_REMINDER_DUE'`)).rows[0].count,2);
+    console.log('PASS owner-scoped reminder feed, durable outbox and idempotent reminders');
+    assert.equal((await owner.query(`SELECT count(*)::int AS count FROM invoices WHERE
+      reservation_id=$1`,[free.id])).rows[0].count,0);
+    const bill=(await owner.query(`SELECT id,status,grand_total,tax_total,billing_snapshot FROM invoices
+      WHERE reservation_id=$1`,[paid.id])).rows;
+    assert.equal(bill.length,1);
+    assert.equal(bill[0].status,'ISSUED');
+    assert.equal(Number(bill[0].grand_total),42);
+    assert.equal(Number(bill[0].tax_total),0);
+    assert.equal(bill[0].billing_snapshot.legal.supplierName,'Reservations Fixture');
+    const {InvoicesService}=await import('../dist/modules/invoices/invoices.service.js');
+    const invoices=new InvoicesService(prisma);
+    const paidList=await invoices.list(user,{page:1,limit:20,sortOrder:'desc'});
+    const reservationInvoice=paidList.data.find(x=>x.id===bill[0].id);
+    assert.equal(reservationInvoice?.reservationId,paid.id);
+    assert.equal(reservationInvoice?.chargingSessionId,null);
+    assert.equal(reservationInvoice?.invoiceType,'RESERVATION');
+    const paidDetail=await invoices.get(user,bill[0].id);
+    assert.equal(paidDetail.reservationId,paid.id);
+    assert.equal(paidDetail.invoiceType,'RESERVATION');
+    await owner.query('UPDATE organizations SET legal_name=$2 WHERE id=$1',
+      [org,'Renamed Supplier Must Not Change Issued Invoice']);
+    assert.equal((await owner.query('SELECT billing_snapshot FROM invoices WHERE id=$1',
+      [bill[0].id])).rows[0].billing_snapshot.legal.supplierName,
+      'Reservations Fixture');
+    assert.equal((await invoices.download(user,bill[0].id)).getHeaders().type,
+      'application/pdf');
+    assert.equal((await wallet.balances(user,{currency:'INR'})).outstandingBills[0]!.amountDue,
+      '42.000000');
+    assert.equal((await reservations.cancel(user,paid.id)).status,'CANCEL_REQUESTED');
+    // Simulate an earlier durable customer cancellation event followed by
+    // a retry; process the charger response after the snapped cutoff.
+    // Reservation events are append-only and must never be mutated.
+    const originalRequestAt=new Date(start.getTime()-11*60000);
+    await owner.query(`INSERT INTO reservation_events (
+      id,reservation_id,event_type,previous_status,new_status,event_data,occurred_at)
+      VALUES ($1,$2,'CANCELLATION_REQUESTED','CONFIRMED','CONFIRMED','{}',$3)`,
+      [randomUUID(),paid.id,originalRequestAt]);
+    assert.ok(Date.now()>start.getTime()-10*60000,
+      'Fixture requires current response to be after the cutoff');
+    assert.equal((await commands.drainLocalPending(16)),1);
+    assert.equal((await reservations.get(user,paid.id)).status,'CANCELLED');
+    const credits=(await owner.query(`SELECT amount FROM credit_notes WHERE invoice_id=$1`,
+      [bill[0].id])).rows;
+    assert.equal(credits.length,1);
+    assert.equal(Number(credits[0].amount),42);
+    await assert.rejects(owner.query(`INSERT INTO credit_notes(
+      id,invoice_id,credit_note_number,amount,currency,reason,issued_at)
+      VALUES ($1,$2,$3,1,'INR','Excess fixture credit',now())`,
+      [randomUUID(),bill[0].id,'RES-EXCESS-'+randomUUID()]),
+    /Cumulative credit notes exceed invoice total/);
+    assert.equal((await owner.query('SELECT count(*)::int AS n FROM credit_notes WHERE invoice_id=$1',
+      [bill[0].id])).rows[0].n,1);
+    await assert.rejects(owner.query(`UPDATE credit_notes SET amount=1 WHERE invoice_id=$1`,
+      [bill[0].id]), /credit_notes records are immutable/);
+    assert.equal((await wallet.balances(user,{currency:'INR'})).outstandingBills.length,0);
+    const race=await Promise.allSettled([
+      create(1,user,'race-reservation-A-123'),
+      create(1,other,'race-reservation-B-123'),
+    ]);
+    assert.equal(race.filter(x=>x.status==='fulfilled').length,1);
+    assert.equal(race.filter(x=>x.status==='rejected').length,1);
+    const winner=race.find(x=>x.status==='fulfilled');
+    assert.ok(winner&&winner.status==='fulfilled');
+    assert.equal(winner.value.status,'PENDING');
+    assert.equal((await owner.query(`SELECT count(*)::int AS count FROM invoices
+      WHERE reservation_id=$1`,[winner.value.id])).rows[0].count,0);
+    assert.equal((await owner.query(`SELECT count(*)::int AS count FROM reservations
+      WHERE evse_id=$1 AND status IN ('PENDING','CONFIRMED','ACTIVE')`,
+      [evses[1]])).rows[0].count,1);
+    assert.equal(await commands.drainLocalPending(16),1);
+    assert.equal((await reservations.get(
+      (await owner.query('SELECT user_id FROM reservations WHERE id=$1',
+        [winner.value.id])).rows[0].user_id,
+      winner.value.id)).status,'CONFIRMED');
+    await owner.query(`UPDATE reservations
+      SET starts_at=now()-interval '30 minutes',
+          ends_at=now()+interval '10 minutes'
+      WHERE id=$1`,[winner.value.id]);
+    assert.equal(await reservations.reconcile(),1);
+    assert.equal(await reservations.reconcile(),0);
+    assert.equal((await owner.query('SELECT status FROM reservations WHERE id=$1',
+      [winner.value.id])).rows[0].status,'NO_SHOW');
+    assert.equal((await owner.query(`SELECT count(*)::int AS count FROM credit_notes cn
+      JOIN invoices i ON i.id=cn.invoice_id WHERE i.reservation_id=$1`,
+      [winner.value.id])).rows[0].count,1);
+    console.log('PASS no-show and idempotent fee credit-note reconciliation');
+    // Confirm reservation/charging share the existing reservation_id and
+    // the exact preauthorized OCPP idTag rather than creating a disconnected
+    // direct-charging session. Charging generates its OWN separate invoice.
+    process.env.OCPP_CUSTOMER_START_ENABLED='true';
+    process.env.OCPP_DEFERRED_BILLING_ENABLED='true';
+    await owner.query(`UPDATE reservations SET starts_at=now()-interval '10 seconds',
+      ends_at=now()+interval '5 minutes' WHERE id=$1`,[free.id]);
+    // The matching confirmed reservation must be eligible, including when
+    // the charger reports the reserved port as RESERVED rather than AVAILABLE.
+    await owner.query(`UPDATE connectors SET current_status='RESERVED' WHERE id=$1`,
+      [connectors[0]]);
+    await owner.query(`UPDATE evses SET status='RESERVED' WHERE id=$1`,
+      [evses[0]]);
+    const ownerQr=await qr.resolveQr(user,freeQr);
+    assert.equal(ownerQr.canStart,true);
+    assert.equal(ownerQr.reservationId,free.id);
+    const foreignQr=await qr.resolveQr(other,freeQr);
+    assert.equal(foreignQr.canStart,false);
+    assert.equal(foreignQr.reasonCode,'RESERVED_FOR_ANOTHER_USER');
+    console.log('PASS QR confirmed booking owner, RESERVED port and foreign-user denial');
+    const [{OcppCustomerStartService},{ChargingTariffSnapshotService},
+      {ChargingEvidenceStore},{ChargingDraftInvoiceService},
+      {ChargingInvoiceAccrualService}]=await Promise.all([
+        import('../dist/modules/ocpp/ocpp-customer-start.service.js'),
+        import('../dist/modules/charging/charging-tariff-snapshot.service.js'),
+        import('../dist/modules/charging/charging-evidence.store.js'),
+        import('../dist/modules/charging/charging-draft-invoice.service.js'),
+        import('../dist/modules/charging/charging-invoice-accrual.service.js'),
+      ]);
+    const starts=new OcppCustomerStartService(prisma,new ChargingTariffSnapshotService());
+    const started=await starts.requestStart(user,{
+      connectorId:connectors[0]!,idempotencyKey:'linked-reservation-session-123',
+    });
+    const link=(await owner.query(`SELECT reservation_id,charging_token_id,
+      authorization_id,status FROM charging_sessions WHERE id=$1`,
+      [started.sessionId])).rows[0];
+    assert.equal(link.reservation_id,free.id);
+    const bookingToken=(await owner.query(`SELECT policy_snapshot->>'chargingTokenId' AS token_id
+      FROM reservations WHERE id=$1`,[free.id])).rows[0].token_id;
+    assert.equal(link.charging_token_id,bookingToken);
+    assert.equal((await owner.query('SELECT status FROM reservations WHERE id=$1',
+      [free.id])).rows[0].status,'CONFIRMED');
+    const store=new ChargingEvidenceStore(prisma);
+    const port={organizationId:org,stationId:stations[0]!,deviceId:devices[0]!,
+      evseId:evses[0]!,connectorId:connectors[0]!};
+    const initial=new Date(),last=new Date(initial.getTime()+60000);
+    await store.ingest({sessionId:started.sessionId,port,source:'OCPP_1_6J',
+      eventKey:'reservation-physical-start',type:'TRANSACTION_STARTED',
+      occurredAt:initial,protocolTransactionId:'9001',meterWh:'100'});
+    assert.equal((await owner.query('SELECT status FROM reservations WHERE id=$1',
+      [free.id])).rows[0].status,'ACTIVE');
+    await store.ingest({sessionId:started.sessionId,port,source:'OCPP_1_6J',
+      eventKey:'reservation-physical-end',type:'TRANSACTION_ENDED',
+      occurredAt:last,protocolTransactionId:'9001',meterWh:'1500'});
+    assert.equal((await owner.query('SELECT status FROM reservations WHERE id=$1',
+      [free.id])).rows[0].status,'COMPLETED');
+    const chargingInvoice=new ChargingInvoiceAccrualService(prisma,
+      new ChargingDraftInvoiceService(prisma));
+    const accrued=await chargingInvoice.accrue(started.sessionId);
+    assert.equal(Number(accrued.amount),14);
+    assert.equal((await owner.query(`SELECT count(*)::int AS count FROM invoices
+      WHERE reservation_id=$1`,[free.id])).rows[0].count,0);
+    assert.equal((await owner.query(`SELECT count(*)::int AS count FROM invoices
+      WHERE charging_session_id=$1`,[started.sessionId])).rows[0].count,1);
+    const chargedInvoices=await invoices.list(user,{page:1,limit:20,sortOrder:'desc'});
+    const energyInvoice=chargedInvoices.data.find(x=>x.chargingSessionId===started.sessionId);
+    assert.equal(energyInvoice?.invoiceType,'CHARGING');
+    assert.equal(energyInvoice?.reservationId,null);
+    assert.equal((await invoices.get(user,energyInvoice!.id)).invoiceType,'CHARGING');
+    assert.equal((await wallet.balances(user,{currency:'INR'})).outstandingBills[0]!.amountDue,
+      '14.000000');
+    console.log('PASS linked reservation idTag, physical completion, separate charging invoice and wallet debt');
+    // Test fixture charger returns to AVAILABLE after physical disconnect.
+    await owner.query(`UPDATE connectors SET current_status='AVAILABLE' WHERE id=$1`,
+      [connectors[0]]);
+    await owner.query(`UPDATE evses SET status='AVAILABLE' WHERE id=$1`,
+      [evses[0]]);
+    const rejectedBooking=await create(0,user,'reserve-rejected-1234');
+    rejectNextReserve=true;
+    assert.ok(await commands.drainLocalPending(16)>=1);
+    assert.equal((await reservations.get(user,rejectedBooking.id)).status,'EXPIRED');
+    assert.equal((await owner.query(`SELECT count(*)::int AS count FROM invoices
+      WHERE reservation_id=$1`,[rejectedBooking.id])).rows[0].count,0);
+    const cancelledAfterRejection=await create(0,user,'cancel-after-rejection-1234');
+    assert.ok(await commands.drainLocalPending(16)>=1);
+    assert.equal((await reservations.get(user,cancelledAfterRejection.id)).status,'CONFIRMED');
+    rejectNextCancel=true;
+    const oldCancel=await reservations.cancel(user,cancelledAfterRejection.id);
+    assert.equal(oldCancel.status,'CANCEL_REQUESTED');
+    assert.ok(await commands.drainLocalPending(16)>=1);
+    assert.equal((await reservations.get(user,cancelledAfterRejection.id)).status,'CONFIRMED');
+    const retry=await reservations.cancel(user,cancelledAfterRejection.id);
+    assert.notEqual(retry.commandId,oldCancel.commandId);
+    assert.ok(await commands.drainLocalPending(16)>=1);
+    assert.equal((await reservations.get(user,cancelledAfterRejection.id)).status,'CANCELLED');
+    const unconfirmedCancel=await create(0,user,'cancel-timeout-reservation-1234');
+    assert.ok(await commands.drainLocalPending(16)>=1);
+    timeoutNextCancel=true;
+    const cancelRequest=await reservations.cancel(user,unconfirmedCancel.id);
+    assert.ok(await commands.drainLocalPending(16)>=1);
+    assert.equal((await reservations.get(user,unconfirmedCancel.id)).status,'CONFIRMED');
+    assert.equal((await owner.query(`SELECT status FROM charger_commands WHERE id=$1`,
+      [cancelRequest.commandId])).rows[0].status,'UNKNOWN');
+    const duplicateCancel=await reservations.cancel(user,unconfirmedCancel.id);
+    assert.equal(duplicateCancel.commandId,cancelRequest.commandId);
+    const uncertain=await create(1,user,'reserve-timeout-unknown-1234');
+    timeoutNextReserve=true;
+    assert.ok(await commands.drainLocalPending(16)>=1);
+    const unknown=(await owner.query(`SELECT status FROM charger_commands
+      WHERE idempotency_key=$1`,['RESERVE:'+uncertain.id])).rows[0].status;
+    assert.equal(unknown,'UNKNOWN');
+    assert.equal((await reservations.get(user,uncertain.id)).status,'PENDING');
+    assert.equal((await owner.query(`SELECT count(*)::int AS count FROM invoices
+      WHERE reservation_id=$1`,[uncertain.id])).rows[0].count,0);
+    console.log('PASS ReserveNow rejection/timeout, CancelReservation acceptance/rejection/timeout and safe retry');
+
+    const activeId=randomUUID();
+    await owner.query(`INSERT INTO charging_sessions(id,organization_id,user_id,
+      station_id,charging_device_id,evse_id,connector_id,status,start_source,started_at)
+      VALUES($1,$2,$3,$4,$5,$6,$7,'CHARGING','APP',now())`,
+      [activeId,org,other,stations[0],devices[0],evses[0],connectors[0]]);
+    await owner.query(`UPDATE evses SET status='CHARGING' WHERE id=$1`,[evses[0]]);
+    await owner.query(`UPDATE connectors SET current_status='CHARGING' WHERE id=$1`,[connectors[0]]);
+    const tomorrow=new Date(Math.ceil((Date.now()+90000000)/300000)*300000);
+    const localDay=Object.fromEntries(new Intl.DateTimeFormat('en-US',{
+      timeZone:'Asia/Kolkata',year:'numeric',month:'2-digit',day:'2-digit',
+    }).formatToParts(tomorrow).map(p=>[p.type,p.value]));
+    const futureSlots=await reservations.slots(stations[0]!,
+      localDay.year+'-'+localDay.month+'-'+localDay.day);
+    const choice=futureSlots.slots.find(x=>x.evseId===evses[0]&&
+      x.startsAt===tomorrow.toISOString());
+    assert.ok(choice);
+    assert.equal(choice.provisional,true);
+    assert.equal(choice.physicalEndUnverified,true);
+    const deferred=await reservations.create(user,{
+      evseId:evses[0]!,startsAt:tomorrow.toISOString(),
+      endsAt:new Date(tomorrow.getTime()+300000).toISOString(),
+      idempotencyKey:'future-while-charging-123',
+    });
+    assert.equal(deferred.status,'PENDING');
+    assert.equal((await owner.query('SELECT status FROM reservations WHERE id=$1',
+      [deferred.id])).rows[0].status,'PENDING');
+    await assert.rejects(reservations.create(other,{
+      evseId:evses[0]!,startsAt:tomorrow.toISOString(),
+      endsAt:new Date(tomorrow.getTime()+300000).toISOString(),
+      idempotencyKey:'future-overlap-conflict-123',
+    }));
+    console.log('PASS active charger permits provisional future booking, forbids overlapping booking');
+    // End the earlier synthetic UNKNOWN-cancel fixture after testing it.
+    // It otherwise remains CONFIRMED and would legitimately appear in the
+    // next bounded EVSE lookup, masking this standalone index/window test.
+    await owner.query(`UPDATE reservations SET status='EXPIRED' WHERE id=$1`,
+      [unconfirmedCancel.id]);
+    // After the synthetic physical session ends, test only selected EVSE +
+    // active/near-future reservations, never the entire future calendar.
+    await owner.query(`UPDATE charging_sessions SET status='COMPLETED' WHERE id=$1`,
+      [activeId]);
+    await owner.query(`UPDATE evses SET status='AVAILABLE' WHERE id=$1`,[evses[0]]);
+    await owner.query(`UPDATE connectors SET current_status='AVAILABLE' WHERE id=$1`,
+      [connectors[0]]);
+    const closeId=randomUUID(),closeFrom=new Date(Date.now()+5*60000),
+      closeUntil=new Date(closeFrom.getTime()+5*60000);
+    await owner.query(`INSERT INTO reservations(
+      id,organization_id,user_id,station_id,charging_device_id,evse_id,
+      connector_id,reservation_code,status,starts_at,ends_at,
+      policy_snapshot,reservation_fee,currency)
+      VALUES($1,$2,$3,$4,$5,$6,$7,$8,'PENDING',$9,$10,'{}',0,'INR')`,
+      [closeId,org,user,stations[0],devices[0],evses[0],connectors[0],
+        'soon-lookup-'+closeId.slice(0,12),closeFrom,closeUntil]);
+    const { findRelevantChargingReservations,CHARGING_RESERVATION_LOOKAHEAD_MS } =
+      await import('../dist/modules/reservations/charging-reservation-lookup.js');
+    assert.equal(CHARGING_RESERVATION_LOOKAHEAD_MS,15*60000);
+    const relevant=await prisma.withPlatformTransaction(tx=>
+      findRelevantChargingReservations(tx,evses[0]!,new Date()));
+    assert.deepEqual(relevant.map(x=>x.id),[closeId]);
+    const otherEvseBookings=await prisma.withPlatformTransaction(tx=>
+      findRelevantChargingReservations(tx,evses[1]!,new Date()));
+    assert.ok(!otherEvseBookings.some(x=>x.id===closeId));
+    const soonQr=await qr.resolveQr(other,freeQr);
+    assert.equal(soonQr.canStart,false);
+    assert.equal(soonQr.reasonCode,'UPCOMING_RESERVATION');
+    await assert.rejects(starts.requestStart(other,{
+      connectorId:connectors[0]!,idempotencyKey:'start-near-future-booking-123',
+    }),/reservation starting soon/);
+    // Mark the near-term booking inactive: distant (>15min) reservations
+    // must remain invisible to the charging-start lookup.
+    await owner.query(`UPDATE reservations SET status='EXPIRED' WHERE id=$1`,[closeId]);
+    const after=await prisma.withPlatformTransaction(tx=>
+      findRelevantChargingReservations(tx,evses[0]!,new Date()));
+    assert.equal(after.length,0);
+    const distantQr=await qr.resolveQr(other,freeQr);
+    assert.equal(distantQr.canStart,true);
+    assert.equal(distantQr.reservationId,null);
+    const relevantIndex=await owner.query(`SELECT indexname FROM pg_indexes
+      WHERE tablename='reservations' AND
+        indexname='ix_reservations_evse_relevant_time'`);
+    assert.equal(relevantIndex.rows.length,1);
+    console.log('PASS selected-EVSE DB filtering, bounded upcoming blocker, distant booking excluded, partial index');
+    const totals=await owner.query(`SELECT
+      (SELECT count(*)::int FROM payments) AS payments,
+      (SELECT count(*)::int FROM wallet_transactions) AS wallets,
+      (SELECT count(*)::int FROM invoice_settlements) AS settlements`);
+    assert.deepEqual(totals.rows[0],{payments:0,wallets:0,settlements:0});
+    const [{AppModule},{OcppCommandWorker},{SessionTokenService},
+      {HttpExceptionFilter},{RejectNulPipe},{OTP_DELIVERY}]=await Promise.all([
+      import('../dist/app.module.js'),
+      import('../dist/modules/ocpp/ocpp-command-worker.service.js'),
+      import('../dist/modules/auth/session-tokens.js'),
+      import('../dist/common/http-exception.filter.js'),
+      import('../dist/common/reject-nul.pipe.js'),
+      import('../dist/modules/auth/auth.service.js'),
+    ]);
+    const module=await Test.createTestingModule({imports:[AppModule]})
+      .overrideProvider(OcppCommandWorker).useValue({})
+      .overrideProvider(OTP_DELIVERY).useValue({send:async()=>{throw new Error('OTP not used')}})
+      .compile();
+    const app=module.createNestApplication<NestFastifyApplication>(new FastifyAdapter());
+    app.setGlobalPrefix('api');
+    app.enableVersioning({type:VersioningType.URI,defaultVersion:'1'});
+    app.useGlobalPipes(new RejectNulPipe(),new ValidationPipe({whitelist:true,
+      forbidNonWhitelisted:true,transform:true}));
+    app.useGlobalFilters(new HttpExceptionFilter());
+    try{
+      await app.init();await app.getHttpAdapter().getInstance().ready();
+      const tokens=new SessionTokenService(prisma,
+        Buffer.from(process.env.AUTH_SIGNING_KEY_BASE64,'base64'));
+      const ownerToken=(await tokens.issue(user)).accessToken;
+      const otherToken=(await tokens.issue(other)).accessToken;
+      const request=(method:'GET'|'POST',path:string,token:string,payload?:object)=>
+        app.inject({method,url:`/api/v1${path}`,payload,
+          headers:{authorization:`Bearer ${token}`}});
+      const startMs=Math.ceil((Date.now()+5*60000)/300000)*300000;
+      const stationDate=new Date(startMs+330*60000).toISOString().slice(0,10);
+      const slots=await app.inject({method:'GET',url:
+        `/api/v1/stations/${stations[0]}/reservation-slots?date=${stationDate}`});
+      assert.equal(slots.statusCode,200,slots.body);
+      assert.equal(slots.json().data.stationId,stations[0]);
+      assert.ok(Array.isArray(slots.json().data.slots));
+      const compatibleVehicle=randomUUID(),incompatibleVehicle=randomUUID(),
+        dcVehicle=randomUUID(),dcConnector=randomUUID();
+      await owner.query(`INSERT INTO vehicles(id,user_id,brand,model) VALUES
+        ($1,$4,'Test','Compatible'),($2,$4,'Test','Incompatible'),
+        ($3,$4,'Test','DC Compatible')`,
+        [compatibleVehicle,incompatibleVehicle,dcVehicle,user]);
+      await owner.query(`INSERT INTO vehicle_connectors(
+        vehicle_id,connector_standard,charging_type) VALUES
+        ($1,'IEC_62196_T2','AC'),($2,'CHADEMO','DC'),($3,'CCS2','DC')`,
+        [compatibleVehicle,incompatibleVehicle,dcVehicle]);
+      await owner.query(`INSERT INTO connectors(id,organization_id,station_id,
+        charging_device_id,evse_id,connector_number,connector_standard,power_type,current_status)
+        VALUES($1,$2,$3,$4,$5,2,'CCS2','DC','AVAILABLE')`,
+        [dcConnector,org,stations[0],devices[0],evses[0]]);
+      const bookingBody={evseId:evses[0]!,startsAt:new Date(startMs).toISOString(),
+        endsAt:new Date(startMs+300000).toISOString(),
+        vehicleId:compatibleVehicle,idempotencyKey:'http-reservation-owner-123'};
+      const beforeIncompatible=(await owner.query(`SELECT
+        (SELECT count(*)::int FROM reservations) AS reservations,
+        (SELECT count(*)::int FROM charger_commands) AS commands,
+        (SELECT count(*)::int FROM outbox_events) AS outbox`)).rows[0];
+      const incompatible=await request('POST','/reservations',ownerToken,
+        {...bookingBody,vehicleId:incompatibleVehicle});
+      assert.equal(incompatible.statusCode,409,incompatible.body);
+      assert.equal(incompatible.json().error.code,'VEHICLE_CONNECTOR_INCOMPATIBLE');
+      assert.deepEqual((await owner.query(`SELECT
+        (SELECT count(*)::int FROM reservations) AS reservations,
+        (SELECT count(*)::int FROM charger_commands) AS commands,
+        (SELECT count(*)::int FROM outbox_events) AS outbox`)).rows[0],beforeIncompatible);
+      const booked=await request('POST','/reservations',ownerToken,bookingBody);
+      assert.equal(booked.statusCode,201,booked.body);
+      const bookedId=booked.json().data.id as string;
+      assert.equal(booked.json().data.status,'PENDING');
+      const dcBooking=await request('POST','/reservations',ownerToken,{
+        ...bookingBody,startsAt:new Date(startMs+600000).toISOString(),
+        endsAt:new Date(startMs+900000).toISOString(),vehicleId:dcVehicle,
+        idempotencyKey:'http-reservation-dc-port-123'});
+      assert.equal(dcBooking.statusCode,201,dcBooking.body);
+      assert.equal((await owner.query('SELECT connector_id FROM reservations WHERE id=$1',
+        [dcBooking.json().data.id])).rows[0].connector_id,dcConnector);
+      const commandId=(await owner.query(`SELECT id FROM charger_commands
+        WHERE command_type='RESERVE' AND command_payload->>'reservationId'=$1`,
+        [bookedId])).rows[0].id as string;
+      const beforeDenied=(await owner.query(`SELECT
+        (SELECT count(*)::int FROM reservations) AS reservations,
+        (SELECT count(*)::int FROM charger_commands) AS commands,
+        (SELECT count(*)::int FROM outbox_events) AS outbox,
+        (SELECT count(*)::int FROM invoice_settlements) AS settlements`)).rows[0];
+      const overlap=await request('POST','/reservations',otherToken,
+        {...bookingBody,idempotencyKey:'http-reservation-overlap-123'});
+      assert.equal(overlap.statusCode,409,overlap.body);
+      assert.equal((await request('GET',`/reservations/${bookedId}`,otherToken)).statusCode,404);
+      assert.equal((await request('POST',`/reservations/${bookedId}/cancel`,otherToken)).statusCode,404);
+      assert.deepEqual((await owner.query(`SELECT
+        (SELECT count(*)::int FROM reservations) AS reservations,
+        (SELECT count(*)::int FROM charger_commands) AS commands,
+        (SELECT count(*)::int FROM outbox_events) AS outbox,
+        (SELECT count(*)::int FROM invoice_settlements) AS settlements`)).rows[0],beforeDenied);
+      assert.equal((await request('GET',`/reservations/${bookedId}`,ownerToken))
+        .json().data.status,'PENDING');
+      await commands.dispatch(commandId);
+      assert.equal((await request('GET',`/reservations/${bookedId}`,ownerToken))
+        .json().data.status,'CONFIRMED');
+      const cancelled=await request('POST',`/reservations/${bookedId}/cancel`,ownerToken);
+      assert.equal(cancelled.statusCode,200,cancelled.body);
+      assert.equal(cancelled.json().data.status,'CANCEL_REQUESTED');
+      const cancelId=(await owner.query(`SELECT id FROM charger_commands WHERE
+        command_type='CANCEL_RESERVATION' AND command_payload->>'reservationId'=$1`,
+        [bookedId])).rows[0].id as string;
+      await commands.dispatch(cancelId);
+      assert.equal((await request('GET',`/reservations/${bookedId}`,ownerToken))
+        .json().data.status,'CANCELLED');
+      assert.equal((await owner.query('SELECT count(*)::int AS n FROM invoices WHERE reservation_id=$1',
+        [bookedId])).rows[0].n,0);
+      console.log('PASS authenticated HTTP reservation booking, overlap, ownership and cancellation');
+    }finally{await app.close();}
+    // The earlier independent scenarios may leave an actionable booking
+    // inside the 15-minute lookup window. Retire only those completed test
+    // fixtures before exercising a fresh reservation start lifecycle.
+    await owner.query(`UPDATE reservations SET status='EXPIRED'
+      WHERE evse_id=$1 AND status IN ('PENDING','CONFIRMED')`,[evses[0]]);
+    const {ChargingReconciliationService}=await import(
+      '../dist/modules/charging/charging-reconciliation.service.js');
+    const recovery=new ChargingReconciliationService(prisma);
+    const confirmedBooking=async(key:string)=>{
+      const booking=await create(0,user,key);
+      const command=(await owner.query(`SELECT id FROM charger_commands
+        WHERE idempotency_key=$1`,['RESERVE:'+booking.id])).rows[0].id as string;
+      await commands.dispatch(command);
+      assert.equal((await reservations.get(user,booking.id)).status,'CONFIRMED');
+      await owner.query(`UPDATE reservations SET starts_at=now()-interval '1 minute'
+        WHERE id=$1`,[booking.id]);
+      return booking;
+    };
+    const bookingState=async(id:string)=>(await owner.query(`SELECT r.status,
+      t.status AS token_status FROM reservations r JOIN charging_tokens t
+      ON t.id=(r.policy_snapshot->>'chargingTokenId')::uuid WHERE r.id=$1`,[id])).rows[0];
+    const rejectedStartBooking=await confirmedBooking('start-reject-booking-123');
+    const currentBooking=await prisma.withPlatformTransaction(tx=>
+      findRelevantChargingReservations(tx,evses[0]!,new Date()));
+    assert.deepEqual(currentBooking.map(row=>row.id),[rejectedStartBooking.id]);
+    const firstStart=await starts.requestStart(user,{
+      connectorId:connectors[0]!,idempotencyKey:'first-reserved-start-123'});
+    assert.equal((await bookingState(rejectedStartBooking.id)).status,'CONFIRMED');
+    await assert.rejects(reservations.cancel(user,rejectedStartBooking.id),
+      /Charging request or physical transaction/);
+    await assert.rejects(starts.requestStart(user,{
+      connectorId:connectors[0]!,idempotencyKey:'duplicate-reserved-start-123'}),
+    /active charging|EVSE/i);
+    await owner.query(`UPDATE charger_commands SET status='REJECTED',
+      error_code='CHARGER_REJECTED' WHERE id=$1`,[firstStart.commandId]);
+    assert.equal(await recovery.reconcileRejected(),1);
+    assert.equal((await bookingState(rejectedStartBooking.id)).token_status,'ACTIVE');
+    assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
+      [firstStart.sessionId])).rows[0].status,'FAILED');
+    const retriedStart=await starts.requestStart(user,{
+      connectorId:connectors[0]!,idempotencyKey:'retry-reserved-start-123'});
+    assert.notEqual(retriedStart.sessionId,firstStart.sessionId);
+    const credentials=(await owner.query(`SELECT id,charging_token_id,authorization_id
+      FROM charging_sessions WHERE id IN ($1,$2) ORDER BY id`,
+      [firstStart.sessionId,retriedStart.sessionId])).rows;
+    assert.equal(credentials.length,2);
+    assert.equal(credentials[0].charging_token_id,credentials[1].charging_token_id);
+    assert.notEqual(credentials[0].authorization_id,credentials[1].authorization_id);
+    assert.equal((await owner.query(`SELECT status FROM charging_authorizations
+      WHERE id=(SELECT authorization_id FROM charging_sessions WHERE id=$1)`,
+      [firstStart.sessionId])).rows[0].status,'EXPIRED');
+    assert.equal((await owner.query(`SELECT status FROM charging_authorizations
+      WHERE id=(SELECT authorization_id FROM charging_sessions WHERE id=$1)`,
+      [retriedStart.sessionId])).rows[0].status,'AUTHORIZED');
+    assert.equal((await bookingState(rejectedStartBooking.id)).status,'CONFIRMED');
+    const retryStartAt=new Date();
+    const reservationToken=credentials[0].charging_token_id as string;
+    const originalExpiry=(await owner.query(`SELECT valid_until FROM charging_tokens
+      WHERE id=$1`,[reservationToken])).rows[0].valid_until as Date;
+    await owner.query(`UPDATE charging_tokens SET valid_until=$2 WHERE id=$1`,
+      [reservationToken,new Date(retryStartAt.getTime()-1000)]);
+    await assert.rejects(store.ingest({sessionId:retriedStart.sessionId,port,
+      source:'OCPP_1_6J',eventKey:'retry-booking-physical-start',
+      type:'TRANSACTION_STARTED',occurredAt:retryStartAt,
+      protocolTransactionId:'9101',meterWh:'0'}),/credential is revoked or expired/);
+    assert.equal((await bookingState(rejectedStartBooking.id)).status,'CONFIRMED');
+    await owner.query('UPDATE charging_tokens SET valid_until=$2 WHERE id=$1',
+      [reservationToken,originalExpiry]);
+    await store.ingest({sessionId:retriedStart.sessionId,port,source:'OCPP_1_6J',
+      eventKey:'retry-booking-physical-start',type:'TRANSACTION_STARTED',
+      occurredAt:retryStartAt,protocolTransactionId:'9101',meterWh:'0'});
+    assert.equal((await bookingState(rejectedStartBooking.id)).status,'ACTIVE');
+    await store.ingest({sessionId:retriedStart.sessionId,port,source:'OCPP_1_6J',
+      eventKey:'retry-booking-physical-end',type:'TRANSACTION_ENDED',
+      occurredAt:new Date(retryStartAt.getTime()+60000),
+      protocolTransactionId:'9101',meterWh:'100'});
+    assert.equal((await bookingState(rejectedStartBooking.id)).status,'COMPLETED');
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM invoices
+      WHERE reservation_id=$1`,[rejectedStartBooking.id])).rows[0].n,0);
+    console.log('PASS confirmed booking remains confirmed until physical start; rejection permits credential-safe retry');
+
+    const neverSentBooking=await confirmedBooking('never-sent-booking-123');
+    const neverSent=await starts.requestStart(user,{
+      connectorId:connectors[0]!,idempotencyKey:'never-sent-reserved-start-123'});
+    await owner.query(`UPDATE charger_commands SET status='UNKNOWN',
+      error_code='EXPIRED_BEFORE_SEND' WHERE id=$1`,[neverSent.commandId]);
+    await owner.query(`UPDATE charging_sessions SET updated_at=now()-interval '3 minutes'
+      WHERE id=$1`,[neverSent.sessionId]);
+    assert.equal(await recovery.recoverNeverSent(),1);
+    assert.equal(await recovery.recoverNeverSent(),0);
+    assert.deepEqual(await bookingState(neverSentBooking.id),
+      {status:'CONFIRMED',token_status:'ACTIVE'});
+    const retryAfterUnsent=await starts.requestStart(user,{
+      connectorId:connectors[0]!,idempotencyKey:'retry-after-unsent-123'});
+    await owner.query(`UPDATE charger_commands SET status='UNKNOWN',
+      error_code='COMMAND_OUTCOME_UNKNOWN' WHERE id=$1`,[retryAfterUnsent.commandId]);
+    await owner.query(`UPDATE charging_sessions SET updated_at=now()-interval '3 minutes'
+      WHERE id=$1`,[retryAfterUnsent.sessionId]);
+    assert.equal(await recovery.recoverNeverSent(),0);
+    await assert.rejects(reservations.cancel(user,neverSentBooking.id),
+      /Charging request or physical transaction/);
+    assert.equal((await bookingState(neverSentBooking.id)).status,'CONFIRMED');
+    const delayedAt=new Date();
+    await store.ingest({sessionId:retryAfterUnsent.sessionId,port,source:'OCPP_1_6J',
+      eventKey:'unknown-delayed-physical-start',type:'TRANSACTION_STARTED',
+      occurredAt:delayedAt,protocolTransactionId:'9102',meterWh:'0'});
+    assert.equal((await bookingState(neverSentBooking.id)).status,'ACTIVE');
+    await store.ingest({sessionId:retryAfterUnsent.sessionId,port,source:'OCPP_1_6J',
+      eventKey:'unknown-delayed-physical-end',type:'TRANSACTION_ENDED',
+      occurredAt:new Date(delayedAt.getTime()+60000),
+      protocolTransactionId:'9102',meterWh:'0'});
+    assert.equal((await bookingState(neverSentBooking.id)).status,'COMPLETED');
+    console.log('PASS never-sent recovery and UNKNOWN delayed physical confirmation');
+
+    const expiringBooking=await confirmedBooking('expiring-start-booking-123');
+    const expiringStart=await starts.requestStart(user,{
+      connectorId:connectors[0]!,idempotencyKey:'expiring-unknown-start-123'});
+    await owner.query(`UPDATE charger_commands SET status='UNKNOWN',
+      error_code='COMMAND_OUTCOME_UNKNOWN' WHERE id=$1`,[expiringStart.commandId]);
+    await owner.query(`UPDATE reservations SET starts_at=now()-interval '20 minutes',
+      ends_at=now()-interval '10 minutes' WHERE id=$1`,[expiringBooking.id]);
+    await reservations.reconcile();
+    assert.equal((await bookingState(expiringBooking.id)).status,'CONFIRMED');
+    await owner.query(`UPDATE charger_commands SET error_code='EXPIRED_BEFORE_SEND'
+      WHERE id=$1`,[expiringStart.commandId]);
+    await owner.query(`UPDATE charging_sessions SET updated_at=now()-interval '3 minutes'
+      WHERE id=$1`,[expiringStart.sessionId]);
+    assert.equal(await recovery.recoverNeverSent(),1);
+    assert.ok(await reservations.reconcile()>=1);
+    assert.equal((await bookingState(expiringBooking.id)).status,'NO_SHOW');
+    assert.equal((await bookingState(expiringBooking.id)).token_status,'REVOKED');
+    const afterExpiry=await starts.requestStart(user,{
+      connectorId:connectors[0]!,idempotencyKey:'expired-booking-direct-123'});
+    const expiredAttempt=(await owner.query(`SELECT reservation_id,charging_token_id
+      FROM charging_sessions WHERE id=$1`,[afterExpiry.sessionId])).rows[0];
+    assert.equal(expiredAttempt.reservation_id,null);
+    assert.notEqual(expiredAttempt.charging_token_id,
+      (await owner.query(`SELECT policy_snapshot->>'chargingTokenId' AS token_id
+        FROM reservations WHERE id=$1`,[expiringBooking.id])).rows[0].token_id);
+    await owner.query(`UPDATE charger_commands SET status='UNKNOWN',
+      error_code='EXPIRED_BEFORE_SEND' WHERE id=$1`,[afterExpiry.commandId]);
+    await owner.query(`UPDATE charging_sessions SET updated_at=now()-interval '3 minutes'
+      WHERE id=$1`,[afterExpiry.sessionId]);
+    assert.equal(await recovery.recoverNeverSent(),1);
+    console.log('PASS expired unresolved booking follows no-show policy after definitive unsent recovery');
+
+    const racingBooking=await confirmedBooking('racing-start-cancel-booking-123');
+    const concurrentStartCancel=await Promise.allSettled([
+      starts.requestStart(user,{connectorId:connectors[0]!,
+        idempotencyKey:'racing-reserved-start-123'}),
+      reservations.cancel(user,racingBooking.id),
+    ]);
+    assert.equal(concurrentStartCancel.filter(x=>x.status==='fulfilled').length,1);
+    assert.equal(concurrentStartCancel.filter(x=>x.status==='rejected').length,1);
+    assert.equal((await bookingState(racingBooking.id)).status,'CONFIRMED');
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM invoices
+      WHERE reservation_id=$1`,[paid.id])).rows[0].n,1);
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM credit_notes
+      WHERE invoice_id=$1`,[bill[0].id])).rows[0].n,1);
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM wallet_transactions
+      WHERE reservation_id IN ($1,$2,$3)`,[
+      rejectedStartBooking.id,neverSentBooking.id,expiringBooking.id])).rows[0].n,0);
+    console.log('PASS concurrent reservation start/cancel has one serialized winner');
+    console.log('PASS FREE/PAID station reservations, 1.6/2.0.1 ReserveNow, fees, cancellation credit and concurrency');
+  }finally{await prisma.onApplicationShutdown();}
+}finally{await owner.end();}

@@ -1,13 +1,13 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
-import { IsInt, IsOptional, IsString, IsUUID, Length, Max, Min } from 'class-validator';
+import { IsInt, IsString, IsUUID, Length, Max, Min, ValidateIf } from 'class-validator';
 
 export class QrResolveDto {
   @ApiProperty() @IsString() @Length(8, 512) code!: string;
 }
 export class ChargingStartDto {
   @ApiProperty({ format: 'uuid' }) @IsUUID() connectorId!: string;
-  @ApiPropertyOptional({ format: 'uuid' }) @IsOptional() @IsUUID() vehicleId?: string;
+  @ApiPropertyOptional({ format: 'uuid' }) @ValidateIf((_object, value) => value !== undefined) @IsUUID() vehicleId?: string;
   @ApiProperty() @IsString() @Length(8, 150) idempotencyKey!: string;
 }
 export class ChargingStopDto {
@@ -21,7 +21,10 @@ export class QrResolvedResponseDto {
   @ApiProperty() stationId!: string;
   @ApiPropertyOptional({ nullable: true }) evseId!: string | null;
   @ApiPropertyOptional({ nullable: true }) connectorId!: string | null;
-  @ApiProperty() canStart!: false;
+  @ApiPropertyOptional({ nullable: true, description: 'Only an eligible reservation belonging to this customer' })
+  reservationId!: string | null;
+  @ApiProperty() canStart!: boolean;
+  @ApiPropertyOptional({nullable:true}) reasonCode!:string|null;
 }
 export class ChargingSessionResponseDto {
   @ApiProperty() id!: string;

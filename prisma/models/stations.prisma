@@ -27,6 +27,7 @@ model Station {
   updated_at                DateTime                             @default(now()) @updatedAt @db.Timestamptz(6)
   charging_devices          ChargingDevice[]                     @relation("R_charging_devices_station_id_organization_id_stations")
   qr_codes                  QrCode[]                             @relation("R_qr_codes_station_id_organization_id_stations")
+  reservation_policies      ReservationPolicy[]                  @relation("R_reservation_policies_station_id_organization_id_stations")
   station_staff_assignments StationStaffAssignment[]             @relation("R_station_staff_assignments_station_id_organization_id_stations")
   support_tickets           SupportTicket[]                      @relation("R_support_tickets_station_id_organization_id_stations")
   tariff_assignments        TariffAssignment[]                   @relation("R_tariff_assignments_station_id_organization_id_stations")

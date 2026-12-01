@@ -7,7 +7,7 @@
     "node": ">=20.19"
   },
   "scripts": {
-    "dev": "node init && npm run build && node scripts/dev.mjs",
+    "dev": "npm run build && node scripts/dev.mjs",
     "generate": "prisma generate",
     "typecheck": "tsc --noEmit",
     "lint": "eslint src tests scripts",
@@ -16,12 +16,14 @@
     "test:ocpp-schema": "node --import tsx --test tests/ocpp-schema.test.ts",
     "test:ocpp-adapters": "node --import tsx --test tests/ocpp-status-adapters.test.ts",
     "test:auth": "node --import tsx --test tests/social-verifier.test.ts tests/resend-otp.test.ts",
-    "build": "node init && npm run generate && tsc -p tsconfig.build.json",
-    "start": "node init && node dist/main.js"
+    "build": "npm run generate && tsc -p tsconfig.build.json",
+    "start": "node dist/main.js"
   },
   "dependencies": {
     "@fastify/helmet": "^13.0.0",
     "@fastify/static": "^10.1.11",
+    "@fontsource/noto-naskh-arabic": "^5.2.7",
+    "@fontsource/noto-sans": "^5.2.7",
     "@nestjs/common": "^12.0.0",
     "@nestjs/core": "^12.0.0",
     "@nestjs/platform-fastify": "^12.0.0",
@@ -36,6 +38,7 @@
     "class-validator": "^0.14.2",
     "dotenv": "^17.0.0",
     "jose": "^6.2.18",
+    "pdfkit": "^0.17.2",
     "pg": "^8.0.0",
     "reflect-metadata": "^0.2.2",
     "rxjs": "^7.8.0",
@@ -46,6 +49,7 @@
     "@eslint/js": "^10.0.1",
     "@nestjs/testing": "^12.5.1",
     "@types/node": "^24.0.0",
+    "@types/pdfkit": "^0.17.7",
     "@types/ws": "^8.18.2",
     "eslint": "^10.15.0",
     "fast-check": "^4.10.3",

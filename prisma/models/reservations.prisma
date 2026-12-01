@@ -3,6 +3,11 @@
 model ReservationPolicy {
   id                          String       @id @default(uuid()) @db.Uuid
   organization_id             String       @db.Uuid
+  station_id                  String?      @db.Uuid
+  slot_minutes                Int          @default(30) @db.Integer
+  reservation_required        Boolean      @default(false)
+  late_cancellation_fee       Decimal      @default(0) @db.Decimal(20, 6)
+  no_show_fee                 Decimal      @default(0) @db.Decimal(20, 6)
   enabled                     Boolean      @default(false)
   max_duration_minutes        Int          @db.Integer
   max_advance_days            Int          @db.Integer
@@ -15,8 +20,9 @@ model ReservationPolicy {
   created_at                  DateTime     @default(now()) @db.Timestamptz(6)
   updated_at                  DateTime     @default(now()) @updatedAt @db.Timestamptz(6)
   organization                Organization @relation("R_reservation_policies_organization_id_organizations", fields: [organization_id], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_reservation_policies_organization_id_organizations")
+  station                     Station?     @relation("R_reservation_policies_station_id_organization_id_stations", fields: [station_id, organization_id], references: [id, organization_id], onDelete: Restrict, onUpdate: NoAction, map: "fk_reservation_policy_station_org")
 
-  @@unique([organization_id], map: "uq_reservation_policies_organization_id")
+  @@index([organization_id, station_id], map: "ix_reservation_policies_org_station")
   @@map("reservation_policies")
 }
 

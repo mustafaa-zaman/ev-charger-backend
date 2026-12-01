@@ -1,4 +1,5 @@
-import { Inject, Injectable } from '@nestjs/common';
+import { Inject, Injectable, StreamableFile } from '@nestjs/common';
+import { renderInvoicePdf } from './invoice-pdf.js';
 import { ApiException } from '../../common/api-exception.js';
 import { paginated } from '../../common/api-response.js';
 import { PrismaService } from '../../database/prisma.service.js';
@@ -7,7 +8,7 @@ import type { InvoiceListQueryDto } from './invoices.dto.js';
 
 const select = { id: true, invoice_number: true, currency: true, status: true,
   subtotal: true, tax_total: true, discount_total: true, grand_total: true,
-  charging_session_id: true, issued_at: true, pdf_storage_key: true,
+  charging_session_id: true, reservation_id: true, issued_at: true, pdf_storage_key: true,
   invoice_items: { select: { id: true, description: true, item_type: true,
     quantity: true, unit_price: true, tax_rate: true, tax_amount: true, line_total: true } },
   invoice_settlements: { select: { id: true, amount_applied: true, applied_at: true } },
@@ -17,7 +18,8 @@ type Row = {
   id: string; invoice_number: string; currency: string; status: string;
   subtotal: { toString(): string }; tax_total: { toString(): string };
   discount_total: { toString(): string }; grand_total: { toString(): string; minus(v: unknown): Row['grand_total'] };
-  charging_session_id: string | null; issued_at: Date | null; pdf_storage_key: string | null;
+  charging_session_id: string | null; reservation_id: string | null;
+  issued_at: Date | null; pdf_storage_key: string | null;
   invoice_items: Array<{ id: string; description: string; item_type: string;
     quantity: { toString(): string }; unit_price: { toString(): string };
     tax_rate: { toString(): string }; tax_amount: { toString(): string }; line_total: { toString(): string } }>;
@@ -36,6 +38,9 @@ function response(row: Row, detail: boolean) {
     creditAmount: row.credit_notes.reduce((sum, c) => sum.plus(c.amount.toString()),
       new Prisma.Decimal(0)).toString(),
     outstandingAmount: outstanding.toString(), chargingSessionId: row.charging_session_id,
+    reservationId: row.reservation_id,
+    invoiceType: row.charging_session_id ? 'CHARGING' :
+      row.reservation_id ? 'RESERVATION' : 'OTHER',
     issuedAt: row.issued_at };
   return detail ? { ...base, items: row.invoice_items.map((i) => ({ id: i.id,
     description: i.description, itemType: i.item_type, quantity: i.quantity.toString(),
@@ -63,11 +68,41 @@ export class InvoicesService {
     if (!row) throw new ApiException('INVOICE_NOT_FOUND', 'Invoice not found', 404);
     return response(row, true);
   }
-  async download(userId: string, id: string): Promise<never> {
+  async download(userId: string, id: string): Promise<StreamableFile> {
+    // No new storage tables or external provider are needed for an owned,
+    // issued invoice PDF. Keep pdf_storage_key available for future archival.
     const row = await this.prisma.withRlsContext({ userId }, (tx) => tx.invoice.findFirst({
-      where: { id, user_id: userId }, select: { pdf_storage_key: true } }));
-    if (!row) throw new ApiException('INVOICE_NOT_FOUND', 'Invoice not found', 404);
-    if (!row.pdf_storage_key) throw new ApiException('INVOICE_PDF_NOT_AVAILABLE', 'Invoice PDF not available', 404);
-    throw new ApiException('DOCUMENT_STORAGE_UNAVAILABLE', 'Invoice document storage is not configured', 503);
+      where:{id,user_id:userId},select:{
+        invoice_number:true,currency:true,status:true,issued_at:true,
+        subtotal:true,tax_total:true,grand_total:true,
+        billing_snapshot:true,
+        invoice_items:{select:{description:true,quantity:true,unit_price:true,
+          line_total:true},orderBy:{id:'asc'}},
+      },
+    }));
+    if(!row)throw new ApiException('INVOICE_NOT_FOUND','Invoice not found',404);
+    if(!row.issued_at||row.status==='DRAFT')throw new ApiException(
+      'INVOICE_NOT_ISSUED','Only issued invoices can be downloaded',409);
+    const snapshot=row.billing_snapshot as {
+      legal?:{supplierName?:unknown};tariff?:{legal?:{supplierName?:unknown}}
+    }|null;
+    const supplierName=snapshot?.legal?.supplierName??snapshot?.tariff?.legal?.supplierName;
+    if(typeof supplierName!=='string'||!supplierName.trim())
+      throw new ApiException('INVOICE_DOCUMENT_UNAVAILABLE',
+        'Issued invoice supplier snapshot is unavailable',503);
+    const bytes=await renderInvoicePdf({
+      number:row.invoice_number,issuedAt:row.issued_at,
+      supplier:supplierName,
+      currency:row.currency,subtotal:row.subtotal.toFixed(6),
+      tax:row.tax_total.toFixed(6),total:row.grand_total.toFixed(6),
+      due:row.grand_total.toFixed(6),status:'ISSUED',
+      items:row.invoice_items.map(item=>({
+        description:item.description,quantity:item.quantity.toString(),
+        price:item.unit_price.toFixed(6),total:item.line_total.toFixed(6),
+      })),
+    });
+    const name=row.invoice_number.replace(/[^a-zA-Z0-9_-]/g,'_');
+    return new StreamableFile(bytes,{type:'application/pdf',
+      disposition:`attachment; filename="${name}.pdf"`,length:bytes.length});
   }
 }

@@ -3,11 +3,18 @@ import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { ApiStandardResponse, ResponseMessage } from '../../common/api-response.js';
 import type { AuthenticatedRequest } from '../auth/access.guard.js';
 import { AdminListQueryDto, AdminOrganizationStatusDto, AdminReviewStatusDto,
-  AdminStationStatusDto, AdminSupportMessageDto, AdminTicketStatusDto,
+  AdminStationStatusDto, AdminReservationPolicyDto, AdminSupportMessageDto, AdminTicketStatusDto,
   AdminUserStatusDto } from './admin.dto.js';
 import { AdminReadService } from './admin-read.service.js';
 import { AdminActionsService } from './admin-actions.service.js';
 import { AdminAccessGuard } from './admin-access.guard.js';
+import { AdminConfigurationService } from './admin-configuration.service.js';
+import { AdminOrganizationCreateDto, AdminOrganizationSettingsDto,
+  AdminOrganizationVerificationDto,
+  AdminStationCreateDto, AdminStationUpdateDto, AdminStationHourDto,
+  AdminStationClosureDto, AdminChargerCreateDto, AdminHardwareCapabilityDto,
+  AdminEvseCreateDto, AdminConnectorCreateDto, AdminQrIssueDto,
+  AdminTariffCreateDto, AdminTariffAssignmentDto } from './admin-config.dto.js';
 
 @ApiTags('platform-admin')
 @ApiBearerAuth()
@@ -15,12 +22,16 @@ import { AdminAccessGuard } from './admin-access.guard.js';
 @UseGuards(AdminAccessGuard)
 @Controller({ path: 'admin', version: '1' })
 export class AdminController {
-  constructor(private readonly reads: AdminReadService, private readonly actions: AdminActionsService) {}
+  constructor(private readonly reads: AdminReadService,
+    private readonly actions: AdminActionsService,
+    private readonly configuration: AdminConfigurationService) {}
   private actor(request: AuthenticatedRequest) { return request.auth!.userId; }
 
   @Get('dashboard') @ApiOperation({ summary: 'Actual platform dashboard counts and recent sessions' })
   dashboard(@Req() r: AuthenticatedRequest) { return this.reads.dashboard(this.actor(r)); }
   @Get('stats') stats(@Req() r: AuthenticatedRequest) { return this.reads.stats(this.actor(r)); }
+  @Get('ocpp/operations') @ApiOperation({ summary: 'Restricted OCPP gateway and recovery counters' })
+  ocppOperations(@Req() r: AuthenticatedRequest) { return this.reads.ocppOperations(this.actor(r)); }
   @Get('reports') reports(@Req() r: AuthenticatedRequest) { return this.reads.reports(this.actor(r)); }
   @Get('reports/charging') reportCharging(@Req() r: AuthenticatedRequest) { return this.reads.reportCharging(this.actor(r)); }
   @Get('reports/stations') reportStations(@Req() r: AuthenticatedRequest) { return this.reads.reportStations(this.actor(r)); }
@@ -31,6 +42,100 @@ export class AdminController {
   @Get('users/:id') user(@Req() r: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) { return this.reads.user(this.actor(r), id); }
   @Patch('users/:id/status') userStatus(@Req() r: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string,
     @Body() body: AdminUserStatusDto) { return this.actions.userStatus(this.actor(r), id, body.status); }
+
+  @Post('organizations')
+  @ApiOperation({summary:'Create organization in PENDING state with secure defaults; verify before activation'})
+  createOrganization(@Req() r:AuthenticatedRequest,
+    @Body() b:AdminOrganizationCreateDto){
+    return this.configuration.createOrganization(this.actor(r),b);
+  }
+  @Patch('organizations/:id/verify')
+  verifyOrganization(@Req() r:AuthenticatedRequest,
+    @Param('id',ParseUUIDPipe) id:string,
+    @Body() b:AdminOrganizationVerificationDto){
+    return this.configuration.verifyOrganization(this.actor(r),id,b);
+  }
+  @Patch('organizations/:id/settings')
+  updateSettings(@Req() r:AuthenticatedRequest,
+    @Param('id',ParseUUIDPipe) id:string,
+    @Body() b:AdminOrganizationSettingsDto){
+    return this.configuration.settings(this.actor(r),id,b);
+  }
+  @Post('stations')
+  createStation(@Req() r:AuthenticatedRequest,
+    @Body() b:AdminStationCreateDto){
+    return this.configuration.createStation(this.actor(r),b);
+  }
+  @Patch('stations/:id')
+  updateStation(@Req() r:AuthenticatedRequest,
+    @Param('id',ParseUUIDPipe) id:string,
+    @Body() b:AdminStationUpdateDto){
+    return this.configuration.updateStation(this.actor(r),id,b);
+  }
+  @Post('stations/:id/hours')
+  addStationHours(@Req() r:AuthenticatedRequest,
+    @Param('id',ParseUUIDPipe) id:string,
+    @Body() b:AdminStationHourDto){
+    return this.configuration.setStationHour(this.actor(r),id,b);
+  }
+  @Post('stations/:id/closures')
+  addClosure(@Req() r:AuthenticatedRequest,
+    @Param('id',ParseUUIDPipe) id:string,
+    @Body() b:AdminStationClosureDto){
+    return this.configuration.addClosure(this.actor(r),id,b);
+  }
+  @Post('chargers')
+  provisionCharger(@Req() r:AuthenticatedRequest,
+    @Body() b:AdminChargerCreateDto){
+    return this.configuration.provisionCharger(this.actor(r),b);
+  }
+  @Post('chargers/:id/commission')
+  commissionCharger(@Req() r:AuthenticatedRequest,
+    @Param('id',ParseUUIDPipe) id:string){
+    return this.configuration.commissionCharger(this.actor(r),id);
+  }
+  @Post('chargers/:id/capabilities')
+  verifyCapability(@Req() r:AuthenticatedRequest,
+    @Param('id',ParseUUIDPipe) id:string,
+    @Body() b:AdminHardwareCapabilityDto){
+    return this.configuration.capability(this.actor(r),id,b);
+  }
+  @Post('chargers/:id/evses')
+  provisionEvse(@Req() r:AuthenticatedRequest,
+    @Param('id',ParseUUIDPipe) id:string,
+    @Body() b:AdminEvseCreateDto){
+    return this.configuration.addEvse(this.actor(r),id,b);
+  }
+  @Post('chargers/:id/connectors')
+  provisionConnector(@Req() r:AuthenticatedRequest,
+    @Param('id',ParseUUIDPipe) id:string,
+    @Body() b:AdminConnectorCreateDto){
+    return this.configuration.addConnector(this.actor(r),id,b);
+  }
+  @Post('qr')
+  issueQr(@Req() r:AuthenticatedRequest,@Body() b:AdminQrIssueDto){
+    return this.configuration.issueQr(this.actor(r),b);
+  }
+  @Post('qr/:id/rotate')
+  @ApiOperation({summary:'Atomically revoke old QR and issue a new one-time code'})
+  rotateQr(@Req() r:AuthenticatedRequest,@Param('id',ParseUUIDPipe) id:string){
+    return this.configuration.rotateQr(this.actor(r),id);
+  }
+  @Post('qr/:id/revoke')
+  revokeQr(@Req() r:AuthenticatedRequest,
+    @Param('id',ParseUUIDPipe) id:string){
+    return this.configuration.revokeQr(this.actor(r),id);
+  }
+  @Post('tariffs')
+  createEnergyTariff(@Req() r:AuthenticatedRequest,
+    @Body() b:AdminTariffCreateDto){
+    return this.configuration.createEnergyTariff(this.actor(r),b);
+  }
+  @Post('tariffs/assignments')
+  assignTariff(@Req() r:AuthenticatedRequest,
+    @Body() b:AdminTariffAssignmentDto){
+    return this.configuration.assignTariff(this.actor(r),b);
+  }
 
   @Get('organizations') @ResponseMessage('Records fetched successfully')
   organizations(@Req() r: AuthenticatedRequest, @Query() q: AdminListQueryDto) { return this.reads.organizations(this.actor(r), q); }
@@ -43,6 +148,32 @@ export class AdminController {
   @Get('stations/:id') station(@Req() r: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) { return this.reads.station(this.actor(r), id); }
   @Patch('stations/:id/status') stationStatus(@Req() r: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string,
     @Body() body: AdminStationStatusDto) { return this.actions.stationStatus(this.actor(r), id, body.status); }
+  @Get('stations/:id/reservation-policy')
+  @ApiOperation({summary:'Read effective station reservation policy and organization fallback'})
+  readStationReservationPolicy(@Req() r:AuthenticatedRequest,
+    @Param('id',ParseUUIDPipe) id:string){
+    return this.reads.stationReservationPolicy(this.actor(r),id);
+  }
+  @Get('reservations')
+  @ResponseMessage('Reservations fetched successfully')
+  listReservations(@Req() r:AuthenticatedRequest,@Query() q:AdminListQueryDto){
+    return this.reads.reservations(this.actor(r),q);
+  }
+  @Get('reservations/:id')
+  @ResponseMessage('Reservation fetched successfully')
+  adminReservation(@Req() r:AuthenticatedRequest,
+    @Param('id',ParseUUIDPipe) id:string){
+    return this.reads.reservation(this.actor(r),id);
+  }
+
+  @Patch('stations/:id/reservation-policy')
+  @ApiOperation({summary:'Set station-level FREE or PAID reservation policy'})
+  reservationPolicy(@Req() r:AuthenticatedRequest,
+    @Param('id',ParseUUIDPipe) id:string,
+    @Body() body:AdminReservationPolicyDto){
+    return this.actions.stationReservationPolicy(this.actor(r),id,body);
+  }
+
   @Get('chargers') @ResponseMessage('Records fetched successfully')
   chargers(@Req() r: AuthenticatedRequest, @Query() q: AdminListQueryDto) { return this.reads.chargers(this.actor(r), q); }
   @Get('chargers/:id') charger(@Req() r: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) { return this.reads.charger(this.actor(r), id); }

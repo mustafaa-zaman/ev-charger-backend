@@ -41,14 +41,20 @@ interface ChargerEvidenceBase {
   sessionId: string;
   port: ChargingPort;
   occurredAt: Date;
+  meterMeasuredAt?: Date;
   source: 'SIMULATOR' | 'OCPP_1_6J' | 'OCPP_2_0_1';
+  /** Digest of the authenticated raw protocol request, never the credential itself. */
+  requestFingerprint?: string;
+  sequenceNumber?: number;
+  protocolResponse?: Record<string,unknown>;
+  protocolCallError?: string;
 }
 
 export type ChargerEvidence =
   | (ChargerEvidenceBase & {
       type: 'TRANSACTION_STARTED';
       protocolTransactionId: string;
-      meterWh: string;
+      meterWh?: string;
     })
   | (ChargerEvidenceBase & {
       type: 'METER_READING';
@@ -58,7 +64,7 @@ export type ChargerEvidence =
   | (ChargerEvidenceBase & {
       type: 'TRANSACTION_ENDED';
       protocolTransactionId: string;
-      meterWh: string;
+      meterWh?: string;
       reason?: string;
     })
   | (ChargerEvidenceBase & {

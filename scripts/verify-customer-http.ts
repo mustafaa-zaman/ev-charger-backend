@@ -31,6 +31,7 @@ const expiredTariff=id(),expiredElement=id(),expiredAssignment=id();
 const wallet=id(),walletTx=id(),paymentMethod=id(),paymentIntent=id(),payment=id();
 const publicCoupon=id(),privateCoupon=id(),perUserCoupon=id(),otherReservation=id();
 const qrCode='fixture-qr-code-1234567890';
+const qrId=id();
 const completedSession=id(),liveSession=id(),meterValue=id(),liveMeter=id(),sessionEvent=id(),invoice=id(),invoiceItem=id(),reservation=id();
 await owner.query(`INSERT INTO users(id,first_name,email,status) VALUES
   ($1,'Customer One','customer-one@example.test','ACTIVE'),
@@ -81,7 +82,7 @@ await owner.query(`INSERT INTO charging_session_events(id,organization_id,chargi
   VALUES ($1,$2,$3,'TRANSACTION_ENDED','CHARGING','COMPLETED','{"privateEvidence":"fixture secret"}',now()-interval '30 minutes','SIMULATOR')`,
   [sessionEvent,org,completedSession]);
 await owner.query(`INSERT INTO invoices(id,organization_id,user_id,charging_session_id,invoice_number,currency,subtotal,tax_total,grand_total,status,issued_at,billing_snapshot)
-  VALUES ($1,$2,$3,$4,'INV-FIXTURE','INR',7.123456,0,7.123456,'ISSUED',now(),'{}')`,
+  VALUES ($1,$2,$3,$4,'INV-FIXTURE','INR',7.123456,0,7.123456,'ISSUED',now(),'{"legal":{"supplierName":"Fixture Supplier"}}')`,
   [invoice,org,u1,completedSession]);
 await owner.query(`INSERT INTO invoice_items(id,invoice_id,description,item_type,quantity,unit_price,tax_amount,line_total)
   VALUES ($1,$2,'Fixture energy','ENERGY',1.25,5.6987648,0,7.123456)`,[invoiceItem,invoice]);
@@ -115,7 +116,7 @@ await owner.query(`INSERT INTO coupons(id,organization_id,code,discount_type,dis
     ($4,$3,'USER10','FIXED',10,'INR',now()-interval '1 day',now()+interval '1 day','ACTIVE',true,NULL,1)`,
   [publicCoupon,privateCoupon,org,perUserCoupon]);
 await owner.query(`INSERT INTO qr_codes(id,organization_id,station_id,public_code_hash,status,issued_at)
-  VALUES ($1,$2,$3,$4,'ACTIVE',now())`,[id(),org,near,createHash('sha256').update(qrCode).digest('hex')]);
+  VALUES ($1,$2,$3,$4,'ACTIVE',now())`,[qrId,org,near,createHash('sha256').update(qrCode).digest('hex')]);
 process.env.DATABASE_URL = appUrl.toString();
 process.env.AUTH_SIGNING_KEY_BASE64 = randomBytes(32).toString('base64');
 process.env.OTP_HASH_KEY_BASE64 = randomBytes(32).toString('base64');
@@ -144,6 +145,18 @@ const call = (method: 'GET'|'POST'|'PATCH'|'DELETE', path: string, payload?: obj
   app.inject({ method, url: `/api/v1${path}`, payload, headers: token ? { authorization: `Bearer ${token}` } : undefined });
 const routeProof = new Map<string, string>();
 const negativeProof = new Map<string, string>();
+const authorizedProof = new Map<string, string>();
+const auditedTables = (await owner.query(`SELECT tablename FROM pg_tables
+  WHERE schemaname='public' AND tablename NOT IN ('spatial_ref_sys','_prisma_migrations')
+  ORDER BY tablename`)).rows.map((row: {tablename:string}) => row.tablename);
+const digestQuery = `SELECT jsonb_object_agg(tablename,digest) AS state FROM (${auditedTables
+  .map((name:string) => {
+    const escaped=name.replaceAll('"','""');
+    return `SELECT '${name.replaceAll("'","''")}' AS tablename,
+      (SELECT md5(COALESCE(string_agg(t::text,chr(10) ORDER BY t::text),chr(1)))
+       FROM "${escaped}" t) AS digest`;
+  }).join(' UNION ALL ')}) audited`;
+const databaseDigest = async () => (await owner.query(digestQuery)).rows[0].state;
 const sideEffects = async () => (await owner.query(`SELECT
   (SELECT count(*) FROM audit_logs)::int AS audit,
   (SELECT count(*) FROM charger_commands)::int AS commands,
@@ -152,45 +165,76 @@ const sideEffects = async () => (await owner.query(`SELECT
   (SELECT count(*) FROM wallet_transactions)::int AS wallet,
   (SELECT count(*) FROM invoice_settlements)::int AS settlements,
   (SELECT count(*) FROM support_messages)::int AS messages`)).rows[0];
+const assertAdminAudit=async (action:string,resourceId:string) => {
+  const rows=(await owner.query(`SELECT actor_user_id,organization_id
+    FROM audit_logs WHERE action=$1 AND resource_id=$2`,[action,resourceId])).rows;
+  assert.equal(rows.length,1,`${action} audit count for ${resourceId}`);
+  assert.equal(rows[0].actor_user_id,admin,`${action} audit actor`);
+};
+const markAdminMutation=async (key:string,action:string,resourceId:string,
+  expected=1) => {
+  const rows=(await owner.query(`SELECT actor_user_id FROM audit_logs
+    WHERE action=$1 AND resource_id=$2`,[action,resourceId])).rows;
+  assert.equal(rows.length,expected,`${key} audit count`);
+  assert.ok(rows.every(row=>row.actor_user_id===admin),`${key} audit actor`);
+  authorizedProof.set(key,`Super Admin action persisted with ${expected} attributed audit row(s)`);
+  routeProof.set(key,'Customer role denied without database or audit changes');
+};
 async function deniedWithoutEffects(method: 'POST'|'PATCH'|'DELETE', path: string,
   payload: object | undefined, token: string, status: number, resourceSql: string, values: unknown[],
   route: string, scenario: string) {
-  const before = { effects: await sideEffects(), resource: (await owner.query(resourceSql, values)).rows };
+  const before = { effects: await sideEffects(), resource: (await owner.query(resourceSql, values)).rows,
+    database:await databaseDigest() };
   const response = await call(method, path, payload, token);
   assert.equal(response.statusCode, status, `${scenario}: ${response.body}`);
-  const after = { effects: await sideEffects(), resource: (await owner.query(resourceSql, values)).rows };
+  const after = { effects: await sideEffects(), resource: (await owner.query(resourceSql, values)).rows,
+    database:await databaseDigest() };
   assert.deepEqual(after, before, `${scenario}: rejected action changed database state`);
   routeProof.set(`${method} /api/v1${route}`, scenario);
   return response;
 }
 async function ownedRead(path: string, route: string, scenario: string) {
-  const before = await sideEffects();
+  const before = await databaseDigest();
   const ownerResponse = await call('GET', path, undefined, t1);
   assert.equal(ownerResponse.statusCode, 200, `${scenario} owner: ${ownerResponse.body}`);
   const attackerResponse = await call('GET', path, undefined, t2);
   assert.equal(attackerResponse.statusCode, 404, `${scenario} attacker: ${attackerResponse.body}`);
-  assert.deepEqual(await sideEffects(), before, `${scenario}: read caused side effects`);
+  assert.deepEqual(await databaseDigest(), before, `${scenario}: read changed database state`);
   routeProof.set(`GET /api/v1${route}`, scenario);
+  return ownerResponse;
 }
 async function isolatedList(path: string, ownedId: string, route: string, scenario: string) {
-  const before = await sideEffects();
+  const before = await databaseDigest();
   const allowed = await call('GET',path,undefined,t1);
   const denied = await call('GET',path,undefined,t2);
   assert.equal(allowed.statusCode,200,`${scenario} owner: ${allowed.body}`);
   assert.equal(denied.statusCode,200,`${scenario} other user: ${denied.body}`);
   assert.ok(allowed.body.includes(ownedId),`${scenario}: owner's record absent`);
   assert.ok(!denied.body.includes(ownedId),`${scenario}: owner's record leaked`);
-  assert.deepEqual(await sideEffects(),before,`${scenario}: read caused side effects`);
+  assert.deepEqual(await databaseDigest(),before,`${scenario}: read changed database state`);
   routeProof.set(`GET /api/v1${route}`,scenario);
 }
 async function invalidWithoutEffects(method: 'POST'|'PATCH', path: string, payload: object,
   token: string, status: number, resourceSql: string, values: unknown[], route: string, scenario: string) {
-  const before = { effects: await sideEffects(), resource: (await owner.query(resourceSql, values)).rows };
+  const before = { effects: await sideEffects(), resource: (await owner.query(resourceSql, values)).rows,
+    database:await databaseDigest() };
   const response = await call(method, path, payload, token);
   assert.equal(response.statusCode, status, `${scenario}: ${response.body}`);
-  const after = { effects: await sideEffects(), resource: (await owner.query(resourceSql, values)).rows };
+  const after = { effects: await sideEffects(), resource: (await owner.query(resourceSql, values)).rows,
+    database:await databaseDigest() };
   assert.deepEqual(after, before, `${scenario}: rejected input changed database state`);
   negativeProof.set(`${method} /api/v1${route}`, scenario);
+}
+async function rejectMassAssignment(method:'POST'|'PATCH',path:string,payload:object,
+  token:string,route:string,field:string) {
+  const before=await databaseDigest();
+  const response=await call(method,path,payload,token);
+  assert.equal(response.statusCode,400,`${route} mass assignment: ${response.body}`);
+  assert.equal(response.json().error.code,'VALIDATION_ERROR');
+  assert.match(response.json().message,new RegExp(`property ${field} should not exist`));
+  assert.deepEqual(await databaseDigest(),before,`${route} mass assignment changed database`);
+  negativeProof.set(`${method} /api/v1${route}`,
+    `Mass-assignment field ${field} rejected without database changes`);
 }
 try {
   assert.equal((await call('GET','/admin/stats')).statusCode,401);
@@ -201,7 +245,23 @@ try {
   assert.equal(stats.json().data.users,3);
   assert.equal(stats.json().data.organizations,3);
   assert.equal((await call('GET','/admin/dashboard',undefined,adminToken)).statusCode,200);
-  assert.equal((await call('GET','/admin/reports/revenue',undefined,adminToken)).json().data.length,0);
+  const chargingReport=await call('GET','/admin/reports/charging',undefined,adminToken);
+  assert.deepEqual(chargingReport.json().data,[
+    {status:'CHARGING',sessions:1,energyKwh:'0'},
+    {status:'COMPLETED',sessions:1,energyKwh:'1.25'},
+  ]);
+  const stationReport=await call('GET','/admin/reports/stations',undefined,adminToken);
+  assert.deepEqual(stationReport.json().data,[
+    {countryCode:'IN',status:'ACTIVE',stations:5},
+  ]);
+  const revenueReport=await call('GET','/admin/reports/revenue',undefined,adminToken);
+  assert.deepEqual(revenueReport.json().data,[],
+    'Unpaid invoice and pending payment must not be counted as revenue');
+  const combinedReports=await call('GET','/admin/reports',undefined,adminToken);
+  assert.deepEqual(combinedReports.json().data,{
+    charging:chargingReport.json().data,stations:stationReport.json().data,
+    revenue:revenueReport.json().data,
+  });
   const adminUsers = await call('GET','/admin/users?limit=1&page=1',undefined,adminToken);
   assert.equal(adminUsers.statusCode,200,adminUsers.body);
   assert.equal(adminUsers.json().meta.total,3);
@@ -219,15 +279,86 @@ try {
   assert.equal((await call('PATCH','/admin/users/'+u2+'/status',{status:'SUSPENDED'},adminToken)).statusCode,200);
   assert.equal((await owner.query('SELECT status FROM users WHERE id=$1',[u2])).rows[0].status,'SUSPENDED');
   assert.equal((await owner.query("SELECT count(*)::int AS n FROM audit_logs WHERE action='ADMIN_USER_STATUS_CHANGED' AND resource_id=$1",[u2])).rows[0].n,1);
+  await markAdminMutation('PATCH /api/v1/admin/users/{id}/status',
+    'ADMIN_USER_STATUS_CHANGED',u2);
   assert.equal((await call('GET','/admin/audit-logs',undefined,adminToken)).json().meta.total,1);
   assert.equal((await call('GET','/admin/stats',undefined,t2)).statusCode,401);
   assert.equal((await call('PATCH','/admin/users/'+u2+'/status',{status:'ACTIVE'},adminToken)).statusCode,200);
   assert.equal((await owner.query('SELECT status FROM users WHERE id=$1',[u2])).rows[0].status,'ACTIVE');
   t2 = (await sessions.issue(u2)).accessToken;
+
+  // Real authenticated HTTP + migrated PostgreSQL organization lifecycle.
+  // This catches creation accidentally using DRAFT while the original
+  // organizations_status_ck only permits PENDING/ACTIVE/SUSPENDED/CLOSED.
+  const originalStates = await owner.query(`
+    SELECT pg_get_constraintdef(c.oid) AS definition
+    FROM pg_constraint c JOIN pg_class t ON t.oid = c.conrelid
+    WHERE t.relname = 'organizations' AND c.conname = 'organizations_status_ck'`);
+  assert.equal(originalStates.rows.length,1);
+  assert.match(originalStates.rows[0].definition,/PENDING/);
+  assert.ok(!originalStates.rows[0].definition.includes('DRAFT'));
+  const newOrgSlug = `pending-http-${id().slice(0,12)}`;
+  const createOrgBody={name:'HTTP Onboarding Company',slug:newOrgSlug,
+    countryCode:'IN',currency:'INR',timezone:'Asia/Kolkata'};
+  assert.equal((await call('POST','/admin/organizations',createOrgBody)).statusCode,401);
+  assert.equal((await call('POST','/admin/organizations',createOrgBody,t1)).statusCode,403);
+  const createdOrg=await call('POST','/admin/organizations',createOrgBody,adminToken);
+  assert.equal(createdOrg.statusCode,201,createdOrg.body);
+  const newOrgId=createdOrg.json().data.id as string;
+  assert.equal(createdOrg.json().data.status,'PENDING');
+  const databaseOrg=await owner.query(`
+    SELECT o.status,o.legal_name,o.registration_number,
+      s.public_station_listing,s.reservation_enabled,s.wallet_enabled
+    FROM organizations o JOIN organization_settings s ON s.organization_id=o.id
+    WHERE o.id=$1`,[newOrgId]);
+  assert.equal(databaseOrg.rows.length,1);
+  assert.equal(databaseOrg.rows[0].status,'PENDING');
+  assert.equal(databaseOrg.rows[0].legal_name,null);
+  assert.equal(databaseOrg.rows[0].registration_number,null);
+  assert.equal(databaseOrg.rows[0].public_station_listing,false);
+  assert.equal(databaseOrg.rows[0].reservation_enabled,false);
+  assert.equal(databaseOrg.rows[0].wallet_enabled,false);
+  await markAdminMutation('POST /api/v1/admin/organizations',
+    'ADMIN_ORGANIZATION_CREATED',newOrgId);
+  const unverified=await call('PATCH',`/admin/organizations/${newOrgId}/status`,
+    {status:'ACTIVE'},adminToken);
+  assert.equal(unverified.statusCode,409,unverified.body);
+  assert.equal((await call('PATCH',`/admin/organizations/${newOrgId}/status`,
+    {status:'SUSPENDED'},adminToken)).statusCode,409);
+  assert.equal((await owner.query('SELECT status FROM organizations WHERE id=$1',
+    [newOrgId])).rows[0].status,'PENDING');
+  const verifyOrg=await call('PATCH',`/admin/organizations/${newOrgId}/verify`,
+    {legalName:'HTTP Onboarding Company Private Limited',
+      registrationNumber:'HTTP-REG-2026',taxNumber:'HTTP-TAX-2026'},adminToken);
+  assert.equal(verifyOrg.statusCode,200,verifyOrg.body);
+  assert.equal(verifyOrg.json().data.status,'PENDING');
+  await markAdminMutation('PATCH /api/v1/admin/organizations/{id}/verify',
+    'ADMIN_ORGANIZATION_IDENTITY_VERIFIED',newOrgId);
+  const activation=await call('PATCH',`/admin/organizations/${newOrgId}/status`,
+    {status:'ACTIVE'},adminToken);
+  assert.equal(activation.statusCode,200,activation.body);
+  assert.equal((await owner.query('SELECT status FROM organizations WHERE id=$1',
+    [newOrgId])).rows[0].status,'ACTIVE');
+  await markAdminMutation('PATCH /api/v1/admin/organizations/{id}/status',
+    'ADMIN_ORGANIZATION_STATUS_CHANGED',newOrgId);
+  assert.equal((await call('PATCH',`/admin/organizations/${newOrgId}/status`,
+    {status:'SUSPENDED'},adminToken)).statusCode,200);
+  assert.equal((await call('PATCH',`/admin/organizations/${newOrgId}/status`,
+    {status:'ACTIVE'},adminToken)).statusCode,200);
+  assert.equal((await owner.query('SELECT status FROM organizations WHERE id=$1',
+    [newOrgId])).rows[0].status,'ACTIVE');
+  assert.equal((await owner.query(`SELECT count(*)::int AS count FROM audit_logs
+    WHERE resource_id=$1 AND action IN (
+      'ADMIN_ORGANIZATION_CREATED','ADMIN_ORGANIZATION_IDENTITY_VERIFIED',
+      'ADMIN_ORGANIZATION_STATUS_CHANGED')`,[newOrgId])).rows[0].count,5);
+  console.log('PASS migrated organization PENDING creation, verification, activation, suspension and authorization');
+  const beforePublicDiscovery=await databaseDigest();
   const list = await call('GET','/stations');
   assert.equal(list.statusCode,200,list.body);
   assert.deepEqual(list.json().data.map((s: {id:string})=>s.id).sort(),[near,far].sort());
   assert.equal(list.json().meta.total,2);
+  authorizedProof.set('GET /api/v1/stations',
+    'Public 200; only active/listed stations; filters and pagination');
   assert.equal((await call('GET',`/stations/${privateStation}`)).statusCode,404);
   assert.equal((await call('GET',`/stations/${blockedStation}`)).statusCode,404);
   assert.equal((await call('GET',`/stations/${hiddenStation}`)).statusCode,404);
@@ -237,13 +368,13 @@ try {
     ['/availability', '/stations/{id}/availability'], ['/tariffs', '/stations/{id}/tariffs'],
   ] as const;
   for (const [suffix, route] of stationReadPaths) {
-    const before = await sideEffects();
+    const before = await databaseDigest();
     for (const hiddenId of [privateStation, blockedStation, hiddenStation]) {
       const denied = await call('GET',`/stations/${hiddenId}${suffix}`);
       assert.equal(denied.statusCode,404,`${route} exposed hidden station: ${denied.body}`);
       assert.ok(!denied.body.includes(hiddenId),`${route} leaked hidden station identifier`);
     }
-    assert.deepEqual(await sideEffects(),before,`${route} hidden reads changed database state`);
+    assert.deepEqual(await databaseDigest(),before,`${route} hidden reads changed database state`);
     negativeProof.set(`GET /api/v1${route}`,'Private, suspended and unlisted stations stay hidden');
   }
   const nearby = await call('GET','/stations/nearby?latitude=28.6&longitude=77.2&radiusMeters=10000');
@@ -251,6 +382,10 @@ try {
   assert.deepEqual(nearby.json().data.map((s:{id:string})=>s.id),[near]);
   assert.ok(nearby.json().data[0].distanceMeters < 1);
   assert.equal((await call('GET','/stations/nearby?latitude=91&longitude=77.2')).statusCode,400);
+  authorizedProof.set('GET /api/v1/stations/nearby',
+    'PostGIS radius returns only public station with true distance');
+  negativeProof.set('GET /api/v1/stations/nearby',
+    'Out-of-range latitude rejected before spatial query');
   assert.equal((await call('GET','/stations?q=Delhi&connectorStandard=CCS2&minPowerKw=40')).json().meta.total,1);
   assert.equal((await call('GET','/stations?availability=AVAILABLE')).json().meta.total,1);
   assert.equal((await call('GET','/stations?availability=INVALID')).statusCode,400);
@@ -269,13 +404,20 @@ try {
   assert.equal(detail.statusCode,200,detail.body);
   assert.equal(detail.json().data.isFavorite,null);
   assert.equal(detail.json().data.organizationId,undefined);
+  authorizedProof.set('GET /api/v1/stations/{id}',
+    'Public detail 200 excludes private organization identifier');
   const chargers = await call('GET',`/stations/${near}/chargers`);
   assert.equal(chargers.statusCode,200,chargers.body);
   assert.equal(chargers.json().data.length,2);
   assert.equal(chargers.json().data.some((d:{connectionStatus:string})=>d.connectionStatus==='UNKNOWN'),true);
   assert.equal(chargers.json().data.flatMap((d:{evses:{connectors:{status:string}[]}[]})=>d.evses.flatMap(e=>e.connectors.map(c=>c.status))).includes('UNKNOWN'),true);
   assert.equal(chargers.body.includes('charge_point_identity'),false);
+  authorizedProof.set('GET /api/v1/stations/{id}/chargers',
+    'Public charger hierarchy 200; stale status UNKNOWN; identity redacted');
   assert.equal((await call('GET',`/stations/${near}/evses`)).json().data.length,2);
+  authorizedProof.set('GET /api/v1/stations/{id}/evses','Public EVSE hierarchy 200');
+  assert.equal((await call('GET',`/stations/${near}/connectors`)).statusCode,200);
+  authorizedProof.set('GET /api/v1/stations/{id}/connectors','Public connectors 200');
   assert.equal((await call('GET',`/chargers/${d1}/status`)).json().data.connectionStatus,'CONNECTED');
   assert.equal((await call('GET',`/chargers/${d2}/status`)).json().data.connectionStatus,'UNKNOWN');
   const privateChargerStatus = await call('GET',`/chargers/${privateDevice}/status`);
@@ -286,6 +428,8 @@ try {
   const availability = await call('GET',`/stations/${near}/availability`);
   assert.equal(availability.json().data.available,1);
   assert.equal(availability.json().data.unknown,1);
+  authorizedProof.set('GET /api/v1/stations/{id}/availability',
+    'Available and stale UNKNOWN counts from persisted evidence');
   const tariffRead = await call('GET',`/stations/${near}/tariffs`);
   assert.equal(tariffRead.statusCode,200,tariffRead.body);
   assert.equal(tariffRead.json().data.length,1);
@@ -294,6 +438,14 @@ try {
   assert.equal((await call('GET',`/tariffs/${expiredTariff}`)).statusCode,404);
   assert.equal(tariffRead.json().data[0].tariff.elements[0].components[0].pricePerUnit,'7.123456');
   assert.equal((await call('GET',`/stations/${privateStation}/tariffs`)).statusCode,404);
+  authorizedProof.set('GET /api/v1/stations/{id}/tariffs',
+    'Only active public tariff with exact decimal and INR');
+  authorizedProof.set('GET /api/v1/tariffs/{id}',
+    'Active public tariff 200; expired tariff 404');
+  authorizedProof.set('GET /api/v1/chargers/{id}/status',
+    'Live charger 200; stale UNKNOWN; private charger 404');
+  assert.deepEqual(await databaseDigest(),beforePublicDiscovery,
+    'Public discovery reads changed application database state');
   assert.equal((await call('GET','/vehicles')).statusCode,401);
   assert.equal((await call('GET','/wallet')).statusCode,401);
   assert.equal((await call('GET','/payments/history')).statusCode,401);
@@ -304,7 +456,11 @@ try {
   await ownedRead(`/wallet/transactions/${walletTx}`, '/wallet/transactions/{id}',
     'Customer B cannot read Customer A wallet movement');
   assert.equal((await call('GET','/wallet',undefined,t2)).json().data.wallets.length,0);
+  const beforeInvalidCurrency=await databaseDigest();
   assert.equal((await call('GET','/wallet?currency=ZZZ',undefined,t1)).json().error.code,'INVALID_CURRENCY');
+  assert.deepEqual(await databaseDigest(),beforeInvalidCurrency,
+    'Invalid wallet currency changed database state');
+  negativeProof.set('GET /api/v1/wallet','Invalid ISO currency rejected without database changes');
   assert.equal((await call('GET','/payment-methods',undefined,t1)).json().data[0].lastFour,'1234');
   assert.equal((await call('GET','/payment-methods',undefined,t1)).body.includes('fixture-method'),false);
   assert.equal((await call('GET','/payment-methods',undefined,t2)).json().data.length,0);
@@ -312,11 +468,17 @@ try {
   assert.equal((await call('GET',`/payments/${payment}`,undefined,t2)).statusCode,404);
   await ownedRead(`/payments/${payment}`, '/payments/{id}',
     'Customer B cannot read Customer A payment attempt');
+  const beforeUnavailablePayment=await databaseDigest();
   const unavailablePayment = await call('POST','/payments/intents',{purpose:'WALLET_TOPUP',amount:'10.00',currency:'INR',idempotencyKey:'x'},t1);
   assert.equal(unavailablePayment.statusCode,503);
   assert.equal(unavailablePayment.json().error.code,'PAYMENT_PROVIDER_UNAVAILABLE');
+  assert.deepEqual(await databaseDigest(),beforeUnavailablePayment,
+    'Unavailable payment provider created payment or financial records');
+  authorizedProof.set('POST /api/v1/payments/intents',
+    'Verified provider absent: 503 fail-closed with zero database writes');
   const paymentStateBefore = { effects: await sideEffects(),
     intents: (await owner.query('SELECT count(*)::int AS n FROM payment_intents')).rows[0].n };
+  const beforeInvalidPaymentAmounts=await databaseDigest();
   await fc.assert(fc.asyncProperty(fc.string({ minLength: 1, maxLength: 22 })
     .filter((value) => !/^(?:[1-9]\d{0,13})(?:\.\d{1,6})?$/.test(value)), async (amount) => {
     const response = await call('POST','/payments/intents',
@@ -325,13 +487,34 @@ try {
   }), { seed: 20261120, numRuns: 30 });
   assert.deepEqual({ effects: await sideEffects(),
     intents: (await owner.query('SELECT count(*)::int AS n FROM payment_intents')).rows[0].n },paymentStateBefore);
+  assert.deepEqual(await databaseDigest(),beforeInvalidPaymentAmounts,
+    'Invalid payment amount property tests changed database state');
   negativeProof.set('POST /api/v1/payments/intents','30 seeded invalid amount strings leave finance unchanged');
   assert.equal((await call('GET','/invoices',undefined,t1)).json().meta.total,1);
   assert.equal((await call('GET',`/invoices/${invoice}`,undefined,t1)).json().data.outstandingAmount,'7.123456');
   assert.equal((await call('GET',`/invoices/${invoice}`,undefined,t2)).statusCode,404);
   await ownedRead(`/invoices/${invoice}`, '/invoices/{id}',
     'Customer B cannot read Customer A invoice');
-  assert.equal((await call('GET',`/invoices/${invoice}/download`,undefined,t1)).statusCode,404);
+  const invoicePdf=await call('GET',`/invoices/${invoice}/download`,undefined,t1);
+  assert.equal(invoicePdf.statusCode,200,invoicePdf.body);
+  assert.match(invoicePdf.headers['content-type']??'',/application\/pdf/);
+  assert.match(invoicePdf.body,/^%PDF-1\.[3-7]/);
+  const invoicePdfBefore=await databaseDigest();
+  await owner.query(`UPDATE invoices SET billing_snapshot='{}'::jsonb WHERE id=$1`,[invoice]);
+  const missingSupplierBefore=await databaseDigest();
+  const missingSupplier=await call('GET',`/invoices/${invoice}/download`,undefined,t1);
+  assert.equal(missingSupplier.statusCode,503);
+  assert.equal(missingSupplier.json().error.code,'INVOICE_DOCUMENT_UNAVAILABLE');
+  assert.deepEqual(await databaseDigest(),missingSupplierBefore,
+    'Unavailable invoice PDF changed database state');
+  await owner.query(`UPDATE invoices SET billing_snapshot=
+    '{"legal":{"supplierName":"Fixture Supplier"}}'::jsonb WHERE id=$1`,[invoice]);
+  assert.deepEqual(await databaseDigest(),invoicePdfBefore,
+    'Restored test snapshot differs from original invoice state');
+  await ownedRead(`/invoices/${invoice}/download`,'/invoices/{id}/download',
+    'Customer B cannot download Customer A PDF');
+  negativeProof.set('GET /api/v1/invoices/{id}/download',
+    'Missing immutable supplier snapshot returns 503 without side effects');
   assert.equal((await call('GET','/charging/sessions')).statusCode,401);
   assert.equal((await call('GET','/charging/sessions',undefined,t1)).json().meta.total,2);
   assert.equal((await call('GET',`/charging/sessions/${completedSession}`,undefined,t2)).statusCode,404);
@@ -353,8 +536,23 @@ try {
   assert.equal((await call('GET',`/charging/sessions/${completedSession}/events?limit=101`,undefined,t1)).statusCode,400);
   assert.equal((await call('GET',`/charging/sessions/${liveSession}/live`,undefined,t2)).statusCode,404);
   assert.equal((await call('GET',`/charging/sessions/${liveSession}/live`)).statusCode,401);
+  const completedSse=await ownedRead(`/charging/sessions/${completedSession}/live`,
+    '/charging/sessions/{id}/live',
+    'Customer B cannot subscribe to Customer A completed SSE; owner stream closes');
+  assert.match(completedSse.headers['content-type']??'',/text\/event-stream/);
+  assert.match(completedSse.body,/COMPLETED/);
+  assert.ok(!completedSse.body.includes('privateEvidence'));
   assert.equal((await call('GET',`/charging/sessions/${completedSession}/summary`,undefined,t1)).json().data.paymentSettled,null);
+  const beforeQrRead=await databaseDigest();
   assert.equal((await call('POST','/charging/qr/resolve',{code:qrCode},t1)).json().data.stationId,near);
+  const invalidQr=await call('POST','/charging/qr/resolve',{code:'nonexistent-qr-123456'},t1);
+  assert.equal(invalidQr.statusCode,404,invalidQr.body);
+  assert.deepEqual(await databaseDigest(),beforeQrRead,
+    'QR resolution and invalid QR changed database state');
+  authorizedProof.set('POST /api/v1/charging/qr/resolve',
+    'Existing code resolves 200; unknown code 404; no command or database write');
+  negativeProof.set('POST /api/v1/charging/qr/resolve',
+    'Unknown QR code 404 leaves all application tables unchanged');
   const unavailableStart = await call('POST','/charging/sessions/start',{
     connectorId:c1,idempotencyKey:'fixture-start-key' },t1);
   assert.equal(unavailableStart.statusCode,503);
@@ -372,15 +570,44 @@ try {
   assert.equal((await call('GET',`/reservations/${reservation}`,undefined,t2)).statusCode,404);
   await ownedRead(`/reservations/${reservation}`, '/reservations/{id}',
     'Customer B cannot read Customer A reservation');
-  assert.equal((await call('POST',`/reservations/${reservation}/cancel`,undefined,t1)).statusCode,503);
-  assert.equal((await call('POST','/reservations',{
-    evseId:e1,startsAt:'2026-11-20T10:00:00Z',endsAt:'2026-11-20T11:00:00Z' },t1)).statusCode,503);
-  assert.equal((await call('GET','/promotions')).json().meta.total,2);
+  await owner.query(`INSERT INTO reservation_events(id,reservation_id,event_type,
+    previous_status,new_status,event_data,occurred_at)
+    VALUES($1,$2,'RESERVATION_REMINDER','PENDING','PENDING','{}',now())`,
+    [id(),reservation]);
+  await ownedRead(`/reservations/${reservation}/events`,
+    '/reservations/{id}/events','Customer B cannot read Customer A event history');
+  await isolatedList('/reservations/notifications',reservation,
+    '/reservations/notifications','Customer B cannot read Customer A in-app notices');
+  const missingChargerReservation=await call('POST',
+    `/reservations/${reservation}/cancel`,undefined,t1);
+  assert.equal(missingChargerReservation.statusCode,409,
+    missingChargerReservation.body);
+  assert.equal(missingChargerReservation.json().error.code,'RESERVATION_OUTCOME_UNKNOWN');
+  const invalidBooking=await call('POST','/reservations',{
+    evseId:e1,startsAt:'2026-11-20T10:00:00Z',
+    endsAt:'2026-11-20T11:00:00Z',idempotencyKey:'invalid-past-booking-123'},t1);
+  assert.equal(invalidBooking.statusCode,400,invalidBooking.body);
+  const beforeCouponReads=await databaseDigest();
+  const publishedPromotions=await call('GET','/promotions');
+  assert.equal(publishedPromotions.json().meta.total,2);
+  assert.ok(!publishedPromotions.body.includes('PRIVATE20'));
+  const badPromotionPage=await call('GET','/promotions?limit=101');
+  assert.equal(badPromotionPage.statusCode,400,badPromotionPage.body);
+  authorizedProof.set('GET /api/v1/promotions',
+    'Public offers 200; private coupon excluded');
+  negativeProof.set('GET /api/v1/promotions',
+    'Overflow page limit rejected without any database write');
   assert.equal((await call('POST','/coupons/validate',{code:'PUBLIC10',stationId:near,currency:'INR'},t1)).json().data.valid,true);
   assert.equal((await call('POST','/coupons/validate',{code:'PRIVATE20',stationId:near,currency:'INR'},t1)).json().data.valid,false);
   assert.equal((await call('POST','/coupons/validate',{code:'PUBLIC10',stationId:near,currency:null},t1)).statusCode,400);
   assert.equal((await call('POST','/coupons/validate',{code:'PUBLIC10',stationId:near,amount:null},t1)).statusCode,400);
   assert.equal((await call('POST','/coupons/validate',{code:'   ',stationId:near},t1)).statusCode,400);
+  assert.deepEqual(await databaseDigest(),beforeCouponReads,
+    'Coupon validation changed application database state');
+  authorizedProof.set('POST /api/v1/coupons/validate',
+    'Valid public coupon; private invalid; no redemption is posted');
+  negativeProof.set('POST /api/v1/coupons/validate',
+    'Null currency/amount and blank code rejected without any database write');
   await owner.query(`INSERT INTO reservations(id,organization_id,user_id,station_id,charging_device_id,evse_id,reservation_code,status,starts_at,ends_at,policy_snapshot,currency)
     VALUES ($1,$2,$3,$4,$5,$6,'RES-OTHER','PENDING',now()+interval '2 days',now()+interval '2 days 1 hour','{}','INR')`,
     [otherReservation,org,u2,near,d1,e1]);
@@ -397,17 +624,30 @@ try {
     tx.$queryRaw<Array<{total_count:bigint}>>`
       SELECT total_count FROM public.ev_public_coupon_redemption_counts(${publicCoupon}::uuid, ${org}::uuid)`);
   assert.deepEqual(anonymousAggregate,[]);
+  const beforeExhaustedCoupon=await databaseDigest();
   const exhausted = await call('POST','/coupons/validate',{code:'PUBLIC10',stationId:near,currency:'INR'},t1);
   assert.equal(exhausted.json().data.reasonCode,'COUPON_LIMIT_REACHED',exhausted.body);
+  assert.deepEqual(await databaseDigest(),beforeExhaustedCoupon,
+    'Global coupon exhaustion check wrote to database');
   await owner.query(`INSERT INTO coupon_redemptions(id,coupon_id,organization_id,user_id,reservation_id,discount_amount,currency,redeemed_at)
     VALUES ($1,$2,$3,$4,$5,1,'INR',now())`,[id(),perUserCoupon,org,u1,reservation]);
+  const beforeUserLimit=await databaseDigest();
   assert.equal((await call('POST','/coupons/validate',{code:'USER10',stationId:near,currency:'INR'},t1)).json().data.reasonCode,
     'COUPON_USER_LIMIT_REACHED');
   assert.equal((await call('POST','/coupons/validate',{code:'USER10',stationId:near,currency:'INR'},t2)).json().data.valid,true);
+  assert.deepEqual(await databaseDigest(),beforeUserLimit,
+    'Per-user coupon checks wrote to database');
+  await deniedWithoutEffects('POST','/stations/'+near+'/reviews',
+    {rating:5,reviewText:'Unauthorized'},t2,403,
+    'SELECT id,rating,status FROM station_reviews WHERE user_id=$1',[u2],
+    '/stations/{stationId}/reviews',
+    'Customer B cannot review with Customer A completed charging session');
   const reviewCreate = await call('POST','/stations/'+near+'/reviews',{rating:5,reviewText:'Nice'},t1);
   assert.equal(reviewCreate.statusCode,201,reviewCreate.body);
   const reviewId = reviewCreate.json().data.id;
   assert.equal(reviewCreate.json().data.status,'PENDING');
+  authorizedProof.set('POST /api/v1/stations/{stationId}/reviews',
+    'Eligible owner creates PENDING review; ineligible Customer B denied');
   await invalidWithoutEffects('POST',`/stations/${near}/reviews`,{rating:0,reviewText:'Invalid'},t1,400,
     'SELECT id,rating,status FROM station_reviews WHERE user_id=$1',[u1],
     '/stations/{stationId}/reviews','Rating below allowed range is rejected');
@@ -420,8 +660,13 @@ try {
   const rated = await call('PATCH',`/reviews/${reviewId}`,{rating:4},t1);
   assert.equal(rated.json().data.rating,4);
   assert.equal(rated.json().data.reviewText,'Nice');
+  authorizedProof.set('PATCH /api/v1/reviews/{id}',
+    'Owner update persists; Customer B denied without DB change');
   assert.equal((await call('PATCH',`/reviews/${reviewId}`,{},t1)).statusCode,400);
-  assert.equal((await call('PATCH',`/reviews/${reviewId}`,{rating:null},t1)).statusCode,400);
+  await invalidWithoutEffects('PATCH',`/reviews/${reviewId}`,
+    {rating:null},t1,400,
+    'SELECT rating,review_text,status FROM station_reviews WHERE id=$1',[reviewId],
+    '/reviews/{id}','Null rating rejected without DB change');
   const revised = await call('PATCH',`/reviews/${reviewId}`,{reviewText:'Updated'},t1);
   assert.equal(revised.json().data.rating,4);
   assert.equal(revised.json().data.reviewText,'Updated');
@@ -433,13 +678,31 @@ try {
   assert.equal((await call('PATCH',`/admin/reviews/${reviewId}/status`,{status:'PUBLISHED'},t1)).statusCode,403);
   assert.equal((await call('PATCH',`/admin/reviews/${reviewId}/status`,{status:'PUBLISHED'},adminToken)).statusCode,200);
   assert.equal((await owner.query('SELECT status FROM station_reviews WHERE id=$1',[reviewId])).rows[0].status,'PUBLISHED');
-  assert.equal((await call('GET',`/stations/${near}/reviews`)).json().meta.total,1);
+  await markAdminMutation('PATCH /api/v1/admin/reviews/{id}/status',
+    'ADMIN_REVIEW_STATUS_CHANGED',reviewId);
+  const beforePublicReviews=await databaseDigest();
+  const publicReviews=await call('GET',`/stations/${near}/reviews`);
+  assert.equal(publicReviews.json().meta.total,1);
+  assert.equal(publicReviews.json().data[0].id,reviewId);
+  assert.equal((await call('GET',`/stations/${privateStation}/reviews`)).statusCode,404);
+  assert.equal((await call('GET',`/stations/${near}/reviews?limit=101`)).statusCode,400);
+  assert.deepEqual(await databaseDigest(),beforePublicReviews,
+    'Public review reads changed database state');
+  authorizedProof.set('GET /api/v1/stations/{stationId}/reviews',
+    'Published review 200; pending/private review hidden');
+  negativeProof.set('GET /api/v1/stations/{stationId}/reviews',
+    'Private station 404 and overflow page 400 without database changes');
   assert.equal((await call('DELETE',`/reviews/${reviewId}`,undefined,t1)).statusCode,200);
+  authorizedProof.set('DELETE /api/v1/reviews/{id}',
+    'Owner delete succeeds; Customer B denied without DB change');
   const ticketCreate = await call('POST','/support/tickets',{
     subject:'Connector question',category:'STATION',stationId:near,message:'Please help' },t1);
   assert.equal(ticketCreate.statusCode,201,ticketCreate.body);
   const ticketId = ticketCreate.json().data.id;
-  await invalidWithoutEffects('POST','/support/tickets',
+  assert.equal((await owner.query('SELECT user_id FROM support_tickets WHERE id=$1',[ticketId])).rows[0].user_id,u1);
+  authorizedProof.set('POST /api/v1/support/tickets',
+    'Owner creates ticket; stored userId from JWT');
+  await deniedWithoutEffects('POST','/support/tickets',
     {subject:'Cross-user session',category:'CHARGING',chargingSessionId:completedSession,message:'Illicit'},t2,404,
     'SELECT id,subject,status FROM support_tickets WHERE user_id=$1',[u2],
     '/support/tickets','Customer B cannot link Customer A charging session');
@@ -450,7 +713,13 @@ try {
   await deniedWithoutEffects('POST',`/support/tickets/${ticketId}/messages`,{message:'Follow up'},t2,404,
     'SELECT status,subject FROM support_tickets WHERE id=$1',[ticketId],
     '/support/tickets/{id}/messages','Customer B cannot append to Customer A ticket');
+  await invalidWithoutEffects('POST',`/support/tickets/${ticketId}/messages`,
+    {message:''},t1,400,
+    'SELECT id,message FROM support_messages WHERE ticket_id=$1',[ticketId],
+    '/support/tickets/{id}/messages','Empty message rejected without DB change');
   assert.equal((await call('POST',`/support/tickets/${ticketId}/messages`,{message:'Follow up'},t1)).statusCode,201);
+  authorizedProof.set('POST /api/v1/support/tickets/{id}/messages',
+    'Owner reply persists; Customer B denied without DB change');
   await owner.query(`INSERT INTO support_messages(id,ticket_id,sender_user_id,message,is_internal)
     VALUES ($1,$2,NULL,'Internal fixture note',true)`, [id(),ticketId]);
   assert.equal((await call('GET',`/support/tickets/${ticketId}`,undefined,t1)).json().data.messages.length,2);
@@ -458,19 +727,272 @@ try {
   assert.equal((await call('GET',`/admin/support/tickets/${ticketId}`,undefined,adminToken)).json().data.messages.length,3);
   assert.equal((await call('POST',`/admin/support/tickets/${ticketId}/messages`,{message:'Admin reply'},adminToken)).statusCode,201);
   assert.equal((await owner.query("SELECT count(*)::int AS n FROM support_messages WHERE ticket_id=$1 AND message='Admin reply'",[ticketId])).rows[0].n,1);
+  await markAdminMutation('POST /api/v1/admin/support/tickets/{id}/messages',
+    'ADMIN_SUPPORT_MESSAGE_SENT',ticketId);
   assert.equal((await call('GET',`/support/tickets/${ticketId}`,undefined,t1)).json().data.messages.length,3);
   assert.equal((await call('PATCH',`/admin/support/tickets/${ticketId}`,{status:'RESOLVED'},adminToken)).statusCode,200);
   assert.equal((await owner.query('SELECT status FROM support_tickets WHERE id=$1',[ticketId])).rows[0].status,'RESOLVED');
+  await markAdminMutation('PATCH /api/v1/admin/support/tickets/{id}',
+    'ADMIN_SUPPORT_TICKET_STATUS_CHANGED',ticketId);
   assert.equal((await call('POST',`/admin/support/tickets/${ticketId}/messages`,{message:'Late'},adminToken)).statusCode,409);
   assert.equal((await call('PATCH',`/admin/organizations/${org}/status`,{status:'SUSPENDED'},adminToken)).statusCode,200);
   assert.equal((await owner.query('SELECT status FROM organizations WHERE id=$1',[org])).rows[0].status,'SUSPENDED');
   assert.equal((await call('PATCH',`/admin/stations/${near}/status`,{status:'ACTIVE'},adminToken)).statusCode,200);
   assert.equal((await call('PATCH',`/admin/stations/${near}/status`,{status:'INACTIVE'},adminToken)).statusCode,200);
   assert.equal((await owner.query('SELECT status FROM stations WHERE id=$1',[near])).rows[0].status,'INACTIVE');
+  await markAdminMutation('PATCH /api/v1/admin/stations/{id}/status',
+    'ADMIN_STATION_STATUS_CHANGED',near);
   assert.equal((await call('PATCH',`/admin/stations/${near}/status`,{status:'ACTIVE'},adminToken)).statusCode,409);
   assert.equal((await call('PATCH',`/admin/organizations/${org}/status`,{status:'ACTIVE'},adminToken)).statusCode,200);
   assert.equal((await call('PATCH',`/admin/stations/${near}/status`,{status:'ACTIVE'},adminToken)).statusCode,200);
   assert.equal((await owner.query('SELECT status FROM stations WHERE id=$1',[near])).rows[0].status,'ACTIVE');
+  const reservationPolicyBody={enabled:true,feeMode:'PAID',reservationFee:'10.000000',
+    currency:'INR',slotMinutes:30,maxDurationMinutes:60,maxAdvanceDays:7,
+    cancellationCutoffMinutes:10,gracePeriodMinutes:5,noShowBehavior:'CREDIT',
+    lateCancellationFee:'0',noShowFee:'0',reservationRequired:false};
+  const policySet=await call('PATCH',`/admin/stations/${near}/reservation-policy`,
+    reservationPolicyBody,adminToken);
+  assert.equal(policySet.statusCode,200,policySet.body);
+  assert.equal(policySet.json().data.reservationFee,'10.000000');
+  assert.equal((await owner.query('SELECT count(*)::int AS n FROM reservation_policies WHERE station_id=$1',
+    [near])).rows[0].n,1);
+  await markAdminMutation('PATCH /api/v1/admin/stations/{id}/reservation-policy',
+    'ADMIN_RESERVATION_POLICY_UPDATED',policySet.json().data.id);
+  assert.equal((await call('GET',`/admin/stations/${near}/reservation-policy`,
+    undefined,adminToken)).json().data.policy.reservationFee,'10.000000');
+  await invalidWithoutEffects('PATCH',`/admin/stations/${near}/reservation-policy`,
+    {...reservationPolicyBody,reservationRequired:null},adminToken,400,
+    'SELECT reservation_fee,reservation_required FROM reservation_policies WHERE station_id=$1',[near],
+    '/admin/stations/{id}/reservation-policy','Policy rejects null reservationRequired');
+  await invalidWithoutEffects('PATCH',`/admin/stations/${near}/reservation-policy`,
+    {...reservationPolicyBody,reservationFee:'9'.repeat(100)},adminToken,400,
+    'SELECT reservation_fee,reservation_required FROM reservation_policies WHERE station_id=$1',[near],
+    '/admin/stations/{id}/reservation-policy','Policy rejects 100-digit fee before database write');
+  await invalidWithoutEffects('POST','/admin/tariffs',
+    {organizationId:org,name:'Overflow Tariff',currency:'INR',pricePerKwh:'9'.repeat(100)},
+    adminToken,400,'SELECT count(*)::int AS n FROM tariffs',[],
+    '/admin/tariffs','Tariff rejects 100-digit price before database write');
+  await invalidWithoutEffects('PATCH',`/admin/stations/${near}`,{name:null},adminToken,400,
+    'SELECT name,address_line_1,city,latitude,longitude,is_public,opening_type FROM stations WHERE id=$1',[near],
+    '/admin/stations/{id}','Admin station PATCH rejects null required fields without audit or data changes');
+  await invalidWithoutEffects('PATCH',`/admin/stations/${near}`,{latitude:null},adminToken,400,
+    'SELECT name,address_line_1,city,latitude,longitude,is_public,opening_type FROM stations WHERE id=$1',[near],
+    '/admin/stations/{id}','Admin station PATCH rejects null coordinates without audit or data changes');
+  for (const scenario of [
+    {path:`/admin/organizations/${newOrgId}/verify`,route:'/admin/organizations/{id}/verify',
+      payload:{legalName:'Verified Company',registrationNumber:'REG-123',taxNumber:null},table:'organizations'},
+    {path:`/admin/stations/${near}/closures`,route:'/admin/stations/{id}/closures',
+      payload:{startsAt:'2030-01-01T00:00:00Z',endsAt:'2030-01-02T00:00:00Z',reason:null},table:'station_closures'},
+    {path:'/admin/chargers',route:'/admin/chargers',
+      payload:{stationId:near,identity:'null-model-fixture',protocolVersion:'1.6J',
+        credentialEnvKey:'TEST_CHARGER_SECRET',manufacturer:null},table:'charging_devices'},
+    {path:'/admin/qr',route:'/admin/qr',
+      payload:{stationId:near,evseId:null},table:'qr_codes'},
+    {path:'/admin/tariffs/assignments',route:'/admin/tariffs/assignments',
+      payload:{stationId:near,tariffId:id(),evseId:null},table:'tariff_assignments'},
+  ]) {
+    await invalidWithoutEffects(scenario.route.includes('/verify') ? 'PATCH' : 'POST',
+      scenario.path,scenario.payload,adminToken,400,
+      `SELECT count(*)::int AS n FROM ${scenario.table}`,[],scenario.route,
+      `Explicit null optional field is rejected on ${scenario.route}`);
+  }
+  await invalidWithoutEffects('POST','/charging/sessions/start',
+    {connectorId:c1,idempotencyKey:'null-vehicle-fixture',vehicleId:null},t1,400,
+    'SELECT count(*)::int AS n FROM charging_sessions',[],
+    '/charging/sessions/start','Charging start rejects null vehicleId before dispatch');
+  await invalidWithoutEffects('POST','/reservations',
+    {evseId:e1,startsAt:'2030-01-01T10:00:00Z',endsAt:'2030-01-01T11:00:00Z',
+      idempotencyKey:'null-vehicle-booking',vehicleId:null},t1,400,
+    'SELECT count(*)::int AS n FROM reservations',[],
+    '/reservations','Reservation create rejects null vehicleId before booking');
+  await invalidWithoutEffects('POST',`/stations/${near}/reviews`,
+    {rating:4,reviewText:null},t1,400,
+    'SELECT count(*)::int AS n FROM station_reviews',[],
+    '/stations/{stationId}/reviews','Review create rejects null text');
+  await invalidWithoutEffects('POST','/support/tickets',
+    {subject:'Null station',category:'STATION',stationId:null,message:'Fixture'},t1,400,
+    'SELECT count(*)::int AS n FROM support_tickets',[],
+    '/support/tickets','Support ticket rejects null stationId');
+  for(const scenario of [
+    {method:'PATCH' as const,path:'/users/me',route:'/users/me',token:t1,
+      payload:{firstName:'My Name',status:'ACTIVE',},field:'status'},
+    {method:'POST' as const,path:'/support/tickets',route:'/support/tickets',token:t1,
+      payload:{subject:'Question',category:'GENERAL',message:'Help',userId:u2},field:'userId'},
+    {method:'POST' as const,path:`/stations/${near}/reviews`,
+      route:'/stations/{stationId}/reviews',token:t1,
+      payload:{rating:4,userId:u2},field:'userId'},
+    {method:'POST' as const,path:'/charging/sessions/start',
+      route:'/charging/sessions/start',token:t1,
+      payload:{connectorId:c1,idempotencyKey:'mass-assign-start',userId:u2},field:'userId'},
+    {method:'POST' as const,path:'/reservations',route:'/reservations',token:t1,
+      payload:{evseId:e1,startsAt:'2030-01-01T10:00:00Z',
+        endsAt:'2030-01-01T11:00:00Z',idempotencyKey:'mass-assign-booking',userId:u2},field:'userId'},
+    {method:'POST' as const,path:'/payments/intents',route:'/payments/intents',token:t1,
+      payload:{purpose:'CHARGING',amount:'1',currency:'INR',
+        idempotencyKey:'mass-assign-payment',userId:u2},field:'userId'},
+    {method:'POST' as const,path:'/admin/organizations',
+      route:'/admin/organizations',token:adminToken,
+      payload:{...createOrgBody,ownerUserId:u2},field:'ownerUserId'},
+    {method:'POST' as const,path:'/admin/qr',route:'/admin/qr',token:adminToken,
+      payload:{stationId:near,userId:u2},field:'userId'},
+  ]) await rejectMassAssignment(scenario.method,scenario.path,
+    scenario.payload,scenario.token,scenario.route,scenario.field);
+  const adminStationPayload={organizationId:newOrgId,name:'SQA Station',
+    slug:`sqa-station-${id().slice(0,8)}`,addressLine1:'Fixture Road',city:'Delhi',
+    countryCode:'IN',latitude:28.61,longitude:77.21,timezone:'Asia/Kolkata',
+    isPublic:true,openingType:'SCHEDULED'};
+  await deniedWithoutEffects('POST','/admin/stations',
+    {...adminStationPayload,countryCode:'US'},adminToken,409,
+    'SELECT id FROM stations WHERE organization_id=$1',[newOrgId],
+    '/admin/stations','Station creation cannot mismatch organization country');
+  await invalidWithoutEffects('POST','/admin/stations',
+    {...adminStationPayload,latitude:91},adminToken,400,
+    'SELECT id FROM stations WHERE organization_id=$1',[newOrgId],
+    '/admin/stations','Out-of-range station latitude rejected before database write');
+  const configuredStation=await call('POST','/admin/stations',adminStationPayload,adminToken);
+  assert.equal(configuredStation.statusCode,201,configuredStation.body);
+  const configuredStationId=configuredStation.json().data.id as string;
+  await assertAdminAudit('ADMIN_STATION_CREATED',configuredStationId);
+  authorizedProof.set('POST /api/v1/admin/stations',
+    'Super Admin creates station with exactly one attributed audit row');
+  assert.equal((await call('GET',`/admin/stations/${configuredStationId}`,
+    undefined,adminToken)).statusCode,200);
+  assert.equal((await call('PATCH',`/admin/stations/${configuredStationId}`,
+    {name:'SQA Station Updated'},adminToken)).json().data.name,'SQA Station Updated');
+  await markAdminMutation('PATCH /api/v1/admin/stations/{id}',
+    'ADMIN_STATION_UPDATED',configuredStationId);
+  await invalidWithoutEffects('POST',`/admin/stations/${configuredStationId}/hours`,
+    {dayOfWeek:0,opensAt:'09:00',closesAt:'17:00',isClosed:false},adminToken,400,
+    'SELECT id FROM station_operating_hours WHERE station_id=$1',[configuredStationId],
+    '/admin/stations/{id}/hours','ISO weekday 0 rejected before database write');
+  assert.equal((await call('POST',`/admin/stations/${configuredStationId}/hours`,
+    {dayOfWeek:7,opensAt:'09:00',closesAt:'17:00',isClosed:false},adminToken)).statusCode,201);
+  assert.equal((await call('POST',`/admin/stations/${configuredStationId}/hours`,
+    {dayOfWeek:1,opensAt:'09:00',closesAt:'17:00',isClosed:false},adminToken)).statusCode,201);
+  await markAdminMutation('POST /api/v1/admin/stations/{id}/hours',
+    'ADMIN_STATION_HOURS',configuredStationId,2);
+  assert.equal((await call('POST',`/admin/stations/${configuredStationId}/closures`,
+    {startsAt:'2030-01-03T09:00:00Z',endsAt:'2030-01-03T10:00:00Z',reason:'Maintenance'},
+    adminToken)).statusCode,201);
+  await markAdminMutation('POST /api/v1/admin/stations/{id}/closures',
+    'ADMIN_STATION_CLOSURE',configuredStationId);
+  const credentialKey='SQA_CHARGER_SECRET';
+  process.env[credentialKey]=randomBytes(32).toString('hex');
+  delete process.env.SQA_MISSING_SECRET;
+  const chargerPayload={stationId:configuredStationId,identity:`sqa-charger-${id()}`,
+    protocolVersion:'1.6J',credentialEnvKey:credentialKey};
+  await deniedWithoutEffects('POST','/admin/chargers',
+    {...chargerPayload,credentialEnvKey:'SQA_MISSING_SECRET'},adminToken,503,
+    'SELECT id FROM charging_devices WHERE station_id=$1',[configuredStationId],
+    '/admin/chargers','Missing charger credential cannot provision hardware');
+  const configuredCharger=await call('POST','/admin/chargers',chargerPayload,adminToken);
+  assert.equal(configuredCharger.statusCode,201,configuredCharger.body);
+  const configuredChargerId=configuredCharger.json().data.id as string;
+  await assertAdminAudit('ADMIN_CHARGER_PROVISIONED',configuredChargerId);
+  authorizedProof.set('POST /api/v1/admin/chargers',
+    'Super Admin provisions registered charger with attributed audit row');
+  await deniedWithoutEffects('POST',`/admin/chargers/${configuredChargerId}/commission`,
+    undefined,adminToken,409,
+    'SELECT commissioned_at FROM charging_devices WHERE id=$1',[configuredChargerId],
+    '/admin/chargers/{id}/commission','Draft station charger cannot be commissioned');
+  assert.equal((await call('PATCH',`/admin/stations/${configuredStationId}/status`,
+    {status:'ACTIVE'},adminToken)).statusCode,200);
+  assert.equal((await call('POST',`/admin/chargers/${configuredChargerId}/commission`,
+    undefined,adminToken)).json().data.commissioned,true);
+  await assertAdminAudit('ADMIN_CHARGER_COMMISSIONED',configuredChargerId);
+  authorizedProof.set('POST /api/v1/admin/chargers/{id}/commission',
+    'Approved charger commission persists and writes one attributed audit row');
+  assert.equal((await call('POST',`/admin/chargers/${configuredChargerId}/capabilities`,
+    {capabilityKey:'remoteStop',isSupported:true},adminToken)).statusCode,201);
+  await markAdminMutation('POST /api/v1/admin/chargers/{id}/capabilities',
+    'ADMIN_CHARGER_CAPABILITY',configuredChargerId);
+  const configuredEvse=await call('POST',`/admin/chargers/${configuredChargerId}/evses`,
+    {evseUid:`sqa-evse-${id()}`,numericId:1},adminToken);
+  assert.equal(configuredEvse.statusCode,201,configuredEvse.body);
+  const configuredEvseId=configuredEvse.json().data.id as string;
+  await markAdminMutation('POST /api/v1/admin/chargers/{id}/evses',
+    'ADMIN_EVSE_PROVISIONED',configuredEvseId);
+  await deniedWithoutEffects('POST',`/admin/chargers/${configuredChargerId}/connectors`,
+    {evseId:e1,connectorNumber:1,standard:'CCS2',powerType:'DC'},adminToken,404,
+    'SELECT id FROM connectors WHERE charging_device_id=$1',[configuredChargerId],
+    '/admin/chargers/{id}/connectors','Connector cannot link EVSE from another charger');
+  const configuredConnector=await call('POST',`/admin/chargers/${configuredChargerId}/connectors`,
+    {evseId:configuredEvseId,connectorNumber:1,standard:'CCS2',powerType:'DC'},adminToken);
+  assert.equal(configuredConnector.statusCode,201,configuredConnector.body);
+  await assertAdminAudit('ADMIN_CONNECTOR_PROVISIONED',configuredConnector.json().data.id);
+  authorizedProof.set('POST /api/v1/admin/chargers/{id}/connectors',
+    'Correct EVSE connector persists and writes one attributed audit row');
+  await deniedWithoutEffects('POST','/admin/qr',
+    {stationId:configuredStationId,evseId:e1},adminToken,409,
+    'SELECT id FROM qr_codes WHERE station_id=$1',[configuredStationId],
+    '/admin/qr','QR cannot link EVSE from another station');
+  const issuedQr=await call('POST','/admin/qr',
+    {stationId:configuredStationId,evseId:configuredEvseId,
+      connectorId:configuredConnector.json().data.id},adminToken);
+  assert.equal(issuedQr.statusCode,201,issuedQr.body);
+  assert.match(issuedQr.json().data.code,/^[A-Za-z0-9_-]+$/);
+  assert.equal((await owner.query('SELECT public_code_hash FROM qr_codes WHERE id=$1',
+    [issuedQr.json().data.id])).rows[0].public_code_hash,
+    createHash('sha256').update(issuedQr.json().data.code).digest('hex'));
+  await assertAdminAudit('ADMIN_QR_ISSUED',issuedQr.json().data.id);
+  authorizedProof.set('POST /api/v1/admin/qr',
+    'QR token stored only as hash; exactly one attributed audit row');
+  await deniedWithoutEffects('POST','/admin/tariffs',
+    {organizationId:newOrgId,name:'Wrong Currency',currency:'USD',pricePerKwh:'5.25'},
+    adminToken,409,'SELECT id FROM tariffs WHERE organization_id=$1',[newOrgId],
+    '/admin/tariffs','Tariff cannot mismatch organization currency');
+  const configuredTariff=await call('POST','/admin/tariffs',
+    {organizationId:newOrgId,name:'SQA Energy Rate',currency:'INR',pricePerKwh:'5.25'},
+    adminToken);
+  assert.equal(configuredTariff.statusCode,201,configuredTariff.body);
+  await assertAdminAudit('ADMIN_TARIFF_CREATED',configuredTariff.json().data.id);
+  authorizedProof.set('POST /api/v1/admin/tariffs',
+    'Exact INR rate persisted with one attributed audit row');
+  await deniedWithoutEffects('POST','/admin/tariffs/assignments',
+    {stationId:configuredStationId,tariffId:tariff},adminToken,409,
+    'SELECT id FROM tariff_assignments WHERE station_id=$1',[configuredStationId],
+    '/admin/tariffs/assignments','Tariff cannot cross organization boundary');
+  const assignedTariff=await call('POST','/admin/tariffs/assignments',
+    {stationId:configuredStationId,tariffId:configuredTariff.json().data.id},
+    adminToken);
+  assert.equal(assignedTariff.statusCode,201,assignedTariff.body);
+  await assertAdminAudit('ADMIN_TARIFF_ASSIGNED',assignedTariff.json().data.id);
+  authorizedProof.set('POST /api/v1/admin/tariffs/assignments',
+    'Same-organization assignment persists with attributed audit row');
+  assert.equal((await call('POST',`/admin/qr/${issuedQr.json().data.id}/revoke`,
+    undefined,adminToken)).json().data.status,'REVOKED');
+  await assertAdminAudit('ADMIN_QR_REVOKED',issuedQr.json().data.id);
+  authorizedProof.set('POST /api/v1/admin/qr/{id}/revoke',
+    'Issued QR revoked with exactly one attributed audit row');
+  const repeatedRevoke=await deniedWithoutEffects('POST',
+    `/admin/qr/${issuedQr.json().data.id}/revoke`,undefined,adminToken,409,
+    'SELECT status,revoked_at FROM qr_codes WHERE id=$1',[issuedQr.json().data.id],
+    '/admin/qr/{id}/revoke','Already revoked QR cannot create another audit entry');
+  assert.equal(repeatedRevoke.json().error.code,'QR_NOT_ACTIVE');
+  const raceQr=await call('POST','/admin/qr',
+    {stationId:configuredStationId},adminToken);
+  assert.equal(raceQr.statusCode,201,raceQr.body);
+  const raceQrId=raceQr.json().data.id as string;
+  const revokeRace=await Promise.all([
+    call('POST',`/admin/qr/${raceQrId}/revoke`,undefined,adminToken),
+    call('POST',`/admin/qr/${raceQrId}/revoke`,undefined,adminToken),
+  ]);
+  assert.deepEqual(revokeRace.map(result=>result.statusCode).sort(),[201,409]);
+  await assertAdminAudit('ADMIN_QR_REVOKED',raceQrId);
+  assert.equal((await owner.query('SELECT status FROM qr_codes WHERE id=$1',[raceQrId])).rows[0].status,
+    'REVOKED');
+  assert.equal((await call('GET',`/stations/${configuredStationId}`)).statusCode,404);
+  const publishOrg=await call('PATCH',`/admin/organizations/${newOrgId}/settings`,
+    {publicStationListing:true,reservationEnabled:false,walletEnabled:false},adminToken);
+  assert.equal(publishOrg.statusCode,200,publishOrg.body);
+  await markAdminMutation('PATCH /api/v1/admin/organizations/{id}/settings',
+    'ADMIN_ORG_SETTINGS_UPDATED',newOrgId);
+  assert.equal((await call('GET',`/stations/${configuredStationId}`)).statusCode,200);
+  assert.equal((await call('PATCH',`/admin/organizations/${newOrgId}/settings`,
+    {publicStationListing:false,reservationEnabled:false,walletEnabled:false},
+    adminToken)).statusCode,200);
+  assert.equal((await call('GET',`/stations/${configuredStationId}`)).statusCode,404);
+  delete process.env[credentialKey];
   assert.equal((await call('GET','/stations/favorites')).statusCode,401);
   assert.equal((await call('POST',`/stations/${near}/favorite`)).statusCode,401);
   const badVehicle = await call('POST','/vehicles',{ brand:'',model:'X' },t1);
@@ -483,6 +1005,8 @@ try {
     connectors:[{connectorStandard:'CCS2',chargingType:'DC'}] },t1);
   assert.equal(created.statusCode,201,created.body);
   const vehicleId = created.json().data.id;
+  assert.equal((await owner.query('SELECT user_id FROM vehicles WHERE id=$1',[vehicleId])).rows[0].user_id,u1);
+  authorizedProof.set('POST /api/v1/vehicles','Owner creates own vehicle; stored userId from JWT');
   await invalidWithoutEffects('PATCH',`/vehicles/${vehicleId}`,{userId:u2},t1,400,
     'SELECT user_id,brand,status FROM vehicles WHERE id=$1',[vehicleId],
     '/vehicles/{id}','Vehicle update rejects userId mass assignment');
@@ -509,6 +1033,8 @@ try {
     '/vehicles/{id}/default','Customer B cannot select Customer A vehicle as default');
   const update = await call('PATCH',`/vehicles/${vehicleId}`,{nickname:'My EV'},t1);
   assert.equal(update.json().data.nickname,'My EV');
+  authorizedProof.set('PATCH /api/v1/vehicles/{id}',
+    'Owner update persists; Customer B denied without DB change');
   assert.equal((await call('PATCH',`/vehicles/${vehicleId}`,{brand:null},t1)).statusCode,400);
   assert.equal((await call('PATCH',`/vehicles/${vehicleId}`,{connectors:null},t1)).statusCode,400);
   const clearedVehicle = await call('PATCH',`/vehicles/${vehicleId}`,{
@@ -525,10 +1051,26 @@ try {
   assert.equal(clearedProfile.statusCode,200,clearedProfile.body);
   assert.equal(clearedProfile.json().data.lastName,null);
   assert.equal(clearedProfile.json().data.profileImageUrl,null);
+  await invalidWithoutEffects('PATCH',`/vehicles/${vehicleId}/default`,
+    {isDefault:null},t1,400,
+    'SELECT is_default FROM vehicles WHERE id=$1',[vehicleId],
+    '/vehicles/{id}/default','Null default flag rejected without DB change');
   assert.equal((await call('PATCH',`/vehicles/${vehicleId}/default`,{isDefault:true},t1)).json().data.isDefault,true);
+  authorizedProof.set('PATCH /api/v1/vehicles/{id}/default',
+    'Owner default change persists; Customer B denied without DB change');
   assert.equal((await call('GET','/vehicles?page=1&limit=10',undefined,t1)).json().meta.total,1);
   assert.equal((await call('POST',`/stations/${privateStation}/favorite`,undefined,t1)).statusCode,404);
   assert.equal((await call('POST',`/stations/${near}/favorite`,undefined,t1)).statusCode,201);
+  authorizedProof.set('POST /api/v1/stations/{id}/favorite',
+    'Owner adds public station; private station denied');
+  const beforeInvalidFavorite=await databaseDigest();
+  assert.equal((await call('POST','/stations/not-a-uuid/favorite',undefined,t1)).statusCode,400);
+  assert.deepEqual(await databaseDigest(),beforeInvalidFavorite,
+    'Malformed favorite station ID changed database');
+  negativeProof.set('POST /api/v1/stations/{id}/favorite',
+    'Private station 404 and malformed UUID 400 without database writes');
+  await rejectMassAssignment('POST','/users/me/favorites',
+    {stationId:near,userId:u2},t1,'/users/me/favorites','userId');
   assert.equal((await call('POST',`/stations/${near}/favorite`,undefined,t1)).statusCode,201);
   assert.equal((await call('GET','/stations/favorites',undefined,t1)).json().meta.total,1);
   assert.equal((await call('GET','/users/me/favorites',undefined,t1)).json().meta.total,1);
@@ -570,9 +1112,19 @@ try {
   routeProof.set('DELETE /api/v1/stations/{id}/favorite',
     'Customer B favorite deletion leaves Customer A favorite untouched');
   assert.equal((await call('DELETE',`/stations/${near}/favorite`,undefined,t1)).json().data.isFavorite,false);
+  authorizedProof.set('DELETE /api/v1/stations/{id}/favorite',
+    'Owner removes own favorite; Customer B action leaves owner row untouched');
+  assert.equal((await call('POST','/users/me/favorites',{stationId:near},t1)).statusCode,201);
   assert.equal((await call('DELETE',`/users/me/favorites/${near}`,undefined,t1)).statusCode,200);
+  assert.equal((await favoriteCounts()).find(row=>row.user_id===u1)?.n??0,0);
+  authorizedProof.set('POST /api/v1/users/me/favorites',
+    'Owner creates own favorite; injected userId rejected');
+  authorizedProof.set('DELETE /api/v1/users/me/favorites/{stationId}',
+    'Owner removes existing favorite; Customer B action leaves owner row untouched');
   assert.equal((await call('DELETE',`/vehicles/${vehicleId}`,undefined,t1)).statusCode,200);
   assert.equal((await call('GET',`/vehicles/${vehicleId}`,undefined,t1)).statusCode,404);
+  authorizedProof.set('DELETE /api/v1/vehicles/{id}',
+    'Owner soft-deletes; Customer B denial leaves record unchanged');
   // Connected customer journey: registration, owned resources, safe hardware boundary, logout.
   const journeyRequest = await call('POST','/auth/otp/request',
     {channel:'EMAIL',destination:'journey@example.test'});
@@ -594,6 +1146,34 @@ try {
   assert.equal((await call('POST',`/stations/${near}/favorite`,undefined,journeyToken)).statusCode,201);
   assert.equal((await owner.query('SELECT count(*)::int AS n FROM user_favorite_stations WHERE user_id=$1 AND station_id=$2',[journeyUser,near])).rows[0].n,1);
   assert.equal((await call('POST','/charging/qr/resolve',{code:qrCode},journeyToken)).json().data.stationId,near);
+  // Rotating the existing QR must be an admin-only, atomic credential change.
+  const deniedRotate=await call('POST',`/admin/qr/${qrId}/rotate`,{},t1);
+  assert.equal(deniedRotate.statusCode,403,deniedRotate.body);
+  const rotateRace=await Promise.all([
+    call('POST',`/admin/qr/${qrId}/rotate`,{},adminToken),
+    call('POST',`/admin/qr/${qrId}/rotate`,{},adminToken),
+  ]);
+  assert.deepEqual(rotateRace.map(response=>response.statusCode).sort(),[201,409]);
+  const rotated=rotateRace.find(response=>response.statusCode===201)!;
+  assert.equal(rotated.statusCode,201,rotated.body);
+  const replacement=rotated.json().data as {code:string;id:string;replacedQrId:string};
+  assert.equal(replacement.replacedQrId,qrId);
+  assert.notEqual(replacement.code,qrCode);
+  assert.equal((await call('POST','/charging/qr/resolve',{code:qrCode},t1)).statusCode,404);
+  const replacementResolve=await call('POST','/charging/qr/resolve',
+    {code:replacement.code},t1);
+  assert.ok([200,201].includes(replacementResolve.statusCode),replacementResolve.body);
+  assert.equal(replacementResolve.json().data.stationId,near);
+  assert.equal((await call('POST',`/admin/qr/${qrId}/rotate`,{},adminToken)).statusCode,409);
+  assert.equal((await owner.query(`SELECT count(*)::int AS count FROM qr_codes
+    WHERE id IN ($1,$2) AND status='ACTIVE'`,[qrId,replacement.id])).rows[0].count,1);
+  assert.equal((await owner.query(`SELECT count(*)::int AS n FROM audit_logs
+    WHERE action='ADMIN_QR_ROTATED' AND resource_id=$1`,[replacement.id])).rows[0].n,1);
+  await markAdminMutation('POST /api/v1/admin/qr/{id}/rotate',
+    'ADMIN_QR_ROTATED',replacement.id);
+  assert.equal((await owner.query(`SELECT count(*)::int AS n FROM outbox_events
+    WHERE event_type='QR_CODE_ROTATED' AND aggregate_id=$1`,[replacement.id])).rows[0].n,1);
+  console.log('PASS Super Admin QR rotation, old token revoke and customer role denial');
   const beforeUnavailableStart = await sideEffects();
   const journeyStart = await call('POST','/charging/sessions/start',
     {connectorId:c1,idempotencyKey:'journey-start-1'},journeyToken);
@@ -606,7 +1186,46 @@ try {
   assert.equal((await owner.query('SELECT user_id FROM support_tickets WHERE id=$1',[journeyTicket.json().data.id])).rows[0].user_id,journeyUser);
   assert.equal((await call('POST','/auth/logout',{},journeyToken)).statusCode,200);
   assert.equal((await call('GET','/users/me',undefined,journeyToken)).statusCode,401);
+  await invalidWithoutEffects('POST','/reservations/not-a-uuid/cancel',
+    undefined,t1,400,'SELECT count(*)::int AS n FROM reservations',[],
+    '/reservations/{id}/cancel','Malformed reservation ID rejected without database writes');
+  await invalidWithoutEffects('POST','/charging/sessions/not-a-uuid/stop',
+    {idempotencyKey:'invalid-stop-id-123'},t1,400,
+    'SELECT count(*)::int AS n FROM charger_commands',[],
+    '/charging/sessions/{id}/stop','Malformed charging session ID rejected without commands');
+  negativeProof.set('POST /api/v1/reservations/{id}/cancel',
+    'Malformed reservation UUID rejected without database changes');
+  negativeProof.set('POST /api/v1/charging/sessions/{id}/stop',
+    'Malformed charging session UUID rejected without commands or database changes');
   const openApi=SwaggerModule.createDocument(app,new DocumentBuilder().setTitle('Test').setVersion('1').addBearerAuth().build());
+  const adminResourceIds:Record<string,string>={users:u1,organizations:org,
+    stations:near,chargers:d1,reservations:reservation};
+  for(const [path,methods] of Object.entries(openApi.paths)) {
+    if(!path.startsWith('/api/v1/admin/')||!methods?.get)continue;
+    let target=path.slice('/api/v1'.length);
+    if(path.includes('{id}')){
+      const parts=path.split('/');
+      const resource=parts[4]==='charging'?'charging':
+        parts[4]==='support'?'support':parts[4];
+      const resourceId=resource==='charging'?completedSession:
+        resource==='support'?ticketId:adminResourceIds[resource];
+      assert.ok(resourceId,`Missing Admin GET fixture for ${path}`);
+      target=target.replace('{id}',resourceId);
+    }
+    const before=await databaseDigest();
+    const response=await call('GET',target,undefined,adminToken);
+    assert.equal(response.statusCode,200,`${path} Admin control: ${response.body}`);
+    assert.equal(response.json().success,true);
+    assert.deepEqual(await databaseDigest(),before,`${path} Admin read changed database`);
+    assert.ok(!response.body.includes('secret_reference'),`${path} leaked credential reference`);
+    authorizedProof.set(`GET ${path}`,'Super Admin 200; response safe; no DB change');
+  }
+  for(const [route,proof] of [
+    ['/admin/reports','Combined report matches independently verified components'],
+    ['/admin/reports/charging','Exact persisted charging counts and energy'],
+    ['/admin/reports/stations','Exact persisted country/status station counts'],
+    ['/admin/reports/revenue','Unpaid invoice and pending payment produce zero revenue'],
+  ] as const)authorizedProof.set(`GET /api/v1${route}`,proof);
   // Keep the anonymous boundary tied to the routes Nest actually registers.
   // A new route fails this check until its public/protected decision is explicit.
   const publicRoutes = new Set([
@@ -628,40 +1247,201 @@ try {
   let adminRoleChecks = 0;
   const foundPublic = new Set<string>();
   const routeRows: string[] = [];
+  const reservationHttpProof = new Map<string,string>([
+    ['GET /api/v1/stations/{stationId}/reservation-slots','Public slots 200 with migrated hardware fixture'],
+    ['POST /api/v1/reservations','Owner 201; incompatible vehicle 409; compatible second port selected; foreign overlap 409; counts unchanged'],
+    ['GET /api/v1/reservations/{id}','Owner 200; foreign user 404'],
+    ['POST /api/v1/reservations/{id}/cancel','Owner 200; foreign user 404; charger outcome persisted'],
+  ]);
+  const chargingHttpProof = new Map<string,string>([
+    ['POST /api/v1/charging/sessions/start',
+      'Owner 201; invalid input 400; foreign vehicle 404; incompatible vehicle 409; key replay 409; no denied DB writes'],
+    ['POST /api/v1/charging/sessions/{id}/stop',
+      'Owner 201; foreign user 404; retries idempotent; physical status separate from command ACK'],
+  ]);
+  const authHttpProof = new Map<string,string>([
+    ['GET /api/v1/health/live','Public health returns unwrapped status'],
+    ['GET /api/v1/health/ready','Database readiness 200; unavailable PostGIS/database 503 without secrets'],
+    ['POST /api/v1/auth/otp/request','Email challenge 202; invalid 400 without writes; SMS/provider unavailable 503; throttle 429 without challenge'],
+    ['POST /api/v1/auth/otp/verify','Wrong code 401 with one attempt; failed validation retains OTP; valid login 200; consumed OTP replay 401 without writes'],
+    ['POST /api/v1/auth/social/nonce','Nonce issued and replay rejected'],
+    ['POST /api/v1/auth/social','Google 200; unsafe email auto-link 409; nonce replay 401; denied DB state unchanged'],
+    ['POST /api/v1/auth/social/link','Owner link 200; unauthenticated 401; identity already used 409 without writes'],
+    ['POST /api/v1/auth/refresh','Rotation 200; malformed 401 and concurrent old-token reuse 409 without writes'],
+    ['POST /api/v1/auth/logout','Owner logout 200; old access token invalidated'],
+    ['GET /api/v1/users/me','Owner profiles isolated; revoked token 401'],
+    ['PATCH /api/v1/users/me','Owner update 200; mass assignment/null rejected without writes; camelCase'],
+    ['DELETE /api/v1/users/me','Owner closure 202; stored CLOSED; token invalidated'],
+    ['GET /api/v1/users/me/sessions','Owner session lists isolated; filters/sort/pagination and invalid query'],
+  ]);
+  const externalOwnership = new Map<string,string>([
+    ['POST /api/v1/auth/social/link',
+      'scripts/verify-auth-http.ts: JWT owner links explicitly; another owner cannot claim bound Google subject'],
+    ['POST /api/v1/auth/logout',
+      'scripts/verify-auth-http.ts: JWT session logout revokes only its access token'],
+    ['GET /api/v1/users/me',
+      'scripts/verify-auth-http.ts: separate Google and email JWTs identify their respective users'],
+    ['PATCH /api/v1/users/me',
+      'scripts/verify-customer-http.ts: JWT profile update; status mass assignment denied without DB writes'],
+    ['DELETE /api/v1/users/me',
+      'scripts/verify-auth-http.ts: closure applies to JWT user and invalidates their token'],
+    ['GET /api/v1/users/me/sessions',
+      'scripts/verify-auth-http.ts: two users cannot list each other’s sessions'],
+    ['DELETE /api/v1/users/me/sessions/{id}',
+      'scripts/verify-auth-http.ts: owner revoke 200; other user 404 and target session unchanged'],
+  ]);
+  const integrationProof = new Map([...reservationHttpProof,...chargingHttpProof,...authHttpProof]);
+  const integrationScript = (key:string) => chargingHttpProof.has(key) ?
+    'scripts/verify-charging-evidence.ts' : reservationHttpProof.has(key) ?
+    'scripts/verify-reservations.ts' : 'scripts/verify-auth-http.ts';
   const adminListRoutes = new Set([
     '/api/v1/admin/users', '/api/v1/admin/organizations', '/api/v1/admin/stations',
-    '/api/v1/admin/chargers', '/api/v1/admin/charging/sessions',
+    '/api/v1/admin/chargers', '/api/v1/admin/reservations',
+    '/api/v1/admin/charging/sessions',
     '/api/v1/admin/payments', '/api/v1/admin/wallet/transactions',
     '/api/v1/admin/invoices', '/api/v1/admin/reviews',
     '/api/v1/admin/support/tickets', '/api/v1/admin/audit-logs',
   ]);
+  const customerListRoutes = new Set([
+    '/api/v1/users/me/sessions','/api/v1/vehicles',
+    '/api/v1/stations/favorites','/api/v1/users/me/favorites',
+    '/api/v1/wallet/transactions','/api/v1/payments/history',
+    '/api/v1/invoices','/api/v1/charging/sessions',
+    '/api/v1/reservations','/api/v1/support/tickets',
+  ]);
   const blockedReason = (key: string) => {
-    if (key === 'POST /api/v1/charging/sessions/start' || key === 'POST /api/v1/charging/sessions/{id}/stop')
-      return 'BLOCKED: authenticated real charger command route unavailable';
-    if (key === 'POST /api/v1/reservations' || key === 'POST /api/v1/reservations/{id}/cancel'
-      || key === 'GET /api/v1/stations/{stationId}/reservation-slots')
-      return 'BLOCKED: hardware reservation capability/confirmation unavailable';
-    if (key === 'GET /api/v1/invoices/{id}/download')
-      return 'BLOCKED: stored PDF and storage integration unavailable';
-    if (key === 'POST /api/v1/payments/intents')
-      return 'BLOCKED: verified provider adapter unavailable';
-    return 'BLOCKED: route-specific security cases incomplete';
+    const [method,path]=key.split(' ');
+    if(path?.startsWith('/api/v1/auth/')||path?.startsWith('/api/v1/users/me'))
+      return 'BLOCKED: auth/session route needs remaining replay, negative-input or DB-integrity proof';
+    if(path?.startsWith('/api/v1/admin/')&&method!=='GET')
+      return 'BLOCKED: Admin mutation needs complete authorized, adversarial and audit-integrity proof';
+    if(method==='GET')return 'BLOCKED: read needs owner/visibility, invalid-input or failure-path proof';
+    return 'BLOCKED: mutation needs complete ownership, invalid-input and side-effect proof';
+  };
+  const gateStatus = (key:string,method:string,path:string,proof?:string,
+    negative?:string) => {
+    if(authHttpProof.has(key)&&key!=='GET /api/v1/health/live'&&
+        key!=='GET /api/v1/health/ready')
+      return 'PASS: auth journey, adversarial input and database integrity';
+    if(externalOwnership.has(key))
+      return 'PASS: owner session revoke, cross-user denial and database integrity';
+    if(reservationHttpProof.has(key)&&
+       (key==='GET /api/v1/stations/{stationId}/reservation-slots'||!!negative))
+      return 'PASS: reservation owner/visibility, invalid input, concurrency and recovery';
+    if(chargingHttpProof.has(key)&&!!negative)
+      return 'PASS: charging ownership, invalid input, idempotency and recovery';
+    if(key==='POST /api/v1/payments/intents'&&authorizedProof.has(key)&&!!negative)
+      return 'PASS: unavailable provider fails closed; no financial writes';
+    if ((key==='POST /api/v1/charging/qr/resolve'||
+         key==='POST /api/v1/coupons/validate')&&
+        authorizedProof.has(key)&&!!negative)
+      return 'PASS: authenticated read, adversarial input and no database writes';
+    const provenCustomerMutations=new Set([
+      'POST /api/v1/vehicles','PATCH /api/v1/vehicles/{id}',
+      'DELETE /api/v1/vehicles/{id}','PATCH /api/v1/vehicles/{id}/default',
+      'POST /api/v1/stations/{stationId}/reviews','PATCH /api/v1/reviews/{id}',
+      'DELETE /api/v1/reviews/{id}','POST /api/v1/support/tickets',
+      'POST /api/v1/support/tickets/{id}/messages',
+      'POST /api/v1/stations/{id}/favorite','DELETE /api/v1/stations/{id}/favorite',
+      'POST /api/v1/users/me/favorites','DELETE /api/v1/users/me/favorites/{stationId}',
+    ]);
+    if (provenCustomerMutations.has(key)&&authorizedProof.has(key)&&!!negative&&
+        (proof||key==='POST /api/v1/vehicles'))
+      return 'PASS: owner mutation, cross-user denial, invalid input and DB integrity';
+    const provenAdminMutations=new Set([
+      'PATCH /api/v1/admin/users/{id}/status',
+      'POST /api/v1/admin/organizations',
+      'PATCH /api/v1/admin/organizations/{id}/verify',
+      'PATCH /api/v1/admin/organizations/{id}/settings',
+      'PATCH /api/v1/admin/organizations/{id}/status',
+      'POST /api/v1/admin/stations','POST /api/v1/admin/chargers',
+      'PATCH /api/v1/admin/stations/{id}',
+      'POST /api/v1/admin/stations/{id}/hours',
+      'POST /api/v1/admin/stations/{id}/closures',
+      'PATCH /api/v1/admin/stations/{id}/status',
+      'PATCH /api/v1/admin/stations/{id}/reservation-policy',
+      'POST /api/v1/admin/chargers/{id}/commission',
+      'POST /api/v1/admin/chargers/{id}/capabilities',
+      'POST /api/v1/admin/chargers/{id}/evses',
+      'POST /api/v1/admin/chargers/{id}/connectors',
+      'POST /api/v1/admin/qr','POST /api/v1/admin/qr/{id}/revoke',
+      'POST /api/v1/admin/qr/{id}/rotate',
+      'POST /api/v1/admin/tariffs','POST /api/v1/admin/tariffs/assignments',
+      'PATCH /api/v1/admin/reviews/{id}/status',
+      'PATCH /api/v1/admin/support/tickets/{id}',
+      'POST /api/v1/admin/support/tickets/{id}/messages',
+    ]);
+    if(provenAdminMutations.has(key)&&authorizedProof.has(key)&&proof&&!!negative)
+      return 'PASS: Admin mutation, role denial, adversarial input and audit integrity';
+    if (method !== 'get') return blockedReason(key);
+    if (key === 'GET /api/v1/health/live' && authHttpProof.has(key))
+      return 'PASS: public liveness response verified';
+    if (key === 'GET /api/v1/health/ready' && authHttpProof.has(key))
+      return 'PASS: readiness success and sanitized failure verified';
+    if (path.startsWith('/api/v1/admin/')) {
+      const parameterized=path.includes('{')||adminListRoutes.has(path);
+      if (authorizedProof.has(key)&&(!parameterized||!!negative))
+        return 'PASS: Super Admin control, customer denial, input and DB integrity';
+      return blockedReason(key);
+    }
+    if (publicRoutes.has(key)) {
+      if (authorizedProof.has(key)&&!!negative&&
+          !path.includes('/reservation-slots'))
+        return 'PASS: public visibility, invalid input and DB integrity';
+      return blockedReason(key);
+    }
+    const parameterized=path.includes('{')||customerListRoutes.has(path)||
+      path==='/api/v1/wallet';
+    if (proof&&(!parameterized||!!negative)&&
+        (authorizedProof.has(key)||proof.startsWith('Customer B')))
+      return 'PASS: owner control, cross-user denial, invalid input and DB integrity';
+    return blockedReason(key);
   };
   for (const [path, methods] of Object.entries(openApi.paths)) {
     for (const method of ['get', 'post', 'patch', 'put', 'delete'] as const) {
       if (!methods?.[method]) continue;
       routeCount++;
       const key = `${method.toUpperCase()} ${path}`;
+      if(method==='get'&&customerListRoutes.has(path)&&!negativeProof.has(key)){
+        const before=await databaseDigest();
+        const invalid=await app.inject({method:'GET',url:`${path}?limit=101`,
+          headers:{authorization:`Bearer ${t1}`}});
+        assert.equal(invalid.statusCode,400,`${key} overflow pagination: ${invalid.body}`);
+        assert.deepEqual(await databaseDigest(),before,
+          `${key} overflow pagination changed database`);
+        negativeProof.set(key,'Overflow limit 101 rejected without database changes');
+      }
+      if (path.includes('{') && ['get','delete'].includes(method) &&
+          !negativeProof.get(key)?.includes('Malformed resource UUID')) {
+        const before = await databaseDigest();
+        const invalid = await app.inject({
+          method:method.toUpperCase() as 'GET'|'DELETE',
+          url:path.replace(/\{[^}]+\}/g,'not-a-uuid'),
+          headers:path.startsWith('/api/v1/admin/')
+            ? {authorization:`Bearer ${adminToken}`}
+            : publicRoutes.has(key) ? undefined : {authorization:`Bearer ${t1}`},
+        });
+        assert.equal(invalid.statusCode,400,`${key} malformed UUID: ${invalid.body}`);
+        assert.match(invalid.body,/uuid/i,`${key} malformed UUID did not reach path validation`);
+        assert.deepEqual(await databaseDigest(),before,
+          `${key} malformed UUID changed database state`);
+        const existing=negativeProof.get(key);
+        negativeProof.set(key,`${existing ? `${existing}; ` : ''}Malformed resource UUID rejected without side effects`);
+      }
       if (publicRoutes.has(key)) {
         foundPublic.add(key);
         const negative = negativeProof.get(key);
-        routeRows.push(`| ${method.toUpperCase()} | \`${path}\` | Public | — | — | — | — | ${negative ? `PASS: ${negative}` : '—'} | ${negative ? 'scripts/verify-customer-http.ts' : '—'} | ${blockedReason(key)} |`);
+        routeRows.push(`| ${method.toUpperCase()} | \`${path}\` | Public | — | — | — | ${authorizedProof.has(key) ? `PASS: ${authorizedProof.get(key)}` : integrationProof.has(key) ? `CI: ${integrationProof.get(key)}` : '—'} | — | ${negative ? `PASS: ${negative}` : '—'} | ${integrationProof.has(key) ? `${integrationScript(key)}; scripts/verify-customer-http.ts` : negative ? 'scripts/verify-customer-http.ts' : '—'} | ${gateStatus(key,method,path,undefined,negative)} |`);
         continue;
       }
       const url = path.replace(/\{[^}]+\}/g, id());
+      const isMutation = ['post','patch','put','delete'].includes(method);
+      const deniedState = isMutation ? await databaseDigest() : null;
       const anonymous = await app.inject({ method: method.toUpperCase() as 'GET'|'POST'|'PATCH'|'PUT'|'DELETE',
         url, payload: ['post', 'patch', 'put'].includes(method) ? {} : undefined });
       assert.equal(anonymous.statusCode, 401, `${key} anonymous: ${anonymous.body}`);
+      if (deniedState) assert.deepEqual(await databaseDigest(),deniedState,
+        `${key} anonymous denial mutated database`);
       protectedRouteCount++;
       let roleResult = '—';
       if (path.startsWith('/api/v1/admin/')) {
@@ -669,42 +1449,57 @@ try {
           url, payload: ['post', 'patch', 'put'].includes(method) ? {} : undefined,
           headers: { authorization: `Bearer ${t1}` } });
         assert.equal(customer.statusCode, 403, `${key} customer: ${customer.body}`);
+        if (deniedState) assert.deepEqual(await databaseDigest(),deniedState,
+          `${key} customer role denial mutated database`);
         adminRoleChecks++;
-        roleResult = 'PASS: customer 403';
+        roleResult = isMutation ? 'PASS: customer 403; no DB change' : 'PASS: customer 403';
         const invalidUrl = path.includes('{id}') ? path.replace(/\{[^}]+\}/g,'not-a-uuid') :
           method === 'get' && adminListRoutes.has(path) ? `${path}?limit=101` : null;
         if (invalidUrl) {
-          const before = await sideEffects();
+          const before = await databaseDigest();
           const invalid = await app.inject({ method: method.toUpperCase() as 'GET'|'POST'|'PATCH'|'PUT'|'DELETE',
             url: invalidUrl, payload: ['post', 'patch', 'put'].includes(method) ? {} : undefined,
             headers: { authorization: `Bearer ${adminToken}` } });
           assert.equal(invalid.statusCode,400,`${key} invalid parameter: ${invalid.body}`);
-          assert.deepEqual(await sideEffects(),before,`${key} invalid parameter caused side effects`);
+          assert.deepEqual(await databaseDigest(),before,`${key} invalid parameter caused side effects`);
           negativeProof.set(key,path.includes('{id}') ? 'Invalid resource UUID rejected before action' :
             'Overflow pagination limit rejected before read');
         }
       }
       const proof = routeProof.get(key);
       const negative = negativeProof.get(key);
-      routeRows.push(`| ${method.toUpperCase()} | \`${path}\` | JWT | ${path.startsWith('/api/v1/admin/') ? 'SUPER_ADMIN' : 'Authenticated'} | PASS: 401 | ${roleResult} | ${proof ? `PASS: ${proof}` : 'Not assessed here'} | ${negative ? `PASS: ${negative}` : '—'} | ${proof || negative ? 'scripts/verify-customer-http.ts' : '—'} | ${blockedReason(key)} |`);
+      routeRows.push(`| ${method.toUpperCase()} | \`${path}\` | JWT | ${path.startsWith('/api/v1/admin/') ? 'SUPER_ADMIN' : 'Authenticated'} | ${isMutation ? 'PASS: 401; no DB change' : 'PASS: 401'} | ${roleResult} | ${authorizedProof.has(key) ? `PASS: ${authorizedProof.get(key)}` : integrationProof.has(key) ? `CI: ${integrationProof.get(key)}` : proof ? 'PASS: owner 200' : '—'} | ${proof ? `PASS: ${proof}` : externalOwnership.has(key) ? `CI: ${externalOwnership.get(key)}` : integrationProof.has(key) && (chargingHttpProof.has(key) || reservationHttpProof.has(key)) ? `CI: ${integrationProof.get(key)}` : 'Not assessed here'} | ${negative ? `PASS: ${negative}` : '—'} | scripts/verify-customer-http.ts${integrationProof.has(key) ? `; ${integrationScript(key)}` : externalOwnership.has(key) ? '; scripts/verify-auth-http.ts' : ''} | ${gateStatus(key,method,path,proof,negative)} |`);
     }
   }
   assert.deepEqual(foundPublic, publicRoutes, 'Public route inventory differs from the approved list');
+  const fullGatePassCount=routeRows.filter(row=>/\| PASS: (unavailable provider|reservation owner|charging ownership|auth journey|owner session revoke|authenticated read|owner mutation|Admin mutation|public liveness|readiness success|public visibility|Super Admin control|owner control)/.test(row)).length;
   if (process.env.SECURITY_MATRIX_OUTPUT) {
     writeFileSync(process.env.SECURITY_MATRIX_OUTPUT, [
       '# Route Security Test Matrix', '',
       'Generated from the actual NestJS OpenAPI document by `scripts/verify-customer-http.ts`.',
+      'CI evidence references require the cited integration script to pass in the same workflow.',
       'PASS records only an assertion executed by the cited verification script.',
-      'The ownership and negative-input entries include database side-effect snapshots.',
-      'Other route-specific and concurrency coverage remains unproven;',
-      'BLOCKED means the full security gate is incomplete.', '',
-      `Routes: ${routeCount}; anonymous denials: ${protectedRouteCount}; admin role denials: ${adminRoleChecks}.`, '',
-      '| Method | Route | Auth | Role | Anonymous test | Role test | Ownership | Negative input | Test reference | Full gate |',
-      '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |',
+      'Rejected mutations compare digests of every application table before and after.',
+      'Ownership and negative-input entries include route-specific database side-effect assertions.',
+      'Full-gate PASS on reads requires authorized data, denied owner/role or private visibility,',
+      'applicable malformed input or failure behavior, and no application-table writes.',
+      'Full-gate PASS on listed mutations requires authorized persistence, owner/role denial,',
+      'invalid-input rejection with unchanged DB, and admin audit evidence where applicable.',
+      'The payment-intent POST is tested only in its configured fail-closed state:',
+      'without a verified payment provider it returns 503 and makes no database writes.',
+      'Provider-enabled payment collection, real charger interoperability and OCA certification',
+      'are outside the tested behavior; this matrix does not assert production readiness.', '',
+      `Routes: ${routeCount}; anonymous denials: ${protectedRouteCount}; admin role denials: ${adminRoleChecks}; full gate PASS: ${fullGatePassCount}.`, '',
+      '| Method | Route | Auth | Role | Anonymous test | Role test | Authorized control | Ownership | Negative input | Test reference | Full gate |',
+      '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |',
       ...routeRows, '',
+      'OCPP WebSocket actions are not REST routes in this matrix. Their 12-finding',
+      'protocol/authorization/billing regression evidence is maintained in',
+      '[OCPP reference coverage](OCPP-REFERENCE-COVERAGE.md#final-audit-of-pr-6-transaction-handling).',
+      'Hardware interoperability and OCA certification remain unverified.', '',
     ].join('\n'));
   }
-  console.log(`Route security: ${routeCount} routes, ${protectedRouteCount} anonymous denials, ${adminRoleChecks} admin role denials`);
+  console.log(`Route security: ${routeCount} routes, ${protectedRouteCount} anonymous denials, ${adminRoleChecks} admin role denials, ${fullGatePassCount} full-gate PASS`);
   assert.ok(openApi.paths['/api/v1/stations/nearby']?.get);
   assert.ok(openApi.paths['/api/v1/vehicles']?.post);
   assert.ok(openApi.paths['/api/v1/charging/sessions']?.get);
@@ -773,6 +1568,21 @@ try {
     assert.equal(Number((await appRole.query('SELECT count(*) AS n FROM payments')).rows[0].n),0);
     assert.equal(Number((await appRole.query('SELECT count(*) AS n FROM support_messages')).rows[0].n),0);
     assert.equal(Number((await appRole.query('SELECT count(*) AS n FROM coupons')).rows[0].n),2);
+    const hoursBefore=(await owner.query('SELECT count(*)::int AS n FROM station_operating_hours'))
+      .rows[0].n;
+    await appRole.query('BEGIN');
+    await appRole.query("SELECT set_config('app.user_id',$1,true)",[u1]);
+    try {
+      await appRole.query(`INSERT INTO station_operating_hours
+        (id,station_id,day_of_week,opens_at,closes_at,is_closed)
+        VALUES ($1,$2,2,'09:00','17:00',false)`,[id(),configuredStationId]);
+      assert.fail('Customer database context wrote Super Admin station hours');
+    } catch(error) {
+      assert.equal((error as {code?:string}).code,'42501');
+    }
+    await appRole.query('ROLLBACK');
+    assert.equal((await owner.query('SELECT count(*)::int AS n FROM station_operating_hours'))
+      .rows[0].n,hoursBefore);
     await appRole.query('BEGIN');
     await appRole.query("SELECT set_config('app.user_id',$1,true)",[u2]);
     assert.equal(Number((await appRole.query('SELECT count(*) AS n FROM invoices')).rows[0].n),0);

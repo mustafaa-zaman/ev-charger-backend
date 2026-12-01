@@ -190,6 +190,12 @@ try {
     assert.equal(allocated.rowCount, 1);
     assert.equal(Number(allocated.rows[0].amount_applied), 60); checks++;
     const usedPayment = allocated.rows[0].payment_id;
+    const sourceIndexes = await query(`SELECT indexname,indexdef FROM pg_indexes
+      WHERE schemaname='public' AND tablename='invoice_settlements'
+      AND indexname IN ('invoice_settlements_payment_uq','invoice_settlements_wallet_uq')`);
+    assert.equal(sourceIndexes.rowCount,2);
+    assert.ok(sourceIndexes.rows.every((row) => /CREATE UNIQUE INDEX/.test(row.indexdef)));
+    checks++;
     await query('BEGIN');
     await rejects(`INSERT INTO invoice_settlements(id,invoice_id,user_id,payment_id,amount_applied,currency,applied_at,idempotency_key)
       VALUES ($1,$2,$3,$4,1,'INR',now(),'duplicate-source')`,

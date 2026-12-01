@@ -1,0 +1,522 @@
+import { createHash } from 'node:crypto';
+import { Injectable, Optional } from '@nestjs/common';
+import type { Prisma } from '../../generated/prisma/client.js';
+import { OcppDeviceRepository } from './ocpp-device.repository.js';
+import { PrismaService } from '../../database/prisma.service.js';
+import { ChargingEvidenceStore, UnmatchedChargingEvidenceError } from '../charging/charging-evidence.store.js';
+import { persistedBoundaryMeasuredAt } from '../charging/persisted-boundary.js';
+import type { ChargerEvidence, ChargingPort } from '../charging/contract.js';
+import type { ChargerIdentity } from './ocpp.types.js';
+import { boundarySamplesChronological, InvalidMeterEvidenceError,
+  MAX_METER_CLOCK_SKEW_MS, normalizeMeterValues16, normalizeTransactionEvent201,
+  transactionBoundary201 } from './transaction-evidence.js';
+import { OcppTransactionRepository } from './ocpp-transaction.repository.js';
+import { canonicalOcppFingerprint } from './ocpp-audit.js';
+
+type SessionMatch = {
+  id: string;
+  organization_id: string;
+  station_id: string;
+  charging_device_id: string;
+  evse_id: string;
+  connector_id: string;
+  protocol_transaction_id: string | null;
+  status: string;
+  started_at: Date | null;
+  start_meter_wh: Prisma.Decimal | null;
+  charging_token: {
+    token_uid_hash: string;
+    status: string;
+    valid_from: Date | null;
+    valid_until: Date | null;
+  } | null;
+  authorization: {
+    status: string;
+    authorized_at: Date | null;
+    expires_at: Date;
+  } | null;
+};
+type TokenIdentity = { value: string; type: string };
+
+export class OcppLifecycleRejectedError extends Error {}
+
+function safeMeter(value: number): string {
+  if (!Number.isSafeInteger(value) || value < 0) throw new InvalidMeterEvidenceError('Invalid meter register');
+  return String(value);
+}
+function timestamp(raw: string): Date {
+  const date = new Date(raw);
+  if (!Number.isFinite(date.getTime())) throw new InvalidMeterEvidenceError('Invalid transaction timestamp');
+  if(date.getTime()>Date.now()+MAX_METER_CLOCK_SKEW_MS)
+    throw new InvalidMeterEvidenceError('Transaction timestamp is in the future');
+  return date;
+}
+function portOf(session: SessionMatch): ChargingPort {
+  return {
+    organizationId: session.organization_id, stationId: session.station_id,
+    deviceId: session.charging_device_id, evseId: session.evse_id,
+    connectorId: session.connector_id,
+  };
+}
+
+/**
+ * Incoming physical transaction evidence is never allowed to create an
+ * unowned session. A pre-existing funded/authorized START_REQUESTED session,
+ * unique physical port and an active registered token are mandatory.
+ *
+ * Outbound remote start/stop and payment capture remain independently gated.
+ */
+@Injectable()
+export class OcppLifecycleService {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly evidence: ChargingEvidenceStore,
+    private readonly transactions: OcppTransactionRepository,
+    @Optional() private readonly devices?: OcppDeviceRepository,
+  ) {}
+
+  private async matches(identity: ChargerIdentity, options: {
+    connectorNumber?: number;
+    evseNumericId?: number;
+    protocolTransactionId?: string;
+    tokenHash?: string;
+    remoteStartId?: number;
+    states: string[];
+  }): Promise<SessionMatch[]> {
+    return this.prisma.withPlatformTransaction((tx) => tx.chargingSession.findMany({
+      where: {
+        charging_device_id: identity.id, organization_id: identity.organizationId,
+        status: { in: options.states },
+        ...(options.tokenHash ? { charging_token: { token_uid_hash: options.tokenHash } } : {}),
+        ...(options.remoteStartId !== undefined ? { charger_commands: { some: {
+          command_type: 'REMOTE_START',
+          command_payload: { path: ['remoteStartId'], equals: options.remoteStartId },
+          OR: [
+            { status: { in: ['SENDING', 'ACKNOWLEDGED'] }, sent_at:{not:null} },
+            { status: 'UNKNOWN', sent_at: { not: null },
+              error_code: { notIn: ['EXPIRED_BEFORE_SEND', 'COMMAND_PRECONDITION_CHANGED'] } },
+          ],
+        } } } : {}),
+        ...(options.protocolTransactionId !== undefined ?
+          { protocol_transaction_id: options.protocolTransactionId } : {}),
+        ...(options.connectorNumber !== undefined ? {
+          connector: { connector_number: options.connectorNumber,
+            ...(options.evseNumericId !== undefined ?
+              { evse: { evse_numeric_id: options.evseNumericId } } : {}),
+          },
+        } : options.evseNumericId !== undefined ?
+          { connector: { evse: { evse_numeric_id: options.evseNumericId } } } : {}),
+      },
+      select: {
+        id: true, organization_id: true, station_id: true, charging_device_id: true,
+        evse_id: true, connector_id: true, protocol_transaction_id: true, status: true,
+        started_at:true,start_meter_wh:true,
+        charging_token: { select: {
+          token_uid_hash: true, status: true, valid_from: true, valid_until: true,
+        } },
+        authorization: { select: {
+          status: true, authorized_at: true, expires_at: true,
+        } },
+      },
+      take: 2,
+    }));
+  }
+
+  private authorized(session: SessionMatch, token: TokenIdentity, at: Date): boolean {
+    if (!token.value || !['RFID','APP','OTHER','Central','ISO14443','ISO15693','KeyCode'].includes(token.type) ||
+        !session.charging_token || !session.authorization) return false;
+    const hash = createHash('sha256').update(token.value).digest('hex');
+    return session.charging_token.token_uid_hash === hash &&
+      session.charging_token.status === 'ACTIVE' &&
+      (!session.charging_token.valid_from || session.charging_token.valid_from <= at) &&
+      (!session.charging_token.valid_until || session.charging_token.valid_until > at) &&
+      session.authorization.status === 'AUTHORIZED' &&
+      session.authorization.authorized_at !== null &&
+      session.authorization.authorized_at <= at &&
+      session.authorization.expires_at > at;
+  }
+
+  private authorizedDigest(session:SessionMatch,tokenHash:string,tokenType:string,at:Date):boolean{
+    if(!['RFID','APP','OTHER','Central','ISO14443','ISO15693','KeyCode'].includes(tokenType) ||
+        !session.charging_token || !session.authorization)return false;
+    return session.charging_token.token_uid_hash===tokenHash &&
+      session.charging_token.status==='ACTIVE' &&
+      (!session.charging_token.valid_from || session.charging_token.valid_from<=at) &&
+      (!session.charging_token.valid_until || session.charging_token.valid_until>at) &&
+      session.authorization.status==='AUTHORIZED' &&
+      !!session.authorization.authorized_at && session.authorization.authorized_at<=at &&
+      session.authorization.expires_at>at;
+  }
+
+  async authorize(identity: ChargerIdentity, token: TokenIdentity): Promise<boolean> {
+    if (!token.value || !['RFID','APP','OTHER','Central','ISO14443','ISO15693','KeyCode'].includes(token.type)) return false;
+    const now = new Date();
+    const tokenHash = createHash('sha256').update(token.value).digest('hex');
+    const sessions = await this.matches(identity, {
+      states: ['START_REQUESTED', 'CHARGING', 'STOP_REQUESTED'], tokenHash,
+    });
+    return sessions.length === 1 && this.authorized(sessions[0]!, token, now);
+  }
+
+  /** TransactionEvent authorization is scoped to the exact physical
+   * transaction. Charger-wide Authorize must not accept another EVSE's token. */
+  async authorizeTransaction(identity:ChargerIdentity,transactionId:string,
+    token:TokenIdentity,at:Date,evseNumericId?:number,connectorNumber?:number):Promise<boolean>{
+    if(!Number.isFinite(at.getTime()) || !transactionId)return false;
+    const sessions=await this.matches(identity,{
+      states:['CHARGING','STOP_REQUESTED','COMPLETED'],
+      protocolTransactionId:transactionId,evseNumericId,connectorNumber,
+    });
+    return sessions.length===1 && this.authorized(sessions[0]!,token,at);
+  }
+
+  async authorizeTransactionDigest(identity:ChargerIdentity,transactionId:string,
+    tokenHash:string,tokenType:string,at:Date,evseNumericId?:number,
+    connectorNumber?:number):Promise<boolean>{
+    if(!Number.isFinite(at.getTime()) || !transactionId)return false;
+    const sessions=await this.matches(identity,{
+      states:['CHARGING','STOP_REQUESTED','COMPLETED'],
+      protocolTransactionId:transactionId,evseNumericId,connectorNumber,
+    });
+    return sessions.length===1 && this.authorizedDigest(sessions[0]!,tokenHash,tokenType,at);
+  }
+
+  private one(sessions: SessionMatch[]): SessionMatch {
+    if (sessions.length !== 1) throw new OcppLifecycleRejectedError('Ambiguous or missing charging session');
+    return sessions[0]!;
+  }
+
+  async start16(identity: ChargerIdentity, messageId: string, payload: {
+    connectorId: number; idTag: string; meterStart: number; timestamp: string;
+  }): Promise<{ transactionId: number; idTagInfo: { status: 'Accepted' | 'Invalid' } }> {
+    const startedAt = timestamp(payload.timestamp);
+    const meterWh = safeMeter(payload.meterStart);
+    if (!Number.isInteger(payload.connectorId) || payload.connectorId < 1) {
+      throw new OcppLifecycleRejectedError('Invalid OCPP connector');
+    }
+    const eventKey = `${identity.id}:StartTransaction:${messageId}`;
+    const requestFingerprint = createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+    const previous = await this.prisma.withPlatformTransaction((tx) => tx.chargingSessionEvent.findMany({
+      where: { event_type: 'TRANSACTION_STARTED',
+        event_data: { path: ['eventKey'], equals: eventKey },
+      }, select: { charging_session_id: true, event_data: true }, take: 2,
+    }));
+    if (previous.length) {
+      if (previous.length !== 1) throw new OcppLifecycleRejectedError('Ambiguous start replay');
+      const session = await this.prisma.withPlatformTransaction(tx => tx.chargingSession.findUnique({
+        where: {id:previous[0]!.charging_session_id},
+        select: {id:true,organization_id:true,station_id:true,charging_device_id:true,
+          evse_id:true,connector_id:true,protocol_transaction_id:true,status:true,
+          connector:{select:{connector_number:true}},
+          charging_token:{select:{token_uid_hash:true}},
+        },
+      }));
+      const original = previous[0]!.event_data as {requestFingerprint?:string;meterWh?:string};
+      const legacyAudit = !original.requestFingerprint ? await this.prisma.withPlatformTransaction(tx =>
+        tx.chargerEvent.findFirst({where:{charging_device_id:identity.id,
+          action:'StartTransaction',message_id:messageId,direction:'IN'},
+        select:{payload:true}})) : null;
+      const storedFingerprint = original.requestFingerprint ??
+        (legacyAudit?.payload as {fingerprint?:string}|undefined)?.fingerprint;
+      if (!session || session.organization_id!==identity.organizationId ||
+          session.charging_device_id!==identity.id ||
+          session.connector.connector_number!==payload.connectorId ||
+          !['CHARGING','STOP_REQUESTED','COMPLETED'].includes(session.status) ||
+          !session.protocol_transaction_id || original.meterWh!==meterWh ||
+          session.charging_token?.token_uid_hash !== createHash('sha256').update(payload.idTag).digest('hex') ||
+          storedFingerprint!==requestFingerprint) {
+        throw new OcppLifecycleRejectedError('Start replay does not match the original transaction');
+      }
+      const transactionId = Number(session.protocol_transaction_id);
+      if (!Number.isSafeInteger(transactionId)) throw new OcppLifecycleRejectedError('Invalid stored transaction ID');
+      return { transactionId, idTagInfo: { status: 'Accepted' } };
+    }
+    const tokenHash=createHash('sha256').update(payload.idTag).digest('hex');
+    const historical=await this.prisma.withPlatformTransaction(tx=>tx.chargingSessionEvent.findMany({
+      where:{event_type:'TRANSACTION_STARTED',occurred_at:startedAt,
+        event_data:{path:['meterWh'],equals:meterWh},
+        charging_session:{charging_device_id:identity.id,
+          organization_id:identity.organizationId,
+          connector:{connector_number:payload.connectorId},
+          charging_token:{token_uid_hash:tokenHash}}},
+      select:{event_data:true,charging_session_id:true},take:2,
+    }));
+    if(historical.length){
+      const outstanding=await this.matches(identity,{
+        states:['START_REQUESTED'],connectorNumber:payload.connectorId,
+      });
+      if(historical.length!==1 || outstanding.length)
+        throw new OcppLifecycleRejectedError('Ambiguous physical start replay');
+      const data=historical[0]!.event_data as {requestFingerprint?:string};
+      const original=await this.prisma.withPlatformTransaction(tx=>tx.chargingSession.findUnique({
+        where:{id:historical[0]!.charging_session_id},
+        select:{protocol_transaction_id:true,status:true},
+      }));
+      if(data.requestFingerprint!==requestFingerprint ||
+          !original?.protocol_transaction_id ||
+          !['CHARGING','STOP_REQUESTED','COMPLETED'].includes(original.status))
+        throw new OcppLifecycleRejectedError('Conflicting physical start replay');
+      const transactionId=Number(original.protocol_transaction_id);
+      if(!Number.isSafeInteger(transactionId)||transactionId<1)
+        throw new OcppLifecycleRejectedError('Invalid stored transaction ID');
+      await this.devices?.recordTransaction(identity,'StartTransaction',messageId,payload);
+      return {transactionId,idTagInfo:{status:'Accepted'}};
+    }
+    const session = this.one(await this.matches(identity, {
+      states: ['START_REQUESTED'], connectorNumber: payload.connectorId,
+    }));
+    if (!this.authorized(session, { value: payload.idTag, type: 'APP' }, startedAt)) {
+      throw new OcppLifecycleRejectedError('Start not authorized');
+    }
+    const sequence = await this.prisma.withPlatformTransaction((tx) =>
+      tx.$queryRaw<Array<{ id: number }>>`SELECT nextval('ocpp16_transaction_id_seq')::integer AS id`);
+    const transactionId = sequence[0]?.id;
+    if (!transactionId || !Number.isSafeInteger(transactionId)) {
+      throw new OcppLifecycleRejectedError('No usable protocol transaction ID');
+    }
+    await this.evidence.ingest({
+      eventKey, sessionId: session.id, port: portOf(session), occurredAt: startedAt,
+      source: 'OCPP_1_6J', type: 'TRANSACTION_STARTED',
+      protocolTransactionId: String(transactionId), meterWh, requestFingerprint,
+    });
+    await this.devices?.recordTransaction(identity,'StartTransaction',messageId,payload);
+    return { transactionId, idTagInfo: { status: 'Accepted' } };
+  }
+
+  async stop16(identity: ChargerIdentity, messageId: string, payload: {
+    transactionId: number; meterStop: number; timestamp: string;
+    idTag?: string; reason?: string; transactionData?: unknown[];
+  }): Promise<{idTagInfo?:{status:'Accepted'|'Invalid'}}> {
+    const endedAt = timestamp(payload.timestamp);
+    const meterWh = safeMeter(payload.meterStop);
+    if (!Number.isSafeInteger(payload.transactionId) || payload.transactionId < 1) {
+      throw new OcppLifecycleRejectedError('Invalid transaction ID');
+    }
+    const session = this.one(await this.matches(identity, {
+      states: ['CHARGING', 'STOP_REQUESTED', 'COMPLETED'],
+      protocolTransactionId: String(payload.transactionId),
+    }));
+    if (!session.authorization || !session.charging_token) {
+      throw new OcppLifecycleRejectedError('Unowned transaction');
+    }
+    const stoppingTokenAccepted = payload.idTag === undefined ? undefined :
+      session.charging_token.token_uid_hash ===
+      createHash('sha256').update(payload.idTag).digest('hex');
+    if (session.status === 'COMPLETED') {
+      const completed = await this.prisma.withPlatformTransaction(tx => tx.chargingSession.findUnique({
+        where:{id:session.id},select:{stopped_at:true,end_meter_wh:true},
+      }));
+      if (!completed?.stopped_at || completed.stopped_at.getTime() !== endedAt.getTime() ||
+          completed.end_meter_wh?.toString() !== meterWh) {
+        throw new OcppLifecycleRejectedError('Conflicting completed transaction evidence');
+      }
+      await this.devices?.recordTransaction(identity,'StopTransaction',messageId,payload);
+      return stoppingTokenAccepted === undefined ? {} :
+        {idTagInfo:{status:stoppingTokenAccepted?'Accepted':'Invalid'}};
+    }
+    if(payload.transactionData?.length){
+      const connector=await this.prisma.withPlatformTransaction(tx=>tx.connector.findUnique({
+        where:{id:session.connector_id},select:{connector_number:true},
+      }));
+      const physical=await this.prisma.withPlatformTransaction(tx=>tx.chargingSession.findUnique({
+        where:{id:session.id},select:{started_at:true},
+      }));
+      if(!connector || !physical?.started_at)
+        throw new OcppLifecycleRejectedError('Stop transaction has no physical start');
+      const normalized=normalizeMeterValues16({connectorId:connector.connector_number,
+        transactionId:payload.transactionId,
+        meterValue:payload.transactionData as Parameters<typeof normalizeMeterValues16>[0]['meterValue']});
+      if(normalized.samples.some(sample=>sample.reportedAt<physical.started_at! ||
+          sample.reportedAt>endedAt || sample.meterWh.gt(meterWh)))
+        throw new OcppLifecycleRejectedError('Stop transaction data conflicts with boundary');
+      if(normalized.samples.length)await this.transactions.recordMeterEvidence(identity,messageId,
+        'StopTransaction',payload,{
+          protocolTransactionId:String(payload.transactionId),
+          connectorNumber:connector.connector_number,samples:normalized.samples,
+        });
+    }
+    await this.evidence.ingest({
+      eventKey: `${identity.id}:StopTransaction:${messageId}`,
+      sessionId: session.id, port: portOf(session), occurredAt: endedAt,
+      source: 'OCPP_1_6J', type: 'TRANSACTION_ENDED',
+      protocolTransactionId: String(payload.transactionId), meterWh,
+      requestFingerprint:createHash('sha256').update(JSON.stringify(payload)).digest('hex'),
+      ...(payload.reason ? {reason:payload.reason}:{}),
+    });
+    await this.devices?.recordTransaction(identity,'StopTransaction',messageId,payload);
+    return stoppingTokenAccepted === undefined ? {} :
+      {idTagInfo:{status:stoppingTokenAccepted?'Accepted':'Invalid'}};
+  }
+
+  private async replayPhysical201(identity:ChargerIdentity,messageId:string,
+    payload:Parameters<typeof normalizeTransactionEvent201>[0],
+    normalized:ReturnType<typeof normalizeTransactionEvent201>,
+    fromPending=false,originalFingerprint?:string):
+    Promise<{idTokenInfo?:{status:'Accepted'|'Invalid'}}|undefined>{
+    const eventType=normalized.eventType==='Started'?'TRANSACTION_STARTED':'TRANSACTION_ENDED';
+    const rows=await this.prisma.withPlatformTransaction(tx=>tx.chargingSessionEvent.findMany({
+      where:{organization_id:identity.organizationId,source:'OCPP_2_0_1',event_type:eventType,
+        charging_session:{charging_device_id:identity.id},
+        AND:[{event_data:{path:['protocolTransactionId'],equals:normalized.transactionId}},
+          {event_data:{path:['sequenceNumber'],equals:normalized.sequenceNumber}}]},
+      select:{charging_session_id:true,event_data:true},take:2,
+    }));
+    if(!rows.length)return undefined;
+    if(rows.length!==1)throw new OcppLifecycleRejectedError('Ambiguous physical transaction replay');
+    const original=rows[0]!.event_data as {requestFingerprint?:string;
+      protocolResponse?:{idTokenInfo?:{status:'Accepted'|'Invalid'}};
+      protocolCallError?:string};
+    if(original.requestFingerprint!==(originalFingerprint??canonicalOcppFingerprint(payload)) ||
+        !original.protocolResponse)
+      throw new OcppLifecycleRejectedError('Conflicting or incomplete physical replay');
+    const session=await this.prisma.withPlatformTransaction(tx=>tx.chargingSession.findFirst({
+      where:{id:rows[0]!.charging_session_id,organization_id:identity.organizationId,
+        charging_device_id:identity.id,protocol_transaction_id:normalized.transactionId,
+        ...(normalized.connectorNumber!==undefined||normalized.evseNumericId!==undefined?{
+          connector:{
+            ...(normalized.connectorNumber!==undefined?{connector_number:normalized.connectorNumber}:{}),
+            ...(normalized.evseNumericId!==undefined?{evse:{evse_numeric_id:normalized.evseNumericId}}:{}),
+          }}:{}),
+      },select:{id:true},
+    }));
+    if(!session)throw new OcppLifecycleRejectedError('Physical replay port or ownership conflict');
+    if(original.protocolCallError){
+      await this.devices?.recordTransaction(identity,'TransactionEvent',messageId,payload,
+        fromPending,{callError:{code:'PropertyConstraintViolation',
+          description:'Request could not be processed'}},'REJECTED');
+      throw new InvalidMeterEvidenceError(original.protocolCallError);
+    }
+    await this.devices?.recordTransaction(identity,'TransactionEvent',messageId,payload,
+      fromPending,original.protocolResponse);
+    return original.protocolResponse;
+  }
+
+  async event201(identity: ChargerIdentity, messageId: string, payload:
+    Parameters<typeof normalizeTransactionEvent201>[0] & {
+      idToken?: { idToken: string; type: string };
+    }, fromPending=false, protectedAudit?:{
+      canonicalFingerprint:string;tokenHash?:string;tokenType?:string;
+    }): Promise<{idTokenInfo?:{status:'Accepted'|'Invalid'}}> {
+    const normalized = normalizeTransactionEvent201(payload);
+    if (normalized.eventType === 'Updated') {
+      throw new OcppLifecycleRejectedError('Updated handled by metering ingestion');
+    }
+    // The official OCPP 2.0.1 schema does not require EVSE, connector,
+    // idToken or a meterValue on every Started/Ended event. Resolve only an
+    // unambiguous pre-authorized persisted session; never create an orphan.
+    const startedOrEndedAt = timestamp(payload.timestamp);
+    let meterSample:ReturnType<typeof transactionBoundary201>;
+    let boundaryError:InvalidMeterEvidenceError|undefined;
+    try{
+      meterSample=transactionBoundary201(normalized.samples,normalized.eventType,startedOrEndedAt);
+    }catch(error){
+      if(!(error instanceof InvalidMeterEvidenceError))throw error;
+      boundaryError=error;
+    }
+    const replay=await this.replayPhysical201(identity,messageId,payload,normalized,
+      fromPending,protectedAudit?.canonicalFingerprint);
+    if(replay)return replay;
+    let session: SessionMatch;
+    if (normalized.eventType === 'Started') {
+      const candidates = await this.matches(identity, {
+        states:['START_REQUESTED'],
+        connectorNumber: normalized.connectorNumber,
+        evseNumericId: normalized.evseNumericId,
+        ...(normalized.remoteStartId !== undefined ? {remoteStartId:normalized.remoteStartId}:{}),
+        ...(payload.idToken && normalized.remoteStartId===undefined ?
+          {tokenHash:createHash('sha256').update(payload.idToken.idToken).digest('hex')}:{}),
+      });
+      session = this.one(candidates);
+      const auth=session.authorization, credential=session.charging_token;
+      const approved=!!auth && auth.status === 'AUTHORIZED' && !!auth.authorized_at &&
+          auth.authorized_at <= startedOrEndedAt && auth.expires_at > startedOrEndedAt &&
+          !!credential && credential.status === 'ACTIVE' &&
+          (!credential.valid_from || credential.valid_from <= startedOrEndedAt) &&
+          (!credential.valid_until || credential.valid_until > startedOrEndedAt);
+      const matchingToken=!payload.idToken || this.authorized(session,{
+        value:payload.idToken.idToken,type:payload.idToken.type,
+      },startedOrEndedAt);
+      if((!approved || !matchingToken) && payload.idToken){
+        const response={idTokenInfo:{status:'Invalid' as const}};
+        await this.devices?.recordTransaction(identity,'TransactionEvent',messageId,payload,
+          fromPending,response,'REJECTED');
+        return response;
+      }
+      if (!auth || auth.status !== 'AUTHORIZED' || !auth.authorized_at ||
+          auth.authorized_at > startedOrEndedAt || auth.expires_at <= startedOrEndedAt ||
+          !credential || credential.status !== 'ACTIVE' ||
+          (credential.valid_from && credential.valid_from > startedOrEndedAt) ||
+          (credential.valid_until && credential.valid_until <= startedOrEndedAt)) {
+        throw new OcppLifecycleRejectedError('Transaction start is not authorized');
+      }
+      // If the port is omitted, a unique device-wide session or matching
+      // remoteStartId is required; this.one() rejects ambiguous candidates.
+    } else {
+      session=this.one(await this.matches(identity,{
+        states:['CHARGING','STOP_REQUESTED','COMPLETED'],
+        protocolTransactionId:normalized.transactionId,
+        connectorNumber:normalized.connectorNumber,
+        evseNumericId:normalized.evseNumericId,
+      }));
+      if (!session.authorization || !session.charging_token) {
+        throw new OcppLifecycleRejectedError('Unowned transaction');
+      }
+      if(meterSample && session.started_at &&
+          meterSample.reportedAt.getTime()<session.started_at.getTime()-MAX_METER_CLOCK_SKEW_MS){
+        boundaryError=new InvalidMeterEvidenceError('End boundary predates transaction start');
+        meterSample=undefined;
+      }
+      if(meterSample && session.started_at && session.start_meter_wh){
+        const openingAt=await this.prisma.withPlatformTransaction(tx=>
+          persistedBoundaryMeasuredAt(tx,{
+            sessionId:session.id,organizationId:session.organization_id,
+            transactionId:normalized.transactionId,type:'TRANSACTION_STARTED',
+            meterWh:session.start_meter_wh!,physicalAt:session.started_at!,
+          }));
+        if(!openingAt ||
+          !boundarySamplesChronological(openingAt,meterSample.reportedAt)){
+          boundaryError=new InvalidMeterEvidenceError('End boundary predates verified opening sample');
+          meterSample=undefined;
+        }
+      }
+    }
+    const suppliedToken=payload.idToken && typeof payload.idToken==='object' &&
+      typeof payload.idToken.idToken==='string' ? payload.idToken : undefined;
+    const tokenStatus=protectedAudit?.tokenHash && protectedAudit.tokenType ?
+      this.authorizedDigest(session,protectedAudit.tokenHash,protectedAudit.tokenType,
+        startedOrEndedAt) : suppliedToken ? this.authorized(session,{
+          value:suppliedToken.idToken,type:suppliedToken.type,
+        },startedOrEndedAt) : false;
+    const response=(suppliedToken || protectedAudit?.tokenHash) ?
+      {idTokenInfo:{status:tokenStatus?'Accepted' as const:'Invalid' as const}} : {};
+    const evidence: ChargerEvidence = {
+      eventKey: `${identity.id}:TransactionEvent:${messageId}`,
+      sessionId: session.id, port: portOf(session), occurredAt: startedOrEndedAt,
+      source: 'OCPP_2_0_1',
+      type: normalized.eventType === 'Started' ? 'TRANSACTION_STARTED' : 'TRANSACTION_ENDED',
+      protocolTransactionId: normalized.transactionId,
+      requestFingerprint:protectedAudit?.canonicalFingerprint ?? canonicalOcppFingerprint(payload),
+      sequenceNumber:normalized.sequenceNumber,protocolResponse:response,
+      ...(boundaryError?{protocolCallError:boundaryError.message}:{}),
+      ...(meterSample ? {meterWh:meterSample.meterWh.toString()} : {}),
+      ...(meterSample ? {meterMeasuredAt:meterSample.reportedAt} : {}),
+    };
+    try {
+      await this.evidence.ingest(evidence);
+    } catch (error) {
+      if (error instanceof UnmatchedChargingEvidenceError) {
+        throw new OcppLifecycleRejectedError(error.message);
+      }
+      throw error;
+    }
+    if(boundaryError){
+      await this.devices?.recordTransaction(identity,'TransactionEvent',messageId,payload,
+        fromPending,{callError:{code:'PropertyConstraintViolation',
+          description:'Request could not be processed'}},'REJECTED');
+      throw boundaryError;
+    }
+    await this.devices?.recordTransaction(identity,'TransactionEvent',messageId,payload,
+      fromPending,response);
+    return response;
+  }
+}

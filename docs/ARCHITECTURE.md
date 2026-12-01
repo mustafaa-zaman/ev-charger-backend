@@ -96,6 +96,8 @@ Scan QR or select resource -> validate user, station, connector, capability, tar
 
 Command acceptance never proves physical start or stop. Reconnects, timeouts, duplicate and delayed messages need idempotent processing and an explicit unresolved/reconciliation path. A completed physical session stays completed even when payment fails.
 
+For a confirmed booking, the command request creates a pending charging session while the reservation remains CONFIRMED. Verified physical start changes both records atomically. A definitive rejected or proven never-sent start releases only the failed session; its authorization expires and the booking credential remains usable only while still valid. An ambiguous sent command remains fenced until physical evidence or operator reconciliation. Workers filter processed history in PostgreSQL and durably defer unresolvable meter/invoice candidates so they cannot monopolize bounded batches.
+
 ### Reservations
 
 Use the organization's reusable policy, station availability and actual charger reservation capability. Lock/validate the EVSE and time interval; PostgreSQL exclusion constraint prevents overlapping confirmed/active bookings. Preserve applied policy snapshot on the booking. Mark confirmed only after required hardware acknowledgement; expiry/cancellation/no-show update status and any financial effects through traceable records.

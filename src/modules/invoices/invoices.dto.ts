@@ -21,6 +21,9 @@ export class InvoiceResponseDto {
   @ApiProperty() creditAmount!: string;
   @ApiProperty() outstandingAmount!: string;
   @ApiPropertyOptional({ nullable: true }) chargingSessionId!: string | null;
+  @ApiPropertyOptional({ nullable: true }) reservationId!: string | null;
+  @ApiProperty({ enum: ['CHARGING','RESERVATION','OTHER'] })
+  invoiceType!: 'CHARGING'|'RESERVATION'|'OTHER';
   @ApiPropertyOptional({ nullable: true }) issuedAt!: Date | null;
 }
 export class InvoiceDetailDto extends InvoiceResponseDto {

@@ -25,7 +25,7 @@ model Organization {
   organization_members     OrganizationMember[]     @relation("R_organization_members_organization_id_organizations")
   organization_setting     OrganizationSetting?     @relation("R_organization_settings_organization_id_organizations")
   payment_intents          PaymentIntent[]          @relation("R_payment_intents_organization_id_organizations")
-  reservation_policy       ReservationPolicy?       @relation("R_reservation_policies_organization_id_organizations")
+  reservation_policy       ReservationPolicy[]       @relation("R_reservation_policies_organization_id_organizations")
   roles                    Role[]                   @relation("R_roles_organization_id_organizations")
   session_tariff_snapshots SessionTariffSnapshot[]  @relation("R_session_tariff_snapshots_organization_id_organizations")
   stations                 Station[]                @relation("R_stations_organization_id_organizations")

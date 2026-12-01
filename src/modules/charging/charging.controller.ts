@@ -1,8 +1,8 @@
 import { Body, Controller, Get, HttpCode, HttpStatus, Inject, Param, ParseUUIDPipe, Post, Query, Req, Sse, SseSignal, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
-import { ApiDataResponse, ApiErrorResponseDto, ResponseMessage, SkipResponseWrap } from '../../common/api-response.js';
+import { ApiDataResponse, ResponseMessage, SkipResponseWrap } from '../../common/api-response.js';
 import type { AuthenticatedRequest } from '../auth/access.guard.js';
-import { ChargingEventResponseDto, ChargingListQueryDto, ChargingSessionResponseDto, ChargingStartDto, ChargingStopDto,
+import { ChargingEventResponseDto, ChargingListQueryDto, ChargingSessionResponseDto,
   ChargingSummaryResponseDto, MeterValueResponseDto, QrResolvedResponseDto, QrResolveDto } from './charging.dto.js';
 import { ChargingService } from './charging.service.js';
 import { ChargingSessionOwnershipGuard } from './charging-session-ownership.guard.js';
@@ -11,18 +11,11 @@ import { ChargingSessionOwnershipGuard } from './charging-session-ownership.guar
 export class ChargingController {
   constructor(@Inject(ChargingService) private readonly charging: ChargingService) {}
   @Post('qr/resolve') @HttpCode(HttpStatus.OK)
-  @ApiOperation({ summary: 'Resolve an active QR code to a public charging resource; no authorization to start' })
+  @ApiOperation({ summary: 'Check customer-specific QR start eligibility against charger, reservations and station policy' })
   @ApiDataResponse(QrResolvedResponseDto)
-  resolve(@Body() body: QrResolveDto) { return this.charging.resolveQr(body.code); }
-
-  @Post('sessions/start') @ApiOperation({ summary: 'Disabled until an approved charger target is available' })
-  @ApiResponse({ status: 503, type: ApiErrorResponseDto })
-  start(@Body() _body: ChargingStartDto) { return this.charging.start(); }
-
-  @Post('sessions/:id/stop') @ApiOperation({ summary: 'Disabled until an approved charger target is available' })
-  @ApiResponse({ status: 503, type: ApiErrorResponseDto })
-  stop(@Req() request: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string,
-    @Body() _body: ChargingStopDto) { return this.charging.stop(request.auth!.userId, id); }
+  resolve(@Req() request: AuthenticatedRequest, @Body() body: QrResolveDto) {
+    return this.charging.resolveQr(request.auth!.userId, body.code);
+  }
 
   @Get('sessions') @ApiOperation({ summary: 'My persisted charging sessions' })
   @ApiDataResponse(ChargingSessionResponseDto, { array: true, paginated: true })
