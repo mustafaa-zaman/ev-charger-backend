@@ -126,3 +126,32 @@ are this application's rules, not universal OCPP requirements.
 | --- | --- | --- | --- |
 | Boundary recovery | Recovery accepted `Transaction.Begin` or `Transaction.End` anywhere in a session. [Shared timestamp predicate](../src/modules/ocpp/transaction-evidence.ts) now checks measurement time against the corresponding physical start or stop for both live and historical paths; [meter recovery](../src/modules/charging/charging-reconciliation.service.ts) also rejects contradictory candidates and opening samples after closing samples. [Late evidence ingestion](../src/modules/ocpp/ocpp-transaction.repository.ts) applies the same rule. Receipt time does not replace measurement time. | [Unit test](../tests/ocpp-transaction-evidence.test.ts): each side of the five-minute window and midway readings. [Charging/PostGIS integration](../scripts/verify-charging-evidence.ts): invalid long-session boundaries, reversed timestamps, conflicting registers, late valid fractional evidence, one invoice and no wallet debit. [WebSocket integration](../scripts/verify-ocpp-websocket.ts): invalid delayed end sample retains physical completion but cannot bill. | Invalid raw evidence remains available for operator review; no reading is fabricated or an issued invoice repriced. |
 | Pending sequence identity | Pending audit rows were absent from sequence conflict lookup and staging locked on message ID. [Sequence service](../src/modules/ocpp/ocpp201-sequence.service.ts) distinguishes identical pending acknowledgement from completed replay; [transaction repository](../src/modules/ocpp/ocpp-transaction.repository.ts) serializes staging by organization, authenticated device, transaction and sequence, then compares canonical payload fingerprints. | [WebSocket integration](../scripts/verify-ocpp-websocket.ts): seq 1 then 2, changed seq 1, same/different message IDs, reordered JSON, pending Ended and later Started. [PostGIS concurrency integration](../scripts/verify-ocpp-leases.ts): concurrent staging, one durable row per sequence, protected token digest and conflict rejection. | Pending acknowledgement remains distinct from completed transaction proof. Real charger retransmission behavior requires hardware interoperability testing. |
+
+### Partial boundary chronology regression
+
+When one register was already persisted, recovery compared the other sample
+against `started_at` or `stopped_at` instead of the existing register's actual
+measurement timestamp. A disposable PostGIS reproduction with a 10:04 opening
+sample and 10:02 closing sample returned **5 recoveries instead of 2 valid
+recoveries**. Both samples individually fit their five-minute physical-event
+windows, but their order is contradictory.
+
+[Persisted boundary lookup](../src/modules/charging/persisted-boundary.ts)
+now requires the exact OCPP 2.0.1 physical start/end event, its transaction ID,
+meter value and meter row linked by the event key. A periodic reading cannot
+replace that link. [Recovery](../src/modules/charging/charging-reconciliation.service.ts)
+compares actual opening and closing sample times; an unavailable original
+timestamp remains unbilled. [Live lifecycle](../src/modules/ocpp/ocpp-lifecycle.service.ts)
+uses the same verified opening timestamp before accepting a closing register.
+Contradictory end evidence still records physical completion without an invoice.
+
+[Charging/PostGIS integration](../scripts/verify-charging-evidence.ts) covers
+valid and reversed partial boundaries, overlapping skew windows, missing
+original timestamps, both boundaries missing, delayed fractional evidence,
+idempotent invoice accrual and no invalid wallet liability. [WebSocket
+integration](../scripts/verify-ocpp-websocket.ts) verifies the live rejected
+closing sample and preserved physical completion. [Unit tests](../tests/ocpp-transaction-evidence.test.ts)
+check independent five-minute windows and actual meter chronology. The
+[Mobility House TransactionEvent schema](https://github.com/mobilityhouse/ocpp/blob/master/ocpp/v201/schemas/TransactionEventRequest.json)
+distinguishes event and meter sample timestamps; the five-minute tolerance is
+an application policy. Hardware interoperability remains unverified.

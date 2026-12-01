@@ -921,6 +921,82 @@ try {
       WHERE charging_session_id=$1`,[validId])).rows[0].n,0);
     assert.equal(historicalSessions.length,5);
     console.log('PASS historical boundary timestamps, conflicts, delayed fractional recovery and one invoice');
+    const addPhysicalBoundary=async(sessionId:string,txId:string,
+      type:'TRANSACTION_STARTED'|'TRANSACTION_ENDED',eventAt:Date,
+      measuredAt:Date,value:string)=>{
+      const eventKey=`physical-boundary:${sessionId}:${type}`;
+      await owner.query(`INSERT INTO charging_session_events(id,organization_id,
+        charging_session_id,event_type,previous_status,new_status,source,
+        occurred_at,event_data) VALUES($1,$2,$3,$4,'CHARGING','COMPLETED',
+          'OCPP_2_0_1',$5,$6::jsonb)`,[randomUUID(),ids.org,sessionId,type,eventAt,
+          JSON.stringify({eventKey,type,protocolTransactionId:txId,meterWh:value})]);
+      await owner.query(`INSERT INTO meter_values(id,organization_id,
+        charging_session_id,charging_device_id,station_id,evse_id,connector_id,
+        measured_at,measurand,value,unit,source_protocol,source_message_key)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8,
+          'Energy.Active.Import.Register',$9,'Wh','OCPP_2_0_1',$10)`,
+      [randomUUID(),ids.org,sessionId,ids.device,ids.station,gapEvse,gapConnector,
+        measuredAt,value,eventKey]);
+    };
+    const partialStart=new Date(Date.now()-60*60_000);
+    const partialStop=new Date(partialStart.getTime()+6*60_000);
+    const dueBeforePartial=new Prisma.Decimal((await new WalletService(prisma)
+      .balances(ids.user,{currency:'INR'})).outstandingBills.find(x=>
+      x.currency==='INR')?.amountDue??'0');
+    const partialCases=[
+      {tx:'partial-invalid-start',existing:'start',existingOffset:4,
+        recoveredOffset:2,valid:false},
+      {tx:'partial-valid-start',existing:'start',existingOffset:1,
+        recoveredOffset:5,valid:true},
+      {tx:'partial-invalid-end',existing:'end',existingOffset:2,
+        recoveredOffset:4,valid:false},
+      {tx:'partial-valid-end',existing:'end',existingOffset:5,
+        recoveredOffset:1,valid:true},
+      {tx:'partial-unverifiable-start',existing:'unverifiable',existingOffset:0,
+        recoveredOffset:5,valid:false},
+    ] as const;
+    const partialIds=new Map<string,string>();
+    for(const scenario of partialCases){
+      const partialId=await createHistorical(scenario.tx,partialStart,partialStop);
+      partialIds.set(scenario.tx,partialId);
+      const existingStart=scenario.existing!=='end';
+      await owner.query(`UPDATE charging_sessions SET
+        start_meter_wh=$2,end_meter_wh=$3 WHERE id=$1`,
+      [partialId,existingStart?'1000.5':null,existingStart?null:'6000.5']);
+      if(scenario.existing!=='unverifiable'){
+        await addPhysicalBoundary(partialId,scenario.tx,
+          existingStart?'TRANSACTION_STARTED':'TRANSACTION_ENDED',
+          existingStart?partialStart:partialStop,
+          new Date(partialStart.getTime()+scenario.existingOffset*60_000),
+          existingStart?'1000.5':'6000.5');
+      }
+      await addHistoricalMeter(partialId,scenario.tx,
+        new Date(partialStart.getTime()+scenario.recoveredOffset*60_000),
+        existingStart?'6000.5':'1000.5',
+        existingStart?'Transaction.End':'Transaction.Begin');
+    }
+    assert.equal(await rejected.recoverMissingMeters(),2);
+    assert.equal(await rejected.recoverMissingMeters(),0);
+    for(const scenario of partialCases){
+      const partialId=partialIds.get(scenario.tx)!;
+      const row=(await owner.query(`SELECT energy_kwh::text AS energy
+        FROM charging_sessions WHERE id=$1`,[partialId])).rows[0];
+      assert.equal(row.energy,scenario.valid?'5.000000':null,scenario.tx);
+      if(scenario.valid){
+        assert.equal((await accrual.accrue(partialId)).amount,'35.000000');
+        assert.equal((await accrual.accrue(partialId)).amount,'35.000000');
+      }
+      assert.equal((await owner.query(`SELECT count(*)::int AS n
+        FROM invoices WHERE charging_session_id=$1`,[partialId])).rows[0].n,
+        scenario.valid?1:0);
+      assert.equal((await owner.query(`SELECT count(*)::int AS n
+        FROM wallet_transactions WHERE charging_session_id=$1`,[partialId])).rows[0].n,0);
+    }
+    const dueAfterPartial=new Prisma.Decimal((await new WalletService(prisma)
+      .balances(ids.user,{currency:'INR'})).outstandingBills.find(x=>
+      x.currency==='INR')?.amountDue??'0');
+    assert.equal(dueAfterPartial.minus(dueBeforePartial).toFixed(6),'70.000000');
+    console.log('PASS partial boundary recovery uses actual persisted meter chronology');
 
   } finally {
     await prisma.onApplicationShutdown();

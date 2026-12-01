@@ -775,6 +775,31 @@ try {
   assert.equal(skewSession.energy_kwh,null);
   assert.equal((await owner.query(`SELECT count(*)::int AS n FROM invoices
     WHERE charging_session_id=$1`,[extra201Sessions[4]])).rows[0].n,0);
+  await owner.query("UPDATE charging_sessions SET status='START_REQUESTED' WHERE id=$1",
+    [extra201Sessions[5]]);
+  const shortStartAt=new Date(Date.now()-4*60_000);
+  const lateOpeningAt=new Date();
+  const shortEndAt=new Date(Date.now()+2*60_000);
+  const earlyClosingAt=new Date(Date.now()-2*60_000);
+  assert.equal((await exchange(resumed201,[2,'chronology-start-201','TransactionEvent',{
+    eventType:'Started',timestamp:shortStartAt.toISOString(),triggerReason:'RemoteStart',seqNo:0,
+    transactionInfo:{transactionId:'tx-chronology-201'},evse:{id:8,connectorId:1},
+    idToken:{idToken:extra201Tokens[5]!,type:'Central'},
+    meterValue:[{timestamp:lateOpeningAt.toISOString(),
+      sampledValue:[{value:1000,context:'Transaction.Begin'}]}],
+  }]))[0],3);
+  assert.equal((await exchange(resumed201,[2,'chronology-end-201','TransactionEvent',{
+    eventType:'Ended',timestamp:shortEndAt.toISOString(),triggerReason:'EVDeparted',seqNo:1,
+    transactionInfo:{transactionId:'tx-chronology-201'},evse:{id:8,connectorId:1},
+    meterValue:[{timestamp:earlyClosingAt.toISOString(),
+      sampledValue:[{value:2000,context:'Transaction.End'}]}],
+  }]))[2],'PropertyConstraintViolation');
+  const chronology=(await owner.query(`SELECT status,energy_kwh FROM charging_sessions
+    WHERE id=$1`,[extra201Sessions[5]])).rows[0];
+  assert.equal(chronology.status,'COMPLETED');
+  assert.equal(chronology.energy_kwh,null);
+  assert.equal((await owner.query(`SELECT count(*)::int AS n FROM invoices
+    WHERE charging_session_id=$1`,[extra201Sessions[5]])).rows[0].n,0);
   console.log('PASS 2.0.1 multi-connector Updated correlation, duplicate replay and reconnect');
   const closed = Promise.all([once(replacement,'close'),once(resumed201,'close')]);
   replacement.close(); resumed201.close();

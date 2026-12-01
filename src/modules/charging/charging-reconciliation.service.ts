@@ -1,6 +1,8 @@
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../../database/prisma.service.js';
-import { boundarySampleWithinEvent, MAX_METER_CLOCK_SKEW_MS } from '../ocpp/transaction-evidence.js';
+import { boundarySampleWithinEvent, boundarySamplesChronological,
+  MAX_METER_CLOCK_SKEW_MS } from '../ocpp/transaction-evidence.js';
+import { persistedBoundaryMeasuredAt } from './persisted-boundary.js';
 
 /**
  * Produces a durable operator reconciliation signal for stalled sessions.
@@ -262,8 +264,20 @@ export class ChargingReconciliationService {
         const start=missingStart?opening?.value??null:session.start_meter_wh;
         const end=missingEnd?closing?.value??null:session.end_meter_wh;
         if(start===null || end===null || end.lt(start))return false;
-        if((closing?.measured_at??session.stopped_at) <
-            (opening?.measured_at??session.started_at))return false;
+        const openingAt=missingStart?opening?.measured_at??null:
+          await persistedBoundaryMeasuredAt(tx,{
+            sessionId:session.id,organizationId:session.organization_id,
+            transactionId:session.protocol_transaction_id,type:'TRANSACTION_STARTED',
+            meterWh:start,physicalAt:session.started_at,
+          });
+        const closingAt=missingEnd?closing?.measured_at??null:
+          await persistedBoundaryMeasuredAt(tx,{
+            sessionId:session.id,organizationId:session.organization_id,
+            transactionId:session.protocol_transaction_id,type:'TRANSACTION_ENDED',
+            meterWh:end,physicalAt:session.stopped_at,
+          });
+        if(!openingAt || !closingAt ||
+          !boundarySamplesChronological(openingAt,closingAt))return false;
         if(meters.some(m=>m.value.lt(start) || m.value.gt(end) ||
           m.measured_at.getTime()<session.started_at!.getTime()-MAX_METER_CLOCK_SKEW_MS ||
           m.measured_at.getTime()>session.stopped_at!.getTime()+MAX_METER_CLOCK_SKEW_MS))return false;
