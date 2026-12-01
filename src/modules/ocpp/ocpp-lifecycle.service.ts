@@ -1,11 +1,15 @@
 import { createHash } from 'node:crypto';
 import { Injectable, Optional } from '@nestjs/common';
+import type { Prisma } from '../../generated/prisma/client.js';
 import { OcppDeviceRepository } from './ocpp-device.repository.js';
 import { PrismaService } from '../../database/prisma.service.js';
 import { ChargingEvidenceStore, UnmatchedChargingEvidenceError } from '../charging/charging-evidence.store.js';
+import { persistedBoundaryMeasuredAt } from '../charging/persisted-boundary.js';
 import type { ChargerEvidence, ChargingPort } from '../charging/contract.js';
 import type { ChargerIdentity } from './ocpp.types.js';
-import { InvalidMeterEvidenceError, MAX_METER_CLOCK_SKEW_MS, normalizeMeterValues16, normalizeTransactionEvent201, transactionBoundary201 } from './transaction-evidence.js';
+import { boundarySamplesChronological, InvalidMeterEvidenceError,
+  MAX_METER_CLOCK_SKEW_MS, normalizeMeterValues16, normalizeTransactionEvent201,
+  transactionBoundary201 } from './transaction-evidence.js';
 import { OcppTransactionRepository } from './ocpp-transaction.repository.js';
 import { canonicalOcppFingerprint } from './ocpp-audit.js';
 
@@ -19,6 +23,7 @@ type SessionMatch = {
   protocol_transaction_id: string | null;
   status: string;
   started_at: Date | null;
+  start_meter_wh: Prisma.Decimal | null;
   charging_token: {
     token_uid_hash: string;
     status: string;
@@ -105,7 +110,7 @@ export class OcppLifecycleService {
       select: {
         id: true, organization_id: true, station_id: true, charging_device_id: true,
         evse_id: true, connector_id: true, protocol_transaction_id: true, status: true,
-        started_at:true,
+        started_at:true,start_meter_wh:true,
         charging_token: { select: {
           token_uid_hash: true, status: true, valid_from: true, valid_until: true,
         } },
@@ -460,6 +465,19 @@ export class OcppLifecycleService {
           meterSample.reportedAt.getTime()<session.started_at.getTime()-MAX_METER_CLOCK_SKEW_MS){
         boundaryError=new InvalidMeterEvidenceError('End boundary predates transaction start');
         meterSample=undefined;
+      }
+      if(meterSample && session.started_at && session.start_meter_wh){
+        const openingAt=await this.prisma.withPlatformTransaction(tx=>
+          persistedBoundaryMeasuredAt(tx,{
+            sessionId:session.id,organizationId:session.organization_id,
+            transactionId:normalized.transactionId,type:'TRANSACTION_STARTED',
+            meterWh:session.start_meter_wh!,physicalAt:session.started_at!,
+          }));
+        if(!openingAt ||
+          !boundarySamplesChronological(openingAt,meterSample.reportedAt)){
+          boundaryError=new InvalidMeterEvidenceError('End boundary predates verified opening sample');
+          meterSample=undefined;
+        }
       }
     }
     const suppliedToken=payload.idToken && typeof payload.idToken==='object' &&

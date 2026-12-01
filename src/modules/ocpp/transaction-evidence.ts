@@ -13,6 +13,11 @@ export function boundarySampleWithinEvent(sampleAt:Date,eventAt:Date,
     Math.abs(sample-event)<=MAX_METER_CLOCK_SKEW_MS;
 }
 
+export function boundarySamplesChronological(openingAt:Date,closingAt:Date):boolean{
+  return Number.isFinite(openingAt.getTime()) &&
+    Number.isFinite(closingAt.getTime()) && closingAt>=openingAt;
+}
+
 export interface PhysicalMeterSample {
   reportedAt: Date;
   meterWh: Prisma.Decimal;

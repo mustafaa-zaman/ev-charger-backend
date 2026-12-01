@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
-  boundarySampleWithinEvent, energyWh, InvalidMeterEvidenceError, normalizeMeterValues16, normalizeMeterValues201,
+  boundarySampleWithinEvent, boundarySamplesChronological, energyWh,
+  InvalidMeterEvidenceError, normalizeMeterValues16, normalizeMeterValues201,
   normalizeTransactionEvent201, transactionBoundary201,
 } from '../src/modules/ocpp/transaction-evidence.js';
 
@@ -87,6 +88,17 @@ test('transaction boundary timestamps allow bounded skew and offline history',()
   assert.equal(boundarySampleWithinEvent(new Date('2026-01-01T11:00:00Z'),start),false);
   assert.equal(boundarySampleWithinEvent(new Date('2026-01-01T11:00:00Z'),stop),false);
   assert.equal(boundarySampleWithinEvent(new Date('2026-01-01T10:00:00Z'),start),true);
+});
+
+test('overlapping clock-skew windows still require actual meter chronology',()=>{
+  const start=new Date('2026-01-01T10:00:00Z');
+  const stop=new Date('2026-01-01T10:06:00Z');
+  const opening=new Date('2026-01-01T10:04:00Z');
+  const closing=new Date('2026-01-01T10:02:00Z');
+  assert.equal(boundarySampleWithinEvent(opening,start),true);
+  assert.equal(boundarySampleWithinEvent(closing,stop),true);
+  assert.equal(boundarySamplesChronological(opening,closing),false);
+  assert.equal(boundarySamplesChronological(closing,opening),true);
 });
 
 test('2.0.1 TransactionEvent extracts stable transaction, sequence and meter evidence', () => {
