@@ -832,6 +832,95 @@ try {
       (SELECT count(*)::int FROM wallet_transactions) AS wallet`)).rows[0];
     assert.deepEqual(financialAfter,financialBefore);
     console.log('PASS fractional register billing, step rounding, issued items and wallet liability without settlement');
+    const historicalSessions:string[]=[];
+    const createHistorical=async(txId:string,startAt:Date,stopAt:Date)=>{
+      const sessionId=randomUUID();
+      await owner.query(`INSERT INTO charging_sessions(
+        id,organization_id,user_id,station_id,charging_device_id,evse_id,connector_id,
+        authorization_id,status,start_source,protocol_transaction_id,
+        started_at,stopped_at,completed_at,duration_seconds)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8,'COMPLETED','APP',$9,$10,$11,$11,$12)`,
+      [sessionId,ids.org,ids.user,ids.station,ids.device,gapEvse,gapConnector,
+        gapAuth,txId,startAt,stopAt,
+        BigInt(Math.floor((stopAt.getTime()-startAt.getTime())/1000)).toString()]);
+      await owner.query(`INSERT INTO session_tariff_snapshots(
+        id,organization_id,charging_session_id,currency,snapshot,calculated_at)
+        VALUES($1,$2,$3,'INR',$4::jsonb,now())`,
+      [randomUUID(),ids.org,sessionId,JSON.stringify(approvedSnapshot)]);
+      historicalSessions.push(sessionId);
+      return sessionId;
+    };
+    const addHistoricalMeter=async(sessionId:string,txId:string,at:Date,
+      value:string,context:string)=>{
+      const rawId=randomUUID();
+      await owner.query(`INSERT INTO charger_events(id,organization_id,
+        charging_device_id,protocol_version,action,message_id,direction,
+        payload,received_at,processing_status)
+        VALUES($1,$2,$3,'2.0.1','TransactionEvent',$4,'IN',$5::jsonb,
+          now(),'PROCESSED')`,[rawId,ids.org,ids.device,randomUUID(),
+          JSON.stringify({frame:{transactionInfo:{transactionId:txId}}})]);
+      await owner.query(`INSERT INTO meter_values(id,organization_id,
+        charging_session_id,charging_device_id,station_id,evse_id,connector_id,
+        measured_at,measurand,value,unit,context,source_protocol,raw_event_id)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8,
+          'Energy.Active.Import.Register',$9,'Wh',$10,'2.0.1',$11)`,
+      [randomUUID(),ids.org,sessionId,ids.device,ids.station,gapEvse,gapConnector,
+        at,value,context,rawId]);
+    };
+    const longStart=new Date(Date.now()-3*60*60_000);
+    const longStop=new Date(Date.now()-60*60_000);
+    const invalidStartId=await createHistorical('historical-mid-start',longStart,longStop);
+    await addHistoricalMeter(invalidStartId,'historical-mid-start',
+      new Date(longStart.getTime()+60*60_000),'100','Transaction.Begin');
+    await addHistoricalMeter(invalidStartId,'historical-mid-start',longStop,
+      '5100','Transaction.End');
+    const invalidEndId=await createHistorical('historical-mid-end',longStart,longStop);
+    await addHistoricalMeter(invalidEndId,'historical-mid-end',longStart,
+      '100','Transaction.Begin');
+    await addHistoricalMeter(invalidEndId,'historical-mid-end',
+      new Date(longStart.getTime()+60*60_000),'5100','Transaction.End');
+    const shortStart=new Date(Date.now()-2*60*60_000);
+    const shortStop=new Date(shortStart.getTime()+6*60_000);
+    const reversedId=await createHistorical('historical-reversed',shortStart,shortStop);
+    await addHistoricalMeter(reversedId,'historical-reversed',
+      new Date(shortStart.getTime()+4*60_000),'100','Transaction.Begin');
+    await addHistoricalMeter(reversedId,'historical-reversed',
+      new Date(shortStart.getTime()+2*60_000),'5100','Transaction.End');
+    const conflictId=await createHistorical('historical-conflict',longStart,longStop);
+    await addHistoricalMeter(conflictId,'historical-conflict',longStart,
+      '100','Transaction.Begin');
+    await addHistoricalMeter(conflictId,'historical-conflict',longStart,
+      '101','Transaction.Begin');
+    await addHistoricalMeter(conflictId,'historical-conflict',longStop,
+      '5100','Transaction.End');
+    const validId=await createHistorical('historical-valid-delayed',longStart,longStop);
+    await addHistoricalMeter(validId,'historical-valid-delayed',
+      new Date(longStart.getTime()+2*60_000),'1000.5','Transaction.Begin');
+    await addHistoricalMeter(validId,'historical-valid-delayed',
+      new Date(longStop.getTime()-2*60_000),'6000.5','Transaction.End');
+    assert.equal(await rejected.recoverMissingMeters(),1);
+    assert.equal(await rejected.recoverMissingMeters(),0);
+    for(const invalidId of [invalidStartId,invalidEndId,reversedId,conflictId]){
+      const state=(await owner.query(`SELECT energy_kwh FROM charging_sessions
+        WHERE id=$1`,[invalidId])).rows[0];
+      assert.equal(state.energy_kwh,null);
+      assert.equal((await owner.query(`SELECT count(*)::int AS n FROM invoices
+        WHERE charging_session_id=$1`,[invalidId])).rows[0].n,0);
+    }
+    const historicalRecovered=await owner.query(`SELECT start_meter_wh::text AS opening,
+      end_meter_wh::text AS closing,energy_kwh::text AS energy
+      FROM charging_sessions WHERE id=$1`,[validId]);
+    assert.equal(historicalRecovered.rows[0].opening,'1000.500000');
+    assert.equal(historicalRecovered.rows[0].closing,'6000.500000');
+    assert.equal(historicalRecovered.rows[0].energy,'5.000000');
+    assert.equal((await accrual.accrue(validId)).amount,'35.000000');
+    assert.equal((await accrual.accrue(validId)).amount,'35.000000');
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM invoices
+      WHERE charging_session_id=$1`,[validId])).rows[0].n,1);
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM wallet_transactions
+      WHERE charging_session_id=$1`,[validId])).rows[0].n,0);
+    assert.equal(historicalSessions.length,5);
+    console.log('PASS historical boundary timestamps, conflicts, delayed fractional recovery and one invoice');
 
   } finally {
     await prisma.onApplicationShutdown();

@@ -13,24 +13,27 @@ export class Ocpp201SequenceRejectedError extends Error {}
 export class Ocpp201SequenceService {
   constructor(private readonly prisma:PrismaService) {}
 
-  async check(deviceId:string, transactionId:string, sequence:number, raw:unknown):
-    Promise<'NEW'|'HISTORICAL'|'REPLAY'> {
+  async check(deviceId:string, transactionId:string, sequence:number, raw:unknown,
+    organizationId?:string):Promise<'NEW'|'HISTORICAL'|'REPLAY'|'PENDING'> {
     if (!Number.isSafeInteger(sequence)||sequence<0||!transactionId) {
       throw new Ocpp201SequenceRejectedError('Invalid OCPP 2.0.1 sequence');
     }
     const fingerprint=canonicalOcppFingerprint(raw);
     const legacyHash=createHash('sha256').update(JSON.stringify(raw)).digest('hex');
     const audited=await this.prisma.withPlatformTransaction(tx=>tx.chargerEvent.findMany({
-      where:{charging_device_id:deviceId,action:'TransactionEvent',direction:'IN',
-        processing_status:{in:['PROCESSED','REJECTED']},
+      where:{charging_device_id:deviceId,
+        ...(organizationId?{organization_id:organizationId}:{}),
+        action:'TransactionEvent',direction:'IN',
+        processing_status:{in:['PENDING','PROCESSED','REJECTED']},
         AND:[{payload:{path:['frame','transactionInfo','transactionId'],equals:transactionId}},
           {payload:{path:['frame','seqNo'],equals:sequence}}]},
-      select:{payload:true},take:2,
+      select:{payload:true,processing_status:true},take:2,
     }));
     if(audited.length){
       if(audited.length!==1)throw new Ocpp201SequenceRejectedError('Ambiguous sequence evidence');
       const stored=audited[0]!.payload as {fingerprint?:string;canonicalFingerprint?:string};
-      if(stored.canonicalFingerprint===fingerprint || stored.fingerprint===legacyHash)return 'REPLAY';
+      if(stored.canonicalFingerprint===fingerprint || stored.fingerprint===legacyHash)
+        return audited[0]!.processing_status==='PENDING'?'PENDING':'REPLAY';
       throw new Ocpp201SequenceRejectedError('Sequence reused with changed evidence');
     }
     const row=await this.prisma.withPlatformTransaction(tx =>
@@ -79,7 +82,7 @@ export class Ocpp201SequenceService {
     });
     if (!rows.length) {
       const state=await this.check(deviceId,transactionId,sequence,raw);
-      if(state!=='REPLAY' && state!=='HISTORICAL')
+      if(state!=='REPLAY' && state!=='HISTORICAL' && state!=='PENDING')
         throw new Ocpp201SequenceRejectedError('Sequence race lost');
     }
   }
@@ -88,6 +91,7 @@ export class Ocpp201SequenceService {
     Promise<{response:Record<string,unknown>;callError?:{code:string;description:string}}>{
     const event=await this.prisma.withPlatformTransaction(tx=>tx.chargerEvent.findFirst({
       where:{charging_device_id:deviceId,action:'TransactionEvent',direction:'IN',
+        processing_status:{in:['PROCESSED','REJECTED']},
         AND:[{payload:{path:['frame','transactionInfo','transactionId'],equals:transactionId}},
           {payload:{path:['frame','seqNo'],equals:sequence}}]},
       select:{payload:true,processing_status:true},

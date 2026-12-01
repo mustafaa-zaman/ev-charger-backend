@@ -120,7 +120,48 @@ try {
     assert.equal(await sequences.check(device,'seq-fixture',1,raw1),'HISTORICAL');
     assert.equal(await sequences.check(device,'seq-fixture',3,
       {...raw1,seqNo:3}),'NEW');
+    const pendingDevice=randomUUID(),pendingTx='concurrent-pending-fixture';
+    await owner.query(`INSERT INTO charging_devices(id,organization_id,station_id,
+      protocol_version,charge_point_identity,connection_status)
+      VALUES($1,$2,$3,'2.0.1',$4,'DISCONNECTED')`,
+      [pendingDevice,org,station,`pending-${pendingDevice}`]);
+    const { OcppTransactionRepository,UnmatchedTransactionEvidenceError } =
+      await import('../dist/modules/ocpp/ocpp-transaction.repository.js');
+    const pendingRepository=new OcppTransactionRepository(prisma);
+    const pendingIdentity={id:pendingDevice,organizationId:org,version:'2.0.1' as const};
+    const pendingRaw={eventType:'Updated',timestamp:new Date().toISOString(),
+      triggerReason:'MeterValuePeriodic',seqNo:1,
+      transactionInfo:{transactionId:pendingTx},
+      idToken:{idToken:'private-test-token',type:'Central'}};
+    assert.deepEqual(await Promise.all([
+      pendingRepository.stageUnmatched201(pendingIdentity,'concurrent-a',pendingRaw,pendingTx),
+      pendingRepository.stageUnmatched201(pendingIdentity,'concurrent-b',pendingRaw,pendingTx),
+    ]),[true,true]);
+    assert.equal(await sequences.check(pendingDevice,pendingTx,1,pendingRaw,org),'PENDING');
+    assert.equal(await pendingRepository.stageUnmatched201(pendingIdentity,
+      'concurrent-a',pendingRaw,pendingTx),true);
+    const reordered={idToken:pendingRaw.idToken,transactionInfo:pendingRaw.transactionInfo,
+      seqNo:1,triggerReason:pendingRaw.triggerReason,timestamp:pendingRaw.timestamp,
+      eventType:pendingRaw.eventType};
+    assert.equal(await pendingRepository.stageUnmatched201(pendingIdentity,
+      'concurrent-reordered',reordered,pendingTx),true);
+    await sequences.record(pendingDevice,pendingTx,1,pendingRaw);
+    const pendingNext={...pendingRaw,seqNo:2};
+    assert.equal(await pendingRepository.stageUnmatched201(pendingIdentity,
+      'concurrent-next',pendingNext,pendingTx),true);
+    await sequences.record(pendingDevice,pendingTx,2,pendingNext);
+    await assert.rejects(sequences.check(pendingDevice,pendingTx,1,
+      {...pendingRaw,triggerReason:'EVDetected'},org),Ocpp201SequenceRejectedError);
+    await assert.rejects(pendingRepository.stageUnmatched201(pendingIdentity,
+      'concurrent-conflict',{...pendingRaw,triggerReason:'EVDetected'},pendingTx),
+      UnmatchedTransactionEvidenceError);
+    const staged=await owner.query(`SELECT payload,processing_status FROM charger_events
+      WHERE charging_device_id=$1 AND action='TransactionEvent'`,[pendingDevice]);
+    assert.equal(staged.rows.length,2);
+    assert.ok(staged.rows.every(row=>row.processing_status==='PENDING'));
+    assert.ok(staged.rows.every(row=>!JSON.stringify(row.payload).includes('private-test-token')));
     console.log('PASS OCPP 2.0.1 durable seqNo, replay fingerprint and unseen historical frames');
+    console.log('PASS concurrent pending sequence deduplication, canonical replay and protected token audit');
     console.log('PASS Postgres multi-owner lease collision, epoch fencing, stale release, recovery and races');
   } finally {
     await prisma.onApplicationShutdown();

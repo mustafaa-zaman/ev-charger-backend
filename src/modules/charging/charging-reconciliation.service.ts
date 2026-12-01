@@ -1,7 +1,6 @@
 import { Injectable } from '@nestjs/common';
-import { Prisma } from '../../generated/prisma/client.js';
 import { PrismaService } from '../../database/prisma.service.js';
-import { MAX_METER_CLOCK_SKEW_MS } from '../ocpp/transaction-evidence.js';
+import { boundarySampleWithinEvent, MAX_METER_CLOCK_SKEW_MS } from '../ocpp/transaction-evidence.js';
 
 /**
  * Produces a durable operator reconciliation signal for stalled sessions.
@@ -248,20 +247,23 @@ export class ChargingReconciliationService {
           {measured_at:'asc'},{id:'asc'},
         ]});
         const candidatesFor=(context:'Transaction.Begin'|'Transaction.End')=>{
+          const boundaryAt=context==='Transaction.Begin'?session.started_at!:session.stopped_at!;
           const eligible=meters.filter(m=>m.context===context &&
             m.raw_event_id!==null &&
             (m.source_protocol==='2.0.1'||m.source_protocol==='OCPP_2_0_1') &&
-            m.measured_at.getTime()>=session.started_at!.getTime()-MAX_METER_CLOCK_SKEW_MS &&
-            m.measured_at.getTime()<=session.stopped_at!.getTime()+MAX_METER_CLOCK_SKEW_MS &&
+            boundarySampleWithinEvent(m.measured_at,boundaryAt) &&
             m.value.gte(0));
-          const distinct=[...new Set(eligible.map(m=>m.value.toString()))];
-          return distinct.length===1?new Prisma.Decimal(distinct[0]!):null;
+          const distinct=[...new Set(eligible.map(m=>
+            `${m.measured_at.getTime()}:${m.value.toString()}`))];
+          return distinct.length===1?eligible[0]!:null;
         };
-        const start=missingStart?candidatesFor('Transaction.Begin'):
-          session.start_meter_wh;
-        const end=missingEnd?candidatesFor('Transaction.End'):
-          session.end_meter_wh;
+        const opening=missingStart?candidatesFor('Transaction.Begin'):null;
+        const closing=missingEnd?candidatesFor('Transaction.End'):null;
+        const start=missingStart?opening?.value??null:session.start_meter_wh;
+        const end=missingEnd?closing?.value??null:session.end_meter_wh;
         if(start===null || end===null || end.lt(start))return false;
+        if((closing?.measured_at??session.stopped_at) <
+            (opening?.measured_at??session.started_at))return false;
         if(meters.some(m=>m.value.lt(start) || m.value.gt(end) ||
           m.measured_at.getTime()<session.started_at!.getTime()-MAX_METER_CLOCK_SKEW_MS ||
           m.measured_at.getTime()>session.stopped_at!.getTime()+MAX_METER_CLOCK_SKEW_MS))return false;

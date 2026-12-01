@@ -3,7 +3,7 @@ import { Prisma } from '../../generated/prisma/client.js';
 import { PrismaService } from '../../database/prisma.service.js';
 import { sanitizedOcppAudit } from './ocpp-audit.js';
 import type { ChargerIdentity } from './ocpp.types.js';
-import { MAX_METER_CLOCK_SKEW_MS, type PhysicalMeterSample } from './transaction-evidence.js';
+import { boundarySampleWithinEvent, MAX_METER_CLOCK_SKEW_MS, type PhysicalMeterSample } from './transaction-evidence.js';
 
 export class UnmatchedTransactionEvidenceError extends Error {}
 
@@ -24,6 +24,9 @@ export class OcppTransactionRepository {
    * the pre-authorized session. A wrong port on an existing transaction is not staged. */
   async stageUnmatched201(identity:ChargerIdentity,messageId:string,raw:unknown,
     transactionId:string):Promise<boolean>{
+    const seqNo=(raw as {seqNo?:unknown})?.seqNo;
+    if(!Number.isSafeInteger(seqNo) || (seqNo as number)<0)
+      throw new UnmatchedTransactionEvidenceError('Invalid pending sequence');
     return this.prisma.withPlatformTransaction(async tx=>{
       const owned=await tx.chargingSession.findFirst({where:{
         charging_device_id:identity.id,organization_id:identity.organizationId,
@@ -31,11 +34,27 @@ export class OcppTransactionRepository {
       },select:{id:true}});
       if(owned)return false;
       await tx.$queryRaw`SELECT 1 FROM (SELECT pg_advisory_xact_lock(
-        hashtextextended(${identity.id+':pending201:'+messageId},0))) AS locked`;
-      const prior=await tx.chargerEvent.findFirst({where:{
-        charging_device_id:identity.id,action:'TransactionEvent',message_id:messageId,direction:'IN',
-      },select:{payload:true,processing_status:true}});
+        hashtextextended(${identity.organizationId+':'+identity.id+':pending201:'+transactionId+':'+seqNo},0))) AS locked`;
       const audit=sanitizedOcppAudit(raw) as {fingerprint:string;canonicalFingerprint:string};
+      const sequenceRows=await tx.chargerEvent.findMany({where:{
+        organization_id:identity.organizationId,charging_device_id:identity.id,
+        action:'TransactionEvent',direction:'IN',
+        AND:[{payload:{path:['frame','transactionInfo','transactionId'],equals:transactionId}},
+          {payload:{path:['frame','seqNo'],equals:seqNo as number}}],
+      },select:{payload:true,processing_status:true},take:2});
+      if(sequenceRows.length){
+        if(sequenceRows.length!==1)
+          throw new UnmatchedTransactionEvidenceError('Ambiguous pending sequence');
+        const previous=sequenceRows[0]!.payload as {canonicalFingerprint?:string;fingerprint?:string};
+        if(previous.canonicalFingerprint!==audit.canonicalFingerprint &&
+            previous.fingerprint!==audit.fingerprint)
+          throw new UnmatchedTransactionEvidenceError('Pending sequence payload conflict');
+        return sequenceRows[0]!.processing_status==='PENDING';
+      }
+      const prior=await tx.chargerEvent.findFirst({where:{
+        organization_id:identity.organizationId,charging_device_id:identity.id,
+        action:'TransactionEvent',message_id:messageId,direction:'IN',
+      },select:{payload:true,processing_status:true}});
       if(prior){
         const original=prior.payload as {canonicalFingerprint?:string;fingerprint?:string};
         if(original.canonicalFingerprint!==audit.canonicalFingerprint &&
@@ -331,8 +350,8 @@ export class OcppTransactionRepository {
               'Energy.Active.Import.Register')?.context;
           if(!['Transaction.Begin','Transaction.End'].includes(context??'') ||
             !current.started_at || !current.stopped_at ||
-            sample.reportedAt.getTime()<current.started_at.getTime()-MAX_METER_CLOCK_SKEW_MS ||
-            sample.reportedAt.getTime()>current.stopped_at.getTime()+MAX_METER_CLOCK_SKEW_MS) {
+            !boundarySampleWithinEvent(sample.reportedAt,
+              context==='Transaction.Begin'?current.started_at:current.stopped_at)) {
             throw new UnmatchedTransactionEvidenceError(
               'Late readings require explicit, in-session transaction boundary evidence');
           }

@@ -379,14 +379,41 @@ try {
     [extra201Sessions.slice(3)]);
   const pendingStartAt=new Date(Date.now()-1000).toISOString();
   const pendingUpdateAt=new Date().toISOString();
-  assert.equal((await exchange(v201,[2,'pending-update-201','TransactionEvent',{
+  const pendingUpdate201={
     eventType:'Updated',timestamp:pendingUpdateAt,triggerReason:'MeterValuePeriodic',seqNo:1,
     transactionInfo:{transactionId:'tx-pending-201'},evse:{id:3,connectorId:1},
     meterValue:[{timestamp:pendingUpdateAt,sampledValue:[{value:900}]}],
-  }]))[0],3);
+  };
+  assert.equal((await exchange(v201,[2,'pending-update-201','TransactionEvent',
+    pendingUpdate201]))[0],3);
   assert.equal((await owner.query(`SELECT processing_status FROM charger_events
     WHERE charging_device_id=$1 AND message_id='pending-update-201'`,[device201]))
     .rows[0].processing_status,'PENDING');
+  for(const [messageId,body] of [
+    ['pending-update-201',pendingUpdate201],
+    ['pending-update-second-id-201',pendingUpdate201],
+    ['pending-update-reordered-201',{
+      meterValue:pendingUpdate201.meterValue,evse:pendingUpdate201.evse,
+      transactionInfo:pendingUpdate201.transactionInfo,seqNo:1,
+      triggerReason:'MeterValuePeriodic',timestamp:pendingUpdateAt,eventType:'Updated',
+    }],
+  ] as const){
+    assert.deepEqual(await exchange(v201,[2,messageId,'TransactionEvent',body]),
+      [3,messageId,{}]);
+  }
+  const pendingSecond201={...pendingUpdate201,seqNo:2,meterValue:undefined};
+  assert.deepEqual(await exchange(v201,[2,'pending-second-seq-201','TransactionEvent',
+    pendingSecond201]),[3,'pending-second-seq-201',{}]);
+  assert.equal((await exchange(v201,[2,'pending-conflict-201','TransactionEvent',{
+    ...pendingUpdate201,meterValue:[{timestamp:pendingUpdateAt,
+      sampledValue:[{value:901}]}],
+  }]))[2],'PropertyConstraintViolation');
+  assert.equal((await owner.query(`SELECT count(*)::int AS count FROM charger_events
+    WHERE charging_device_id=$1 AND action='TransactionEvent'
+      AND payload #>> '{frame,transactionInfo,transactionId}'='tx-pending-201'
+      AND payload #>> '{frame,seqNo}'='1'`,[device201])).rows[0].count,1);
+  assert.equal((await owner.query(`SELECT count(*)::int AS count FROM meter_values
+    WHERE charging_session_id=$1`,[extra201Sessions[0]])).rows[0].count,0);
   assert.equal((await exchange(v201,[2,'pending-start-201','TransactionEvent',{
     eventType:'Started',timestamp:pendingStartAt,triggerReason:'RemoteStart',seqNo:0,
     transactionInfo:{transactionId:'tx-pending-201'},evse:{id:3,connectorId:1},
@@ -403,7 +430,7 @@ try {
     WHERE charging_session_id=$1`,[extra201Sessions[0]])).rows[0].count,2);
   assert.deepEqual((await exchange(v201,[2,'cross-token-updated-201','TransactionEvent',{
     eventType:'Updated',timestamp:new Date().toISOString(),
-    triggerReason:'MeterValuePeriodic',seqNo:2,
+    triggerReason:'MeterValuePeriodic',seqNo:3,
     transactionInfo:{transactionId:'tx-pending-201'},evse:{id:3,connectorId:1},
     idToken:{idToken:extra201Tokens[1]!,type:'Central'},
   }]))[2],{idTokenInfo:{status:'Invalid'}});
@@ -417,6 +444,13 @@ try {
       sampledValue:[{value:150075,context:'Transaction.End',
         unitOfMeasure:{unit:'Wh',multiplier:-2}}]}],
   }]))[0],3);
+  assert.deepEqual(await exchange(v201,[2,'pending-end-replay-201','TransactionEvent',{
+    eventType:'Ended',timestamp:pendingEndAt,triggerReason:'EVDeparted',seqNo:1,
+    transactionInfo:{transactionId:'tx-ended-before-start-201'},evse:{id:4,connectorId:1},
+    meterValue:[{timestamp:pendingEndAt,
+      sampledValue:[{value:150075,context:'Transaction.End',
+        unitOfMeasure:{unit:'Wh',multiplier:-2}}]}],
+  }]),[3,'pending-end-replay-201',{}]);
   assert.equal((await exchange(v201,[2,'pending-end-start-201','TransactionEvent',{
     eventType:'Started',timestamp:pendingStartAt,triggerReason:'RemoteStart',seqNo:0,
     transactionInfo:{transactionId:'tx-ended-before-start-201'},evse:{id:4,connectorId:1},
@@ -720,6 +754,27 @@ try {
     'TransactionEvent',update201]))[0],3);
   assert.equal((await owner.query(`SELECT count(*)::int AS count FROM meter_values
     WHERE charging_session_id=$1`,[session201])).rows[0].count,4);
+  await owner.query("UPDATE charging_sessions SET status='START_REQUESTED' WHERE id=$1",
+    [extra201Sessions[4]]);
+  const skewStartedAt=new Date().toISOString();
+  assert.equal((await exchange(resumed201,[2,'skew-start-201','TransactionEvent',{
+    eventType:'Started',timestamp:skewStartedAt,triggerReason:'RemoteStart',seqNo:0,
+    transactionInfo:{transactionId:'tx-skew-boundary-201'},evse:{id:7,connectorId:1},
+    idToken:{idToken:extra201Tokens[4]!,type:'Central'},
+  }]))[0],3);
+  const skewEndedAt=new Date().toISOString();
+  assert.equal((await exchange(resumed201,[2,'skew-end-201','TransactionEvent',{
+    eventType:'Ended',timestamp:skewEndedAt,triggerReason:'EVDeparted',seqNo:1,
+    transactionInfo:{transactionId:'tx-skew-boundary-201'},evse:{id:7,connectorId:1},
+    meterValue:[{timestamp:new Date(Date.now()-60*60_000).toISOString(),
+      sampledValue:[{value:2000,context:'Transaction.End'}]}],
+  }]))[2],'PropertyConstraintViolation');
+  const skewSession=(await owner.query(`SELECT status,energy_kwh FROM charging_sessions
+    WHERE id=$1`,[extra201Sessions[4]])).rows[0];
+  assert.equal(skewSession.status,'COMPLETED');
+  assert.equal(skewSession.energy_kwh,null);
+  assert.equal((await owner.query(`SELECT count(*)::int AS n FROM invoices
+    WHERE charging_session_id=$1`,[extra201Sessions[4]])).rows[0].n,0);
   console.log('PASS 2.0.1 multi-connector Updated correlation, duplicate replay and reconnect');
   const closed = Promise.all([once(replacement,'close'),once(resumed201,'close')]);
   replacement.close(); resumed201.close();

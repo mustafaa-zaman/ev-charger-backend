@@ -288,10 +288,15 @@ export class OcppGatewayService implements OnModuleDestroy {
             const evidence = normalizeTransactionEvent201(
               frame.payload as Parameters<typeof normalizeTransactionEvent201>[0]);
             const state=await this.sequences.check(identity.id,evidence.transactionId,
-              evidence.sequenceNumber,frame.payload);
+              evidence.sequenceNumber,frame.payload,identity.organizationId);
             let transactionResponse:Record<string,unknown>={};
             let replayError:{code:string;description:string}|undefined;
-            if (state!=='REPLAY') {
+            if(state==='PENDING'){
+              // The original frame has only been durably staged. Its empty
+              // acknowledgement is not a completed physical outcome.
+              await this.sequences.record(identity.id,evidence.transactionId,
+                evidence.sequenceNumber,frame.payload);
+            }else if (state!=='REPLAY') {
               try {
                 if (evidence.eventType !== 'Updated') {
                   transactionResponse=await this.lifecycle.event201(identity, frame.messageId,

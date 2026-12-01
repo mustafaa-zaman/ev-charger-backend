@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
-  energyWh, InvalidMeterEvidenceError, normalizeMeterValues16, normalizeMeterValues201,
+  boundarySampleWithinEvent, energyWh, InvalidMeterEvidenceError, normalizeMeterValues16, normalizeMeterValues201,
   normalizeTransactionEvent201, transactionBoundary201,
 } from '../src/modules/ocpp/transaction-evidence.js';
 
@@ -80,6 +80,13 @@ test('transaction boundary timestamps allow bounded skew and offline history',()
   const offline=new Date('2026-01-01T00:00:00Z');
   assert.ok(transactionBoundary201([{reportedAt:offline,meterWh:energyWh('1'),
     context:'Transaction.Begin'}],'Started',offline));
+  const start=new Date('2026-01-01T10:00:00Z');
+  const stop=new Date('2026-01-01T12:00:00Z');
+  assert.equal(boundarySampleWithinEvent(new Date('2026-01-01T10:04:00Z'),start),true);
+  assert.equal(boundarySampleWithinEvent(new Date('2026-01-01T11:56:00Z'),stop),true);
+  assert.equal(boundarySampleWithinEvent(new Date('2026-01-01T11:00:00Z'),start),false);
+  assert.equal(boundarySampleWithinEvent(new Date('2026-01-01T11:00:00Z'),stop),false);
+  assert.equal(boundarySampleWithinEvent(new Date('2026-01-01T10:00:00Z'),start),true);
 });
 
 test('2.0.1 TransactionEvent extracts stable transaction, sequence and meter evidence', () => {
