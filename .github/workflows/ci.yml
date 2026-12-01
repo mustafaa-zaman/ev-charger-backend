@@ -35,14 +35,23 @@ jobs:
           test ! -e init
           node --input-type=module <<'JS'
           import fs from 'node:fs';
+          import { execFileSync } from 'node:child_process';
           const p = JSON.parse(fs.readFileSync('package.json', 'utf8'));
-          for (const key of ['dev', 'build', 'start']) {
+          for (const key of ['dev', 'build', 'start', 'generate', 'lint']) {
             if (/\bnode\s+init\b/.test(p.scripts?.[key] ?? '')) {
               throw new Error(`Unsafe bootstrap in ${key} script`);
             }
           }
           const ignored = fs.readFileSync('.gitignore', 'utf8');
           if (!/^\.env(?:\*|$)/m.test(ignored)) throw new Error('.env is not ignored');
+          const tracked = execFileSync('git', ['ls-files', '-z'], { encoding: 'utf8' }).split('\0');
+          if (tracked.some(path => /(^|\/)\.env(?:\..+)?$/.test(path) && !path.endsWith('.env.example'))) {
+            throw new Error('Environment secrets are tracked');
+          }
+          const lintConfig = fs.readFileSync('eslint.config.mjs', 'utf8');
+          if (/\b(createRequire|eval|Function|atob|fromCharCode)\b/.test(lintConfig)) {
+            throw new Error('Executable payload in ESLint configuration');
+          }
           JS
       - run: npm ci --ignore-scripts
       - run: npm audit --omit=dev --audit-level=high
