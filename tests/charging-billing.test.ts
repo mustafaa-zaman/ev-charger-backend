@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { Prisma } from '../src/generated/prisma/client.js';
 import { quoteChargingSession, ChargingBillingError } from '../src/modules/charging/charging-billing.js';
 
 test('billing quotes exact Wh with explicit step units and never floats billing money', () => {
@@ -37,4 +38,20 @@ test('billing rejects ambiguous, negative or unsupported pricing inputs', () => 
   assert.throws(()=>quote(1n,0,'1'),ChargingBillingError);
   assert.throws(()=>quote(1n,1,'-1'),ChargingBillingError);
   assert.throws(()=>quote(1n,1,'1.0000001'),ChargingBillingError);
+});
+
+test('fractional registers bill their exact difference with original Wh step rounding',()=>{
+  const component={type:'ENERGY' as const,unit:'KWH' as const,stepSizeWh:10,
+    pricePerUnit:'8',taxRateFraction:'0',taxInclusive:false};
+  const bill=(start:string,end:string)=>quoteChargingSession({currency:'INR',
+    energyWh:new Prisma.Decimal(end).minus(start),durationSeconds:0n,
+    components:[component]});
+  assert.equal(bill('1000.5','6000.5').lines[0]!.quantity,'5');
+  assert.equal(bill('1000.5','6000.5').grandTotal,'40.000000');
+  assert.equal(bill('1000.25','1000.75').lines[0]!.quantity,'0.01');
+  assert.equal(bill('1000.5','1000.5').grandTotal,'0.000000');
+  assert.throws(()=>bill('1000.5','1000.499'),ChargingBillingError);
+  assert.throws(()=>quoteChargingSession({currency:'INR',
+    energyWh:new Prisma.Decimal('0.0001'),durationSeconds:0n,components:[component]}),
+  ChargingBillingError);
 });

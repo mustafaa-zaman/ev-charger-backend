@@ -67,6 +67,21 @@ test('2.0.1 boundary selection uses context, not array order or phase registers'
   assert.equal(normalized.samples[0]!.context,'Transaction.Begin');
 });
 
+test('transaction boundary timestamps allow bounded skew and offline history',()=>{
+  const at=new Date(Date.now()-60_000);
+  const sample=(offset:number)=>[{reportedAt:new Date(at.getTime()+offset),
+    meterWh:energyWh('1000'),context:'Transaction.Begin'}];
+  assert.ok(transactionBoundary201(sample(-4*60_000),'Started',at));
+  assert.ok(transactionBoundary201(sample(4*60_000),'Started',at));
+  assert.throws(()=>transactionBoundary201(sample(-6*60_000),'Started',at),
+    InvalidMeterEvidenceError);
+  assert.throws(()=>transactionBoundary201(sample(6*60_000),'Started',at),
+    InvalidMeterEvidenceError);
+  const offline=new Date('2026-01-01T00:00:00Z');
+  assert.ok(transactionBoundary201([{reportedAt:offline,meterWh:energyWh('1'),
+    context:'Transaction.Begin'}],'Started',offline));
+});
+
 test('2.0.1 TransactionEvent extracts stable transaction, sequence and meter evidence', () => {
   const event = normalizeTransactionEvent201({
     eventType: 'Updated', timestamp: '2026-11-23T00:00:00Z', triggerReason: 'MeterValuePeriodic',

@@ -2,6 +2,7 @@
 // Call only after OCPP schema validation; never infer physical charging from a command ACK.
 import { Prisma } from '../../generated/prisma/client.js';
 export class InvalidMeterEvidenceError extends Error {}
+export const MAX_METER_CLOCK_SKEW_MS=5*60*1000;
 
 export interface PhysicalMeterSample {
   reportedAt: Date;
@@ -24,11 +25,16 @@ export interface TransactionEvent201Evidence {
 
 /** Only explicit cumulative transaction-boundary registers can price a session. */
 export function transactionBoundary201(samples: PhysicalMeterSample[],
-  eventType: 'Started' | 'Ended'): PhysicalMeterSample | undefined {
+  eventType: 'Started' | 'Ended',eventAt?:Date): PhysicalMeterSample | undefined {
   const context = eventType === 'Started' ? 'Transaction.Begin' : 'Transaction.End';
   const matching = samples.filter(sample => sample.context === context);
   if (!matching.length) return undefined;
   const first = matching[0]!;
+  if(eventAt && (Math.abs(first.reportedAt.getTime()-eventAt.getTime())>
+      MAX_METER_CLOCK_SKEW_MS ||
+      first.reportedAt.getTime()>Date.now()+MAX_METER_CLOCK_SKEW_MS)){
+    throw new InvalidMeterEvidenceError('Transaction boundary timestamp is inconsistent');
+  }
   if (matching.some(sample => !sample.meterWh.eq(first.meterWh) ||
       sample.reportedAt.getTime() !== first.reportedAt.getTime())) {
     throw new InvalidMeterEvidenceError('Conflicting transaction boundary registers');

@@ -3,7 +3,7 @@ import { Prisma } from '../../generated/prisma/client.js';
 import { PrismaService } from '../../database/prisma.service.js';
 import { sanitizedOcppAudit } from './ocpp-audit.js';
 import type { ChargerIdentity } from './ocpp.types.js';
-import type { PhysicalMeterSample } from './transaction-evidence.js';
+import { MAX_METER_CLOCK_SKEW_MS, type PhysicalMeterSample } from './transaction-evidence.js';
 
 export class UnmatchedTransactionEvidenceError extends Error {}
 
@@ -35,9 +35,11 @@ export class OcppTransactionRepository {
       const prior=await tx.chargerEvent.findFirst({where:{
         charging_device_id:identity.id,action:'TransactionEvent',message_id:messageId,direction:'IN',
       },select:{payload:true,processing_status:true}});
-      const audit=sanitizedOcppAudit(raw) as {fingerprint:string};
+      const audit=sanitizedOcppAudit(raw) as {fingerprint:string;canonicalFingerprint:string};
       if(prior){
-        if((prior.payload as {fingerprint?:string}).fingerprint!==audit.fingerprint)
+        const original=prior.payload as {canonicalFingerprint?:string;fingerprint?:string};
+        if(original.canonicalFingerprint!==audit.canonicalFingerprint &&
+            original.fingerprint!==audit.fingerprint)
           throw new UnmatchedTransactionEvidenceError('Pending event replay conflict');
         return prior.processing_status==='PENDING';
       }
@@ -53,6 +55,7 @@ export class OcppTransactionRepository {
 
   async pending201(identity:ChargerIdentity,transactionId:string):Promise<Array<{
     id:string;messageId:string;frame:Record<string,unknown>;seqNo:number;
+    canonicalFingerprint:string;tokenHash?:string;tokenType?:string;
   }>>{
     const rows=await this.prisma.withPlatformTransaction(tx=>tx.$queryRaw<Array<{
       id:string;message_id:string|null;payload:unknown;
@@ -68,10 +71,16 @@ export class OcppTransactionRepository {
           AND o.occurred_at>now()-interval '5 minutes')
       ORDER BY e.received_at,e.id LIMIT 100`);
     return rows.flatMap(row=>{
-      const frame=(row.payload as {frame?:Record<string,unknown>}).frame;
+      const audit=row.payload as {frame?:Record<string,unknown>;
+        canonicalFingerprint?:string;credential?:{tokenHash:string;tokenType:string}};
+      const frame=audit.frame;
       const seqNo=frame?.seqNo;
-      return row.message_id && frame && typeof seqNo==='number' ?
-        [{id:row.id,messageId:row.message_id,frame,seqNo}]:[];
+      return row.message_id && frame && typeof seqNo==='number' &&
+        audit.canonicalFingerprint ?
+        [{id:row.id,messageId:row.message_id,frame,seqNo,
+          canonicalFingerprint:audit.canonicalFingerprint,
+          ...(audit.credential?.tokenHash?{tokenHash:audit.credential.tokenHash,
+            tokenType:audit.credential.tokenType}:{})}]:[];
     }).sort((a,b)=>a.seqNo-b.seqNo);
   }
 
@@ -80,7 +89,7 @@ export class OcppTransactionRepository {
   }>>{
     return this.prisma.withPlatformTransaction(tx=>tx.$queryRaw<Array<{
       id:string;organizationId:string;transactionId:string;
-    }>>`SELECT DISTINCT e.charging_device_id AS id,e.organization_id AS "organizationId",
+    }>>`SELECT e.charging_device_id AS id,e.organization_id AS "organizationId",
         e.payload #>> '{frame,transactionInfo,transactionId}' AS "transactionId"
       FROM charger_events e JOIN charging_sessions s
         ON s.charging_device_id=e.charging_device_id
@@ -93,6 +102,10 @@ export class OcppTransactionRepository {
           o.aggregate_type='CHARGER_EVENT' AND o.aggregate_id=e.id
           AND o.event_type='OCPP_PENDING_DEFERRED'
           AND o.occurred_at>now()-interval '5 minutes')
+      GROUP BY e.charging_device_id,e.organization_id,
+        e.payload #>> '{frame,transactionInfo,transactionId}'
+      ORDER BY min(e.received_at),e.charging_device_id,
+        e.payload #>> '{frame,transactionInfo,transactionId}'
       LIMIT ${limit}`);
   }
 
@@ -144,7 +157,9 @@ export class OcppTransactionRepository {
       if(previous){
         if(fromPending){
           if(previous.processing_status==='PENDING')await tx.chargerEvent.update({
-            where:{id:previous.id},data:{processing_status:'PROCESSED',processed_at:new Date(),error:null},
+            where:{id:previous.id},data:{processing_status:'PROCESSED',processed_at:new Date(),
+              payload:{...(previous.payload as Record<string,unknown>),response} as Prisma.InputJsonValue,
+              error:null},
           });
           return;
         }
@@ -305,6 +320,8 @@ export class OcppTransactionRepository {
         timestamp:string;sampledValue:Array<{context?:string;measurand?:string}>
       }>}).meterValue??[];
       for (const sample of ordered) {
+        if(sample.reportedAt.getTime()>Date.now()+MAX_METER_CLOCK_SKEW_MS)
+          throw new UnmatchedTransactionEvidenceError('Future-dated meter sample');
         if(completed){
           // A late frame cannot be interpreted as a closing register just
           // because it happens to be the latest reading. Only explicit
@@ -314,7 +331,8 @@ export class OcppTransactionRepository {
               'Energy.Active.Import.Register')?.context;
           if(!['Transaction.Begin','Transaction.End'].includes(context??'') ||
             !current.started_at || !current.stopped_at ||
-            sample.reportedAt < current.started_at || sample.reportedAt > current.stopped_at) {
+            sample.reportedAt.getTime()<current.started_at.getTime()-MAX_METER_CLOCK_SKEW_MS ||
+            sample.reportedAt.getTime()>current.stopped_at.getTime()+MAX_METER_CLOCK_SKEW_MS) {
             throw new UnmatchedTransactionEvidenceError(
               'Late readings require explicit, in-session transaction boundary evidence');
           }
@@ -337,7 +355,9 @@ export class OcppTransactionRepository {
         previousBatch=sample;
       }
       const event = prior && fromPending ? await tx.chargerEvent.update({
-        where:{id:prior.id},data:{processing_status:'PROCESSED',processed_at:new Date(),error:null},
+        where:{id:prior.id},data:{processing_status:'PROCESSED',processed_at:new Date(),
+          payload:{...(prior.payload as Record<string,unknown>),response} as Prisma.InputJsonValue,
+          error:null},
       }) : await tx.chargerEvent.create({ data: {
         organization_id: identity.organizationId, charging_device_id: identity.id,
         protocol_version: identity.version, action, message_id: messageId, direction: 'IN',

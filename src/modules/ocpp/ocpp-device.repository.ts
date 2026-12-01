@@ -78,7 +78,8 @@ export class OcppDeviceRepository {
   async recordTransaction(identity: ChargerIdentity, action:string,
     messageId:string, raw:unknown, fromPending=false,
     response:Record<string,unknown>={},status:'PROCESSED'|'REJECTED'='PROCESSED'):Promise<void> {
-    const protectedPayload={...(sanitizedOcppAudit(raw) as {fingerprint:string}),response};
+    const protectedPayload={...(sanitizedOcppAudit(raw) as {
+      fingerprint:string;canonicalFingerprint:string}),response};
     await this.prisma.withPlatformTransaction(async tx=>{
       await tx.$queryRaw`SELECT 1 FROM (
         SELECT pg_advisory_xact_lock(hashtextextended(
@@ -90,11 +91,14 @@ export class OcppDeviceRepository {
       if (old) {
         if(fromPending){
           if(old.processing_status==='PENDING')await tx.chargerEvent.update({where:{id:old.id},
-            data:{processing_status:'PROCESSED',processed_at:new Date(),error:null}});
+            data:{processing_status:status,processed_at:new Date(),
+              payload:{...(old.payload as Record<string,unknown>),response} as Prisma.InputJsonValue,
+              error:status==='REJECTED'?'INVALID_TRANSACTION_BOUNDARY':null}});
           return;
         }
-        const previous=old.payload as {fingerprint?:string};
-        if (previous.fingerprint!==protectedPayload.fingerprint)
+        const previous=old.payload as {fingerprint?:string;canonicalFingerprint?:string};
+        if (previous.canonicalFingerprint!==protectedPayload.canonicalFingerprint &&
+            previous.fingerprint!==protectedPayload.fingerprint)
           throw new Error('Raw OCPP event replay mismatch');
         return;
       }

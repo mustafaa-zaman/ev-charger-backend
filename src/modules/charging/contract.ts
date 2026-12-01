@@ -45,6 +45,9 @@ interface ChargerEvidenceBase {
   source: 'SIMULATOR' | 'OCPP_1_6J' | 'OCPP_2_0_1';
   /** Digest of the authenticated raw protocol request, never the credential itself. */
   requestFingerprint?: string;
+  sequenceNumber?: number;
+  protocolResponse?: Record<string,unknown>;
+  protocolCallError?: string;
 }
 
 export type ChargerEvidence =

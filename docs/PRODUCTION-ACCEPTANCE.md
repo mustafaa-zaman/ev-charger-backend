@@ -97,6 +97,25 @@ must be reviewed/merged manually, and must not be deployed automatically.
 
 ## Evidence to attach to the release approval
 
+### Historical execution incident review
+
+The current PR head has no root `init` file or `node init` package script.
+CI rejects their return, runs `npm ci --ignore-scripts`, checks tracked
+environment secrets and gates high-severity production dependency advisories.
+History shows the obfuscated `init` file and execution hooks were removed in
+`d7a088f`; an earlier removal also exists in repository history. Before that
+removal, `dev`, `build` and `start` invoked `node init`, so execution on a
+developer machine, CI runner or deployment that ran those commands is
+**possible**. The repository review does not prove whether it actually ran or
+whether any credential was exposed. No removed payload was executed during
+this review. The owner must inspect affected run/deployment logs and, if
+execution or exposure is confirmed, approve credential rotation and incident
+remediation. Do not rewrite history or destroy that evidence.
+
+The current automated checks and protocol fixture tests do not establish
+hardware interoperability, OCA certification, security incident closure or
+production readiness.
+
 Capture: exact PR head SHA + GitHub Actions URL; Postgres migration validation;
 two-instance WSS logs and TLS scanner output; replay/lease contention results;
 target charger make/model/firmware OCPP traces without secrets; accepted safety

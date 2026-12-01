@@ -290,6 +290,7 @@ export class OcppGatewayService implements OnModuleDestroy {
             const state=await this.sequences.check(identity.id,evidence.transactionId,
               evidence.sequenceNumber,frame.payload);
             let transactionResponse:Record<string,unknown>={};
+            let replayError:{code:string;description:string}|undefined;
             if (state!=='REPLAY') {
               try {
                 if (evidence.eventType !== 'Updated') {
@@ -297,8 +298,10 @@ export class OcppGatewayService implements OnModuleDestroy {
                     frame.payload as Parameters<OcppLifecycleService['event201']>[2]);
                 } else {
                   const token=(frame.payload as {idToken?:{idToken:string;type:string}}).idToken;
-                  const approved=token && await this.lifecycle.authorize(identity,
-                    {value:token.idToken,type:token.type});
+                  const approved=token && await this.lifecycle.authorizeTransaction(identity,
+                    evidence.transactionId,{value:token.idToken,type:token.type},
+                    new Date((frame.payload as {timestamp:string}).timestamp),
+                    evidence.evseNumericId,evidence.connectorNumber);
                   transactionResponse=token ? {idTokenInfo:{status:approved?'Accepted':'Invalid'}}:{};
                   if(evidence.samples.length) {
                   await this.transactions.recordMeterEvidence(identity,frame.messageId,
@@ -334,32 +337,40 @@ export class OcppGatewayService implements OnModuleDestroy {
               // A crash between them must heal the durable sequence on replay.
               await this.sequences.record(identity.id,evidence.transactionId,
                 evidence.sequenceNumber,frame.payload);
-              transactionResponse=await this.sequences.replayResponse(identity.id,
+              const replay=await this.sequences.replayOutcome(identity.id,
                 evidence.transactionId,evidence.sequenceNumber);
+              transactionResponse=replay.response;
+              replayError=replay.callError;
             }
-            const payload=transactionResponse;
-            this.schemas.validate(identity.version,frame.action,'Response',payload);
-            response=JSON.stringify([3,frame.messageId,payload]);
+            if(replayError){
+              response=JSON.stringify([4,frame.messageId,replayError.code,
+                replayError.description,{}]);
+            }else{
+              const payload=transactionResponse;
+              this.schemas.validate(identity.version,frame.action,'Response',payload);
+              response=JSON.stringify([3,frame.messageId,payload]);
+            }
           } else {
             response = JSON.stringify([4, frame.messageId, 'NotImplemented', 'Action is not implemented', {}]);
           }
         } catch (error) {
-          if(error instanceof InvalidMeterEvidenceError &&
-              ['MeterValues','TransactionEvent','StopTransaction','StartTransaction']
-                .includes(frame.action)){
-            try{
-              await this.devices.recordTransaction(identity,frame.action,frame.messageId,
-                frame.payload,false,{},'REJECTED');
-            }catch{
-              this.logger.error({message:'Invalid meter evidence audit failed',action:frame.action});
-            }
-          }
           const code = error instanceof OcppPayloadError ? 'FormationViolation' :
             error instanceof OcppUnsupportedActionError ? 'NotImplemented' :
               error instanceof InvalidStatusEvidenceError || error instanceof InvalidMeterEvidenceError ||
                 error instanceof UnmatchedTransactionEvidenceError ||
                 error instanceof OcppLifecycleRejectedError ||
                 error instanceof Ocpp201SequenceRejectedError ? 'PropertyConstraintViolation' : 'InternalError';
+          if(error instanceof InvalidMeterEvidenceError &&
+              ['MeterValues','TransactionEvent','StopTransaction','StartTransaction']
+                .includes(frame.action)){
+            try{
+              await this.devices.recordTransaction(identity,frame.action,frame.messageId,
+                frame.payload,false,{callError:{code,
+                  description:'Request could not be processed'}},'REJECTED');
+            }catch{
+              this.logger.error({message:'Invalid meter evidence audit failed',action:frame.action});
+            }
+          }
           if (code === 'InternalError') this.logger.error({ message: 'OCPP action failed',
             action: frame.action, errorType: error instanceof Error ? error.name : 'UnknownError' });
           response = JSON.stringify([4, frame.messageId, code, 'Request could not be processed', {}]);
@@ -401,6 +412,12 @@ export class OcppGatewayService implements OnModuleDestroy {
         const frame=pending.frame as Parameters<typeof normalizeTransactionEvent201>[0];
         const normalized=normalizeTransactionEvent201(frame);
         if(normalized.eventType==='Updated'){
+          const approved=pending.tokenHash && pending.tokenType &&
+            await this.lifecycle.authorizeTransactionDigest(identity,normalized.transactionId,
+              pending.tokenHash,pending.tokenType,new Date(frame.timestamp),
+              normalized.evseNumericId,normalized.connectorNumber);
+          const response=pending.tokenHash ?
+            {idTokenInfo:{status:approved?'Accepted':'Invalid'}}:{};
           if(normalized.samples.length)await this.transactions.recordMeterEvidence(identity,
             pending.messageId,'TransactionEvent',frame,{
               protocolTransactionId:normalized.transactionId,
@@ -409,11 +426,11 @@ export class OcppGatewayService implements OnModuleDestroy {
               ...(normalized.evseNumericId!==undefined?
                 {evseNumericId:normalized.evseNumericId}:{}),
               samples:normalized.samples,
-            },true);
+            },true,response);
           else await this.transactions.recordUnmetered201(identity,pending.messageId,frame,
-            normalized.transactionId,normalized.evseNumericId,normalized.connectorNumber,true);
+            normalized.transactionId,normalized.evseNumericId,normalized.connectorNumber,true,response);
         }else if(normalized.eventType==='Ended'){
-          await this.lifecycle.event201(identity,pending.messageId,frame,true);
+          await this.lifecycle.event201(identity,pending.messageId,frame,true,pending);
         }
       }catch(error){
         await this.transactions.deferPending201(pending.id);

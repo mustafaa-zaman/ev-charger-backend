@@ -61,12 +61,16 @@ function boundedQuantity(quantity: bigint, name: string): void {
 
 export function quoteChargingSession(input: {
   currency: string;
-  energyWh: bigint;
+  energyWh: bigint | Prisma.Decimal;
   durationSeconds: bigint;
   components: BillableComponent[];
 }): ChargingInvoiceQuote {
   if (!/^[A-Z]{3}$/.test(input.currency)) throw new ChargingBillingError('Invalid currency');
-  boundedQuantity(input.energyWh, 'energy');
+  const energyWh=new Decimal(input.energyWh.toString());
+  if (!energyWh.isFinite() || energyWh.lt(0) || energyWh.decimalPlaces()>3 ||
+      energyWh.gte('100000000000000')) {
+    throw new ChargingBillingError('Energy exceeds exact billing precision');
+  }
   boundedQuantity(input.durationSeconds, 'duration');
   if (!input.components.length || input.components.length > 20) {
     throw new ChargingBillingError('Tariff needs 1-20 supported components');
@@ -80,7 +84,9 @@ export function quoteChargingSession(input: {
     let unit: string;
     if (component.type === 'ENERGY') {
       unit = component.unit;
-      quantity = new Decimal(roundedQuantity(input.energyWh, component.stepSizeWh).toString()).div(1000);
+      if (!Number.isSafeInteger(component.stepSizeWh) || component.stepSizeWh<1)
+        throw new ChargingBillingError('Invalid tariff step size');
+      quantity = energyWh.div(component.stepSizeWh).ceil().mul(component.stepSizeWh).div(1000);
     } else if (component.type === 'TIME') {
       unit = component.unit;
       quantity = new Decimal(roundedQuantity(input.durationSeconds, component.stepSizeSeconds).toString()).div(60);

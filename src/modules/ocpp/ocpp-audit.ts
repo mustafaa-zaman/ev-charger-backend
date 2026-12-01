@@ -26,6 +26,13 @@ export function sanitizedOcppAudit(raw: unknown): Prisma.InputJsonValue {
         ? '[REDACTED]' : redact(v),
     ]));
   };
+  const token=(raw as {idToken?:unknown})?.idToken;
+  const credential=token && typeof token==='object' &&
+    typeof (token as {idToken?:unknown}).idToken==='string' &&
+    typeof (token as {type?:unknown}).type==='string' ?
+    {tokenHash:createHash('sha256').update((token as {idToken:string}).idToken).digest('hex'),
+      tokenType:(token as {type:string}).type} : undefined;
   return {fingerprint:digest,canonicalFingerprint:canonicalOcppFingerprint(raw),
+    ...(credential?{credential}:{}),
     frame:redact(raw)} as Prisma.InputJsonValue;
 }

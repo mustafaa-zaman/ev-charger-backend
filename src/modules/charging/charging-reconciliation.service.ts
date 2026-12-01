@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { Prisma } from '../../generated/prisma/client.js';
 import { PrismaService } from '../../database/prisma.service.js';
+import { MAX_METER_CLOCK_SKEW_MS } from '../ocpp/transaction-evidence.js';
 
 /**
  * Produces a durable operator reconciliation signal for stalled sessions.
@@ -222,7 +223,7 @@ export class ChargingReconciliationService {
               AND NOT EXISTS (SELECT 1 FROM meter_values newer
                 WHERE newer.charging_session_id=s.id
                   AND newer.created_at>deferred.occurred_at))
-        ORDER BY s.completed_at DESC,s.id DESC LIMIT ${limit}`);
+        ORDER BY s.completed_at ASC,s.id ASC LIMIT ${limit}`);
     let recovered=0;
     for(const candidate of candidates){
       const changed=await this.prisma.withPlatformTransaction(async tx=>{
@@ -250,8 +251,8 @@ export class ChargingReconciliationService {
           const eligible=meters.filter(m=>m.context===context &&
             m.raw_event_id!==null &&
             (m.source_protocol==='2.0.1'||m.source_protocol==='OCPP_2_0_1') &&
-            m.measured_at.getTime()>=session.started_at!.getTime() &&
-            m.measured_at.getTime()<=session.stopped_at!.getTime() &&
+            m.measured_at.getTime()>=session.started_at!.getTime()-MAX_METER_CLOCK_SKEW_MS &&
+            m.measured_at.getTime()<=session.stopped_at!.getTime()+MAX_METER_CLOCK_SKEW_MS &&
             m.value.gte(0));
           const distinct=[...new Set(eligible.map(m=>m.value.toString()))];
           return distinct.length===1?new Prisma.Decimal(distinct[0]!):null;
@@ -262,8 +263,8 @@ export class ChargingReconciliationService {
           session.end_meter_wh;
         if(start===null || end===null || end.lt(start))return false;
         if(meters.some(m=>m.value.lt(start) || m.value.gt(end) ||
-          m.measured_at < session.started_at! ||
-          m.measured_at > session.stopped_at!))return false;
+          m.measured_at.getTime()<session.started_at!.getTime()-MAX_METER_CLOCK_SKEW_MS ||
+          m.measured_at.getTime()>session.stopped_at!.getTime()+MAX_METER_CLOCK_SKEW_MS))return false;
         // A prior invoice or issued settlement is never silently repriced.
         const invoice=await tx.invoice.findFirst({where:{
           charging_session_id:session.id,

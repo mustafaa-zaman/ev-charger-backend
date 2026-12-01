@@ -57,16 +57,13 @@ export class ChargingDraftInvoiceService {
       if (!applied) throw new UnbillableChargingSessionError('Immutable approved tariff snapshot missing');
       const parsed = tariffSnapshotSchema.safeParse(applied.snapshot);
       if (!parsed.success) throw new UnbillableChargingSessionError('Tariff snapshot not billable');
-      if (!session.start_meter_wh.isInteger() || !session.end_meter_wh.isInteger()) {
-        throw new UnbillableChargingSessionError('Fractional Wh meter evidence cannot be billed');
-      }
-      const startWh = BigInt(session.start_meter_wh.toFixed(0));
-      const endWh = BigInt(session.end_meter_wh.toFixed(0));
-      if (startWh < 0n || endWh < startWh || session.duration_seconds < 0n) {
+      const energyWh=session.end_meter_wh.minus(session.start_meter_wh);
+      if (session.start_meter_wh.lt(0) || energyWh.lt(0) ||
+          energyWh.decimalPlaces()>3 || session.duration_seconds < 0n) {
         throw new UnbillableChargingSessionError('Invalid meter or elapsed time');
       }
       const quote = quoteChargingSession({
-        currency:applied.currency,energyWh:endWh-startWh,
+        currency:applied.currency,energyWh,
         durationSeconds:session.duration_seconds,components:parsed.data.components,
       });
       const invoice = await tx.invoice.create({data:{

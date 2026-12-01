@@ -88,6 +88,17 @@ try {
     assert.equal(snapshot.active,0);
     assert.equal(snapshot.expired,0);
     assert.equal((await operations.snapshot()).activeGatewayLeases,0);
+    const backlogFixture=randomUUID();
+    await owner.query(`INSERT INTO outbox_events(id,aggregate_type,aggregate_id,
+      event_type,payload,occurred_at) VALUES($1,'CHARGING_DEVICE',$2,
+      'OCPP_SEQUENCE_GAP_DETECTED','{}'::jsonb,now()-interval '1 hour')`,
+      [backlogFixture,device]);
+    const backlog=await operations.snapshot();
+    assert.equal(backlog.reconciliationBacklog,1);
+    assert.ok(backlog.oldestReconciliationPendingAgeSeconds!==null &&
+      backlog.oldestReconciliationPendingAgeSeconds>=3500,
+      JSON.stringify(backlog));
+    await owner.query('DELETE FROM outbox_events WHERE id=$1',[backlogFixture]);
     const { Ocpp201SequenceService, Ocpp201SequenceRejectedError } =
       await import('../dist/modules/ocpp/ocpp201-sequence.service.js');
     const sequences=new Ocpp201SequenceService(prisma);

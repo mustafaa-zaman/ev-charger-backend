@@ -48,6 +48,7 @@ export class ChargingInvoiceAccrualService {
         SELECT s.id FROM charging_sessions s
         WHERE s.status='COMPLETED' AND s.completed_at IS NOT NULL
           AND s.start_meter_wh IS NOT NULL AND s.end_meter_wh IS NOT NULL
+          AND s.energy_kwh IS NOT NULL
           AND s.duration_seconds IS NOT NULL
           AND (NOT EXISTS (SELECT 1 FROM invoices i WHERE i.charging_session_id=s.id)
             OR EXISTS (SELECT 1 FROM invoices i WHERE i.charging_session_id=s.id
@@ -57,7 +58,7 @@ export class ChargingInvoiceAccrualService {
               AND deferred.aggregate_id=s.id
               AND deferred.event_type='CHARGING_INVOICE_RECOVERY_DEFERRED'
               AND deferred.occurred_at>now()-interval '5 minutes')
-        ORDER BY s.completed_at DESC,s.id DESC LIMIT ${limit}`);
+        ORDER BY s.completed_at ASC,s.id ASC LIMIT ${limit}`);
     let completed=0;
     for (const session of sessions) {
       try {

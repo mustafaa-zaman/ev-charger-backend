@@ -84,15 +84,24 @@ export class Ocpp201SequenceService {
     }
   }
 
-  async replayResponse(deviceId:string,transactionId:string,sequence:number):
-    Promise<Record<string,unknown>>{
+  async replayOutcome(deviceId:string,transactionId:string,sequence:number):
+    Promise<{response:Record<string,unknown>;callError?:{code:string;description:string}}>{
     const event=await this.prisma.withPlatformTransaction(tx=>tx.chargerEvent.findFirst({
       where:{charging_device_id:deviceId,action:'TransactionEvent',direction:'IN',
         AND:[{payload:{path:['frame','transactionInfo','transactionId'],equals:transactionId}},
           {payload:{path:['frame','seqNo'],equals:sequence}}]},
-      select:{payload:true},
+      select:{payload:true,processing_status:true},
     }));
-    const response=(event?.payload as {response?:Record<string,unknown>}|undefined)?.response;
-    return response && typeof response==='object' && !Array.isArray(response) ? response : {};
+    const payload=event?.payload as {response?:Record<string,unknown>}|undefined;
+    const callError=payload?.response?.callError as
+      {code:string;description:string}|undefined;
+    if(event?.processing_status==='REJECTED'){
+      if(callError?.code && callError.description)return {response:{},callError};
+      if((payload?.response?.idTokenInfo as {status?:string}|undefined)?.status==='Invalid')
+        return {response:payload?.response??{}};
+      throw new Ocpp201SequenceRejectedError('Rejected replay outcome unavailable');
+    }
+    const response=payload?.response;
+    return {response:response && typeof response==='object' && !Array.isArray(response) ? response : {}};
   }
 }

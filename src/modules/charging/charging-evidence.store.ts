@@ -191,6 +191,9 @@ export class ChargingEvidenceStore {
         event_data: { eventKey: evidence.eventKey, type: evidence.type,
           protocolTransactionId: transactionId ?? null, meterWh: meter?.toString() ?? null,
           requestFingerprint: evidence.requestFingerprint ?? null,
+          sequenceNumber:evidence.sequenceNumber ?? null,
+          protocolResponse:evidence.protocolResponse ?? null,
+          protocolCallError:evidence.protocolCallError ?? null,
           requiresReconciliation: decision.requiresReconciliation } as Prisma.InputJsonValue,
         occurred_at: evidence.occurredAt, source: evidence.source,
       } });

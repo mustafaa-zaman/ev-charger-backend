@@ -401,6 +401,14 @@ try {
     .rows[0].processing_status,'PROCESSED');
   assert.equal((await owner.query(`SELECT count(*)::int AS count FROM meter_values
     WHERE charging_session_id=$1`,[extra201Sessions[0]])).rows[0].count,2);
+  assert.deepEqual((await exchange(v201,[2,'cross-token-updated-201','TransactionEvent',{
+    eventType:'Updated',timestamp:new Date().toISOString(),
+    triggerReason:'MeterValuePeriodic',seqNo:2,
+    transactionInfo:{transactionId:'tx-pending-201'},evse:{id:3,connectorId:1},
+    idToken:{idToken:extra201Tokens[1]!,type:'Central'},
+  }]))[2],{idTokenInfo:{status:'Invalid'}});
+  assert.equal((await owner.query(`SELECT count(*)::int AS count FROM meter_values
+    WHERE charging_session_id=$1`,[extra201Sessions[0]])).rows[0].count,2);
   const pendingEndAt=new Date(Date.now()+1000).toISOString();
   assert.equal((await exchange(v201,[2,'pending-end-first-201','TransactionEvent',{
     eventType:'Ended',timestamp:pendingEndAt,triggerReason:'EVDeparted',seqNo:1,
@@ -503,8 +511,10 @@ try {
     [session201])).rows[0].status,'CHARGING');
   assert.equal((await owner.query('SELECT status FROM reservations WHERE id=$1',
     [reservation201])).rows[0].status,'ACTIVE');
-  // Emulate a crash after the physical event commits but before the sequence
-  // high-water write. A retransmission must repair the durable sequence.
+  // Emulate a crash after physical evidence commits but before both charger
+  // audit and sequence writes. The exact physical event repairs both.
+  await owner.query(`DELETE FROM charger_events WHERE charging_device_id=$1
+    AND message_id='start-authorized-201'`,[device201]);
   await owner.query(`DELETE FROM ocpp201_transaction_sequences
     WHERE charging_device_id=$1 AND transaction_id='tx-authorized-201'`,[device201]);
   assert.deepEqual((await exchange(v201,[2,'start-authorized-recovery-201',
@@ -518,6 +528,9 @@ try {
   assert.equal((await owner.query(`SELECT last_seq_no FROM ocpp201_transaction_sequences
     WHERE charging_device_id=$1 AND transaction_id='tx-authorized-201'`,
   [device201])).rows[0].last_seq_no,0);
+  assert.equal((await owner.query(`SELECT count(*)::int AS count FROM charging_session_events
+    WHERE charging_session_id=$1 AND event_type='TRANSACTION_STARTED'`,[session201]))
+    .rows[0].count,1);
   // Two connectors are active on the same physical charger. An Updated
   // frame without EVSE/connector must resolve by transaction ID first.
   const update201={
@@ -549,6 +562,25 @@ try {
       sampledValue:[{value:901}]}]}]))[2],'PropertyConstraintViolation');
   assert.equal((await owner.query(`SELECT count(*)::int AS count FROM meter_values
     WHERE charging_session_id=$1`,[session201])).rows[0].count,3);
+  await owner.query("UPDATE charging_sessions SET status='START_REQUESTED' WHERE id=$1",
+    [extra201Sessions[3]]);
+  const contradictoryAt=new Date().toISOString();
+  const contradictoryStart={
+    eventType:'Started',timestamp:contradictoryAt,
+    triggerReason:'RemoteStart',seqNo:0,
+    transactionInfo:{transactionId:'tx-boundary-reject-201'},evse:{id:6,connectorId:1},
+    idToken:{idToken:extra201Tokens[3]!,type:'Central'},
+    meterValue:[{timestamp:contradictoryAt,
+      sampledValue:[{value:1300,context:'Transaction.Begin'}]},
+    {timestamp:contradictoryAt,
+      sampledValue:[{value:1400,context:'Transaction.Begin'}]}],
+  };
+  assert.equal((await exchange(v201,[2,'conflicting-start-201','TransactionEvent',
+    contradictoryStart]))[2],'PropertyConstraintViolation');
+  assert.equal((await exchange(v201,[2,'conflicting-start-replay-201','TransactionEvent',
+    contradictoryStart]))[2],'PropertyConstraintViolation');
+  assert.equal((await owner.query(`SELECT status FROM charging_sessions WHERE id=$1`,
+    [extra201Sessions[3]])).rows[0].status,'CHARGING');
   const ended201 = await exchange(v201,[2,'end-authorized-201','TransactionEvent',{
     eventType:'Ended',timestamp:new Date(Date.now()+1000).toISOString(),
     triggerReason:'EVDeparted',seqNo:3,

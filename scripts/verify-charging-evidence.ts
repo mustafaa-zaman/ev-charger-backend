@@ -657,12 +657,12 @@ try {
     await owner.query(`UPDATE charging_sessions SET start_meter_wh=0,end_meter_wh=1,
       energy_kwh=0.001,duration_seconds=60,completed_at=now()
       WHERE id=ANY($1::uuid[])`,[missingHistory]);
-    assert.equal(await accrual.recoverMissing(30),0);
+    assert.equal(await accrual.recoverMissing(30),1);
     assert.equal((await owner.query(`SELECT count(*)::int AS n FROM outbox_events
-      WHERE event_type='CHARGING_INVOICE_RECOVERY_DEFERRED'`)).rows[0].n,30);
+      WHERE event_type='CHARGING_INVOICE_RECOVERY_DEFERRED'`)).rows[0].n,29);
     const restartedAccrual=new ChargingInvoiceAccrualService(prisma,
       new ChargingDraftInvoiceService(prisma));
-    assert.equal(await restartedAccrual.recoverMissing(30),1);
+    assert.equal(await restartedAccrual.recoverMissing(30),0);
     assert.equal(await restartedAccrual.recoverMissing(30),0);
     assert.equal((await owner.query(`SELECT count(*)::int AS n FROM outbox_events
       WHERE event_type='CHARGING_INVOICE_RECOVERY_DEFERRED'`)).rows[0].n,41);
@@ -788,9 +788,50 @@ try {
     process.env.OCPP_DEFERRED_BILLING_ENABLED='false';
     process.env.OCPP_COMMAND_WORKER_ENABLED='false';
     console.log('PASS authorized tariff-backed deferred charging and invoice accrual');
-
-
-
+    const beforeFractional=await new WalletService(prisma).balances(ids.user,{currency:'INR'});
+    const dueBefore=new Prisma.Decimal(beforeFractional.outstandingBills.find(x=>
+      x.currency==='INR')?.amountDue??'0');
+    const financialBefore=(await owner.query(`SELECT
+      (SELECT count(*)::int FROM payments) AS payments,
+      (SELECT count(*)::int FROM wallet_transactions) AS wallet`)).rows[0];
+    for(const [opening,closing,energy,expected] of [
+      ['1000.5','6000.5','5.000000','35.000000'],
+      ['1000.5','1001.0','0.000500','0.007000'],
+    ]){
+      const fractionalSession=randomUUID();
+      await owner.query(`INSERT INTO charging_sessions(
+        id,organization_id,user_id,station_id,charging_device_id,evse_id,connector_id,
+        authorization_id,status,start_source,started_at,stopped_at,completed_at,
+        start_meter_wh,end_meter_wh,energy_kwh,duration_seconds)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8,'COMPLETED','APP',
+          now()-interval '1 minute',now(),now(),$9,$10,$11,60)`,
+      [fractionalSession,ids.org,ids.user,ids.station,ids.device,ids.evse,
+        ids.connector,ids.authorization,opening,closing,energy]);
+      await owner.query(`INSERT INTO session_tariff_snapshots(
+        id,organization_id,charging_session_id,currency,snapshot,calculated_at)
+        VALUES($1,$2,$3,'INR',$4::jsonb,now())`,
+      [randomUUID(),ids.org,fractionalSession,JSON.stringify(approvedSnapshot)]);
+      const result=await accrual.accrue(fractionalSession);
+      assert.equal(result.amount,expected);
+      assert.deepEqual(await accrual.accrue(fractionalSession),result);
+      const rows=await owner.query(`SELECT i.status,i.grand_total::text AS total,
+        count(item.id)::int AS items FROM invoices i
+        JOIN invoice_items item ON item.invoice_id=i.id
+        WHERE i.charging_session_id=$1 GROUP BY i.id`,[fractionalSession]);
+      assert.equal(rows.rows.length,1);
+      assert.equal(rows.rows[0].status,'ISSUED');
+      assert.equal(new Prisma.Decimal(rows.rows[0].total).toFixed(6),expected);
+      assert.equal(rows.rows[0].items,1);
+    }
+    const afterFractional=await new WalletService(prisma).balances(ids.user,{currency:'INR'});
+    const dueAfter=new Prisma.Decimal(afterFractional.outstandingBills.find(x=>
+      x.currency==='INR')?.amountDue??'0');
+    assert.equal(dueAfter.minus(dueBefore).toFixed(6),'35.007000');
+    const financialAfter=(await owner.query(`SELECT
+      (SELECT count(*)::int FROM payments) AS payments,
+      (SELECT count(*)::int FROM wallet_transactions) AS wallet`)).rows[0];
+    assert.deepEqual(financialAfter,financialBefore);
+    console.log('PASS fractional register billing, step rounding, issued items and wallet liability without settlement');
 
   } finally {
     await prisma.onApplicationShutdown();
