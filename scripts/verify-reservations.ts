@@ -576,6 +576,11 @@ try{
         [bookedId])).rows[0].n,0);
       console.log('PASS authenticated HTTP reservation booking, overlap, ownership and cancellation');
     }finally{await app.close();}
+    // The earlier independent scenarios may leave an actionable booking
+    // inside the 15-minute lookup window. Retire only those completed test
+    // fixtures before exercising a fresh reservation start lifecycle.
+    await owner.query(`UPDATE reservations SET status='EXPIRED'
+      WHERE evse_id=$1 AND status IN ('PENDING','CONFIRMED')`,[evses[0]]);
     const {ChargingReconciliationService}=await import(
       '../dist/modules/charging/charging-reconciliation.service.js');
     const recovery=new ChargingReconciliationService(prisma);
@@ -593,6 +598,9 @@ try{
       t.status AS token_status FROM reservations r JOIN charging_tokens t
       ON t.id=(r.policy_snapshot->>'chargingTokenId')::uuid WHERE r.id=$1`,[id])).rows[0];
     const rejectedStartBooking=await confirmedBooking('start-reject-booking-123');
+    const currentBooking=await prisma.withPlatformTransaction(tx=>
+      findRelevantChargingReservations(tx,evses[0]!,new Date()));
+    assert.deepEqual(currentBooking.map(row=>row.id),[rejectedStartBooking.id]);
     const firstStart=await starts.requestStart(user,{
       connectorId:connectors[0]!,idempotencyKey:'first-reserved-start-123'});
     assert.equal((await bookingState(rejectedStartBooking.id)).status,'CONFIRMED');
