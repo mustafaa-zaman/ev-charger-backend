@@ -39,8 +39,8 @@ export class VehicleDefaultDto {
   @ApiProperty() @IsBoolean() isDefault!: boolean;
 }
 export class VehicleListQueryDto {
-  @ApiPropertyOptional({ default: 1 }) @Type(() => Number) @IsInt() @Min(1) @Max(1000000) page = 1;
-  @ApiPropertyOptional({ default: 20 }) @Type(() => Number) @IsInt() @Min(1) @Max(100) limit = 20;
+  @ApiPropertyOptional({ type: 'integer', default: 1 }) @Type(() => Number) @IsInt() @Min(1) @Max(1000000) page = 1;
+  @ApiPropertyOptional({ type: 'integer', default: 20 }) @Type(() => Number) @IsInt() @Min(1) @Max(100) limit = 20;
   @ApiPropertyOptional({ enum: ['createdAt', 'brand'], default: 'createdAt' })
   @IsOptional() @IsIn(['createdAt', 'brand']) sortBy: 'createdAt' | 'brand' = 'createdAt';
   @ApiPropertyOptional({ enum: ['asc', 'desc'], default: 'desc' })

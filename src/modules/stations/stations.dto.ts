@@ -2,8 +2,8 @@ import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
 import { IsIn, IsInt, IsNumber, IsOptional, IsString, IsUUID, Length, Matches, Max, Min } from 'class-validator';
 export class StationListQueryDto {
-  @ApiPropertyOptional({ default: 1 }) @Type(() => Number) @IsInt() @Min(1) @Max(1000000) page = 1;
-  @ApiPropertyOptional({ default: 20 }) @Type(() => Number) @IsInt() @Min(1) @Max(100) limit = 20;
+  @ApiPropertyOptional({ type: 'integer', default: 1 }) @Type(() => Number) @IsInt() @Min(1) @Max(1000000) page = 1;
+  @ApiPropertyOptional({ type: 'integer', default: 20 }) @Type(() => Number) @IsInt() @Min(1) @Max(100) limit = 20;
   @ApiPropertyOptional() @IsOptional() @IsString() @Length(1, 100) q?: string;
   @ApiPropertyOptional({ example: 'IN' }) @IsOptional() @Matches(/^[A-Z]{2}$/) countryCode?: string;
   @ApiPropertyOptional() @IsOptional() @IsString() @Length(1, 40) connectorStandard?: string;
@@ -21,13 +21,13 @@ export class FavoriteStationDto {
   @ApiProperty({ format: 'uuid' }) @IsUUID() stationId!: string;
 }
 export class FavoritesQueryDto {
-  @ApiPropertyOptional({ default: 1 }) @Type(() => Number) @IsInt() @Min(1) @Max(1000000) page = 1;
-  @ApiPropertyOptional({ default: 20 }) @Type(() => Number) @IsInt() @Min(1) @Max(100) limit = 20;
+  @ApiPropertyOptional({ type: 'integer', default: 1 }) @Type(() => Number) @IsInt() @Min(1) @Max(1000000) page = 1;
+  @ApiPropertyOptional({ type: 'integer', default: 20 }) @Type(() => Number) @IsInt() @Min(1) @Max(100) limit = 20;
 }
 export class NearbyQueryDto extends StationListQueryDto {
   @ApiProperty({ minimum: -90, maximum: 90 }) @Type(() => Number) @IsNumber() @Min(-90) @Max(90) latitude!: number;
   @ApiProperty({ minimum: -180, maximum: 180 }) @Type(() => Number) @IsNumber() @Min(-180) @Max(180) longitude!: number;
-  @ApiPropertyOptional({ default: 10000, maximum: 50000 }) @Type(() => Number) @IsOptional()
+  @ApiPropertyOptional({ type: 'integer', default: 10000, maximum: 50000 }) @Type(() => Number) @IsOptional()
   @IsInt() @Min(100) @Max(50000) radiusMeters = 10000;
 }
 export class StationResponseDto {

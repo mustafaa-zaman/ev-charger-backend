@@ -28,7 +28,7 @@ export class UpdateProfileDto {
 }
 
 export class SessionListQueryDto {
-  @ApiPropertyOptional({ default: 1, minimum: 1, maximum: 1_000_000 })
+  @ApiPropertyOptional({ type: 'integer', default: 1, minimum: 1, maximum: 1_000_000 })
   @Type(() => Number)
   @IsOptional()
   @IsInt()
@@ -36,7 +36,7 @@ export class SessionListQueryDto {
   @Max(1_000_000)
   page = 1;
 
-  @ApiPropertyOptional({ default: 20, minimum: 1, maximum: 100 })
+  @ApiPropertyOptional({ type: 'integer', default: 20, minimum: 1, maximum: 100 })
   @Type(() => Number)
   @IsOptional()
   @IsInt()

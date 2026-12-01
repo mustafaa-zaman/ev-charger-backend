@@ -25,7 +25,8 @@ export class StationsController {
   @ApiDataResponse(StationResponseDto, { array: true, paginated: true }) @ResponseMessage('Records fetched successfully')
   list(@Query() query: StationListQueryDto) { return this.stations.list(query); }
 
-  @Get(':id') @Public() @ApiOperation({ summary: 'Public station details' }) @ApiDataResponse(StationDetailDto)
+  @Get(':id') @Public() @ApiOperation({ summary: 'Public station details',
+    security: [{}, { bearer: [] }] }) @ApiDataResponse(StationDetailDto)
   detail(@Param('id', ParseUUIDPipe) id: string, @Headers('authorization') authorization?: string) {
     return this.stations.detail(id, authorization);
   }
