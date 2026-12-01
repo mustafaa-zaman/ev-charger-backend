@@ -14,8 +14,8 @@ export class TicketMessageDto {
   @ApiProperty() @IsString() @Length(1, 5000) message!: string;
 }
 export class TicketListQueryDto {
-  @ApiPropertyOptional({ default: 1 }) @Type(() => Number) @IsInt() @Min(1) @Max(1000000) page = 1;
-  @ApiPropertyOptional({ default: 20 }) @Type(() => Number) @IsInt() @Min(1) @Max(100) limit = 20;
+  @ApiPropertyOptional({ type: 'integer', default: 1 }) @Type(() => Number) @IsInt() @Min(1) @Max(1000000) page = 1;
+  @ApiPropertyOptional({ type: 'integer', default: 20 }) @Type(() => Number) @IsInt() @Min(1) @Max(100) limit = 20;
 }
 export class SupportMessageResponseDto {
   @ApiProperty() id!: string;

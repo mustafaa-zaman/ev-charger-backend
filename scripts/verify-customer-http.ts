@@ -1198,6 +1198,23 @@ try {
   negativeProof.set('POST /api/v1/charging/sessions/{id}/stop',
     'Malformed charging session UUID rejected without commands or database changes');
   const openApi=SwaggerModule.createDocument(app,new DocumentBuilder().setTitle('Test').setVersion('1').addBearerAuth().build());
+  const nearbyParameters=openApi.paths['/api/v1/stations/nearby']?.get?.parameters??[];
+  for(const name of ['page','limit','radiusMeters']){
+    assert.equal(nearbyParameters.find(parameter=>parameter.name===name)?.schema?.type,
+      'integer',`Swagger ${name} must be executable as an integer`);
+  }
+  const swaggerNearby=await call('GET',
+    '/stations/nearby?latitude=28.6&longitude=77.2&radiusMeters=10000&page=1&limit=20');
+  assert.equal(swaggerNearby.statusCode,200,swaggerNearby.body);
+  assert.equal(swaggerNearby.json().data[0]?.id,near);
+  assert.equal(openApi.paths['/api/v1/vehicles']?.get?.security?.[0]?.bearer?.length,0);
+  const swaggerVehicles=await call('GET','/vehicles?page=1&limit=20',undefined,t1);
+  assert.equal(swaggerVehicles.statusCode,200,swaggerVehicles.body);
+  assert.equal(openApi.paths['/api/v1/stations/{id}']?.get?.security?.length,2);
+  const swaggerStation=await call('GET',`/stations/${near}`,undefined,t1);
+  assert.equal(swaggerStation.statusCode,200,swaggerStation.body);
+  assert.equal(typeof swaggerStation.json().data.isFavorite,'boolean');
+  console.log('PASS Swagger numeric queries and Bearer requests execute against disposable PostGIS');
   const adminResourceIds:Record<string,string>={users:u1,organizations:org,
     stations:near,chargers:d1,reservations:reservation};
   for(const [path,methods] of Object.entries(openApi.paths)) {
