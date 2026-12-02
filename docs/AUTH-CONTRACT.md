@@ -4,11 +4,13 @@ The implemented HTTP API uses `/api/v1`. JWT authentication is required by defau
 
 ## OTP and sessions
 
-`OtpDelivery` is a provider-neutral interface. Email OTP uses Resend when `RESEND_API_KEY` and `RESEND_VERIFIED_DOMAIN` are configured; the sender is `no-reply@<verified-domain>`. The domain must be verified in Resend. Missing configuration or provider failure returns 503 without exposing the code or API key. SMS OTP request and verification return `SMS_OTP_UNAVAILABLE` (503) until an SMS provider is integrated. Challenges store an HMAC-SHA-256 digest, expire after five minutes, allow five attempts and have a per-destination limit of five requests per 15 minutes. A wrong code increments attempts. On a correct code, challenge consumption and user/identity creation share one transaction; a failed validation or write rolls back consumption so the valid code can be retried. Delivery failure invalidates the challenge.
+`OtpDelivery` is a provider-neutral interface. Email OTP uses Resend when `RESEND_API_KEY` and `RESEND_VERIFIED_DOMAIN` are configured; the sender is `no-reply@<verified-domain>`. The domain must be verified in Resend. SMS OTP uses TextBee only when `SMS_OTP_ENABLED=true`, `TEXTBEE_API_KEY`, and `TEXTBEE_DEVICE_ID` are configured. Both channels work independently. TextBee HTTP acceptance means the SMS was queued; it does not prove handset delivery. Missing configuration or provider failure returns 503 without exposing the code or API key. Challenges store an HMAC-SHA-256 digest, expire after five minutes, allow five attempts and have a per-destination limit of five requests per 15 minutes. SMS requests also have a shared login/linking cooldown (default 60 seconds), a per-IP database budget of 10 per 15 minutes and a global database budget of 100 per 15 minutes. A wrong code increments attempts. On a correct code, challenge consumption and user/identity creation share one transaction; a failed validation or write rolls back consumption so the valid code can be retried. Definitive delivery rejection invalidates the challenge. Ambiguous gateway timeout preserves the challenge and cooldown; the client receives `SMS_DELIVERY_UNKNOWN` and must wait before requesting another code.
 
 Access JWTs expire after 15 minutes and are checked against an active database session. Opaque refresh tokens expire after 30 days, rotate under a row lock and store only a SHA-256 digest. A concurrent old-token retry within ten seconds returns 409; a later authenticated replay revokes the session. Forged tokens cannot revoke a session. Logout, session revocation and account closure immediately invalidate access through the session check.
 
-Configure independent base64-encoded random keys of at least 32 bytes in `AUTH_SIGNING_KEY_BASE64` and `OTP_HASH_KEY_BASE64`. Missing dependent configuration returns 503. Request throttling currently uses per-process memory; OTP destination limits use PostgreSQL. Shared rate-limit storage is needed before multiple API instances are deployed.
+Configure independent base64-encoded random keys of at least 32 bytes in `AUTH_SIGNING_KEY_BASE64` and `OTP_HASH_KEY_BASE64`. Missing dependent configuration returns 503. Request throttling currently uses per-process memory; OTP destination, cooldown, IP and global SMS budgets use PostgreSQL across instances. See [TEXTBEE-SMS-SETUP.md](TEXTBEE-SMS-SETUP.md) for gateway setup and live acceptance steps.
+
+Phone linking requires an active customer session created within the last ten minutes. The linked OTP is bound to that user, mobile number, and `PHONE_LINK` purpose; a login OTP cannot link a phone, and a link OTP cannot log in. Linking an already claimed phone returns 409; an existing phone cannot be silently replaced. SMS login and linking are unavailable to platform Super Admin accounts. Existing email and Google identities are preserved; customers must sign in and link their phone to retain the same user ID and associated records.
 
 ## Google identity and explicit linking
 
@@ -20,8 +22,10 @@ Success: `{ "success": true, "message": "Operation successful", "data": { ... } 
 
 | Method | Path | Access | Success status |
 | --- | --- | --- | --- |
-| POST | `/auth/otp/request` | Public; email delivery configured, `channel: EMAIL` | 202 |
-| POST | `/auth/otp/verify` | Public; valid email challenge needed | 200 |
+| POST | `/auth/otp/request` | Public; `channel: EMAIL` or enabled `SMS` | 202 |
+| POST | `/auth/otp/verify` | Public; valid channel-specific challenge needed | 200 |
+| POST | `/auth/phone/link/request` | JWT; recent customer session | 202 |
+| POST | `/auth/phone/link/verify` | JWT; own phone-link challenge | 200 |
 | POST | `/auth/social/nonce` | Public | 201 |
 | POST | `/auth/social` | Public; Google only | 200 |
 | POST | `/auth/social/link` | JWT; own account | 200 |
@@ -34,4 +38,4 @@ Success: `{ "success": true, "message": "Operation successful", "data": { ... } 
 
 The sessions list uses `page` (default 1), `limit` (default 20, maximum 100), optional `platform`, `sortBy=createdAt|lastUsedAt` and `sortOrder=asc|desc`; it returns `meta.page`, `meta.limit`, `meta.total` and `meta.totalPages`. Profile PATCH excludes email and phone changes because they require re-verification. Omitted fields remain unchanged; `lastName: null` and `profileImageUrl: null` clear those nullable fields. `firstName: null` and `preferredLanguage: null` are invalid. DELETE marks the account `CLOSED`, revokes sessions and writes audit evidence; it does not hard-delete financial or charging records.
 
-Run `npm run test:auth` for Google token verification and the Resend adapter's request/error handling. The disposable database scripts `verify-auth-http.ts`, `verify-otp-store.ts` and `verify-session-tokens.ts` check the end-to-end HTTP and storage behavior after migrations; the HTTP script uses the real Resend adapter with a test-only HTTP transport. GitHub Actions runs them on isolated PostGIS databases. Live email delivery needs a verified Resend domain, a production API key and a recipient mailbox, then a manual request/verify/login check against the deployed `/api/v1/auth/otp` routes. Automated tests do not prove inbox delivery.
+Run `npm run test:auth` for Google token verification and Resend/TextBee adapter behavior. The disposable database scripts `verify-auth-http.ts`, `verify-sms-auth-http.ts`, `verify-otp-store.ts` and `verify-session-tokens.ts` check HTTP and storage behavior after migrations; provider requests are intercepted in tests. GitHub Actions runs them on isolated PostGIS databases. Automated tests do not prove inbox or handset delivery.

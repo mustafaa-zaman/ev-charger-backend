@@ -15,7 +15,7 @@
     "test:charging": "node --import tsx --test tests/charging-contract.test.ts",
     "test:ocpp-schema": "node --import tsx --test tests/ocpp-schema.test.ts",
     "test:ocpp-adapters": "node --import tsx --test tests/ocpp-status-adapters.test.ts",
-    "test:auth": "node --import tsx --test tests/social-verifier.test.ts tests/resend-otp.test.ts",
+    "test:auth": "node --import tsx --test tests/social-verifier.test.ts tests/resend-otp.test.ts tests/textbee-otp.test.ts",
     "build": "npm run generate && tsc -p tsconfig.build.json",
     "start": "node dist/main.js"
   },
@@ -38,6 +38,7 @@
     "class-validator": "^0.14.2",
     "dotenv": "^17.0.0",
     "jose": "^6.2.18",
+    "libphonenumber-js": "^1.13.17",
     "pdfkit": "^0.17.2",
     "pg": "^8.0.0",
     "reflect-metadata": "^0.2.2",

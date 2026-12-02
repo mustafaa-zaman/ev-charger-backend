@@ -1,4 +1,5 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { isIP } from 'node:net';
 import {
   HttpStatus, Inject, Injectable,
 } from '@nestjs/common';
@@ -7,6 +8,7 @@ import { env } from '../../config/env.js';
 import { PrismaService } from '../../database/prisma.service.js';
 import { InvalidDestinationError, OtpChallengeService, OtpRateLimitError, normalizeDestination } from './otp-challenge.js';
 import type { OtpChannel, OtpDelivery } from './otp-delivery.js';
+import { UnknownOtpDeliveryError } from './otp-delivery.js';
 import { PrismaOtpChallengeStore } from './prisma-otp-store.js';
 import { ConcurrentRefreshError, InvalidSessionError, SessionTokenService } from './session-tokens.js';
 import { SocialVerifier, type VerifiedSocialIdentity } from '../../integrations/social/social-verifier.js';
@@ -34,19 +36,23 @@ export class AuthService {
   ) {
     const otpKey = decodeKey(env.OTP_HASH_KEY_BASE64);
     const signingKey = decodeKey(env.AUTH_SIGNING_KEY_BASE64);
-    if (otpKey) this.otp = new OtpChallengeService(store, delivery, otpKey);
+    if (otpKey) this.otp = new OtpChallengeService(store, delivery, otpKey,
+      undefined, env.SMS_RESEND_COOLDOWN_SECONDS * 1000);
     if (signingKey) this.sessions = new SessionTokenService(prisma, signingKey);
   }
 
-  async requestOtp(channel: OtpChannel, destination: string) {
-    if (channel === 'SMS') throw new ApiException('SMS_OTP_UNAVAILABLE', 'SMS OTP is unavailable', 503);
-    if (!this.otp || this.delivery instanceof UnconfiguredOtpDelivery) {
-      throw new ApiException('OTP_NOT_CONFIGURED', 'OTP delivery and hash key must be configured', 503);
-    }
+  async requestOtp(channel: OtpChannel, destination: string, requestIp?: string) {
+    if (channel === 'SMS' && env.SMS_OTP_ENABLED !== 'true')
+      throw new ApiException('SMS_OTP_UNAVAILABLE', 'SMS OTP is unavailable', 503);
+    if (channel === 'SMS' && (!env.TEXTBEE_API_KEY || !env.TEXTBEE_DEVICE_ID))
+      throw new ApiException('SMS_OTP_UNAVAILABLE', 'SMS OTP is not configured', 503);
     try {
-      return await this.otp.request(channel, destination);
+      return await this.requireOtp().request(channel, destination,
+        { requestIp: requestIp && isIP(requestIp) ? requestIp : undefined });
     } catch (error) {
       if (error instanceof OtpRateLimitError) throw new ApiException('OTP_RATE_LIMITED', 'Too many OTP requests', 429);
+      if (error instanceof UnknownOtpDeliveryError)
+        throw new ApiException('SMS_DELIVERY_UNKNOWN', 'SMS delivery outcome is unknown; wait before retrying', 503);
       if (error instanceof InvalidDestinationError) {
         throw new ApiException('INVALID_DESTINATION', error.message, 400);
       }
@@ -58,7 +64,8 @@ export class AuthService {
     channel: OtpChannel; destination: string; challengeId: string; code: string;
     firstName?: string; deviceId?: string;
   }) {
-    if (input.channel === 'SMS') throw new ApiException('SMS_OTP_UNAVAILABLE', 'SMS OTP is unavailable', 503);
+    if (input.channel === 'SMS' && env.SMS_OTP_ENABLED !== 'true')
+      throw new ApiException('SMS_OTP_UNAVAILABLE', 'SMS OTP is unavailable', 503);
     const otp = this.requireOtp();
     const sessions = this.requireSessions();
     let destination: string;
@@ -72,7 +79,9 @@ export class AuthService {
     const userId = await this.store.consumeAndRun(input.challengeId, destination, expectedHash, new Date(), async (tx) => {
       await tx.$queryRaw`SELECT 1 AS locked FROM (SELECT pg_advisory_xact_lock(hashtextextended(${destination}, 1))) lock_row`;
       const where = input.channel === 'EMAIL' ? { email: destination } : { phone_e164: destination };
-      let user = await tx.user.findFirst({ where, select: { id: true, status: true } });
+      let created = false;
+      let user = await tx.user.findFirst({ where,
+        select: { id: true, status: true, phone_verified_at: true } });
       if (!user) {
         if (!input.firstName?.trim()) throw new ApiException('FIRST_NAME_REQUIRED', 'firstName is required for a new user', 400);
         user = await tx.user.create({ data: {
@@ -80,22 +89,113 @@ export class AuthService {
           ...(input.channel === 'EMAIL'
             ? { email: destination, email_verified_at: new Date() }
             : { phone_e164: destination, phone_verified_at: new Date() }),
-        }, select: { id: true, status: true } });
+        }, select: { id: true, status: true, phone_verified_at: true } });
+        created = true;
       }
       if (user.status !== 'ACTIVE') throw new ApiException('USER_NOT_ACTIVE', 'User is not active', 403);
-      await tx.authIdentity.upsert({
-        where: { provider_provider_subject: {
-          provider: input.channel === 'EMAIL' ? 'EMAIL_OTP' : 'PHONE_OTP', provider_subject: destination,
-        } },
-        create: { id: randomUUID(), user_id: user.id,
-          provider: input.channel === 'EMAIL' ? 'EMAIL_OTP' : 'PHONE_OTP', provider_subject: destination,
-          verified_at: new Date(), },
-        update: { verified_at: new Date() },
-      });
+      if (input.channel === 'SMS' && await tx.userPlatformRole.findFirst({ where: {
+        user_id: user.id, role: { key: 'SUPER_ADMIN', scope: 'PLATFORM', is_system: true },
+      }, select: { role_id: true } }))
+        throw new ApiException('SMS_LOGIN_NOT_ALLOWED', 'SMS login is unavailable for this account', 403);
+      const provider = input.channel === 'EMAIL' ? 'EMAIL_OTP' : 'PHONE_OTP';
+      const identity = await tx.authIdentity.findUnique({ where: {
+        provider_provider_subject: { provider, provider_subject: destination },
+      }, select: { user_id: true } });
+      if (identity && identity.user_id !== user.id)
+        throw new ApiException('AUTH_IDENTITY_CONFLICT', 'Authentication identity belongs to another account', 409);
+      if (input.channel === 'SMS' && !created && (!identity || user.phone_verified_at === null))
+        throw new ApiException('ACCOUNT_LINK_REQUIRED', 'Phone account requires verified linking', 409);
+      if (identity) await tx.authIdentity.update({ where: {
+        provider_provider_subject: { provider, provider_subject: destination },
+      }, data: { verified_at: new Date() } });
+      else await tx.authIdentity.create({ data: { id: randomUUID(), user_id: user.id,
+        provider, provider_subject: destination, verified_at: new Date() } });
       return user.id;
     });
     if (!userId) throw new ApiException('INVALID_OTP', 'Invalid or expired OTP', 401);
     return { userId, ...await this.issueFor(sessions, userId, { id: input.deviceId }) };
+  }
+
+  async requestPhoneLink(userId: string, sessionId: string, destination: string, requestIp?: string) {
+    if (env.SMS_OTP_ENABLED !== 'true')
+      throw new ApiException('SMS_OTP_UNAVAILABLE', 'SMS OTP is unavailable', 503);
+    if (!env.TEXTBEE_API_KEY || !env.TEXTBEE_DEVICE_ID)
+      throw new ApiException('SMS_OTP_UNAVAILABLE', 'SMS OTP is not configured', 503);
+    const normalized = this.normalizePhone(destination);
+    await this.prisma.withRlsContext({ userId }, async (tx) => {
+      await this.assertRecentCustomerSession(tx, userId, sessionId);
+      const user = await tx.user.findUnique({ where: { id: userId }, select: { phone_e164: true } });
+      if (user?.phone_e164) throw new ApiException('PHONE_ALREADY_LINKED', 'Phone is already linked', 409);
+      const owner = await tx.user.findFirst({ where: { phone_e164: normalized }, select: { id: true } });
+      const identity = await tx.authIdentity.findUnique({ where: { provider_provider_subject: {
+        provider: 'PHONE_OTP', provider_subject: normalized }, }, select: { user_id: true } });
+      if (owner || identity) throw new ApiException('PHONE_IN_USE', 'Phone is linked to another account', 409);
+    });
+    try {
+      return await this.requireOtp().request('SMS', normalized, { purpose: 'PHONE_LINK', userId,
+        requestIp: requestIp && isIP(requestIp) ? requestIp : undefined });
+    } catch (error) {
+      if (error instanceof OtpRateLimitError)
+        throw new ApiException('OTP_RATE_LIMITED', 'Too many OTP requests', 429);
+      if (error instanceof UnknownOtpDeliveryError)
+        throw new ApiException('SMS_DELIVERY_UNKNOWN', 'SMS delivery outcome is unknown; wait before retrying', 503);
+      throw error;
+    }
+  }
+
+  async verifyPhoneLink(userId: string, sessionId: string,
+    input: { destination: string; challengeId: string; code: string }) {
+    if (env.SMS_OTP_ENABLED !== 'true')
+      throw new ApiException('SMS_OTP_UNAVAILABLE', 'SMS OTP is unavailable', 503);
+    const normalized = this.normalizePhone(input.destination);
+    const hash = this.requireOtp().verificationHash(input.challengeId, input.code);
+    if (!hash) throw new ApiException('INVALID_OTP', 'Invalid or expired OTP', 401);
+    try {
+      const linked = await this.store.consumeAndRun(input.challengeId, normalized, hash,
+        new Date(), async (tx) => {
+          await this.assertRecentCustomerSession(tx, userId, sessionId);
+          await tx.$queryRaw`SELECT 1 AS locked FROM (SELECT pg_advisory_xact_lock(hashtextextended(${normalized}, 1))) lock_row`;
+          const user = await tx.user.findUnique({ where: { id: userId },
+            select: { status: true, phone_e164: true } });
+          if (user?.status !== 'ACTIVE') throw new ApiException('USER_NOT_ACTIVE', 'User is not active', 403);
+          if (user.phone_e164) throw new ApiException('PHONE_ALREADY_LINKED', 'Phone is already linked', 409);
+          const owner = await tx.user.findFirst({ where: { phone_e164: normalized }, select: { id: true } });
+          const identity = await tx.authIdentity.findUnique({ where: { provider_provider_subject: {
+            provider: 'PHONE_OTP', provider_subject: normalized }, }, select: { user_id: true } });
+          if (owner || identity) throw new ApiException('PHONE_IN_USE', 'Phone is linked to another account', 409);
+          await tx.user.update({ where: { id: userId }, data: {
+            phone_e164: normalized, phone_verified_at: new Date(),
+          } });
+          await tx.authIdentity.create({ data: { id: randomUUID(), user_id: userId,
+            provider: 'PHONE_OTP', provider_subject: normalized, verified_at: new Date() } });
+          return true;
+        }, { purpose: 'PHONE_LINK', userId });
+      if (!linked) throw new ApiException('INVALID_OTP', 'Invalid or expired OTP', 401);
+      return { linked: true as const };
+    } catch (error) {
+      if (isUniqueConflict(error)) throw new ApiException('PHONE_IN_USE', 'Phone is linked to another account', 409);
+      throw error;
+    }
+  }
+
+  private normalizePhone(destination: string): string {
+    try { return normalizeDestination('SMS', destination); }
+    catch (error) {
+      if (error instanceof InvalidDestinationError)
+        throw new ApiException('INVALID_DESTINATION', 'Invalid mobile phone destination', 400);
+      throw error;
+    }
+  }
+
+  private async assertRecentCustomerSession(tx: Prisma.TransactionClient, userId: string, sessionId: string) {
+    const session = await tx.userSession.findFirst({ where: { id: sessionId, user_id: userId,
+      revoked_at: null, expires_at: { gt: new Date() },
+      created_at: { gte: new Date(Date.now() - 10 * 60_000) },
+      user: { status: 'ACTIVE' } }, select: { id: true } });
+    if (!session) throw new ApiException('RECENT_AUTH_REQUIRED', 'Recent sign-in required', 403);
+    const admin = await tx.userPlatformRole.findFirst({ where: { user_id: userId,
+      role: { key: 'SUPER_ADMIN', scope: 'PLATFORM', is_system: true } }, select: { role_id: true } });
+    if (admin) throw new ApiException('PHONE_LINK_NOT_ALLOWED', 'Phone linking is unavailable for this account', 403);
   }
 
   async createSocialNonce(): Promise<{ nonce: string; expiresAt: Date }> {
@@ -211,4 +311,8 @@ function decodeKey(value: string | undefined): Buffer | undefined {
   const key = Buffer.from(value, 'base64');
   if (key.length < 32) throw new Error('Auth secret must decode to at least 32 bytes');
   return key;
+}
+
+function isUniqueConflict(error: unknown): boolean {
+  return !!error && typeof error === 'object' && 'code' in error && error.code === 'P2002';
 }
