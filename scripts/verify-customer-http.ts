@@ -1279,8 +1279,10 @@ try {
   const authHttpProof = new Map<string,string>([
     ['GET /api/v1/health/live','Public health returns unwrapped status'],
     ['GET /api/v1/health/ready','Database readiness 200; unavailable PostGIS/database 503 without secrets'],
-    ['POST /api/v1/auth/otp/request','Email challenge 202; invalid 400 without writes; SMS/provider unavailable 503; throttle 429 without challenge'],
-    ['POST /api/v1/auth/otp/verify','Wrong code 401 with one attempt; failed validation retains OTP; valid login 200; consumed OTP replay 401 without writes'],
+    ['POST /api/v1/auth/otp/request','Email/SMS challenge 202; invalid 400; SMS cooldown 429; provider rejection 503 invalidates; unknown outcome preserves cooldown'],
+    ['POST /api/v1/auth/otp/verify','Wrong/expired/consumed code 401; failed validation retains OTP; Email/SMS login 200; five-attempt lockout and concurrent single-use'],
+    ['POST /api/v1/auth/phone/link/request','Recent owner session 202; anonymous 401; already claimed phone 409 without link'],
+    ['POST /api/v1/auth/phone/link/verify','Owner link 200; foreign user/purpose 401; replay 401; original user ID retained'],
     ['POST /api/v1/auth/social/nonce','Nonce issued and replay rejected'],
     ['POST /api/v1/auth/social','Google 200; unsafe email auto-link 409; nonce replay 401; denied DB state unchanged'],
     ['POST /api/v1/auth/social/link','Owner link 200; unauthenticated 401; identity already used 409 without writes'],
@@ -1294,6 +1296,10 @@ try {
   const externalOwnership = new Map<string,string>([
     ['POST /api/v1/auth/social/link',
       'scripts/verify-auth-http.ts: JWT owner links explicitly; another owner cannot claim bound Google subject'],
+    ['POST /api/v1/auth/phone/link/request',
+      'scripts/verify-sms-auth-http.ts: owner session starts link; another user cannot claim an owned phone'],
+    ['POST /api/v1/auth/phone/link/verify',
+      'scripts/verify-sms-auth-http.ts: only the challenge-bound JWT user can link; cross-user and cross-purpose fail'],
     ['POST /api/v1/auth/logout',
       'scripts/verify-auth-http.ts: JWT session logout revokes only its access token'],
     ['GET /api/v1/users/me',
@@ -1310,7 +1316,13 @@ try {
   const integrationProof = new Map([...reservationHttpProof,...chargingHttpProof,...authHttpProof]);
   const integrationScript = (key:string) => chargingHttpProof.has(key) ?
     'scripts/verify-charging-evidence.ts' : reservationHttpProof.has(key) ?
-    'scripts/verify-reservations.ts' : 'scripts/verify-auth-http.ts';
+    'scripts/verify-reservations.ts' : key.startsWith('POST /api/v1/auth/phone/link/') ?
+    'scripts/verify-sms-auth-http.ts' : key.startsWith('POST /api/v1/auth/otp/') ?
+    'scripts/verify-auth-http.ts; scripts/verify-sms-auth-http.ts' : 'scripts/verify-auth-http.ts';
+  negativeProof.set('POST /api/v1/auth/phone/link/request',
+    'scripts/verify-sms-auth-http.ts: anonymous 401 and owned phone 409; target user remains unlinked');
+  negativeProof.set('POST /api/v1/auth/phone/link/verify',
+    'scripts/verify-sms-auth-http.ts: cross-purpose, cross-user and replay 401; target phone stays with owner');
   const adminListRoutes = new Set([
     '/api/v1/admin/users', '/api/v1/admin/organizations', '/api/v1/admin/stations',
     '/api/v1/admin/chargers', '/api/v1/admin/reservations',
