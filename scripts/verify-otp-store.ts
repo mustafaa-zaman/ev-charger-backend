@@ -53,8 +53,8 @@ try {
     retryHash, new Date(), async () => { throw new Error('user creation failed'); }), /user creation failed/);
   assert.equal(await service.verify(retry.challengeId, 'EMAIL', 'transaction-retry@example.com', retryCode), true);
 
-  for (let i = 0; i < 5; i++) await service.request('SMS', '+919876543210');
-  await assert.rejects(service.request('SMS', '+919876543210'), OtpRateLimitError);
+  for (let i = 0; i < 5; i++) await service.request('EMAIL', 'rate-limited@example.com');
+  await assert.rejects(service.request('EMAIL', 'rate-limited@example.com'), OtpRateLimitError);
   failDelivery = true;
   await assert.rejects(service.request('EMAIL', 'failed@example.com'), /provider unavailable/);
   const failed = await owner.query<{ expires_at: Date }>(

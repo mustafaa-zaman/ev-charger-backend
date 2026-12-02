@@ -1279,21 +1279,27 @@ try {
   const authHttpProof = new Map<string,string>([
     ['GET /api/v1/health/live','Public health returns unwrapped status'],
     ['GET /api/v1/health/ready','Database readiness 200; unavailable PostGIS/database 503 without secrets'],
-    ['POST /api/v1/auth/otp/request','Email challenge 202; invalid 400 without writes; SMS/provider unavailable 503; throttle 429 without challenge'],
-    ['POST /api/v1/auth/otp/verify','Wrong code 401 with one attempt; failed validation retains OTP; valid login 200; consumed OTP replay 401 without writes'],
+    ['POST /api/v1/auth/otp/request','Email/SMS challenge 202; invalid 400; SMS cooldown 429; provider rejection 503 invalidates; unknown outcome preserves cooldown'],
+    ['POST /api/v1/auth/otp/verify','Wrong/expired/consumed code 401; name-free Email/SMS registration and existing login 200; invalid name 400; five-attempt lockout; Super Admin SMS denied without a new session'],
+    ['POST /api/v1/auth/phone/link/request','Recent owner session 202; anonymous 401; stale session and Super Admin 403; claimed phone 409'],
+    ['POST /api/v1/auth/phone/link/verify','Owner link 200; foreign user/purpose 401; concurrent different-number link yields one 200/one 409; audit and ownership verified'],
     ['POST /api/v1/auth/social/nonce','Nonce issued and replay rejected'],
-    ['POST /api/v1/auth/social','Google 200; unsafe email auto-link 409; nonce replay 401; denied DB state unchanged'],
+    ['POST /api/v1/auth/social','Google verified profile claims or safe defaults 200; malformed optional claims ignored; unsafe email auto-link 409; nonce replay 401; denied DB state unchanged'],
     ['POST /api/v1/auth/social/link','Owner link 200; unauthenticated 401; identity already used 409 without writes'],
     ['POST /api/v1/auth/refresh','Rotation 200; malformed 401 and concurrent old-token reuse 409 without writes'],
     ['POST /api/v1/auth/logout','Owner logout 200; old access token invalidated'],
     ['GET /api/v1/users/me','Owner profiles isolated; revoked token 401'],
-    ['PATCH /api/v1/users/me','Owner update 200; mass assignment/null rejected without writes; camelCase'],
+    ['PATCH /api/v1/users/me','Owner update after name-free registration 200; trimmed name; invalid control/URL and mass assignment/null rejected without writes; camelCase'],
     ['DELETE /api/v1/users/me','Owner closure 202; stored CLOSED; token invalidated'],
     ['GET /api/v1/users/me/sessions','Owner session lists isolated; filters/sort/pagination and invalid query'],
   ]);
   const externalOwnership = new Map<string,string>([
     ['POST /api/v1/auth/social/link',
       'scripts/verify-auth-http.ts: JWT owner links explicitly; another owner cannot claim bound Google subject'],
+    ['POST /api/v1/auth/phone/link/request',
+      'scripts/verify-sms-auth-http.ts: owner session starts link; another user cannot claim an owned phone'],
+    ['POST /api/v1/auth/phone/link/verify',
+      'scripts/verify-sms-auth-http.ts: challenge-bound JWT user links; wallet, invoice and vehicle owner IDs remain unchanged'],
     ['POST /api/v1/auth/logout',
       'scripts/verify-auth-http.ts: JWT session logout revokes only its access token'],
     ['GET /api/v1/users/me',
@@ -1310,7 +1316,13 @@ try {
   const integrationProof = new Map([...reservationHttpProof,...chargingHttpProof,...authHttpProof]);
   const integrationScript = (key:string) => chargingHttpProof.has(key) ?
     'scripts/verify-charging-evidence.ts' : reservationHttpProof.has(key) ?
-    'scripts/verify-reservations.ts' : 'scripts/verify-auth-http.ts';
+    'scripts/verify-reservations.ts' : key.startsWith('POST /api/v1/auth/phone/link/') ?
+    'scripts/verify-sms-auth-http.ts' : key.startsWith('POST /api/v1/auth/otp/') ?
+    'scripts/verify-auth-http.ts; scripts/verify-sms-auth-http.ts' : 'scripts/verify-auth-http.ts';
+  negativeProof.set('POST /api/v1/auth/phone/link/request',
+    'scripts/verify-sms-auth-http.ts: anonymous 401, stale/admin 403, owned phone 409; no link writes');
+  negativeProof.set('POST /api/v1/auth/phone/link/verify',
+    'scripts/verify-sms-auth-http.ts: cross-purpose/user/replay 401; concurrent loser 409 without second identity or audit');
   const adminListRoutes = new Set([
     '/api/v1/admin/users', '/api/v1/admin/organizations', '/api/v1/admin/stations',
     '/api/v1/admin/chargers', '/api/v1/admin/reservations',

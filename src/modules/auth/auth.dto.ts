@@ -3,14 +3,31 @@ import { IsEnum, IsString, IsUUID, Length, MaxLength, Matches, ValidateIf } from
 import type { OtpChannel } from './otp-delivery.js';
 
 export class OtpRequestDto {
-  @ApiProperty({ enum: ['EMAIL', 'SMS'] })
+  @ApiProperty({ enum: ['EMAIL', 'SMS'], description: 'Email via Resend or mobile SMS via TextBee' })
   @IsEnum(['EMAIL', 'SMS'])
   channel!: OtpChannel;
 
-  @ApiProperty()
+  @ApiProperty({ examples: ['customer@example.com', '+919876543210'],
+    description: 'Email address or international E.164 mobile number' })
   @IsString()
   @MaxLength(255)
   destination!: string;
+}
+
+export class PhoneLinkRequestDto {
+  @ApiProperty({ example: '+919876543210', description: 'International mobile number' })
+  @IsString()
+  @MaxLength(40)
+  destination!: string;
+}
+
+export class PhoneLinkVerifyDto extends PhoneLinkRequestDto {
+  @ApiProperty({ format: 'uuid' }) @IsUUID() challengeId!: string;
+  @ApiProperty({ minLength: 6, maxLength: 6 }) @Matches(/^\d{6}$/) code!: string;
+}
+
+export class PhoneLinkResponseDto {
+  @ApiProperty({ example: true }) linked!: true;
 }
 
 export class OtpVerifyDto extends OtpRequestDto {
@@ -22,7 +39,7 @@ export class OtpVerifyDto extends OtpRequestDto {
   @Matches(/^\d{6}$/)
   code!: string;
 
-  @ApiPropertyOptional({ description: 'Required when this contact has no existing user' })
+  @ApiPropertyOptional({ description: 'Optional display name for a newly registered user; may be completed later' })
   @ValidateIf((_object, value) => value !== undefined)
   @IsString()
   @Length(1, 100)
@@ -57,7 +74,7 @@ export class SocialLoginDto {
   @MaxLength(100)
   nonce!: string;
 
-  @ApiPropertyOptional({ description: 'Required for a new user when provider does not supply a name' })
+  @ApiPropertyOptional({ description: 'Optional display-name fallback when the verified Google token has no valid given_name' })
   @ValidateIf((_object, value) => value !== undefined)
   @IsString()
   @Length(1, 100)

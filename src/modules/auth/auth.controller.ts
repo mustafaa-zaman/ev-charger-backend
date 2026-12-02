@@ -3,7 +3,8 @@ import { ApiBearerAuth, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagg
 import { Throttle } from '@nestjs/throttler';
 import type { AuthenticatedRequest } from './access.guard.js';
 import { AuthService } from './auth.service.js';
-import { AuthTokensDto, GoogleLinkDto, GoogleLinkResponseDto, OtpChallengeResponseDto, OtpRequestDto, OtpVerifyDto, RefreshDto,
+import { AuthTokensDto, GoogleLinkDto, GoogleLinkResponseDto, OtpChallengeResponseDto, OtpRequestDto, OtpVerifyDto,
+  PhoneLinkRequestDto, PhoneLinkResponseDto, PhoneLinkVerifyDto, RefreshDto,
   SocialLoginDto, SocialNonceResponseDto } from './auth.dto.js';
 import { ApiDataResponse, ApiErrorResponseDto, ApiStandardResponse } from '../../common/api-response.js';
 import { Public } from '../../common/public.decorator.js';
@@ -17,11 +18,13 @@ export class AuthController {
   @Public()
   @HttpCode(HttpStatus.ACCEPTED)
   @Throttle({ default: { limit: 5, ttl: 15 * 60_000 } })
-  @ApiOperation({ summary: 'Request email login OTP (SMS unavailable)' })
-  @ApiDataResponse(OtpChallengeResponseDto, { status: 202, description: 'Challenge created and sent' })
-  @ApiResponse({ status: 503, description: 'Resend delivery or hash key is unavailable; SMS is disabled' })
-  requestOtp(@Body() body: OtpRequestDto) {
-    return this.auth.requestOtp(body.channel, body.destination);
+  @ApiOperation({ summary: 'Request email or SMS login OTP' })
+  @ApiDataResponse(OtpChallengeResponseDto, { status: 202,
+    description: 'Delivery request accepted; SMS handset delivery is not confirmed' })
+  @ApiResponse({ status: 429, description: 'Destination, IP or global OTP limit', type: ApiErrorResponseDto })
+  @ApiResponse({ status: 503, description: 'OTP provider disabled, unconfigured or unavailable', type: ApiErrorResponseDto })
+  requestOtp(@Req() request: AuthenticatedRequest, @Body() body: OtpRequestDto) {
+    return this.auth.requestOtp(body.channel, body.destination, request.ip);
   }
 
   @Post('otp/verify')
@@ -31,6 +34,34 @@ export class AuthController {
   @ApiOperation({ summary: 'Verify OTP and create a session' })
   @ApiDataResponse(AuthTokensDto)
   verifyOtp(@Body() body: OtpVerifyDto) { return this.auth.verifyOtp(body); }
+
+  @Post('phone/link/request')
+  @HttpCode(HttpStatus.ACCEPTED)
+  @ApiBearerAuth()
+  @Throttle({ default: { limit: 5, ttl: 15 * 60_000 } })
+  @ApiOperation({ summary: 'Send OTP to link a mobile number after recent sign-in' })
+  @ApiDataResponse(OtpChallengeResponseDto, { status: 202,
+    description: 'SMS request accepted; handset delivery is not confirmed' })
+  @ApiResponse({ status: 403, description: 'Recent sign-in required or privileged account', type: ApiErrorResponseDto })
+  @ApiResponse({ status: 409, description: 'Phone already linked', type: ApiErrorResponseDto })
+  @ApiResponse({ status: 429, description: 'SMS request limit or cooldown', type: ApiErrorResponseDto })
+  @ApiResponse({ status: 503, description: 'SMS provider unavailable', type: ApiErrorResponseDto })
+  requestPhoneLink(@Req() request: AuthenticatedRequest, @Body() body: PhoneLinkRequestDto) {
+    return this.auth.requestPhoneLink(request.auth!.userId, request.auth!.sessionId,
+      body.destination, request.ip);
+  }
+
+  @Post('phone/link/verify')
+  @HttpCode(HttpStatus.OK)
+  @ApiBearerAuth()
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
+  @ApiOperation({ summary: 'Verify OTP and link phone to the current account' })
+  @ApiDataResponse(PhoneLinkResponseDto)
+  @ApiResponse({ status: 401, description: 'OTP invalid, expired or used', type: ApiErrorResponseDto })
+  @ApiResponse({ status: 409, description: 'Phone linked to another account', type: ApiErrorResponseDto })
+  verifyPhoneLink(@Req() request: AuthenticatedRequest, @Body() body: PhoneLinkVerifyDto) {
+    return this.auth.verifyPhoneLink(request.auth!.userId, request.auth!.sessionId, body);
+  }
 
   @Post('social/nonce')
   @Public()

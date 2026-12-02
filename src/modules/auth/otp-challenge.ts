@@ -1,10 +1,16 @@
 import { createHmac, randomInt, randomUUID, timingSafeEqual } from 'node:crypto';
-import type { OtpChannel, OtpDelivery } from './otp-delivery.js';
+import { parsePhoneNumberFromString } from 'libphonenumber-js/max';
+import { UnknownOtpDeliveryError, type OtpChannel, type OtpDelivery } from './otp-delivery.js';
+
+export type OtpPurpose = 'LOGIN' | 'PHONE_LINK';
 
 export interface StoredOtpChallenge {
   id: string;
   destination: string;
-  purpose: 'LOGIN';
+  purpose: OtpPurpose;
+  channel: OtpChannel;
+  userId?: string;
+  requestIp?: string;
   otpHash: string;
   expiresAt: Date;
   verifiedAt: Date | null;
@@ -13,7 +19,8 @@ export interface StoredOtpChallenge {
 }
 
 export interface OtpChallengeStore {
-  createRateLimited(challenge: StoredOtpChallenge, since: Date, maxRequests: number): Promise<boolean>;
+  createRateLimited(challenge: StoredOtpChallenge, since: Date, maxRequests: number,
+    cooldownMs?: number): Promise<boolean>;
   invalidate(id: string): Promise<void>;
   // Must lock the row, increment attempts and consume a matching code atomically.
   consume(id: string, destination: string, expectedHash: string, now: Date): Promise<boolean>;
@@ -28,11 +35,14 @@ export class OtpChallengeService {
     private readonly delivery: OtpDelivery,
     private readonly hashKey: Buffer,
     private readonly clock: () => Date = () => new Date(),
+    private readonly smsCooldownMs = 60_000,
   ) {
     if (hashKey.length < 32) throw new Error('OTP hash key must have at least 32 bytes');
   }
 
-  async request(channel: OtpChannel, destination: string): Promise<{ challengeId: string; expiresAt: Date }> {
+  async request(channel: OtpChannel, destination: string,
+    options: { purpose?: OtpPurpose; userId?: string; requestIp?: string } = {})
+    : Promise<{ challengeId: string; expiresAt: Date }> {
     const normalized = normalizeDestination(channel, destination);
     const now = this.clock();
     const challengeId = randomUUID();
@@ -41,18 +51,22 @@ export class OtpChallengeService {
     const created = await this.store.createRateLimited({
       id: challengeId,
       destination: normalized,
-      purpose: 'LOGIN',
+      purpose: options.purpose ?? 'LOGIN',
+      channel,
+      userId: options.userId,
+      requestIp: options.requestIp,
       otpHash: this.hash(challengeId, code),
       expiresAt,
       verifiedAt: null,
       attempts: 0,
       maxAttempts: 5,
-    }, new Date(now.getTime() - 15 * 60_000), 5);
+    }, new Date(now.getTime() - 15 * 60_000), 5,
+    channel === 'SMS' ? this.smsCooldownMs : undefined);
     if (!created) throw new OtpRateLimitError('Too many OTP requests');
     try {
-      await this.delivery.send({ channel, destination: normalized, code, expiresAt });
+      await this.delivery.send({ channel, destination: normalized, code, expiresAt, challengeId });
     } catch (error) {
-      await this.store.invalidate(challengeId);
+      if (!(error instanceof UnknownOtpDeliveryError)) await this.store.invalidate(challengeId);
       throw error;
     }
     return { challengeId, expiresAt };
@@ -89,6 +103,10 @@ export function normalizeDestination(channel: OtpChannel, value: string): string
     }
     return destination.toLowerCase();
   }
-  if (!/^\+[1-9]\d{7,14}$/.test(destination)) throw new InvalidDestinationError('Invalid E.164 phone destination');
-  return destination;
+  if (!/^\+[1-9][\d\s().-]{5,30}$/.test(destination))
+    throw new InvalidDestinationError('Invalid E.164 phone destination');
+  const phone = parsePhoneNumberFromString(destination);
+  if (!phone?.isValid() || !['MOBILE', 'FIXED_LINE_OR_MOBILE'].includes(phone.getType() ?? ''))
+    throw new InvalidDestinationError('Invalid mobile phone destination');
+  return phone.number;
 }

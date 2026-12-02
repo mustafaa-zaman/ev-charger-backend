@@ -23,7 +23,8 @@ export class UpdateProfileDto {
 
   @ApiPropertyOptional({ nullable: true, type: String })
   @ValidateIf((_object, value) => value !== undefined && value !== null)
-  @IsUrl({ require_protocol: true })
+  @IsUrl({ require_protocol: true, protocols: ['https'] })
+  @MaxLength(2048)
   profileImageUrl?: string | null;
 }
 

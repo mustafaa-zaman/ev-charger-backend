@@ -88,3 +88,5 @@ No simulator allowlist or new environment variable is introduced. Charging start
 ## Verification
 
 Run `npx prisma validate`, `npm run typecheck`, `npm run lint`, `npm run build`, `npm run test:auth`, `npm run test:charging`, `npm run test:ocpp-schema`, `npm run test:ocpp-adapters` and `npm run test:coverage`. The CI workflow migrates disposable PostGIS databases and runs customer/Admin HTTP, RLS, financial and OCPP WebSocket fixtures. Each script must only target its isolated disposable database. Platform Super Admin oversight is documented in [Admin API](ADMIN-API.md); Organization/CPO dashboard management, live charger control, payment collection, additional OCPP handlers and OCPI remain future work.
+
+Customer mobile authentication uses `POST /api/v1/auth/otp/request` and `/verify` with `channel: "SMS"` when TextBee is configured. A verified SMS or Email OTP can register a customer without `firstName`; profile completion is optional through `PATCH /api/v1/users/me`. Existing email/Google customers can add a verified mobile number using protected `/api/v1/auth/phone/link/request` and `/verify`; see [Auth contract](AUTH-CONTRACT.md).
