@@ -18,6 +18,8 @@ const schema = z
     TEXTBEE_DEVICE_ID: z.string().optional(),
     TEXTBEE_TIMEOUT_MS: z.coerce.number().int().min(1000).max(30000).default(10000),
     SMS_RESEND_COOLDOWN_SECONDS: z.coerce.number().int().min(30).max(300).default(60),
+    SMS_DAILY_REQUEST_LIMIT: z.coerce.number().int().min(0).max(1000000).default(50),
+    SMS_MONTHLY_REQUEST_LIMIT: z.coerce.number().int().min(1).max(10000000).default(300),
     GOOGLE_CLIENT_IDS: z.string().default(''),
     CORS_ORIGINS: z.string().default(''),
     SWAGGER_ENABLED: z.enum(['true', 'false']).optional(),

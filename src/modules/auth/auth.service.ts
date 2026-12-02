@@ -93,10 +93,6 @@ export class AuthService {
         created = true;
       }
       if (user.status !== 'ACTIVE') throw new ApiException('USER_NOT_ACTIVE', 'User is not active', 403);
-      if (input.channel === 'SMS' && await tx.userPlatformRole.findFirst({ where: {
-        user_id: user.id, role: { key: 'SUPER_ADMIN', scope: 'PLATFORM', is_system: true },
-      }, select: { role_id: true } }))
-        throw new ApiException('SMS_LOGIN_NOT_ALLOWED', 'SMS login is unavailable for this account', 403);
       const provider = input.channel === 'EMAIL' ? 'EMAIL_OTP' : 'PHONE_OTP';
       const identity = await tx.authIdentity.findUnique({ where: {
         provider_provider_subject: { provider, provider_subject: destination },
@@ -113,6 +109,8 @@ export class AuthService {
       return user.id;
     });
     if (!userId) throw new ApiException('INVALID_OTP', 'Invalid or expired OTP', 401);
+    if (input.channel === 'SMS' && await this.isPlatformAdmin(userId))
+      throw new ApiException('SMS_LOGIN_NOT_ALLOWED', 'SMS login is unavailable for this account', 403);
     return { userId, ...await this.issueFor(sessions, userId, { id: input.deviceId }) };
   }
 
@@ -121,6 +119,8 @@ export class AuthService {
       throw new ApiException('SMS_OTP_UNAVAILABLE', 'SMS OTP is unavailable', 503);
     if (!env.TEXTBEE_API_KEY || !env.TEXTBEE_DEVICE_ID)
       throw new ApiException('SMS_OTP_UNAVAILABLE', 'SMS OTP is not configured', 503);
+    if (await this.isPlatformAdmin(userId))
+      throw new ApiException('PHONE_LINK_NOT_ALLOWED', 'Phone linking is unavailable for this account', 403);
     const normalized = this.normalizePhone(destination);
     await this.prisma.withRlsContext({ userId }, async (tx) => {
       await this.assertRecentCustomerSession(tx, userId, sessionId);
@@ -147,6 +147,8 @@ export class AuthService {
     input: { destination: string; challengeId: string; code: string }) {
     if (env.SMS_OTP_ENABLED !== 'true')
       throw new ApiException('SMS_OTP_UNAVAILABLE', 'SMS OTP is unavailable', 503);
+    if (await this.isPlatformAdmin(userId))
+      throw new ApiException('PHONE_LINK_NOT_ALLOWED', 'Phone linking is unavailable for this account', 403);
     const normalized = this.normalizePhone(input.destination);
     const hash = this.requireOtp().verificationHash(input.challengeId, input.code);
     if (!hash) throw new ApiException('INVALID_OTP', 'Invalid or expired OTP', 401);
@@ -154,6 +156,9 @@ export class AuthService {
       const linked = await this.store.consumeAndRun(input.challengeId, normalized, hash,
         new Date(), async (tx) => {
           await this.assertRecentCustomerSession(tx, userId, sessionId);
+          // Different phone challenges lock different OTP rows. Lock the user as
+          // well so two successful codes cannot race to replace one phone.
+          await tx.$queryRaw`SELECT id FROM users WHERE id=${userId}::uuid FOR UPDATE`;
           await tx.$queryRaw`SELECT 1 AS locked FROM (SELECT pg_advisory_xact_lock(hashtextextended(${normalized}, 1))) lock_row`;
           const user = await tx.user.findUnique({ where: { id: userId },
             select: { status: true, phone_e164: true } });
@@ -168,9 +173,20 @@ export class AuthService {
           } });
           await tx.authIdentity.create({ data: { id: randomUUID(), user_id: userId,
             provider: 'PHONE_OTP', provider_subject: normalized, verified_at: new Date() } });
+          await tx.outboxEvent.create({ data: { aggregate_type: 'USER', aggregate_id: userId,
+            event_type: 'PHONE_IDENTITY_LINKED', payload: { challengeId: input.challengeId },
+            occurred_at: new Date() } });
           return true;
         }, { purpose: 'PHONE_LINK', userId });
       if (!linked) throw new ApiException('INVALID_OTP', 'Invalid or expired OTP', 401);
+      // The existing customer audit RLS policy permits account-closure actions
+      // only. A fixed internal platform write records this verified event; the
+      // outbox record above remains durable if audit persistence fails here.
+      await this.prisma.withPlatformTransaction(async (tx) => {
+        await tx.auditLog.create({ data: { actor_user_id: userId,
+          action: 'PHONE_IDENTITY_LINKED', resource_type: 'USER', resource_id: userId,
+          after_data: { challengeId: input.challengeId }, occurred_at: new Date() } });
+      });
       return { linked: true as const };
     } catch (error) {
       if (isUniqueConflict(error)) throw new ApiException('PHONE_IN_USE', 'Phone is linked to another account', 409);
@@ -193,9 +209,19 @@ export class AuthService {
       created_at: { gte: new Date(Date.now() - 10 * 60_000) },
       user: { status: 'ACTIVE' } }, select: { id: true } });
     if (!session) throw new ApiException('RECENT_AUTH_REQUIRED', 'Recent sign-in required', 403);
-    const admin = await tx.userPlatformRole.findFirst({ where: { user_id: userId,
-      role: { key: 'SUPER_ADMIN', scope: 'PLATFORM', is_system: true } }, select: { role_id: true } });
-    if (admin) throw new ApiException('PHONE_LINK_NOT_ALLOWED', 'Phone linking is unavailable for this account', 403);
+  }
+
+  private async isPlatformAdmin(userId: string): Promise<boolean> {
+    // Platform roles are hidden by the customer RLS context. Use the existing
+    // internal platform transaction for this fixed read, never for user input.
+    return this.prisma.withPlatformTransaction(async (tx) => {
+      const rows = await tx.$queryRaw<Array<{ privileged: boolean }>>`
+        SELECT EXISTS (SELECT 1 FROM user_platform_roles upr
+          JOIN roles r ON r.id=upr.role_id AND r.scope=upr.role_scope
+          WHERE upr.user_id=${userId}::uuid AND r.key='SUPER_ADMIN'
+            AND r.scope='PLATFORM' AND r.is_system) AS privileged`;
+      return rows[0]?.privileged ?? false;
+    });
   }
 
   async createSocialNonce(): Promise<{ nonce: string; expiresAt: Date }> {
