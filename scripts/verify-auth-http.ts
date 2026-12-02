@@ -150,7 +150,8 @@ try {
   assert.equal(updated.statusCode, 200, updated.body);
   assert.equal(updated.json().data.firstName, 'Updated');
   assert.equal(updated.json().data.first_name, undefined);
-  for (const invalid of [{ firstName: '\u0001Bad' }, { lastName: 'Bad\u007f' },
+  for (const invalid of [{ firstName: '\u0001Bad' }, { firstName: '\nBad' },
+    { lastName: 'Bad\u007f' },
     { profileImageUrl: 'http://example.com/avatar' }, { status: 'ACTIVE' }]) {
     const denied = await call('PATCH', '/users/me', invalid, accessToken);
     assert.equal(denied.statusCode, 400, denied.body);
