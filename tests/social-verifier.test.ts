@@ -41,7 +41,7 @@ test('Google identity verification checks signature, issuer, audience and nonce'
     givenName: 'Ada', familyName: 'Lovelace', pictureUrl: 'https://lh3.googleusercontent.com/avatar',
   });
   const malformed = await token('https://accounts.google.com', 'google-client', 'malformed', true,
-    { given_name: 123, family_name: 'x'.repeat(101), picture: 'http://example.com/avatar' });
+    { given_name: '\nInvalid', family_name: 'x'.repeat(101), picture: 'http://example.com/avatar' });
   assert.deepEqual(await verifier.verify('GOOGLE', malformed, 'malformed'), {
     provider: 'GOOGLE', subject: 'provider-user-1', verifiedEmail: 'test@example.com',
   });

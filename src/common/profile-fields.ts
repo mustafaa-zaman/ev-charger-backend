@@ -2,15 +2,15 @@
 const control = /[\p{Cc}\p{Cf}]/u;
 
 export function displayName(value: unknown, maxLength = 100): string | undefined {
-  if (typeof value !== 'string') return undefined;
+  if (typeof value !== 'string' || control.test(value)) return undefined;
   const trimmed = value.trim();
-  return trimmed && trimmed.length <= maxLength && !control.test(trimmed) ? trimmed : undefined;
+  return trimmed && trimmed.length <= maxLength ? trimmed : undefined;
 }
 
 export function httpsProfileImageUrl(value: unknown): string | undefined {
-  if (typeof value !== 'string') return undefined;
+  if (typeof value !== 'string' || control.test(value)) return undefined;
   const trimmed = value.trim();
-  if (!trimmed || trimmed.length > 2048 || control.test(trimmed)) return undefined;
+  if (!trimmed || trimmed.length > 2048) return undefined;
   try {
     const url = new URL(trimmed);
     return url.protocol === 'https:' && !!url.hostname && !url.username && !url.password
