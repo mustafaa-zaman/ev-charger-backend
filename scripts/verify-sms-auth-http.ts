@@ -55,7 +55,7 @@ app.useGlobalFilters(new HttpExceptionFilter());
 await app.init();
 await app.getHttpAdapter().getInstance().ready();
 let requestIpIndex = 1;
-const call = (path: string, payload?: object, token?: string, method: 'GET'|'POST' = 'POST') =>
+const call = (path: string, payload?: object, token?: string, method: 'GET'|'POST'|'PATCH' = 'POST') =>
   app.inject({ method, url: `/api/v1${path}`, payload,
     remoteAddress: `127.0.1.${requestIpIndex++ % 200 + 1}`,
     headers: token ? { authorization: `Bearer ${token}` } : undefined });
@@ -90,8 +90,11 @@ try {
   assert.equal((await call('/auth/otp/request', { channel: 'SMS', destination: '+91 98765 43210' })).statusCode, 429);
   const wrong = initialCode === '000000' ? '000001' : '000000';
   assert.equal((await verify(phone, first, wrong, 'Mobile')).statusCode, 401);
-  assert.equal((await verify(phone, first, initialCode)).statusCode, 400);
-  const created = await verify(phone, first, initialCode, 'Mobile');
+  for(const invalidName of ['   ','Bad\u0001Name','X'.repeat(101)])
+    assert.equal((await verify(phone, first, initialCode, invalidName)).statusCode,400);
+  assert.equal((await owner.query('SELECT attempts FROM otp_challenges WHERE id=$1',[first])).rows[0].attempts,1,
+    'Invalid display names must not consume or increment a valid challenge');
+  const created = await verify(phone, first, initialCode);
   assert.equal(created.statusCode, 200, created.body);
   const userId = created.json().data.userId as string;
   assert.equal((await owner.query('SELECT phone_verified_at FROM users WHERE id=$1', [userId])).rows[0].phone_verified_at instanceof Date, true);
@@ -99,6 +102,10 @@ try {
   assert.equal((await verify(phone, first, initialCode)).statusCode, 401);
   const token = created.json().data.accessToken as string;
   assert.equal((await call('/users/me', undefined, token, 'GET')).json().data.id, userId);
+  assert.equal((await call('/users/me', undefined, token, 'GET')).json().data.firstName,'Customer');
+  const completedName=await call('/users/me',{firstName:'  Mobile Customer  '},token,'PATCH');
+  assert.equal(completedName.statusCode,200,completedName.body);
+  assert.equal(completedName.json().data.firstName,'Mobile Customer');
   const rotated = await call('/auth/refresh', { refreshToken: created.json().data.refreshToken });
   assert.equal(rotated.statusCode, 200, rotated.body);
   assert.equal((await call('/auth/logout', {}, rotated.json().data.accessToken)).statusCode, 200);
@@ -110,6 +117,8 @@ try {
   const existing = await verify(phone, second, codes.get(phone)!);
   assert.equal(existing.statusCode, 200, existing.body);
   assert.equal(existing.json().data.userId, userId);
+  assert.equal((await call('/users/me', undefined, existing.json().data.accessToken, 'GET'))
+    .json().data.firstName,'Mobile Customer');
   await owner.query("UPDATE users SET status='SUSPENDED' WHERE id=$1", [userId]);
   await owner.query("UPDATE otp_challenges SET created_at=created_at-INTERVAL '61 seconds' WHERE destination=$1", [phone]);
   const suspendedId = await request(phone);
@@ -278,7 +287,10 @@ try {
   await owner.query("UPDATE otp_challenges SET created_at=created_at-INTERVAL '61 seconds' WHERE id=$1", [supersededId]);
   const replacementId = await request(supersedePhone);
   assert.equal((await verify(supersedePhone, supersededId, supersededCode, 'Old')).statusCode, 401);
-  assert.equal((await verify(supersedePhone, replacementId, codes.get(supersedePhone)!, 'New')).statusCode, 200);
+  const namedRegistration=await verify(supersedePhone, replacementId, codes.get(supersedePhone)!, ' New ');
+  assert.equal(namedRegistration.statusCode,200,namedRegistration.body);
+  assert.equal((await call('/users/me',undefined,namedRegistration.json().data.accessToken,'GET'))
+    .json().data.firstName,'New');
 
   const racePhone = '+447911123459';
   const concurrentRequests = await Promise.all([

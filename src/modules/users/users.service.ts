@@ -3,6 +3,7 @@ import { PrismaService } from '../../database/prisma.service.js';
 import type { SessionListQueryDto, UpdateProfileDto } from './users.dto.js';
 import { paginated } from '../../common/api-response.js';
 import { ApiException } from '../../common/api-exception.js';
+import { displayName, httpsProfileImageUrl } from '../../common/profile-fields.js';
 import type { Prisma } from '../../generated/prisma/client.js';
 
 const profileSelect = {
@@ -31,19 +32,26 @@ export class UsersService {
   }
 
   async update(userId: string, input: UpdateProfileDto) {
-    if (input.firstName !== undefined && !input.firstName.trim()) {
-      throw new ApiException('INVALID_FIRST_NAME', 'firstName cannot be blank', 400);
-    }
-    if (input.preferredLanguage !== undefined && !input.preferredLanguage.trim()) {
-      throw new ApiException('INVALID_PREFERRED_LANGUAGE', 'preferredLanguage cannot be blank', 400);
-    }
+    const firstName = input.firstName === undefined ? undefined : displayName(input.firstName);
+    const lastName = input.lastName == null ? input.lastName : displayName(input.lastName);
+    const language = input.preferredLanguage === undefined ? undefined : displayName(input.preferredLanguage, 10);
+    const imageUrl = input.profileImageUrl == null ? input.profileImageUrl
+      : httpsProfileImageUrl(input.profileImageUrl);
+    if (input.firstName !== undefined && !firstName)
+      throw new ApiException('INVALID_FIRST_NAME', 'Invalid firstName', 400);
+    if (input.lastName !== undefined && input.lastName !== null && !lastName)
+      throw new ApiException('INVALID_LAST_NAME', 'Invalid lastName', 400);
+    if (input.preferredLanguage !== undefined && !language)
+      throw new ApiException('INVALID_PREFERRED_LANGUAGE', 'Invalid preferredLanguage', 400);
+    if (input.profileImageUrl !== undefined && input.profileImageUrl !== null && !imageUrl)
+      throw new ApiException('INVALID_PROFILE_IMAGE_URL', 'Invalid profileImageUrl', 400);
     const user = await this.prisma.withRlsContext({ userId }, (tx) => tx.user.update({
       where: { id: userId },
       data: {
-        ...(input.firstName !== undefined ? { first_name: input.firstName.trim() } : {}),
-        ...(input.lastName !== undefined ? { last_name: input.lastName?.trim() ?? null } : {}),
-        ...(input.preferredLanguage !== undefined ? { preferred_language: input.preferredLanguage.trim() } : {}),
-        ...(input.profileImageUrl !== undefined ? { profile_image_url: input.profileImageUrl } : {}),
+        ...(input.firstName !== undefined ? { first_name: firstName! } : {}),
+        ...(input.lastName !== undefined ? { last_name: lastName ?? null } : {}),
+        ...(input.preferredLanguage !== undefined ? { preferred_language: language! } : {}),
+        ...(input.profileImageUrl !== undefined ? { profile_image_url: imageUrl ?? null } : {}),
       },
       select: profileSelect,
     }));

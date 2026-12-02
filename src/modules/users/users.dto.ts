@@ -1,29 +1,34 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { Type } from 'class-transformer';
+import { Transform, Type } from 'class-transformer';
 import { IsIn, IsInt, IsOptional, IsString, IsUrl, Length, Max, MaxLength, Min, ValidateIf } from 'class-validator';
 
 export class UpdateProfileDto {
   @ApiPropertyOptional()
+  @Transform(({ value }) => typeof value === 'string' ? value.trim() : value)
   @ValidateIf((_object, value) => value !== undefined)
   @IsString()
   @Length(1, 100)
   firstName?: string;
 
   @ApiPropertyOptional({ nullable: true, type: String })
+  @Transform(({ value }) => typeof value === 'string' ? value.trim() : value)
   @ValidateIf((_object, value) => value !== undefined && value !== null)
   @IsString()
   @MaxLength(100)
   lastName?: string | null;
 
   @ApiPropertyOptional()
+  @Transform(({ value }) => typeof value === 'string' ? value.trim() : value)
   @ValidateIf((_object, value) => value !== undefined)
   @IsString()
   @MaxLength(10)
   preferredLanguage?: string;
 
   @ApiPropertyOptional({ nullable: true, type: String })
+  @Transform(({ value }) => typeof value === 'string' ? value.trim() : value)
   @ValidateIf((_object, value) => value !== undefined && value !== null)
-  @IsUrl({ require_protocol: true })
+  @IsUrl({ require_protocol: true, protocols: ['https'] })
+  @MaxLength(2048)
   profileImageUrl?: string | null;
 }
 

@@ -39,7 +39,7 @@ export class OtpVerifyDto extends OtpRequestDto {
   @Matches(/^\d{6}$/)
   code!: string;
 
-  @ApiPropertyOptional({ description: 'Required when this contact has no existing user' })
+  @ApiPropertyOptional({ description: 'Optional display name for a newly registered user; may be completed later' })
   @ValidateIf((_object, value) => value !== undefined)
   @IsString()
   @Length(1, 100)
@@ -74,7 +74,7 @@ export class SocialLoginDto {
   @MaxLength(100)
   nonce!: string;
 
-  @ApiPropertyOptional({ description: 'Required for a new user when provider does not supply a name' })
+  @ApiPropertyOptional({ description: 'Optional display-name fallback when the verified Google token has no valid given_name' })
   @ValidateIf((_object, value) => value !== undefined)
   @IsString()
   @Length(1, 100)

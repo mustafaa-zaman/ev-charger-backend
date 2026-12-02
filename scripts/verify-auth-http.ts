@@ -44,8 +44,9 @@ const localKeys = createLocalJWKSet({ keys: [publicJwk] });
 const socialVerifier = new SocialVerifier(
   { google: ['http-google-client'] }, { google: localKeys },
 );
-const signGoogle = (nonce: string, email = 'google-http@example.com', subject = 'google-subject') => new SignJWT({
-  nonce, email, email_verified: true,
+const signGoogle = (nonce: string, email = 'google-http@example.com', subject = 'google-subject',
+  claims: Record<string, unknown> = {}) => new SignJWT({
+  nonce, email, email_verified: true, ...claims,
 }).setProtectedHeader({ alg: 'RS256', kid: 'http-test' })
   .setIssuer('https://accounts.google.com').setAudience('http-google-client')
   .setSubject(subject).setIssuedAt().setExpirationTime('5m').sign(privateKey);
@@ -115,11 +116,12 @@ try {
   assert.equal(afterWrong.verified_at,beforeWrong.verified_at);
   assert.equal(afterWrong.attempts,beforeWrong.attempts+1);
   const beforeFailedCreation=await databaseDigest();
-  const missingName = await call('POST', '/auth/otp/verify', {
+  const invalidName = await call('POST', '/auth/otp/verify', {
     channel: 'EMAIL', destination: 'http-test@example.com', challengeId, code: deliveredCode,
+    firstName: '   ',
   });
-  assert.equal(missingName.statusCode, 400, missingName.body);
-  assert.equal(missingName.json().error.code, 'FIRST_NAME_REQUIRED');
+  assert.equal(invalidName.statusCode, 400, invalidName.body);
+  assert.equal(invalidName.json().error.code, 'INVALID_FIRST_NAME');
   assert.deepEqual(await databaseDigest(),beforeFailedCreation,
     'Failed user creation consumed OTP or wrote partial auth state');
   const nullName = await call('POST', '/auth/otp/verify', {
@@ -148,6 +150,12 @@ try {
   assert.equal(updated.statusCode, 200, updated.body);
   assert.equal(updated.json().data.firstName, 'Updated');
   assert.equal(updated.json().data.first_name, undefined);
+  for (const invalid of [{ firstName: '\u0001Bad' }, { lastName: 'Bad\u007f' },
+    { profileImageUrl: 'http://example.com/avatar' }, { status: 'ACTIVE' }]) {
+    const denied = await call('PATCH', '/users/me', invalid, accessToken);
+    assert.equal(denied.statusCode, 400, denied.body);
+  }
+  assert.equal((await call('GET', '/users/me', undefined, accessToken)).json().data.firstName, 'Updated');
   const sessions = await call('GET', '/users/me/sessions', undefined, accessToken);
   assert.equal(sessions.statusCode, 200, sessions.body);
   assert.equal(sessions.json().data.length, 1);
@@ -178,13 +186,23 @@ try {
     'Concurrent refresh rejection revoked or changed a valid session');
   const socialNonce = await call('POST', '/auth/social/nonce');
   assert.equal(socialNonce.statusCode, 201, socialNonce.body);
-  const idToken = await signGoogle(socialNonce.json().data.nonce);
+  const idToken = await signGoogle(socialNonce.json().data.nonce,
+    'google-http@example.com', 'google-subject', {
+      given_name: 'GoogleGiven', family_name: 'GoogleFamily',
+      picture: 'https://lh3.googleusercontent.com/avatar',
+    });
   const socialLogin = await call('POST', '/auth/social', {
-    provider: 'GOOGLE', idToken, nonce: socialNonce.json().data.nonce, firstName: 'Google',
+    provider: 'GOOGLE', idToken, nonce: socialNonce.json().data.nonce, firstName: 'Fallback',
   });
   assert.equal(socialLogin.statusCode, 200, socialLogin.body);
-  assert.equal((await call('GET', '/users/me', undefined, socialLogin.json().data.accessToken)).json().data.email,
-    'google-http@example.com');
+  const googleProfile = (await call('GET', '/users/me', undefined,
+    socialLogin.json().data.accessToken)).json().data;
+  assert.equal(googleProfile.email, 'google-http@example.com');
+  assert.equal(googleProfile.firstName, 'GoogleGiven');
+  assert.equal(googleProfile.lastName, 'GoogleFamily');
+  assert.equal(googleProfile.profileImageUrl, 'https://lh3.googleusercontent.com/avatar');
+  assert.equal((await call('PATCH', '/users/me', { firstName: 'Manual Name' },
+    socialLogin.json().data.accessToken)).statusCode, 200);
   const socialSessions = await call('GET', '/users/me/sessions', undefined, socialLogin.json().data.accessToken);
   const socialSessionId = socialSessions.json().data[0].id;
   assert.equal(socialSessions.json().data.some((session:{id:string})=>session.id===sessions.json().data[0].id),false);
@@ -224,6 +242,8 @@ try {
   });
   assert.equal(linkedLogin.statusCode, 200, linkedLogin.body);
   assert.equal(linkedLogin.json().data.userId, userId);
+  assert.equal((await call('GET', '/users/me', undefined, linkedLogin.json().data.accessToken))
+    .json().data.firstName, 'Updated', 'Google login changed an existing manual profile');
   const inUseNonce = await call('POST', '/auth/social/nonce');
   const beforeInUseLink=await databaseDigest();
   const inUseLink = await call('POST', '/auth/social/link', {
@@ -251,6 +271,16 @@ try {
     [socialSessionId])).rows[0].revoked_at);
   assert.equal((await call('GET', '/users/me',undefined,
     socialLogin.json().data.accessToken)).statusCode,401);
+  const existingGoogleNonce = await call('POST', '/auth/social/nonce');
+  const existingGoogle = await call('POST', '/auth/social', {
+    provider: 'GOOGLE', nonce: existingGoogleNonce.json().data.nonce,
+    idToken: await signGoogle(existingGoogleNonce.json().data.nonce,
+      'google-http@example.com', 'google-subject', { given_name: 'Changed Claim' }),
+  });
+  assert.equal(existingGoogle.statusCode, 200, existingGoogle.body);
+  assert.equal(existingGoogle.json().data.userId, socialLogin.json().data.userId);
+  assert.equal((await call('GET', '/users/me', undefined,
+    existingGoogle.json().data.accessToken)).json().data.firstName, 'Manual Name');
   const logout = await call('POST', '/auth/logout', {}, rotated.json().data.accessToken);
   assert.equal(logout.statusCode, 200, logout.body);
   assert.deepEqual(logout.json(), { success: true, message: 'Operation successful', data: null });
@@ -264,6 +294,8 @@ try {
     challengeId: requestedAgain.json().data.challengeId, code: deliveredCode,
   });
   assert.equal(verifiedAgain.statusCode, 200, verifiedAgain.body);
+  assert.equal((await call('GET', '/users/me', undefined,
+    verifiedAgain.json().data.accessToken)).json().data.firstName, 'Updated');
   const close = await call('DELETE', '/users/me', undefined, verifiedAgain.json().data.accessToken);
   assert.equal(close.statusCode, 202, close.body);
   assert.equal(close.json().success, true);
@@ -297,6 +329,59 @@ try {
   assert.equal(limitedFinal.json().error.code, 'RATE_LIMITED');
   assert.equal((await owner.query(`SELECT count(*)::int AS total FROM otp_challenges
     WHERE destination='limit-final@example.com'`)).rows[0].total,0);
+
+  const alternate = (path: string, payload: object, token?: string) => app.inject({
+    method: 'POST', url: `/api/v1${path}`, payload, remoteAddress: '127.0.2.2',
+    headers: token ? { authorization: `Bearer ${token}` } : undefined,
+  });
+  const namelessEmail = 'no-name@example.com';
+  const namelessRequest = await alternate('/auth/otp/request', { channel: 'EMAIL', destination: namelessEmail });
+  assert.equal(namelessRequest.statusCode, 202, namelessRequest.body);
+  const namelessLogin = await alternate('/auth/otp/verify', {
+    channel: 'EMAIL', destination: namelessEmail,
+    challengeId: namelessRequest.json().data.challengeId, code: deliveredCode,
+  });
+  assert.equal(namelessLogin.statusCode, 200, namelessLogin.body);
+  const namelessUser = namelessLogin.json().data.userId;
+  assert.equal((await call('GET', '/users/me', undefined,
+    namelessLogin.json().data.accessToken)).json().data.firstName, 'Customer');
+  const namelessRepeat = await alternate('/auth/otp/request', { channel: 'EMAIL', destination: namelessEmail });
+  assert.equal(namelessRepeat.statusCode, 202, namelessRepeat.body);
+  const namelessExisting = await alternate('/auth/otp/verify', {
+    channel: 'EMAIL', destination: namelessEmail,
+    challengeId: namelessRepeat.json().data.challengeId, code: deliveredCode,
+  });
+  assert.equal(namelessExisting.statusCode, 200, namelessExisting.body);
+  assert.equal(namelessExisting.json().data.userId, namelessUser);
+  const completed = await call('PATCH', '/users/me', { firstName: '  Completed  ' },
+    namelessExisting.json().data.accessToken);
+  assert.equal(completed.statusCode, 200, completed.body);
+  assert.equal(completed.json().data.firstName, 'Completed');
+  const noClaimsNonce = await alternate('/auth/social/nonce', {});
+  assert.equal(noClaimsNonce.statusCode, 201, noClaimsNonce.body);
+  const noClaimsGoogle = await alternate('/auth/social', {
+    provider: 'GOOGLE', nonce: noClaimsNonce.json().data.nonce,
+    idToken: await signGoogle(noClaimsNonce.json().data.nonce,
+      'google-no-claims@example.com', 'google-no-claims'),
+  });
+  assert.equal(noClaimsGoogle.statusCode, 200, noClaimsGoogle.body);
+  assert.equal((await call('GET', '/users/me', undefined,
+    noClaimsGoogle.json().data.accessToken)).json().data.firstName, 'Customer');
+  const malformedClaimsNonce = await alternate('/auth/social/nonce', {});
+  const malformedClaimsGoogle = await alternate('/auth/social', {
+    provider: 'GOOGLE', nonce: malformedClaimsNonce.json().data.nonce,
+    idToken: await signGoogle(malformedClaimsNonce.json().data.nonce,
+      'google-malformed-claims@example.com', 'google-malformed-claims', {
+        given_name: 'x'.repeat(101), family_name: { unexpected: true },
+        picture: 'http://example.com/avatar',
+      }),
+  });
+  assert.equal(malformedClaimsGoogle.statusCode, 200, malformedClaimsGoogle.body);
+  const malformedProfile = (await call('GET', '/users/me', undefined,
+    malformedClaimsGoogle.json().data.accessToken)).json().data;
+  assert.equal(malformedProfile.firstName, 'Customer');
+  assert.equal(malformedProfile.lastName, null);
+  assert.equal(malformedProfile.profileImageUrl, null);
 
   const unconfiguredModule = await Test.createTestingModule({ imports: [AppModule] }).compile();
   const unconfiguredApp = unconfiguredModule.createNestApplication<NestFastifyApplication>(new FastifyAdapter());

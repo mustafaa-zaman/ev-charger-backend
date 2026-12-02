@@ -4,6 +4,7 @@ import {
   HttpStatus, Inject, Injectable,
 } from '@nestjs/common';
 import { ApiException } from '../../common/api-exception.js';
+import { displayName } from '../../common/profile-fields.js';
 import { env } from '../../config/env.js';
 import { PrismaService } from '../../database/prisma.service.js';
 import { InvalidDestinationError, OtpChallengeService, OtpRateLimitError, normalizeDestination } from './otp-challenge.js';
@@ -66,6 +67,9 @@ export class AuthService {
   }) {
     if (input.channel === 'SMS' && env.SMS_OTP_ENABLED !== 'true')
       throw new ApiException('SMS_OTP_UNAVAILABLE', 'SMS OTP is unavailable', 503);
+    const suppliedName = input.firstName === undefined ? undefined : displayName(input.firstName);
+    if (input.firstName !== undefined && !suppliedName)
+      throw new ApiException('INVALID_FIRST_NAME', 'Invalid firstName', 400);
     const otp = this.requireOtp();
     const sessions = this.requireSessions();
     let destination: string;
@@ -83,9 +87,8 @@ export class AuthService {
       let user = await tx.user.findFirst({ where,
         select: { id: true, status: true, phone_verified_at: true } });
       if (!user) {
-        if (!input.firstName?.trim()) throw new ApiException('FIRST_NAME_REQUIRED', 'firstName is required for a new user', 400);
         user = await tx.user.create({ data: {
-          id: randomUUID(), first_name: input.firstName.trim(), status: 'ACTIVE',
+          id: randomUUID(), first_name: suppliedName ?? 'Customer', status: 'ACTIVE',
           ...(input.channel === 'EMAIL'
             ? { email: destination, email_verified_at: new Date() }
             : { phone_e164: destination, phone_verified_at: new Date() }),
@@ -236,9 +239,12 @@ export class AuthService {
   }
 
   async loginSocial(input: { provider: 'GOOGLE'; idToken: string; nonce: string; firstName?: string }) {
+    const suppliedName = input.firstName === undefined ? undefined : displayName(input.firstName);
+    if (input.firstName !== undefined && !suppliedName)
+      throw new ApiException('INVALID_FIRST_NAME', 'Invalid firstName', 400);
     const sessions = this.requireSessions();
     const identity = await this.social.verify(input.provider, input.idToken, input.nonce);
-    const userId = await this.resolveSocialUser(identity, input.nonce, input.firstName);
+    const userId = await this.resolveSocialUser(identity, input.nonce, suppliedName);
     return { userId, ...await this.issueFor(sessions, userId) };
   }
 
@@ -296,8 +302,10 @@ export class AuthService {
       await tx.$queryRaw`SELECT 1 AS locked FROM (SELECT pg_advisory_xact_lock(hashtextextended(${identity.verifiedEmail}, 1))) lock_row`;
       const user = await tx.user.findFirst({ where: { email: identity.verifiedEmail }, select: { id: true } });
       if (user) throw new ApiException('ACCOUNT_LINK_REQUIRED', 'Sign in to link this Google account', 409);
-      if (!firstName?.trim()) throw new ApiException('FIRST_NAME_REQUIRED', 'firstName is required for a new user', 400);
-      const created = await tx.user.create({ data: { id: randomUUID(), first_name: firstName.trim(),
+      const created = await tx.user.create({ data: { id: randomUUID(),
+        first_name: identity.givenName ?? firstName ?? 'Customer',
+        last_name: identity.familyName,
+        profile_image_url: identity.pictureUrl,
         email: identity.verifiedEmail, email_verified_at: new Date(), status: 'ACTIVE' }, select: { id: true } });
       await tx.authIdentity.create({ data: { id: randomUUID(), user_id: created.id,
         provider: identity.provider, provider_subject: identity.subject,
