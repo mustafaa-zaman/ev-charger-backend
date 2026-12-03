@@ -6,6 +6,7 @@ import { OcppGatewayService } from './ocpp-gateway.service.js';
 import { OcppCommandNotSentError } from './ocpp-command-router.js';
 import type { OcppVersion } from './schema-validator.js';
 import { validOcpp16TransactionId } from './ocpp16-transaction-id.js';
+import { organizationBillingSettings } from '../charging/billing-settings.js';
 
 export class UnsafeOcppCommandError extends Error {}
 
@@ -347,7 +348,8 @@ export class OcppCommandOutbox {
         if (payload.deferredBilling === true) {
           // Charging usage is billable later. Require an immutable tariff before
           // energizing, but do not misrepresent this as card authorization.
-          const approved = process.env.OCPP_DEFERRED_BILLING_ENABLED === 'true' &&
+          const settings = await organizationBillingSettings(tx,row.organization_id);
+          const approved = settings.deferredBillingEnabled &&
             !!(await tx.sessionTariffSnapshot.findUnique({
               where:{charging_session_id:row.charging_session_id!},
               select:{id:true},

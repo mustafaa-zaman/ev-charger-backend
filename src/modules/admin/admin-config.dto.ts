@@ -1,5 +1,5 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { IsBoolean, IsIn, IsInt, IsNumber, ValidateIf,
+import { IsBoolean, IsIn, IsInt, IsNumber, IsISO8601, ValidateIf,
   IsString, IsUUID, Length, Matches, Max, Min } from 'class-validator';
 
 export class AdminOrganizationCreateDto {
@@ -91,4 +91,93 @@ export class AdminTariffAssignmentDto {
   @ApiProperty() @IsUUID() tariffId!:string;
   @ApiPropertyOptional() @ValidateIf((_, value) => value !== undefined) @IsUUID() evseId?:string;
   @ApiPropertyOptional() @ValidateIf((_, value) => value !== undefined) @IsUUID() connectorId?:string;
+  @ApiPropertyOptional({minimum:0,maximum:32767,default:100})
+  @ValidateIf((_, value) => value !== undefined) @IsInt() @Min(0) @Max(32767) priority?:number;
+  @ApiPropertyOptional({format:'date-time'}) @ValidateIf((_, value) => value !== undefined)
+  @IsISO8601({strict:true}) validFrom?:string;
+  @ApiPropertyOptional({format:'date-time'}) @ValidateIf((_, value) => value !== undefined)
+  @IsISO8601({strict:true}) validTo?:string;
+}
+export class AdminTariffUpdateDto {
+  @ApiPropertyOptional() @ValidateIf((_, value) => value !== undefined)
+  @IsString() @Length(2,150) name?:string;
+  @ApiPropertyOptional() @ValidateIf((_, value) => value !== undefined)
+  @Matches(/^(0|[1-9]\d{0,13})(\.\d{1,6})?$/) pricePerKwh?:string;
+}
+export class AdminTariffStatusDto {
+  @ApiProperty({enum:['ACTIVE','INACTIVE']}) @IsIn(['ACTIVE','INACTIVE']) status!:'ACTIVE'|'INACTIVE';
+}
+export class AdminTariffAssignmentUpdateDto {
+  @ApiPropertyOptional({minimum:0,maximum:32767})
+  @ValidateIf((_, value) => value !== undefined) @IsInt() @Min(0) @Max(32767) priority?:number;
+  @ApiPropertyOptional({format:'date-time',nullable:true})
+  @ValidateIf((_, value) => value !== undefined && value !== null)
+  @IsISO8601({strict:true}) validFrom?:string|null;
+  @ApiPropertyOptional({format:'date-time',nullable:true})
+  @ValidateIf((_, value) => value !== undefined && value !== null)
+  @IsISO8601({strict:true}) validTo?:string|null;
+}
+export class AdminBillingSettingsDto {
+  @ApiPropertyOptional({nullable:true}) @ValidateIf((_, value) => value !== undefined && value !== null)
+  @IsBoolean() deferredBillingEnabled?:boolean|null;
+  @ApiPropertyOptional({format:'uuid',nullable:true})
+  @ValidateIf((_, value) => value !== undefined && value !== null)
+  @IsUUID() defaultTariffId?:string|null;
+  @ApiPropertyOptional({nullable:true})
+  @ValidateIf((_, value) => value !== undefined && value !== null)
+  @Matches(/^(0|[1-9]\d{0,13})(\.\d{1,6})?$/) chargingRatePerKwh?:string|null;
+  @ApiPropertyOptional({nullable:true})
+  @ValidateIf((_, value) => value !== undefined && value !== null)
+  @IsBoolean() reservationEnabled?:boolean|null;
+  @ApiPropertyOptional({nullable:true})
+  @ValidateIf((_, value) => value !== undefined && value !== null)
+  @IsBoolean() reservationRequired?:boolean|null;
+  @ApiPropertyOptional({nullable:true})
+  @ValidateIf((_, value) => value !== undefined && value !== null)
+  @Matches(/^(0|[1-9]\d{0,13})(\.\d{1,6})?$/) reservationFee?:string|null;
+  @ApiPropertyOptional({nullable:true})
+  @ValidateIf((_, value) => value !== undefined && value !== null)
+  @Matches(/^(0|[1-9]\d{0,13})(\.\d{1,6})?$/) cancellationFee?:string|null;
+  @ApiPropertyOptional({nullable:true})
+  @ValidateIf((_, value) => value !== undefined && value !== null)
+  @Matches(/^(0|[1-9]\d{0,13})(\.\d{1,4})?$/) taxRate?:string|null;
+  @ApiPropertyOptional({nullable:true})
+  @ValidateIf((_, value) => value !== undefined && value !== null)
+  @IsBoolean() taxInclusive?:boolean|null;
+}
+export class AdminPlatformSettingsDto {
+  @ApiPropertyOptional({nullable:true}) @ValidateIf((_, value) => value !== undefined && value !== null)
+  @Matches(/^(0|[1-9]\d{0,13})(\.\d{1,6})?$/) chargingRatePerKwh?:string|null;
+  @ApiPropertyOptional({nullable:true}) @ValidateIf((_, value) => value !== undefined && value !== null)
+  @IsBoolean() deferredBillingEnabled?:boolean|null;
+  @ApiPropertyOptional({nullable:true}) @ValidateIf((_, value) => value !== undefined && value !== null)
+  @IsBoolean() reservationEnabled?:boolean|null;
+  @ApiPropertyOptional({nullable:true}) @ValidateIf((_, value) => value !== undefined && value !== null)
+  @IsBoolean() reservationRequired?:boolean|null;
+  @ApiPropertyOptional({nullable:true}) @ValidateIf((_, value) => value !== undefined && value !== null)
+  @IsInt() @Min(1) @Max(60) slotMinutes?:number|null;
+  @ApiPropertyOptional({nullable:true}) @ValidateIf((_, value) => value !== undefined && value !== null)
+  @IsInt() @Min(1) maxDurationMinutes?:number|null;
+  @ApiPropertyOptional({nullable:true}) @ValidateIf((_, value) => value !== undefined && value !== null)
+  @IsInt() @Min(1) maxAdvanceDays?:number|null;
+  @ApiPropertyOptional({nullable:true}) @ValidateIf((_, value) => value !== undefined && value !== null)
+  @IsInt() @Min(0) gracePeriodMinutes?:number|null;
+  @ApiPropertyOptional({nullable:true}) @ValidateIf((_, value) => value !== undefined && value !== null)
+  @IsInt() @Min(0) cancellationCutoffMinutes?:number|null;
+  @ApiPropertyOptional({nullable:true}) @ValidateIf((_, value) => value !== undefined && value !== null)
+  @IsIn(['EXPIRE','RETAIN_FEE','CREDIT']) noShowBehavior?:string|null;
+  @ApiPropertyOptional({nullable:true}) @ValidateIf((_, value) => value !== undefined && value !== null)
+  @Matches(/^(0|[1-9]\d{0,13})(\.\d{1,6})?$/) noShowFee?:string|null;
+  @ApiPropertyOptional({nullable:true}) @ValidateIf((_, value) => value !== undefined && value !== null)
+  @Matches(/^(0|[1-9]\d{0,13})(\.\d{1,6})?$/) reservationFee?:string|null;
+  @ApiPropertyOptional({nullable:true}) @ValidateIf((_, value) => value !== undefined && value !== null)
+  @Matches(/^(0|[1-9]\d{0,13})(\.\d{1,6})?$/) cancellationFee?:string|null;
+  @ApiPropertyOptional({nullable:true}) @ValidateIf((_, value) => value !== undefined && value !== null)
+  @Matches(/^(0|[1-9]\d{0,13})(\.\d{1,4})?$/) taxRate?:string|null;
+  @ApiPropertyOptional({nullable:true}) @ValidateIf((_, value) => value !== undefined && value !== null)
+  @IsBoolean() taxInclusive?:boolean|null;
+}
+export class AdminPlatformSettingsCreateDto extends AdminPlatformSettingsDto {
+  @ApiProperty() @Matches(/^[A-Z]{2}$/) countryCode!:string;
+  @ApiProperty() @Matches(/^[A-Z]{3}$/) currency!:string;
 }
