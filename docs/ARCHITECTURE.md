@@ -83,7 +83,7 @@ Modules expose explicit business interfaces. Transactions enforce cross-module i
 1. App sends current or manually chosen coordinates, bounded radius and filters. It need not save a live location in a user profile.
 2. API uses PostGIS ST_DWithin on stations.location with a GiST index; filters eligible public/active stations and optional country, connector and power criteria.
 3. The station list returns one marker per station and geographic distance; separate details, connector, availability and tariff endpoints return their respective data.
-4. Availability uses stored connector/device state and five-minute heartbeat/status freshness; stale or unknown readings are UNKNOWN. The tariff endpoint returns actual currently valid public unit components without inventing a price estimate.
+4. Availability uses stored connector/device state and five-minute heartbeat/status freshness; stale or unknown readings are UNKNOWN. The tariff endpoint returns actual currently valid public unit components and effective configured organization/platform rates without inventing a price estimate. New charging uses connector, EVSE, station, organization default, then matching platform country/currency pricing. Nullable organization overrides inherit dynamically; immutable session snapshots preserve historical amounts.
 5. App requests station details and directions separately. Road distance/time require a routing provider.
 
 The station_availability read model is deferred until measured map-query cost justifies it.

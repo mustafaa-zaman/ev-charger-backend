@@ -16,6 +16,7 @@ model Tariff {
   session_tariff_snapshots SessionTariffSnapshot[] @relation("R_session_tariff_snapshots_tariff_id_organization_id_tariffs")
   tariff_assignments       TariffAssignment[]      @relation("R_tariff_assignments_tariff_id_organization_id_tariffs")
   tariff_elements          TariffElement[]         @relation("R_tariff_elements_tariff_id_tariffs")
+  organization_defaults    OrganizationSetting[]   @relation("R_org_default_tariff")
   organization             Organization            @relation("R_tariffs_organization_id_organizations", fields: [organization_id], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_tariffs_organization_id_organizations")
 
   @@unique([id, organization_id], map: "uq_tariffs_id_organization_id")

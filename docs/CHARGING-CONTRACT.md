@@ -14,9 +14,8 @@ full OCPP command coverage or hardware field certification.
 - Customer start is orchestrated by the authenticated OCPP start controller
   and outbox, not the older placeholder `ChargingService.start()` method.
   Customer stop is handled by the separate OCPP stop controller. Both retain
-  opt-in flags `OCPP_CUSTOMER_START_ENABLED`,
-  `OCPP_DEFERRED_BILLING_ENABLED` and `OCPP_COMMAND_WORKER_ENABLED`.
-  When disabled, the relevant request is rejected with a safe error/503.
+  the durable `OCPP_COMMAND_WORKER_ENABLED` deployment gate and effective
+  organization billing policy. When unavailable, the request fails safely.
 - Read APIs provide owned charging sessions, persisted meter evidence and
   lifecycle history; authenticated SSE emits stored state changes.
 - OCPP 1.6J: validated StartTransaction, MeterValues, StopTransaction;
@@ -72,8 +71,8 @@ Charging is **not free** and card authorization is **not fabricated**.
 2. In one DB transaction, persist owner-verified authorization/token,
    START_REQUESTED session, **immutable assigned tariff snapshot**, encrypted
    OCPP remote-start command and durable outbox event. If the configured
-   tariff is absent, use a temporary rate of 10 per kWh in the organization's
-   configured currency. The tax fraction is temporarily 0, with the calculator
+   tariff is absent, use the organization override or applicable country/currency
+   platform default. If no valid price exists, reject the start. The tax fraction is temporarily 0, with the calculator
    and TaxRule schema intact for subsequent admin configuration.
 3. Hardware confirmations alone are not physical energy. Only validated
    transaction start/meter/stop evidence changes session lifecycle and kWh.
@@ -87,8 +86,7 @@ Charging is **not free** and card authorization is **not fabricated**.
    InvoiceSettlement, refund and ledger architecture remains unchanged
    for later card integration and actual settlement.
 
-The feature flags OCPP_CUSTOMER_START_ENABLED, OCPP_DEFERRED_BILLING_ENABLED
-and OCPP_COMMAND_WORKER_ENABLED are deployment safeguards; disabling them
+`OCPP_COMMAND_WORKER_ENABLED` is a deployment safeguard; disabling it
 does not remove the payment domain. OCPP persistent WSS, trusted device
 commissioning and safe command worker ownership are still mandatory.
 

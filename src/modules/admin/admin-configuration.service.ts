@@ -3,12 +3,23 @@ import { Injectable } from '@nestjs/common';
 import { Prisma } from '../../generated/prisma/client.js';
 import { ApiException } from '../../common/api-exception.js';
 import { PrismaService } from '../../database/prisma.service.js';
+import { organizationBillingSettings } from '../charging/billing-settings.js';
 import type { AdminOrganizationCreateDto,AdminOrganizationSettingsDto,
   AdminOrganizationVerificationDto,
   AdminStationCreateDto,AdminStationUpdateDto,AdminStationHourDto,
   AdminStationClosureDto,AdminChargerCreateDto,AdminHardwareCapabilityDto,
   AdminEvseCreateDto,AdminConnectorCreateDto,AdminQrIssueDto,
-  AdminTariffCreateDto,AdminTariffAssignmentDto } from './admin-config.dto.js';
+  AdminTariffCreateDto,AdminTariffAssignmentDto,AdminTariffUpdateDto,
+  AdminTariffAssignmentUpdateDto,AdminBillingSettingsDto,
+  AdminPlatformSettingsDto,AdminPlatformSettingsCreateDto } from './admin-config.dto.js';
+
+function dateWindow(from?:string|null,to?:string|null) {
+  const start=from?new Date(from):null,end=to?new Date(to):null;
+  if((start && !Number.isFinite(start.getTime())) ||
+    (end && !Number.isFinite(end.getTime())) || (start && end && end<=start))
+    throw new ApiException('INVALID_TARIFF_WINDOW','Tariff validity window is invalid',400);
+  return {start,end};
+}
 
 @Injectable()
 export class AdminConfigurationService {
@@ -29,7 +40,8 @@ export class AdminConfigurationService {
         default_currency:b.currency,default_timezone:b.timezone,status:'PENDING',
       }});
       await tx.organizationSetting.create({data:{organization_id:org.id,
-        public_station_listing:false,reservation_enabled:false,wallet_enabled:false}});
+        public_station_listing:false,reservation_enabled:false,
+        reservation_enabled_override:false,wallet_enabled:false}});
       await this.audit(tx,actor,org.id,'ADMIN_ORGANIZATION_CREATED','ORGANIZATION',
         org.id,{slug:org.slug,status:org.status});
       return {id:org.id,slug:org.slug,status:org.status};
@@ -62,9 +74,11 @@ export class AdminConfigurationService {
       const value=await tx.organizationSetting.upsert({
         where:{organization_id:id},
         create:{organization_id:id,public_station_listing:b.publicStationListing,
-          reservation_enabled:b.reservationEnabled,wallet_enabled:b.walletEnabled},
+          reservation_enabled:b.reservationEnabled,
+          reservation_enabled_override:b.reservationEnabled,wallet_enabled:b.walletEnabled},
         update:{public_station_listing:b.publicStationListing,
-          reservation_enabled:b.reservationEnabled,wallet_enabled:b.walletEnabled},
+          reservation_enabled:b.reservationEnabled,
+          reservation_enabled_override:b.reservationEnabled,wallet_enabled:b.walletEnabled},
       });
       await this.audit(tx,actor,id,'ADMIN_ORG_SETTINGS_UPDATED','ORGANIZATION',id,{
         publicStationListing:value.public_station_listing,
@@ -354,6 +368,7 @@ export class AdminConfigurationService {
     });
   }
   async assignTariff(actor:string,b:AdminTariffAssignmentDto){
+    const {start,end}=dateWindow(b.validFrom,b.validTo);
     return this.prisma.withVerifiedPlatformTransaction(actor,async tx=>{
       const station=await tx.station.findUnique({where:{id:b.stationId},
         select:{organization_id:true}});
@@ -373,12 +388,196 @@ export class AdminConfigurationService {
       }
       const row=await tx.tariffAssignment.create({data:{
         organization_id:station.organization_id,tariff_id:b.tariffId,
-        station_id:b.stationId,evse_id:b.evseId,connector_id:b.connectorId,
-        priority:100,
+        ...(b.connectorId?{connector_id:b.connectorId}:b.evseId?
+          {evse_id:b.evseId}:{station_id:b.stationId}),
+        priority:b.priority??100,valid_from:start,valid_to:end,
       }});
       await this.audit(tx,actor,station.organization_id,'ADMIN_TARIFF_ASSIGNED',
         'TARIFF_ASSIGNMENT',row.id,{tariffId:b.tariffId,stationId:b.stationId});
-      return {id:row.id,tariffId:b.tariffId,stationId:b.stationId};
+      return {id:row.id,tariffId:b.tariffId,stationId:b.stationId,
+        scope:b.connectorId?'CONNECTOR':b.evseId?'EVSE':'STATION',
+        priority:row.priority};
+    });
+  }
+  async updateTariff(actor:string,id:string,b:AdminTariffUpdateDto){
+    if(b.pricePerKwh!==undefined && new Prisma.Decimal(b.pricePerKwh).lte(0))
+      throw new ApiException('INVALID_TARIFF_RATE','Rate must be positive',400);
+    return this.prisma.withVerifiedPlatformTransaction(actor,async tx=>{
+      await tx.$queryRaw`SELECT id FROM tariffs WHERE id=${id}::uuid FOR UPDATE`;
+      const row=await tx.tariff.findUnique({where:{id},include:{
+        tariff_elements:{include:{tariff_price_components:true}},
+      }});
+      if(!row)throw new ApiException('TARIFF_NOT_FOUND','Tariff missing',404);
+      if(b.pricePerKwh!==undefined){
+        const components=row.tariff_elements.flatMap(e=>e.tariff_price_components);
+        if(components.length!==1||components[0]!.component_type!=='ENERGY'||
+          components[0]!.unit!=='KWH'||row.tariff_elements.length!==1)
+          throw new ApiException('TARIFF_UPDATE_UNSUPPORTED',
+            'Only a single energy component can be updated through this endpoint',409);
+        const successor=await tx.tariff.create({data:{organization_id:row.organization_id,
+          name:b.name??row.name,description:row.description,currency:row.currency,
+          tariff_type:row.tariff_type,is_public:row.is_public,status:row.status,
+          valid_from:row.valid_from,valid_to:row.valid_to,
+          tariff_elements:{create:[{sequence:1,restrictions:{},
+            tariff_price_components:{create:[{component_type:'ENERGY',unit:'KWH',
+              price_per_unit:b.pricePerKwh,step_size:components[0]!.step_size,
+              tax_rate:components[0]!.tax_rate}]}}]},
+        }});
+        await tx.tariffAssignment.updateMany({where:{tariff_id:id},
+          data:{tariff_id:successor.id}});
+        const settings=await tx.organizationSetting.findUnique({
+          where:{organization_id:row.organization_id},select:{default_tariff_id:true}});
+        if(settings?.default_tariff_id===id)await tx.organizationSetting.update({
+          where:{organization_id:row.organization_id},
+          data:{default_tariff_id:successor.id},
+        });
+        await tx.tariff.update({where:{id},data:{status:'INACTIVE'}});
+        await this.audit(tx,actor,row.organization_id,'ADMIN_TARIFF_UPDATED',
+          'TARIFF',successor.id,{previousTariffId:id,rateChanged:true});
+        return {id:successor.id,previousTariffId:id,name:successor.name,
+          status:successor.status};
+      }
+      const updated=await tx.tariff.update({where:{id},data:{...(b.name!==undefined?{name:b.name}:{})}});
+      await this.audit(tx,actor,row.organization_id,'ADMIN_TARIFF_UPDATED','TARIFF',id,
+        {name:updated.name,rateChanged:b.pricePerKwh!==undefined});
+      return {id,name:updated.name,status:updated.status};
+    });
+  }
+  async tariffStatus(actor:string,id:string,status:'ACTIVE'|'INACTIVE'){
+    return this.prisma.withVerifiedPlatformTransaction(actor,async tx=>{
+      const row=await tx.tariff.findUnique({where:{id},select:{organization_id:true,status:true}});
+      if(!row)throw new ApiException('TARIFF_NOT_FOUND','Tariff missing',404);
+      const updated=await tx.tariff.update({where:{id},data:{status}});
+      await this.audit(tx,actor,row.organization_id,'ADMIN_TARIFF_STATUS_CHANGED',
+        'TARIFF',id,{from:row.status,to:status});
+      return {id,status:updated.status};
+    });
+  }
+  async billing(actor:string,id:string,b:AdminBillingSettingsDto){
+    if(b.chargingRatePerKwh!==undefined && b.chargingRatePerKwh!==null &&
+      new Prisma.Decimal(b.chargingRatePerKwh).lt(0))
+      throw new ApiException('INVALID_TARIFF_RATE','Charging rate cannot be negative',400);
+    if(b.taxRate!==undefined && b.taxRate!==null && new Prisma.Decimal(b.taxRate).gt(1))
+      throw new ApiException('INVALID_TAX_RATE','Tax rate must be at most 1',400);
+    return this.prisma.withVerifiedPlatformTransaction(actor,async tx=>{
+      await tx.$queryRaw`SELECT id FROM organizations WHERE id=${id}::uuid FOR UPDATE`;
+      const org=await tx.organization.findUnique({where:{id},
+        select:{default_currency:true}});
+      if(!org)throw new ApiException('ORGANIZATION_NOT_FOUND','Organization missing',404);
+      if(b.defaultTariffId){
+        const tariff=await tx.tariff.findFirst({where:{id:b.defaultTariffId,
+          organization_id:id},select:{currency:true}});
+        if(!tariff||tariff.currency!==org.default_currency)
+          throw new ApiException('TARIFF_TARGET_INVALID','Default tariff must belong to organization and currency',409);
+      }
+      const data={
+        ...(b.defaultTariffId!==undefined?{default_tariff_id:b.defaultTariffId}:{}),
+        ...(b.chargingRatePerKwh!==undefined?{charging_rate_per_kwh:b.chargingRatePerKwh}:{}),
+        ...(b.deferredBillingEnabled!==undefined?{deferred_billing_enabled:b.deferredBillingEnabled}:{}),
+        ...(b.reservationEnabled!==undefined?{reservation_enabled_override:b.reservationEnabled}:{}),
+        ...(b.reservationRequired!==undefined?{reservation_required_override:b.reservationRequired}:{}),
+        ...(b.reservationFee!==undefined?{reservation_fee_override:b.reservationFee}:{}),
+        ...(b.cancellationFee!==undefined?{cancellation_fee_override:b.cancellationFee}:{}),
+        ...(b.taxRate!==undefined?{tax_rate_override:b.taxRate}:{}),
+        ...(b.taxInclusive!==undefined?{tax_inclusive_override:b.taxInclusive}:{}),
+      };
+      await tx.organizationSetting.upsert({where:{organization_id:id},
+        create:{organization_id:id,...data},update:data});
+      const next=await organizationBillingSettings(tx,id);
+      await this.audit(tx,actor,id,'ADMIN_ORG_BILLING_SETTINGS_UPDATED',
+        'ORGANIZATION',id,{changedFields:Object.keys(data)});
+      return {organizationId:id,...this.settingsResponse(next)};
+    });
+  }
+  private settingsResponse(s:Awaited<ReturnType<typeof organizationBillingSettings>>){
+    return {countryCode:s.countryCode,currency:s.currency,
+      defaultTariffId:s.defaultTariffId,
+      chargingRatePerKwh:s.chargingRatePerKwh?.toFixed(6)??null,
+      chargingRateSource:s.chargingRateSource,
+      deferredBillingEnabled:s.deferredBillingEnabled,billingSource:s.billingSource,
+      reservationEnabled:s.reservationEnabled,
+      reservationEnabledSource:s.reservationEnabledSource,
+      reservationRequired:s.reservationRequired,
+      reservationFee:s.reservationFee?.toFixed(6)??null,
+      reservationFeeSource:s.reservationFeeSource,
+      cancellationFee:s.cancellationFee?.toFixed(6)??null,
+      cancellationFeeSource:s.cancellationFeeSource,
+      taxRate:s.taxRate?.toFixed(4)??null,taxRateSource:s.taxRateSource,
+      taxInclusive:s.taxInclusive,taxInclusiveSource:s.taxInclusiveSource};
+  }
+  private platformData(b:AdminPlatformSettingsDto){
+    if(b.chargingRatePerKwh!==undefined && b.chargingRatePerKwh!==null &&
+      new Prisma.Decimal(b.chargingRatePerKwh).lt(0))
+      throw new ApiException('INVALID_TARIFF_RATE','Platform charging rate cannot be negative',400);
+    if(b.taxRate!==undefined && b.taxRate!==null && new Prisma.Decimal(b.taxRate).gt(1))
+      throw new ApiException('INVALID_TAX_RATE','Tax rate must be at most 1',400);
+    return {
+      ...(b.chargingRatePerKwh!==undefined?{charging_rate_per_kwh:b.chargingRatePerKwh}:{}),
+      ...(b.deferredBillingEnabled!==undefined?{deferred_billing_enabled:b.deferredBillingEnabled}:{}),
+      ...(b.reservationEnabled!==undefined?{reservation_enabled:b.reservationEnabled}:{}),
+      ...(b.reservationRequired!==undefined?{reservation_required:b.reservationRequired}:{}),
+      ...(b.slotMinutes!==undefined?{slot_minutes:b.slotMinutes}:{}),
+      ...(b.maxDurationMinutes!==undefined?{max_duration_minutes:b.maxDurationMinutes}:{}),
+      ...(b.maxAdvanceDays!==undefined?{max_advance_days:b.maxAdvanceDays}:{}),
+      ...(b.gracePeriodMinutes!==undefined?{grace_period_minutes:b.gracePeriodMinutes}:{}),
+      ...(b.cancellationCutoffMinutes!==undefined?
+        {cancellation_cutoff_minutes:b.cancellationCutoffMinutes}:{}),
+      ...(b.noShowBehavior!==undefined?{no_show_behavior:b.noShowBehavior}:{}),
+      ...(b.noShowFee!==undefined?{no_show_fee:b.noShowFee}:{}),
+      ...(b.reservationFee!==undefined?{reservation_fee:b.reservationFee}:{}),
+      ...(b.cancellationFee!==undefined?{cancellation_fee:b.cancellationFee}:{}),
+      ...(b.taxRate!==undefined?{tax_rate:b.taxRate}:{}),
+      ...(b.taxInclusive!==undefined?{tax_inclusive:b.taxInclusive}:{}),
+    };
+  }
+  async createPlatformSettings(actor:string,b:AdminPlatformSettingsCreateDto){
+    const data=this.platformData(b);
+    return this.prisma.withVerifiedPlatformTransaction(actor,async tx=>{
+      if(await tx.platformSetting.findUnique({where:{country_code_currency:{
+        country_code:b.countryCode,currency:b.currency}},select:{id:true}}))
+        throw new ApiException('PLATFORM_SETTINGS_EXISTS','Country/currency settings already exist',409);
+      const row=await tx.platformSetting.create({data:{country_code:b.countryCode,
+        currency:b.currency,...data}});
+      await this.audit(tx,actor,null,'ADMIN_PLATFORM_SETTINGS_CREATED',
+        'PLATFORM_SETTING',row.id,{countryCode:b.countryCode,currency:b.currency});
+      return {id:row.id,countryCode:row.country_code,currency:row.currency};
+    });
+  }
+  async updatePlatformSettings(actor:string,id:string,b:AdminPlatformSettingsDto){
+    const data=this.platformData(b);
+    return this.prisma.withVerifiedPlatformTransaction(actor,async tx=>{
+      const prior=await tx.platformSetting.findUnique({where:{id},select:{id:true}});
+      if(!prior)throw new ApiException('PLATFORM_SETTINGS_NOT_FOUND','Settings missing',404);
+      const row=await tx.platformSetting.update({where:{id},data});
+      await this.audit(tx,actor,null,'ADMIN_PLATFORM_SETTINGS_UPDATED',
+        'PLATFORM_SETTING',id,{changedFields:Object.keys(data)});
+      return {id,countryCode:row.country_code,currency:row.currency};
+    });
+  }
+  async updateAssignment(actor:string,id:string,b:AdminTariffAssignmentUpdateDto){
+    return this.prisma.withVerifiedPlatformTransaction(actor,async tx=>{
+      await tx.$queryRaw`SELECT id FROM tariff_assignments WHERE id=${id}::uuid FOR UPDATE`;
+      const row=await tx.tariffAssignment.findUnique({where:{id}});
+      if(!row)throw new ApiException('TARIFF_ASSIGNMENT_NOT_FOUND','Assignment missing',404);
+      const {start,end}=dateWindow(b.validFrom===undefined?row.valid_from?.toISOString():b.validFrom,
+        b.validTo===undefined?row.valid_to?.toISOString():b.validTo);
+      const changed=await tx.tariffAssignment.update({where:{id},data:{
+        ...(b.priority!==undefined?{priority:b.priority}:{}),valid_from:start,valid_to:end,
+      }});
+      await this.audit(tx,actor,row.organization_id,'ADMIN_TARIFF_ASSIGNMENT_UPDATED',
+        'TARIFF_ASSIGNMENT',id,{priority:changed.priority,validFrom:start,validTo:end});
+      return {id,tariffId:changed.tariff_id,priority:changed.priority,
+        validFrom:changed.valid_from,validTo:changed.valid_to};
+    });
+  }
+  async deleteAssignment(actor:string,id:string){
+    return this.prisma.withVerifiedPlatformTransaction(actor,async tx=>{
+      const row=await tx.tariffAssignment.findUnique({where:{id}});
+      if(!row)throw new ApiException('TARIFF_ASSIGNMENT_NOT_FOUND','Assignment missing',404);
+      await tx.tariffAssignment.delete({where:{id}});
+      await this.audit(tx,actor,row.organization_id,'ADMIN_TARIFF_ASSIGNMENT_REMOVED',
+        'TARIFF_ASSIGNMENT',id,{tariffId:row.tariff_id});
+      return {id,removed:true};
     });
   }
 }

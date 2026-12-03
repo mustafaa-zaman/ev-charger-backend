@@ -106,7 +106,19 @@ try{
     };
     const commands=new OcppCommandOutbox(prisma,gateway as never);
     const wallet=new WalletService(prisma);
-    const qr=new ChargingService(prisma,{} as never);
+    const qr=new ChargingService(prisma,{} as never,
+      new (await import('../dist/modules/charging/charging-tariff-snapshot.service.js')).ChargingTariffSnapshotService());
+    const chargingTariff=randomUUID(),chargingElement=randomUUID();
+    await owner.query(`INSERT INTO tariffs(id,organization_id,name,currency,tariff_type,is_public,status)
+      VALUES($1,$2,'Reservation charging rate','INR','ENERGY',true,'ACTIVE')`,
+      [chargingTariff,org]);
+    await owner.query(`INSERT INTO tariff_elements(id,tariff_id,sequence,restrictions)
+      VALUES($1,$2,1,'{}')`,[chargingElement,chargingTariff]);
+    await owner.query(`INSERT INTO tariff_price_components(id,tariff_element_id,component_type,
+      price_per_unit,step_size,tax_rate,unit) VALUES($1,$2,'ENERGY',10,1,0,'KWH')`,
+      [randomUUID(),chargingElement]);
+    await owner.query(`UPDATE organization_settings SET default_tariff_id=$2 WHERE organization_id=$1`,
+      [org,chargingTariff]);
     const [freeQr,paidQr]=['qr-free-reservation-fixture-123',
       'qr-paid-reservation-fixture-123'];
     for(const [station,code] of [[stations[0],freeQr],[stations[1],paidQr]]){
@@ -115,8 +127,6 @@ try{
         VALUES ($1,$2,$3,$4,'ACTIVE',now())`,
         [randomUUID(),org,station,createHash('sha256').update(code).digest('hex')]);
     }
-    process.env.OCPP_CUSTOMER_START_ENABLED='true';
-    process.env.OCPP_DEFERRED_BILLING_ENABLED='true';
     // Test optional vs mandatory reservation policies BEFORE creating bookings,
     // so upcoming reservations cannot mask a policy-only decision.
     const initiallyDirect=await qr.resolveQr(other,freeQr);
@@ -265,8 +275,6 @@ try{
     // Confirm reservation/charging share the existing reservation_id and
     // the exact preauthorized OCPP idTag rather than creating a disconnected
     // direct-charging session. Charging generates its OWN separate invoice.
-    process.env.OCPP_CUSTOMER_START_ENABLED='true';
-    process.env.OCPP_DEFERRED_BILLING_ENABLED='true';
     await owner.query(`UPDATE reservations SET starts_at=now()-interval '10 seconds',
       ends_at=now()+interval '5 minutes' WHERE id=$1`,[free.id]);
     // The matching confirmed reservation must be eligible, including when

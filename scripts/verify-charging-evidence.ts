@@ -85,7 +85,6 @@ try {
     await owner.query(`INSERT INTO charger_capabilities(
       id,charging_device_id,capability_key,is_supported,verified_at)
       VALUES ($1,$2,'remoteStop',true,now())`,[randomUUID(),ids.device]);
-    process.env.OCPP_CUSTOMER_STOP_ENABLED='true';
     process.env.OCPP_COMMAND_WORKER_ENABLED='true';
     const { OcppCustomerStopService } =
       await import('../dist/modules/ocpp/ocpp-customer-stop.service.js');
@@ -110,7 +109,6 @@ try {
     const retry=await userStops.requestStop(ids.user,ids.session,'retry-stop-after-rejection-123');
     assert.equal(retry.status,'STOP_REQUESTED');
     assert.equal(await rejected.reconcileRejected(),0); // older rejection cannot unwind newer retry.
-    process.env.OCPP_CUSTOMER_STOP_ENABLED='false';
     process.env.OCPP_COMMAND_WORKER_ENABLED='false';
     const stopAck = await simulator.stop({
       commandId:randomUUID(),sessionId:ids.session,protocolTransactionId:transaction,
@@ -275,9 +273,18 @@ try {
       charging_device_id,evse_id,connector_number,connector_standard,power_type,current_status)
       VALUES ($1,$2,$3,$4,$5,1,'IEC_62196_T2','AC_3_PHASE','AVAILABLE')`,
       [freeConnector,ids.org,ids.station,ids.device,freeEvse]);
+    const chargingTariff=randomUUID(),chargingElement=randomUUID();
+    await owner.query(`INSERT INTO tariffs(id,organization_id,name,currency,tariff_type,is_public,status)
+      VALUES($1,$2,'Verified charging rate','INR','ENERGY',true,'ACTIVE')`,
+      [chargingTariff,ids.org]);
+    await owner.query(`INSERT INTO tariff_elements(id,tariff_id,sequence,restrictions)
+      VALUES($1,$2,1,'{}')`,[chargingElement,chargingTariff]);
+    await owner.query(`INSERT INTO tariff_price_components(id,tariff_element_id,component_type,
+      price_per_unit,step_size,tax_rate,unit) VALUES($1,$2,'ENERGY',10,1,0,'KWH')`,
+      [randomUUID(),chargingElement]);
+    await owner.query(`INSERT INTO tariff_assignments(id,organization_id,tariff_id,station_id,priority)
+      VALUES($1,$2,$3,$4,100)`,[randomUUID(),ids.org,chargingTariff,ids.station]);
     // No freeCharging capability: this is an invoiced, deferred paid session.
-    process.env.OCPP_DEFERRED_BILLING_ENABLED='true';
-    process.env.OCPP_CUSTOMER_START_ENABLED='true';
     process.env.OCPP_COMMAND_WORKER_ENABLED='true';
     const { OcppCustomerStartService } =
       await import('../dist/modules/ocpp/ocpp-customer-start.service.js');
@@ -320,7 +327,8 @@ try {
       [randomUUID(),ids.org,ids.station,freeEvse,freeConnector,
         createHash('sha256').update(qrCode).digest('hex')]);
     const { ChargingService }=await import('../dist/modules/charging/charging.service.js');
-    const qrResolved=await new ChargingService(prisma,{} as never).resolveQr(ids.user,qrCode);
+    const qrResolved=await new ChargingService(prisma,{} as never,
+      new ChargingTariffSnapshotService()).resolveQr(ids.user,qrCode);
     assert.equal(qrResolved.connectorId,freeConnector);
     assert.equal(qrResolved.canStart,true);
     assert.equal(qrResolved.reasonCode,null);
@@ -371,13 +379,11 @@ try {
     await store.ingest({sessionId:initiated.sessionId,port:freePort,
       eventKey:'pilot-physical-meter-1',occurredAt:new Date(),source:'OCPP_1_6J',
       type:'METER_READING',protocolTransactionId:'1002',meterWh:'1450'});
-    process.env.OCPP_CUSTOMER_STOP_ENABLED='true';
     const customerStop=await userStops.requestStop(ids.user,initiated.sessionId,
       'qr-customer-stop-e2e-123');
     assert.equal(customerStop.status,'STOP_REQUESTED');
     assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
       [initiated.sessionId])).rows[0].status,'STOP_REQUESTED');
-    process.env.OCPP_CUSTOMER_STOP_ENABLED='false';
     await store.ingest({sessionId:initiated.sessionId,port:freePort,
       eventKey:'pilot-physical-end-1',occurredAt:new Date(),source:'OCPP_1_6J',
       type:'TRANSACTION_ENDED',protocolTransactionId:'1002',meterWh:'1450'});
@@ -685,6 +691,32 @@ try {
       charging_device_id,evse_id,connector_number,connector_standard,power_type,current_status)
       VALUES($1,$2,$3,$4,$5,1,'IEC_62196_T2','AC_3_PHASE','AVAILABLE')`,
       [httpConnector,ids.org,ids.station,ids.device,httpEvse]);
+    await owner.query('DELETE FROM tariff_assignments WHERE tariff_id=$1',[chargingTariff]);
+    const missingPrice=()=>prisma.withPlatformTransaction(tx=>
+      new ChargingTariffSnapshotService().resolve(tx,{organizationId:ids.org,
+        stationId:ids.station,evseId:httpEvse,connectorId:httpConnector,at:new Date()}));
+    await assert.rejects(missingPrice(),(error:unknown)=>
+      error instanceof Error && error.message.includes('No applicable charging price'));
+    const platformId=randomUUID();
+    await owner.query(`INSERT INTO platform_settings(id,country_code,currency,
+      charging_rate_per_kwh,deferred_billing_enabled) VALUES($1,'IN','INR',10,true)`,
+      [platformId]);
+    await owner.query(`INSERT INTO platform_settings(id,country_code,currency,
+      charging_rate_per_kwh) VALUES($1,'US','USD',20)`,[randomUUID()]);
+    await owner.query('UPDATE organization_settings SET charging_rate_per_kwh=15 WHERE organization_id=$1',
+      [ids.org]);
+    assert.equal((await missingPrice()).components[0]?.pricePerUnit,'15.000000');
+    await owner.query('UPDATE organization_settings SET charging_rate_per_kwh=NULL WHERE organization_id=$1',
+      [ids.org]);
+    assert.equal((await missingPrice()).components[0]?.pricePerUnit,'10.000000');
+    const httpQr='http-price-qr-fixture-123';
+    await owner.query(`INSERT INTO qr_codes(id,organization_id,station_id,evse_id,
+      connector_id,public_code_hash,status,issued_at)
+      VALUES($1,$2,$3,$4,$5,$6,'ACTIVE',now())`,
+      [randomUUID(),ids.org,ids.station,httpEvse,httpConnector,
+        createHash('sha256').update(httpQr).digest('hex')]);
+    assert.equal((await new ChargingService(prisma,{} as never,
+      new ChargingTariffSnapshotService()).resolveQr(ids.user,httpQr)).canStart,true);
     const compatibleVehicle=randomUUID(),incompatibleVehicle=randomUUID();
     await owner.query(`INSERT INTO vehicles(id,user_id,brand,model) VALUES
       ($1,$3,'Test','Compatible'),($2,$3,'Test','Incompatible')`,
@@ -693,7 +725,6 @@ try {
       vehicle_id,connector_standard,charging_type) VALUES
       ($1,'IEC_62196_T2','AC'),($2,'CCS2','DC')`,
       [compatibleVehicle,incompatibleVehicle]);
-    process.env.OCPP_CUSTOMER_STOP_ENABLED='true';
     const [{AppModule},{OcppCommandWorker},{SessionTokenService},
       {HttpExceptionFilter},{RejectNulPipe},{OTP_DELIVERY}]=await Promise.all([
       import('../dist/app.module.js'),
@@ -744,9 +775,26 @@ try {
       assert.equal(incompatible.statusCode,409,incompatible.body);
       assert.equal(incompatible.json().error.code,'VEHICLE_CONNECTOR_INCOMPATIBLE');
       assert.deepEqual((await snapshot()).rows[0],beforeDenied);
+      await owner.query(`INSERT INTO station_closures(id,station_id,starts_at,ends_at)
+        VALUES($1,$2,now()-interval '1 minute',now()+interval '1 hour')`,
+        [randomUUID(),ids.station]);
+      const closedStart=await request('/charging/sessions/start',ownerToken,startBody);
+      assert.equal(closedStart.statusCode,409,closedStart.body);
+      assert.equal(closedStart.json().error.code,'STATION_CLOSED');
+      assert.deepEqual((await snapshot()).rows[0],beforeDenied);
+      await owner.query('DELETE FROM station_closures WHERE station_id=$1',[ids.station]);
       const startedHttp=await request('/charging/sessions/start',ownerToken,startBody);
       assert.equal(startedHttp.statusCode,201,startedHttp.body);
       const httpSessionId=startedHttp.json().data.sessionId as string;
+      assert.equal((await owner.query(`SELECT snapshot->'components'->0->>'pricePerUnit' AS rate
+        FROM session_tariff_snapshots WHERE charging_session_id=$1`,[httpSessionId])).rows[0].rate,
+        '10.000000');
+      await owner.query('UPDATE platform_settings SET charging_rate_per_kwh=12 WHERE id=$1',
+        [platformId]);
+      assert.equal((await owner.query(`SELECT snapshot->'components'->0->>'pricePerUnit' AS rate
+        FROM session_tariff_snapshots WHERE charging_session_id=$1`,[httpSessionId])).rows[0].rate,
+        '10.000000');
+      assert.equal((await missingPrice()).components[0]?.pricePerUnit,'12.000000');
       const httpCommandId=startedHttp.json().data.commandId as string;
       assert.equal(startedHttp.json().data.status,'START_REQUESTED');
       const afterStart=(await snapshot()).rows[0];
@@ -770,9 +818,13 @@ try {
         otherToken,stopBody);
       assert.equal(foreignStop.statusCode,404,foreignStop.body);
       assert.deepEqual((await snapshot()).rows[0],beforeForeignStop);
+      await owner.query("UPDATE stations SET status='INACTIVE' WHERE id=$1",[ids.station]);
+      await owner.query("UPDATE organizations SET status='SUSPENDED' WHERE id=$1",[ids.org]);
       const stoppedHttp=await request(`/charging/sessions/${httpSessionId}/stop`,
         ownerToken,stopBody);
       assert.equal(stoppedHttp.statusCode,201,stoppedHttp.body);
+      await owner.query("UPDATE organizations SET status='ACTIVE' WHERE id=$1",[ids.org]);
+      await owner.query("UPDATE stations SET status='ACTIVE' WHERE id=$1",[ids.station]);
       assert.equal(stoppedHttp.json().data.status,'STOP_REQUESTED');
       const afterStop=(await snapshot()).rows[0];
       const duplicateStop=await request(`/charging/sessions/${httpSessionId}/stop`,
@@ -784,8 +836,6 @@ try {
         [httpSessionId])).rows[0].status,'STOP_REQUESTED');
       console.log('PASS authenticated HTTP charging start/stop, ownership, idempotency and ACK separation');
     }finally{await app.close();}
-    process.env.OCPP_CUSTOMER_START_ENABLED='false';
-    process.env.OCPP_DEFERRED_BILLING_ENABLED='false';
     process.env.OCPP_COMMAND_WORKER_ENABLED='false';
     console.log('PASS authorized tariff-backed deferred charging and invoice accrual');
     const beforeFractional=await new WalletService(prisma).balances(ids.user,{currency:'INR'});
