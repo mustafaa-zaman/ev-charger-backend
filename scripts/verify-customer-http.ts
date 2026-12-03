@@ -308,7 +308,7 @@ try {
   assert.equal(createdOrg.json().data.status,'PENDING');
   const databaseOrg=await owner.query(`
     SELECT o.status,o.legal_name,o.registration_number,
-      s.public_station_listing,s.reservation_enabled,s.wallet_enabled
+      s.public_station_listing,s.reservation_enabled,s.reservation_enabled_override,s.wallet_enabled
     FROM organizations o JOIN organization_settings s ON s.organization_id=o.id
     WHERE o.id=$1`,[newOrgId]);
   assert.equal(databaseOrg.rows.length,1);
@@ -316,7 +316,8 @@ try {
   assert.equal(databaseOrg.rows[0].legal_name,null);
   assert.equal(databaseOrg.rows[0].registration_number,null);
   assert.equal(databaseOrg.rows[0].public_station_listing,false);
-  assert.equal(databaseOrg.rows[0].reservation_enabled,false);
+  assert.equal(databaseOrg.rows[0].reservation_enabled,true);
+  assert.equal(databaseOrg.rows[0].reservation_enabled_override,true);
   assert.equal(databaseOrg.rows[0].wallet_enabled,false);
   await markAdminMutation('POST /api/v1/admin/organizations',
     'ADMIN_ORGANIZATION_CREATED',newOrgId);
@@ -437,6 +438,11 @@ try {
   assert.equal((await call('GET',`/tariffs/${tariff}`)).json().data.tariff.id,tariff);
   assert.equal((await call('GET',`/tariffs/${expiredTariff}`)).statusCode,404);
   assert.equal(tariffRead.json().data[0].tariff.elements[0].components[0].pricePerUnit,'7.123456');
+  const effectiveConnectorTariff=await call('GET',`/stations/${near}/tariffs?connectorId=${c1}`);
+  assert.equal(effectiveConnectorTariff.statusCode,200,effectiveConnectorTariff.body);
+  assert.equal(effectiveConnectorTariff.json().data.length,1);
+  assert.equal(effectiveConnectorTariff.json().data[0].tariff.elements[0].components[0].pricePerUnit,'7.123456');
+  assert.equal((await call('GET',`/stations/${near}/tariffs?connectorId=${id()}`)).statusCode,404);
   assert.equal((await call('GET',`/stations/${privateStation}/tariffs`)).statusCode,404);
   authorizedProof.set('GET /api/v1/stations/{id}/tariffs',
     'Only active public tariff with exact decimal and INR');
@@ -959,6 +965,149 @@ try {
   await assertAdminAudit('ADMIN_TARIFF_ASSIGNED',assignedTariff.json().data.id);
   authorizedProof.set('POST /api/v1/admin/tariffs/assignments',
     'Same-organization assignment persists with attributed audit row');
+  let configuredTariffId=configuredTariff.json().data.id as string;
+  assert.equal((await call('GET',`/admin/tariffs?organizationId=${newOrgId}`,
+    undefined,adminToken)).json().meta.total,1);
+  authorizedProof.set('GET /api/v1/admin/tariffs','Admin lists organization tariffs with pagination');
+  assert.equal((await call('GET',`/admin/tariffs/${configuredTariffId}`,
+    undefined,adminToken)).json().data.elements[0].components[0].pricePerUnit,'5.250000');
+  authorizedProof.set('GET /api/v1/admin/tariffs/{id}','Admin reads exact configured rate');
+  await invalidWithoutEffects('PATCH',`/admin/tariffs/${configuredTariffId}`,
+    {pricePerKwh:'-2'},adminToken,400,'SELECT price_per_unit FROM tariff_price_components WHERE tariff_element_id IN (SELECT id FROM tariff_elements WHERE tariff_id=$1)',
+    [configuredTariffId],'/admin/tariffs/{id}','Negative tariff rate rejected without price changes');
+  const rateUpdate=await call('PATCH',`/admin/tariffs/${configuredTariffId}`,
+    {name:'Updated Energy Rate',pricePerKwh:'6.125000'},adminToken);
+  assert.equal(rateUpdate.statusCode,200,rateUpdate.body);
+  assert.equal(rateUpdate.json().data.previousTariffId,configuredTariffId);
+  configuredTariffId=rateUpdate.json().data.id;
+  assert.equal((await call('GET',`/admin/tariffs/${configuredTariffId}`,undefined,
+    adminToken)).json().data.elements[0].components[0].pricePerUnit,'6.125000');
+  await markAdminMutation('PATCH /api/v1/admin/tariffs/{id}',
+    'ADMIN_TARIFF_UPDATED',configuredTariffId);
+  assert.equal((await call('PATCH',`/admin/tariffs/${configuredTariffId}/status`,
+    {status:'INACTIVE'},adminToken)).statusCode,200);
+  assert.equal((await call('PATCH',`/admin/tariffs/${configuredTariffId}/status`,
+    {status:'ACTIVE'},adminToken)).statusCode,200);
+  await markAdminMutation('PATCH /api/v1/admin/tariffs/{id}/status',
+    'ADMIN_TARIFF_STATUS_CHANGED',configuredTariffId,2);
+  const evseAssignment=await call('POST','/admin/tariffs/assignments',
+    {stationId:configuredStationId,evseId:configuredEvseId,
+      tariffId:configuredTariffId,priority:9},adminToken);
+  assert.equal(evseAssignment.statusCode,201,evseAssignment.body);
+  assert.equal((await owner.query('SELECT station_id,evse_id,connector_id FROM tariff_assignments WHERE id=$1',
+    [evseAssignment.json().data.id])).rows[0].station_id,null);
+  const connectorAssignment=await call('POST','/admin/tariffs/assignments',
+    {stationId:configuredStationId,connectorId:configuredConnector.json().data.id,
+      tariffId:configuredTariffId,priority:8},adminToken);
+  assert.equal(connectorAssignment.statusCode,201,connectorAssignment.body);
+  const assignmentId=connectorAssignment.json().data.id as string;
+  assert.equal((await call('GET',`/admin/tariffs/assignments?organizationId=${newOrgId}`,
+    undefined,adminToken)).json().meta.total,3);
+  authorizedProof.set('GET /api/v1/admin/tariffs/assignments',
+    'Admin sees station, EVSE and connector assignments');
+  await invalidWithoutEffects('PATCH',`/admin/tariffs/assignments/${assignmentId}`,
+    {priority:-1},adminToken,400,'SELECT priority FROM tariff_assignments WHERE id=$1',
+    [assignmentId],'/admin/tariffs/assignments/{id}',
+    'Negative assignment priority rejected without writes');
+  assert.equal((await call('PATCH',`/admin/tariffs/assignments/${assignmentId}`,
+    {priority:7},adminToken)).json().data.priority,7);
+  await markAdminMutation('PATCH /api/v1/admin/tariffs/assignments/{id}',
+    'ADMIN_TARIFF_ASSIGNMENT_UPDATED',assignmentId);
+  assert.equal((await call('DELETE',`/admin/tariffs/assignments/${assignmentId}`,
+    undefined,adminToken)).statusCode,200);
+  await markAdminMutation('DELETE /api/v1/admin/tariffs/assignments/{id}',
+    'ADMIN_TARIFF_ASSIGNMENT_REMOVED',assignmentId);
+  assert.equal((await call('GET',`/admin/organizations/${newOrgId}/billing-settings`,
+    undefined,adminToken)).json().data.deferredBillingEnabled,true);
+  authorizedProof.set('GET /api/v1/admin/organizations/{id}/billing-settings',
+    'Absent billing override preserves existing organizations');
+  await deniedWithoutEffects('PATCH',`/admin/organizations/${newOrgId}/billing-settings`,
+    {defaultTariffId:tariff},adminToken,409,
+    'SELECT billing_settings FROM organization_settings WHERE organization_id=$1',
+    [newOrgId],'/admin/organizations/{id}/billing-settings',
+    'Foreign organization tariff cannot become billing default');
+  assert.equal((await call('PATCH',`/admin/organizations/${newOrgId}/billing-settings`,
+    {defaultTariffId:configuredTariffId,deferredBillingEnabled:false},adminToken)).statusCode,200);
+  await markAdminMutation('PATCH /api/v1/admin/organizations/{id}/billing-settings',
+    'ADMIN_ORG_BILLING_SETTINGS_UPDATED',newOrgId);
+  assert.equal((await call('GET',`/admin/organizations/${newOrgId}/billing-settings`,
+    undefined,adminToken)).json().data.deferredBillingEnabled,false);
+  assert.equal((await call('PATCH',`/admin/organizations/${newOrgId}/billing-settings`,
+    {deferredBillingEnabled:true},adminToken)).statusCode,200);
+  assert.equal((await owner.query('SELECT default_tariff_id AS id FROM organization_settings WHERE organization_id=$1',
+    [newOrgId])).rows[0].id,configuredTariffId);
+  await invalidWithoutEffects('POST','/admin/platform-settings',
+    {countryCode:'IN',currency:'INR',chargingRatePerKwh:'-1'},adminToken,400,
+    'SELECT id FROM platform_settings',[],
+    '/admin/platform-settings','Negative platform rate rejected without writes');
+  const platformCreated=await call('POST','/admin/platform-settings',{
+    countryCode:'IN',currency:'INR',chargingRatePerKwh:'10',
+    deferredBillingEnabled:true,reservationEnabled:false,reservationRequired:false,
+    reservationFee:'0',cancellationFee:'0',taxRate:'0',taxInclusive:false,
+    slotMinutes:30,maxDurationMinutes:120,maxAdvanceDays:30,
+    gracePeriodMinutes:5,cancellationCutoffMinutes:10,
+    noShowBehavior:'CREDIT',noShowFee:'0',
+  },adminToken);
+  assert.equal(platformCreated.statusCode,201,platformCreated.body);
+  const platformId=platformCreated.json().data.id as string;
+  await markAdminMutation('POST /api/v1/admin/platform-settings',
+    'ADMIN_PLATFORM_SETTINGS_CREATED',platformId);
+  assert.equal((await call('GET','/admin/platform-settings?limit=1',undefined,
+    adminToken)).json().meta.total,1);
+  authorizedProof.set('GET /api/v1/admin/platform-settings',
+    'Country/currency defaults listed for Super Admin only');
+  assert.equal((await call('GET',`/admin/platform-settings/${platformId}`,undefined,
+    adminToken)).json().data.chargingRatePerKwh,'10.000000');
+  authorizedProof.set('GET /api/v1/admin/platform-settings/{id}',
+    'Platform default read by Super Admin');
+  const orgRate=await call('PATCH',`/admin/organizations/${newOrgId}/billing-settings`,
+    {defaultTariffId:null,chargingRatePerKwh:'15',reservationFee:'0',
+      reservationEnabled:false},adminToken);
+  assert.equal(orgRate.statusCode,200,orgRate.body);
+  assert.equal(orgRate.json().data.chargingRateSource,'ORGANIZATION');
+  const inheritedRate=await call('GET',`/admin/organizations/${org}/billing-settings`,
+    undefined,adminToken);
+  assert.equal(inheritedRate.json().data.chargingRatePerKwh,'10.000000');
+  assert.equal(inheritedRate.json().data.chargingRateSource,'PLATFORM');
+  const platformUpdate=await call('PATCH',`/admin/platform-settings/${platformId}`,
+    {chargingRatePerKwh:'12',reservationEnabled:true,reservationFee:'3'},adminToken);
+  assert.equal(platformUpdate.statusCode,200,platformUpdate.body);
+  await markAdminMutation('PATCH /api/v1/admin/platform-settings/{id}',
+    'ADMIN_PLATFORM_SETTINGS_UPDATED',platformId);
+  assert.equal((await call('GET',`/admin/organizations/${newOrgId}/billing-settings`,
+    undefined,adminToken)).json().data.chargingRatePerKwh,'15.000000');
+  const inheritedUpdated=(await call('GET',`/admin/organizations/${org}/billing-settings`,
+    undefined,adminToken)).json().data;
+  assert.equal(inheritedUpdated.chargingRatePerKwh,'12.000000');
+  assert.equal(inheritedUpdated.reservationFee,'3.000000');
+  assert.equal((await call('GET',`/admin/organizations/${newOrgId}/billing-settings`,
+    undefined,adminToken)).json().data.reservationFee,'0.000000');
+  assert.equal((await call('GET',`/admin/organizations/${newOrgId}/billing-settings`,
+    undefined,adminToken)).json().data.reservationEnabled,false);
+  const inheritedTariff=await call('GET',`/stations/${far}/tariffs`);
+  assert.equal(inheritedTariff.statusCode,200,inheritedTariff.body);
+  assert.ok(inheritedTariff.json().data.some((x:{tariff:{id:string|null;elements:Array<{components:Array<{pricePerUnit:string}>}>}})=>
+    x.tariff.id===null&&x.tariff.elements[0]?.components[0]?.pricePerUnit==='12.000000'));
+  const explicitZero=await call('PATCH',`/admin/organizations/${newOrgId}/billing-settings`,
+    {chargingRatePerKwh:'0',cancellationFee:'0',deferredBillingEnabled:false},adminToken);
+  assert.equal(explicitZero.statusCode,200,explicitZero.body);
+  assert.equal(explicitZero.json().data.chargingRatePerKwh,'0.000000');
+  assert.equal(explicitZero.json().data.chargingRateSource,'ORGANIZATION');
+  assert.equal(explicitZero.json().data.deferredBillingEnabled,false);
+  const resetRate=await call('PATCH',`/admin/organizations/${newOrgId}/billing-settings`,
+    {chargingRatePerKwh:null,reservationFee:null,reservationEnabled:null,
+      deferredBillingEnabled:null},adminToken);
+  assert.equal(resetRate.statusCode,200,resetRate.body);
+  assert.equal(resetRate.json().data.chargingRatePerKwh,'12.000000');
+  assert.equal(resetRate.json().data.reservationFee,'3.000000');
+  assert.equal(resetRate.json().data.reservationEnabled,true);
+  const otherCountry=await call('POST','/admin/platform-settings',{
+    countryCode:'US',currency:'USD',chargingRatePerKwh:'20'},adminToken);
+  assert.equal(otherCountry.statusCode,201,otherCountry.body);
+  assert.equal((await call('GET',`/admin/organizations/${newOrgId}/billing-settings`,
+    undefined,adminToken)).json().data.chargingRatePerKwh,'12.000000');
+  assert.equal((await owner.query('SELECT tax_rate FROM platform_settings WHERE id=$1',
+    [platformId])).rows[0].tax_rate,'0.0000');
   assert.equal((await call('POST',`/admin/qr/${issuedQr.json().data.id}/revoke`,
     undefined,adminToken)).json().data.status,'REVOKED');
   await assertAdminAudit('ADMIN_QR_REVOKED',issuedQr.json().data.id);
@@ -1216,7 +1365,8 @@ try {
   assert.equal(typeof swaggerStation.json().data.isFavorite,'boolean');
   console.log('PASS Swagger numeric queries and Bearer requests execute against disposable PostGIS');
   const adminResourceIds:Record<string,string>={users:u1,organizations:org,
-    stations:near,chargers:d1,reservations:reservation};
+    stations:near,chargers:d1,reservations:reservation,
+    tariffs:configuredTariffId,'platform-settings':platformId};
   for(const [path,methods] of Object.entries(openApi.paths)) {
     if(!path.startsWith('/api/v1/admin/')||!methods?.get)continue;
     let target=path.slice('/api/v1'.length);
@@ -1326,9 +1476,12 @@ try {
   const adminListRoutes = new Set([
     '/api/v1/admin/users', '/api/v1/admin/organizations', '/api/v1/admin/stations',
     '/api/v1/admin/chargers', '/api/v1/admin/reservations',
+    '/api/v1/admin/platform-settings','/api/v1/admin/tariffs',
+    '/api/v1/admin/tariffs/assignments',
     '/api/v1/admin/charging/sessions',
     '/api/v1/admin/payments', '/api/v1/admin/wallet/transactions',
     '/api/v1/admin/invoices', '/api/v1/admin/reviews',
+    '/api/v1/admin/tariffs','/api/v1/admin/tariffs/assignments',
     '/api/v1/admin/support/tickets', '/api/v1/admin/audit-logs',
   ]);
   const customerListRoutes = new Set([
@@ -1396,6 +1549,13 @@ try {
       'POST /api/v1/admin/qr','POST /api/v1/admin/qr/{id}/revoke',
       'POST /api/v1/admin/qr/{id}/rotate',
       'POST /api/v1/admin/tariffs','POST /api/v1/admin/tariffs/assignments',
+      'POST /api/v1/admin/platform-settings',
+      'PATCH /api/v1/admin/platform-settings/{id}',
+      'PATCH /api/v1/admin/tariffs/{id}',
+      'PATCH /api/v1/admin/tariffs/{id}/status',
+      'PATCH /api/v1/admin/tariffs/assignments/{id}',
+      'DELETE /api/v1/admin/tariffs/assignments/{id}',
+      'PATCH /api/v1/admin/organizations/{id}/billing-settings',
       'PATCH /api/v1/admin/reviews/{id}/status',
       'PATCH /api/v1/admin/support/tickets/{id}',
       'POST /api/v1/admin/support/tickets/{id}/messages',

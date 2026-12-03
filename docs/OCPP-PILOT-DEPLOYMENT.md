@@ -11,8 +11,8 @@ Required production environment:
 - `TLS_CERT_PATH`, `TLS_KEY_PATH` pointing to readable files inside the container
 - `AUTH_SIGNING_KEY_BASE64`, `OTP_HASH_KEY_BASE64` and any auth service credentials
 - `OCPP_COMMAND_KEY_BASE64`: independently generated 32-byte random AES-GCM key encoded as base64. Rotate only with a command-reconciliation plan (old encrypted pending envelopes cannot be decrypted with a new key).
-- `OCPP_PERSISTENT_RUNTIME_ACK=true` **only after** the operator verifies database-fenced ownership per charger and persistent runtime. PostgreSQL charger connection leases fence owners across gateway replicas; worker commands route only to the node holding the local boot-accepted connection. Clients retry connections after lease expiry.
-- `OCPP_COMMAND_WORKER_ENABLED=true`, `OCPP_CUSTOMER_START_ENABLED=true`, `OCPP_CUSTOMER_STOP_ENABLED=true`, and `OCPP_DEFERRED_BILLING_ENABLED=true` only after the organization approves charging on account and customer invoice accrual. `CHARGING_DEFAULT_RATE_PER_KWH` defaults to 10 in the organization's currency until administrator-configured tariffs replace it. Tax is temporarily 0%.
+- PostgreSQL charger connection leases fence owners across gateway replicas; worker commands route only to the node holding the local boot-accepted connection. Clients retry connections after lease expiry. The worker verifies the lease schema at startup.
+- `OCPP_COMMAND_WORKER_ENABLED=true` only after hardware and billing acceptance. Configure an active tariff, organization override or applicable platform country/currency rate before customer charging; missing pricing rejects starts. Tax charged at the current launch remains 0%.
 - Each charger must have protocol security profile 2, a recent heartbeat, active organization/station, verified `remoteStart` and `remoteStop` charger capabilities, and an AVAILABLE connector/EVSE. No `freeCharging` capability is required or inferred. This is deferred paid charging, not free energy.
 
 ## Acceptance matrix (actual hardware required)

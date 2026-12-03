@@ -11,6 +11,8 @@ const common = {
 };
 const tariffSnapshotSchema = z.object({
   version: z.literal(1),
+  source: z.enum(['CONNECTOR_OR_EVSE_OR_STATION','ORGANIZATION_TARIFF',
+    'ORGANIZATION','PLATFORM','UNCONFIGURED']).optional(),
   legal: z.object({ supplierName: z.string().trim().min(1).max(255) }),
   components: z.array(z.discriminatedUnion('type',[
     z.object({type:z.literal('ENERGY'),unit:z.literal('KWH'),

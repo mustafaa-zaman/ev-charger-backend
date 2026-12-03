@@ -16,8 +16,7 @@ export class OcppCustomerStopService {
   async requestStop(userId: string, sessionId: string, key: string): Promise<{
     sessionId: string; commandId: string; status: 'STOP_REQUESTED';
   }> {
-    if (process.env.OCPP_CUSTOMER_STOP_ENABLED !== 'true' ||
-        process.env.OCPP_COMMAND_WORKER_ENABLED !== 'true') {
+    if (process.env.OCPP_COMMAND_WORKER_ENABLED !== 'true') {
       throw new ApiException('CHARGING_INTEGRATION_UNAVAILABLE',
         'Remote stop is not enabled on a verified persistent charger gateway',503);
     }
@@ -56,11 +55,9 @@ export class OcppCustomerStopService {
       const device=await tx.chargingDevice.findUnique({
         where:{id:session.charging_device_id},
         select:{protocol_version:true,commissioned_at:true,security_profile:true,
-          station:{select:{status:true,organization:{select:{status:true}}}},
         },
       });
       if (!device || !device.commissioned_at || device.security_profile !== 2 ||
-          device.station.status !== 'ACTIVE' || device.station.organization.status !== 'ACTIVE' ||
           !['1.6J','2.0.1'].includes(device.protocol_version)) {
         throw new ApiException('CHARGER_UNAVAILABLE','Charger control not approved',503);
       }

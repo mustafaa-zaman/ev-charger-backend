@@ -87,11 +87,15 @@ export class AvailabilityResponseDto {
   @ApiProperty() faulted!: number;
 }
 export class TariffReadResponseDto {
-  @ApiProperty() assignmentId!: string;
+  @ApiProperty({ nullable: true }) assignmentId!: string | null;
   @ApiProperty() priority!: number;
   @ApiProperty() scope!: string;
   @ApiPropertyOptional({ nullable: true }) scopeId!: string | null;
   @ApiProperty({ type: 'object', additionalProperties: true }) tariff!: object;
+}
+export class StationTariffQueryDto {
+  @ApiPropertyOptional({ format: 'uuid', description: 'Resolve the exact currently effective price for this connector' })
+  @IsOptional() @IsUUID() connectorId?: string;
 }
 export class FavoriteStatusDto {
   @ApiProperty({ format: 'uuid' }) stationId!: string;

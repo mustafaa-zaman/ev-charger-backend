@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, ParseUUIDPipe, Patch, Post, Query, Req, UseGuards } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Param, ParseUUIDPipe, Patch, Post, Query, Req, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { ApiStandardResponse, ResponseMessage } from '../../common/api-response.js';
 import type { AuthenticatedRequest } from '../auth/access.guard.js';
@@ -14,7 +14,9 @@ import { AdminOrganizationCreateDto, AdminOrganizationSettingsDto,
   AdminStationCreateDto, AdminStationUpdateDto, AdminStationHourDto,
   AdminStationClosureDto, AdminChargerCreateDto, AdminHardwareCapabilityDto,
   AdminEvseCreateDto, AdminConnectorCreateDto, AdminQrIssueDto,
-  AdminTariffCreateDto, AdminTariffAssignmentDto } from './admin-config.dto.js';
+  AdminTariffCreateDto, AdminTariffAssignmentDto, AdminTariffUpdateDto,
+  AdminTariffStatusDto, AdminTariffAssignmentUpdateDto, AdminBillingSettingsDto,
+  AdminPlatformSettingsCreateDto, AdminPlatformSettingsDto } from './admin-config.dto.js';
 
 @ApiTags('platform-admin')
 @ApiBearerAuth()
@@ -135,6 +137,53 @@ export class AdminController {
   assignTariff(@Req() r:AuthenticatedRequest,
     @Body() b:AdminTariffAssignmentDto){
     return this.configuration.assignTariff(this.actor(r),b);
+  }
+  @Get('tariffs') @ResponseMessage('Records fetched successfully')
+  tariffs(@Req() r:AuthenticatedRequest,@Query() q:AdminListQueryDto){
+    return this.reads.tariffs(this.actor(r),q);
+  }
+  @Get('tariffs/assignments') @ResponseMessage('Records fetched successfully')
+  tariffAssignments(@Req() r:AuthenticatedRequest,@Query() q:AdminListQueryDto){
+    return this.reads.tariffAssignments(this.actor(r),q);
+  }
+  @Patch('tariffs/assignments/:id')
+  updateTariffAssignment(@Req() r:AuthenticatedRequest,
+    @Param('id',ParseUUIDPipe) id:string,@Body() b:AdminTariffAssignmentUpdateDto){
+    return this.configuration.updateAssignment(this.actor(r),id,b);
+  }
+  @Delete('tariffs/assignments/:id')
+  removeTariffAssignment(@Req() r:AuthenticatedRequest,@Param('id',ParseUUIDPipe) id:string){
+    return this.configuration.deleteAssignment(this.actor(r),id);
+  }
+  @Get('tariffs/:id') tariff(@Req() r:AuthenticatedRequest,
+    @Param('id',ParseUUIDPipe) id:string){return this.reads.tariff(this.actor(r),id);}
+  @Patch('tariffs/:id') updateTariff(@Req() r:AuthenticatedRequest,
+    @Param('id',ParseUUIDPipe) id:string,@Body() b:AdminTariffUpdateDto){
+    return this.configuration.updateTariff(this.actor(r),id,b);
+  }
+  @Patch('tariffs/:id/status') tariffStatus(@Req() r:AuthenticatedRequest,
+    @Param('id',ParseUUIDPipe) id:string,@Body() b:AdminTariffStatusDto){
+    return this.configuration.tariffStatus(this.actor(r),id,b.status);
+  }
+  @Get('organizations/:id/billing-settings') organizationBilling(@Req() r:AuthenticatedRequest,
+    @Param('id',ParseUUIDPipe) id:string){return this.reads.organizationBilling(this.actor(r),id);}
+  @Patch('organizations/:id/billing-settings') updateOrganizationBilling(@Req() r:AuthenticatedRequest,
+    @Param('id',ParseUUIDPipe) id:string,@Body() b:AdminBillingSettingsDto){
+    return this.configuration.billing(this.actor(r),id,b);
+  }
+  @Get('platform-settings') @ResponseMessage('Records fetched successfully')
+  platformSettings(@Req() r:AuthenticatedRequest,@Query() q:AdminListQueryDto){
+    return this.reads.platformSettings(this.actor(r),q);
+  }
+  @Post('platform-settings') createPlatformSettings(@Req() r:AuthenticatedRequest,
+    @Body() b:AdminPlatformSettingsCreateDto){
+    return this.configuration.createPlatformSettings(this.actor(r),b);
+  }
+  @Get('platform-settings/:id') platformSetting(@Req() r:AuthenticatedRequest,
+    @Param('id',ParseUUIDPipe) id:string){return this.reads.platformSetting(this.actor(r),id);}
+  @Patch('platform-settings/:id') updatePlatformSettings(@Req() r:AuthenticatedRequest,
+    @Param('id',ParseUUIDPipe) id:string,@Body() b:AdminPlatformSettingsDto){
+    return this.configuration.updatePlatformSettings(this.actor(r),id,b);
   }
 
   @Get('organizations') @ResponseMessage('Records fetched successfully')

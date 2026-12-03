@@ -7,6 +7,7 @@ import { prepareDeferredBillingStartCommand, decryptToken } from './ocpp-command
 import { ChargingTariffSnapshotService } from '../charging/charging-tariff-snapshot.service.js';
 import { decideChargingTransition } from '../charging/lifecycle.js';
 import { findRelevantChargingReservations } from '../reservations/charging-reservation-lookup.js';
+import { effectiveReservationPolicy } from '../reservations/reservations.service.js';
 import { vehicleConnectorMatches } from '../vehicles/vehicle-compatibility.js';
 
 /**
@@ -22,9 +23,7 @@ export class OcppCustomerStartService {
   async requestStart(userId: string, input: {
     connectorId: string; vehicleId?: string; idempotencyKey: string;
   }): Promise<{sessionId:string;commandId:string;status:'START_REQUESTED'}> {
-    if (process.env.OCPP_CUSTOMER_START_ENABLED !== 'true' ||
-        process.env.OCPP_DEFERRED_BILLING_ENABLED !== 'true' ||
-        process.env.OCPP_COMMAND_WORKER_ENABLED !== 'true') {
+    if (process.env.OCPP_COMMAND_WORKER_ENABLED !== 'true') {
       throw new ApiException('CHARGING_INTEGRATION_UNAVAILABLE',
         'Deferred charging is disabled on this charger gateway',503);
     }
@@ -98,6 +97,10 @@ export class OcppCustomerStartService {
           !['1.6J','2.0.1'].includes(device.protocol_version)) {
         throw new ApiException('CHARGER_NOT_READY','Charger is not commissioned and ready',503);
       }
+      if (await tx.stationClosure.findFirst({where:{station_id:connector.station_id,
+        starts_at:{lte:now},ends_at:{gt:now}},select:{id:true}})) {
+        throw new ApiException('STATION_CLOSED','Station is temporarily closed',409);
+      }
       const capabilities = await tx.chargerCapability.findMany({where:{
         charging_device_id:connector.charging_device_id,
         capability_key:{in:['remoteStart']},
@@ -157,12 +160,8 @@ export class OcppCustomerStartService {
           'EVSE is reserved for another customer',409);
       const booking=reserved[0];
       if(!booking){
-        const override=await tx.reservationPolicy.findFirst({where:{
-          organization_id:connector.organization_id,station_id:connector.station_id,
-        },select:{enabled:true,reservation_required:true}});
-        const effective=override??await tx.reservationPolicy.findFirst({where:{
-          organization_id:connector.organization_id,station_id:null,
-        },select:{enabled:true,reservation_required:true}});
+        const effective=await effectiveReservationPolicy(tx,
+          connector.organization_id,connector.station_id);
         if(effective?.enabled&&effective.reservation_required)
           throw new ApiException('RESERVATION_REQUIRED',
             'This station requires a confirmed reservation before charging',409);
