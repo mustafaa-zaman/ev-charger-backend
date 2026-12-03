@@ -11,6 +11,12 @@ export class OcppConnectionLeaseService {
 
   constructor(private readonly prisma: PrismaService) {}
 
+  async assertReady(): Promise<void> {
+    const rows=await this.prisma.withPlatformTransaction(tx=>tx.$queryRaw<Array<{ready:boolean}>>`
+      SELECT to_regclass('public.ocpp_connection_leases') IS NOT NULL AS ready`);
+    if (rows[0]?.ready !== true) throw new Error('OCPP connection lease table is unavailable');
+  }
+
   async acquire(deviceId: string): Promise<bigint | null> {
     const rows = await this.prisma.withPlatformTransaction(async (tx) => {
       // Ownership and the device projection change atomically. An unexpired

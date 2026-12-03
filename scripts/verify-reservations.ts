@@ -106,7 +106,19 @@ try{
     };
     const commands=new OcppCommandOutbox(prisma,gateway as never);
     const wallet=new WalletService(prisma);
-    const qr=new ChargingService(prisma,{} as never);
+    const qr=new ChargingService(prisma,{} as never,
+      new (await import('../dist/modules/charging/charging-tariff-snapshot.service.js')).ChargingTariffSnapshotService());
+    const chargingTariff=randomUUID(),chargingElement=randomUUID();
+    await owner.query(`INSERT INTO tariffs(id,organization_id,name,currency,tariff_type,is_public,status)
+      VALUES($1,$2,'Reservation charging rate','INR','ENERGY',true,'ACTIVE')`,
+      [chargingTariff,org]);
+    await owner.query(`INSERT INTO tariff_elements(id,tariff_id,sequence,restrictions)
+      VALUES($1,$2,1,'{}')`,[chargingElement,chargingTariff]);
+    await owner.query(`INSERT INTO tariff_price_components(id,tariff_element_id,component_type,
+      price_per_unit,step_size,tax_rate,unit) VALUES($1,$2,'ENERGY',10,1,0,'KWH')`,
+      [randomUUID(),chargingElement]);
+    await owner.query(`UPDATE organization_settings SET default_tariff_id=$2 WHERE organization_id=$1`,
+      [org,chargingTariff]);
     const [freeQr,paidQr]=['qr-free-reservation-fixture-123',
       'qr-paid-reservation-fixture-123'];
     for(const [station,code] of [[stations[0],freeQr],[stations[1],paidQr]]){
@@ -115,8 +127,6 @@ try{
         VALUES ($1,$2,$3,$4,'ACTIVE',now())`,
         [randomUUID(),org,station,createHash('sha256').update(code).digest('hex')]);
     }
-    process.env.OCPP_CUSTOMER_START_ENABLED='true';
-    process.env.OCPP_DEFERRED_BILLING_ENABLED='true';
     // Test optional vs mandatory reservation policies BEFORE creating bookings,
     // so upcoming reservations cannot mask a policy-only decision.
     const initiallyDirect=await qr.resolveQr(other,freeQr);
@@ -127,6 +137,44 @@ try{
     const initiallyMandatory=await qr.resolveQr(other,paidQr);
     assert.equal(initiallyMandatory.canStart,false);
     assert.equal(initiallyMandatory.reasonCode,'RESERVATION_REQUIRED');
+    const {OcppCustomerStartService:StartForPolicyTest}=await import('../dist/modules/ocpp/ocpp-customer-start.service.js');
+    const {ChargingTariffSnapshotService:TariffForPolicyTest}=await import('../dist/modules/charging/charging-tariff-snapshot.service.js');
+    const mandatoryStart=new StartForPolicyTest(prisma,new TariffForPolicyTest());
+    await assert.rejects(mandatoryStart.requestStart(other,{
+      connectorId:connectors[1]!,idempotencyKey:'mandatory-without-booking-01',
+    }),{code:'RESERVATION_REQUIRED'});
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM charging_sessions
+      WHERE user_id=$1`,[other])).rows[0].n,0);
+    await owner.query(`CREATE TEMP TABLE saved_mandatory_policy AS
+      SELECT * FROM reservation_policies WHERE station_id=$1`,[stations[1]]);
+    await owner.query(`DELETE FROM reservation_policies WHERE station_id=$1`,[stations[1]]);
+    const platformPolicyId=randomUUID();
+    await owner.query(`INSERT INTO platform_settings(id,country_code,currency,
+      reservation_enabled,reservation_required,reservation_fee,cancellation_fee)
+      VALUES($1,'IN','INR',true,true,3,2)`,[platformPolicyId]);
+    await assert.rejects(qr.resolveQr(other,paidQr),{code:'RESERVATION_POLICY_INCOMPLETE'});
+    await assert.rejects(mandatoryStart.requestStart(other,{
+      connectorId:connectors[1]!,idempotencyKey:'incomplete-policy-start-01',
+    }),{code:'RESERVATION_POLICY_INCOMPLETE'});
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM charging_sessions
+      WHERE user_id=$1`,[other])).rows[0].n,0);
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM charger_commands
+      WHERE requested_by_user_id=$1`,[other])).rows[0].n,0);
+    await owner.query(`UPDATE platform_settings SET slot_minutes=30,
+      max_duration_minutes=120,max_advance_days=30,no_show_behavior='CREDIT'
+      WHERE id=$1`,[platformPolicyId]);
+    await owner.query(`INSERT INTO reservation_policies SELECT * FROM saved_mandatory_policy`);
+    const {effectiveReservationPolicy}=await import('../dist/modules/reservations/reservations.service.js');
+    const inherited=await prisma.withPlatformTransaction(tx=>effectiveReservationPolicy(tx,org,randomUUID()));
+    assert.equal(inherited?.reservation_fee.toFixed(6),'3.000000');
+    assert.equal(inherited?.late_cancellation_fee.toFixed(6),'2.000000');
+    await owner.query(`UPDATE organization_settings SET reservation_fee_override=0,
+      cancellation_fee_override=1 WHERE organization_id=$1`,[org]);
+    const overridden=await prisma.withPlatformTransaction(tx=>effectiveReservationPolicy(tx,org,randomUUID()));
+    assert.equal(overridden?.reservation_fee.toFixed(6),'0.000000');
+    assert.equal(overridden?.late_cancellation_fee.toFixed(6),'1.000000');
+    await owner.query(`UPDATE organization_settings SET reservation_fee_override=NULL,
+      cancellation_fee_override=NULL WHERE organization_id=$1`,[org]);
     console.log('PASS reservation-optional direct charging and reservation-mandatory policy');
     const start=new Date(Math.ceil((Date.now()+20000)/300000)*300000);
     const end=new Date(start.getTime()+300000);
@@ -265,8 +313,6 @@ try{
     // Confirm reservation/charging share the existing reservation_id and
     // the exact preauthorized OCPP idTag rather than creating a disconnected
     // direct-charging session. Charging generates its OWN separate invoice.
-    process.env.OCPP_CUSTOMER_START_ENABLED='true';
-    process.env.OCPP_DEFERRED_BILLING_ENABLED='true';
     await owner.query(`UPDATE reservations SET starts_at=now()-interval '10 seconds',
       ends_at=now()+interval '5 minutes' WHERE id=$1`,[free.id]);
     // The matching confirmed reservation must be eligible, including when

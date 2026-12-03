@@ -5,6 +5,8 @@ import { ApiException } from '../../common/api-exception.js';
 import { paginated } from '../../common/api-response.js';
 import { AuthService } from '../auth/auth.service.js';
 import type { NearbyQueryDto, StationListQueryDto } from './stations.dto.js';
+import { organizationBillingSettings } from '../charging/billing-settings.js';
+import { ChargingTariffSnapshotService } from '../charging/charging-tariff-snapshot.service.js';
 
 const stationSummary = { id: true, name: true, city: true, country_code: true,
   latitude: true, longitude: true } as const;
@@ -18,7 +20,8 @@ const FRESH_MS = 5 * 60_000;
 @Injectable()
 export class StationsService {
   constructor(@Inject(PrismaService) private readonly prisma: PrismaService,
-    @Inject(AuthService) private readonly auth: AuthService) {}
+    @Inject(AuthService) private readonly auth: AuthService,
+    @Inject(ChargingTariffSnapshotService) private readonly effectiveTariff: ChargingTariffSnapshotService) {}
 
   async list(query: StationListQueryDto, nearby?: NearbyQueryDto) {
     return this.prisma.withAnonymousTransaction(async (tx) => {
@@ -132,10 +135,42 @@ export class StationsService {
       faulted: statuses.filter((s) => s === 'FAULTED').length };
   }
 
-  async tariffs(id: string) {
+  async tariffs(id: string, connectorId?: string) {
     const station = await this.visibleStation(id);
     const now = new Date();
-    const rows = await this.prisma.withAnonymousTransaction((tx) => tx.tariffAssignment.findMany({
+    if (connectorId) return this.prisma.withPlatformTransaction(async tx => {
+      const allowed=await tx.$queryRaw<Array<{allowed:boolean}>>`
+        SELECT ev_public_station_visible(${id}::uuid) AS allowed`;
+      if(allowed[0]?.allowed!==true)throw new ApiException('STATION_NOT_FOUND','Station not found',404);
+      const connector=await tx.connector.findFirst({where:{id:connectorId,station_id:id},
+        select:{evse_id:true,organization_id:true}});
+      if(!connector)throw new ApiException('CONNECTOR_NOT_FOUND','Connector not on station',404);
+      const price=await this.effectiveTariff.resolve(tx,{organizationId:connector.organization_id,
+        stationId:id,evseId:connector.evse_id,connectorId,at:now});
+      return [{assignmentId:null,priority:0,scope:price.source,scopeId:connectorId,
+        pricedAt:now,tariff:{id:price.tariffId,name:'Effective charging price',
+          description:null,currency:price.currency,tariffType:'EFFECTIVE',
+          priceKind:'UNIT_COMPONENTS',estimate:false,elements:[{sequence:1,
+            restrictions:{},components:price.components.map(c=>({
+              componentType:c.type,pricePerUnit:c.pricePerUnit,
+              stepSize:c.stepSizeWh??c.stepSizeSeconds??1,
+              taxRate:c.taxRateFraction,unit:c.unit}))}]}}];
+    });
+    const {rows,defaultTariff,settings}=await this.prisma.withPlatformTransaction(async tx=>{
+      const allowed=await tx.$queryRaw<Array<{allowed:boolean}>>`
+        SELECT ev_public_station_visible(${id}::uuid) AS allowed`;
+      if(allowed[0]?.allowed!==true)throw new ApiException('STATION_NOT_FOUND','Station not found',404);
+      const settings=await organizationBillingSettings(tx,station.organization_id);
+      const defaultId=settings.defaultTariffId;
+      const defaultTariff=defaultId?await tx.tariff.findFirst({where:{id:defaultId,
+        organization_id:station.organization_id,is_public:true,status:'ACTIVE',
+        OR:[{valid_from:null},{valid_from:{lte:now}}],
+        AND:[{OR:[{valid_to:null},{valid_to:{gt:now}}]}]},
+        select:{id:true,name:true,description:true,currency:true,tariff_type:true,
+          tariff_elements:{orderBy:{sequence:'asc'},select:{sequence:true,restrictions:true,
+            tariff_price_components:{select:{component_type:true,price_per_unit:true,
+              step_size:true,tax_rate:true,unit:true}}}}}}):null;
+      const rows=await tx.tariffAssignment.findMany({
       where: { organization_id: station.organization_id,
         OR: [{ station_id: id }, { evse: { station_id: id } }, { connector: { station_id: id } },
           { station_id: null, evse_id: null, connector_id: null }],
@@ -152,28 +187,47 @@ export class StationsService {
               price_per_unit: true, step_size: true, tax_rate: true, unit: true } },
           } } } },
       },
-    }));
-    return rows.map((a) => ({ assignmentId: a.id, priority: a.priority,
+    });
+      return {rows,defaultTariff,settings};
+    });
+    const listed=rows.map((a) => ({ assignmentId: a.id as string|null, priority: a.priority,
       scope: a.connector_id ? 'CONNECTOR' : a.evse_id ? 'EVSE' : a.station_id ? 'STATION' : 'ORGANIZATION',
       scopeId: a.connector_id ?? a.evse_id ?? a.station_id ?? null,
-      tariff: { id: a.tariff.id, name: a.tariff.name, description: a.tariff.description,
+      tariff: { id: a.tariff.id as string|null, name: a.tariff.name, description: a.tariff.description,
         currency: a.tariff.currency, tariffType: a.tariff.tariff_type, priceKind: 'UNIT_COMPONENTS',
         estimate: false, elements: a.tariff.tariff_elements.map((e) => ({ sequence: e.sequence,
           restrictions: e.restrictions, components: e.tariff_price_components.map((c) => ({
             componentType: c.component_type, pricePerUnit: c.price_per_unit.toString(),
             stepSize: c.step_size, taxRate: c.tax_rate?.toString() ?? null, unit: c.unit,
           })) })) } }));
+    if(defaultTariff)listed.push({assignmentId:null,priority:32767,
+      scope:'ORGANIZATION',scopeId:null,
+      tariff:{id:defaultTariff.id,name:defaultTariff.name,
+        description:defaultTariff.description,currency:defaultTariff.currency,
+        tariffType:defaultTariff.tariff_type,priceKind:'UNIT_COMPONENTS',estimate:false,
+        elements:defaultTariff.tariff_elements.map(e=>({sequence:e.sequence,
+          restrictions:e.restrictions,components:e.tariff_price_components.map(c=>({
+            componentType:c.component_type,pricePerUnit:c.price_per_unit.toString(),
+            stepSize:c.step_size,taxRate:c.tax_rate?.toString()??null,unit:c.unit}))}))}});
+    if(settings.chargingRatePerKwh!==null)listed.push({assignmentId:null,priority:32767,
+      scope:settings.chargingRateSource,scopeId:null,
+      tariff:{id:null,name:'Effective default charging rate',description:null,
+        currency:settings.currency,tariffType:'ENERGY',priceKind:'UNIT_COMPONENTS',
+        estimate:false,elements:[{sequence:1,restrictions:{},components:[{
+          componentType:'ENERGY',pricePerUnit:settings.chargingRatePerKwh.toFixed(6),
+          stepSize:1,taxRate:'0.0000',unit:'KWH'}]}]}});
+    return listed;
   }
 
   async tariff(id: string) {
-    const stations = await this.prisma.withAnonymousTransaction((tx) => tx.$queryRaw<Array<{ id: string }>>`
-      SELECT s.id FROM tariff_assignments a
-      JOIN stations s ON s.organization_id=a.organization_id
-      LEFT JOIN evses e ON e.id=a.evse_id
-      LEFT JOIN connectors c ON c.id=a.connector_id
-      WHERE a.tariff_id=${id}::uuid AND ev_public_station_visible(s.id)
-        AND (a.station_id=s.id OR e.station_id=s.id OR c.station_id=s.id
-          OR (a.station_id IS NULL AND a.evse_id IS NULL AND a.connector_id IS NULL))
+    const stations = await this.prisma.withPlatformTransaction((tx) => tx.$queryRaw<Array<{ id: string }>>`
+      SELECT s.id FROM stations s
+      LEFT JOIN tariff_assignments a ON a.organization_id=s.organization_id
+        AND (a.station_id=s.id OR a.evse_id IN (SELECT id FROM evses WHERE station_id=s.id)
+          OR a.connector_id IN (SELECT id FROM connectors WHERE station_id=s.id))
+      LEFT JOIN organization_settings os ON os.organization_id=s.organization_id
+      WHERE ev_public_station_visible(s.id) AND
+        (a.tariff_id=${id}::uuid OR os.default_tariff_id=${id}::uuid)
       LIMIT 1
     `);
     if (stations[0]) {

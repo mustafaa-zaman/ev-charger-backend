@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { findRelevantChargingReservations } from '../reservations/charging-reservation-lookup.js';
+import { effectiveReservationPolicy } from '../reservations/reservations.service.js';
 import { Inject, Injectable, Logger, type MessageEvent } from '@nestjs/common';
 import { Observable } from 'rxjs';
 import { ApiException } from '../../common/api-exception.js';
@@ -7,6 +8,7 @@ import { paginated } from '../../common/api-response.js';
 import { PrismaService } from '../../database/prisma.service.js';
 import type { ChargingListQueryDto } from './charging.dto.js';
 import { AuthService } from '../auth/auth.service.js';
+import { ChargingTariffSnapshotService } from './charging-tariff-snapshot.service.js';
 
 const sessionSelect = { id: true, station_id: true, connector_id: true,
   vehicle_id: true, status: true, started_at: true, stopped_at: true,
@@ -24,7 +26,8 @@ function session(r: { id: string; station_id: string; connector_id: string;
 export class ChargingService {
   private readonly logger = new Logger(ChargingService.name);
   constructor(@Inject(PrismaService) private readonly prisma: PrismaService,
-    @Inject(AuthService) private readonly auth: AuthService) {}
+    @Inject(AuthService) private readonly auth: AuthService,
+    @Inject(ChargingTariffSnapshotService) private readonly tariffs: ChargingTariffSnapshotService) {}
   /**
    * QR eligibility is customer-specific, not merely generic device readiness.
    * Mirror requestStart's reservation/resource rules without performing a
@@ -57,25 +60,15 @@ export class ChargingService {
 
       const base = { stationId: qr.station_id, evseId: qr.evse_id,
         connectorId: qr.connector_id, reservationId: null as string | null };
-      const enabled = process.env.OCPP_CUSTOMER_START_ENABLED === 'true' &&
-        process.env.OCPP_DEFERRED_BILLING_ENABLED === 'true' &&
-        process.env.OCPP_COMMAND_WORKER_ENABLED === 'true';
+      const enabled = process.env.OCPP_COMMAND_WORKER_ENABLED === 'true';
       if (!enabled) return { ...base, canStart: false, reasonCode: 'CHARGING_DISABLED' };
 
-      const [stationOverride, organizationDefault, closure] = await Promise.all([
-        tx.reservationPolicy.findFirst({ where: {
-          organization_id: qr.organization_id, station_id: qr.station_id },
-          select: { enabled: true, reservation_required: true },
-        }),
-        tx.reservationPolicy.findFirst({ where: {
-          organization_id: qr.organization_id, station_id: null },
-          select: { enabled: true, reservation_required: true },
-        }),
+      const [policy, closure] = await Promise.all([
+        effectiveReservationPolicy(tx,qr.organization_id,qr.station_id),
         tx.stationClosure.findFirst({ where: { station_id: qr.station_id,
           starts_at: { lte: now }, ends_at: { gt: now } }, select: { id: true } }),
       ]);
       if (closure) return { ...base, canStart: false, reasonCode: 'STATION_CLOSED' };
-      const policy = stationOverride ?? organizationDefault;
       const reservationRequired = !!(policy?.enabled && policy.reservation_required);
       const ports = await tx.connector.findMany({
         where: { station_id: qr.station_id,
@@ -156,6 +149,17 @@ export class ChargingService {
             reasonCode = 'RESERVATION_TOKEN_EXPIRED';
             continue;
           }
+        }
+        try {
+          await this.tariffs.resolve(tx,{organizationId:qr.organization_id,
+            stationId:qr.station_id,evseId:port.evse_id,connectorId:port.id,at:now});
+        } catch(error) {
+          if(error instanceof ApiException && ['TARIFF_NOT_AVAILABLE','TARIFF_UNSUPPORTED',
+            'TARIFF_CURRENCY_MISMATCH','DEFERRED_BILLING_DISABLED'].includes(error.code)) {
+            reasonCode=error.code;
+            continue;
+          }
+          throw error;
         }
         return { stationId: qr.station_id, evseId: port.evse_id,
           connectorId: port.id, reservationId: booked?.id ?? null,

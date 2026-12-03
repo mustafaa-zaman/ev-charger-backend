@@ -25,17 +25,17 @@ export class OcppCommandWorker implements OnModuleInit, OnModuleDestroy {
     private readonly gateway: OcppGatewayService,
     private readonly reservations: ReservationsService) {}
 
-  onModuleInit(): void {
+  async onModuleInit(): Promise<void> {
     if (process.env.OCPP_COMMAND_WORKER_ENABLED !== 'true') return;
     const secret = process.env.OCPP_COMMAND_KEY_BASE64;
-    if (!secret || Buffer.from(secret, 'base64').length !== 32 ||
-        process.env.OCPP_PERSISTENT_RUNTIME_ACK !== 'true') {
-      throw new Error('OCPP command worker requires a 32-byte key and explicit persistent-host acknowledgement');
+    if (!secret || Buffer.from(secret, 'base64').length !== 32) {
+      throw new Error('OCPP command worker requires a 32-byte encryption key');
     }
     if (process.env.NODE_ENV === 'production' &&
         (!process.env.TLS_CERT_PATH || !process.env.TLS_KEY_PATH)) {
       throw new Error('Production OCPP worker requires a directly TLS-enabled WSS gateway');
     }
+    await this.leases.assertReady();
     this.logger.log('OCPP command worker enabled with Postgres-fenced local connection affinity');
     this.timer = setInterval(() => {
       void this.tick().catch((error: unknown) => {

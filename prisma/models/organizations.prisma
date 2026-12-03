@@ -45,11 +45,21 @@ model OrganizationSetting {
   wallet_enabled         Boolean      @default(false)
   default_tax_inclusive  Boolean      @default(false)
   billing_settings       Json         @default("{}") @db.JsonB
+  default_tariff_id      String?      @db.Uuid
+  charging_rate_per_kwh  Decimal?     @db.Decimal(20, 6)
+  deferred_billing_enabled Boolean?
+  reservation_enabled_override Boolean?
+  reservation_required_override Boolean?
+  reservation_fee_override Decimal? @db.Decimal(20, 6)
+  cancellation_fee_override Decimal? @db.Decimal(20, 6)
+  tax_rate_override Decimal? @db.Decimal(7, 4)
+  tax_inclusive_override Boolean?
   notification_settings  Json         @default("{}") @db.JsonB
   branding_settings      Json         @default("{}") @db.JsonB
   created_at             DateTime     @default(now()) @db.Timestamptz(6)
   updated_at             DateTime     @default(now()) @updatedAt @db.Timestamptz(6)
   organization           Organization @relation("R_organization_settings_organization_id_organizations", fields: [organization_id], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_organization_settings_organization_id_organizations")
+  default_tariff          Tariff?      @relation("R_org_default_tariff", fields: [default_tariff_id, organization_id], references: [id, organization_id], onDelete: Restrict, onUpdate: NoAction, map: "fk_organization_settings_default_tariff_org")
 
   @@unique([organization_id], map: "uq_organization_settings_organization_id")
   @@map("organization_settings")

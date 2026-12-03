@@ -7,12 +7,11 @@ wallet ledger, payment intents/methods, invoices, settlements and tax rules
 remain in place. **Card-provider payment capture is the later integration,
 not a reason to delete payment or billing logic.**
 
-The customer deferred-charging path is explicitly enabled with
-`OCPP_CUSTOMER_START_ENABLED`, `OCPP_DEFERRED_BILLING_ENABLED`, and
-`OCPP_COMMAND_WORKER_ENABLED`. The customer-owned session authorization,
+The customer deferred-charging path requires the durable
+`OCPP_COMMAND_WORKER_ENABLED` gate and effective organization billing policy. The customer-owned session authorization,
 ephemeral charger token, immutable tariff snapshot, encrypted command, and
 outbox event are committed atomically. Assigned tariff is used where possible;
-temporary fallback rate: **10 per kWh**, organization currency, **tax 0%**.
+organization or applicable country/currency platform rate is used after resource tariffs; absent pricing fails closed. Launch tax remains **0%**.
 Tax calculation and TaxRule data model remain for future admin configuration.
 
 On verified physical start/meter/end, energy and elapsed time are persisted.

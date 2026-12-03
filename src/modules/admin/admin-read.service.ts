@@ -4,6 +4,8 @@ import { paginated } from '../../common/api-response.js';
 import type { Prisma } from '../../generated/prisma/client.js';
 import { PrismaService } from '../../database/prisma.service.js';
 import type { AdminListQueryDto } from './admin.dto.js';
+import { organizationBillingSettings } from '../charging/billing-settings.js';
+import { effectiveReservationPolicy } from '../reservations/reservations.service.js';
 
 type Tx = Prisma.TransactionClient;
 const page = (q: AdminListQueryDto) => ({ skip: (q.page - 1) * q.limit, take: q.limit });
@@ -28,6 +30,108 @@ export class AdminReadService {
   private run<T>(actor: string, work: (tx: Tx) => Promise<T>) {
     return this.prisma.withVerifiedPlatformTransaction(actor, work);
   }
+  tariffs(actor:string,q:AdminListQueryDto){
+    return this.run(actor,async tx=>{
+      validateFilters(q,['ACTIVE','INACTIVE'],true);
+      const where={...(q.organizationId?{organization_id:q.organizationId}:{}),
+        ...(q.status?{status:q.status}:{})};
+      const [total,rows]=await Promise.all([tx.tariff.count({where}),
+        tx.tariff.findMany({where,orderBy:order(q),...page(q),
+          select:{id:true,organization_id:true,name:true,currency:true,status:true,
+            is_public:true,valid_from:true,valid_to:true,created_at:true}})]);
+      return paginated(rows.map(r=>({id:r.id,organizationId:r.organization_id,
+        name:r.name,currency:r.currency,status:r.status,isPublic:r.is_public,
+        validFrom:r.valid_from,validTo:r.valid_to,createdAt:r.created_at})),
+      q.page,q.limit,total);
+    });
+  }
+  tariff(actor:string,id:string){
+    return this.run(actor,async tx=>{
+      const row=await tx.tariff.findUnique({where:{id},include:{
+        tariff_elements:{orderBy:{sequence:'asc'},include:{tariff_price_components:true}},
+      }});
+      if(!row)throw new ApiException('TARIFF_NOT_FOUND','Tariff missing',404);
+      return {id:row.id,organizationId:row.organization_id,name:row.name,
+        description:row.description,currency:row.currency,status:row.status,
+        isPublic:row.is_public,validFrom:row.valid_from,validTo:row.valid_to,
+        elements:row.tariff_elements.map(e=>({id:e.id,sequence:e.sequence,
+          restrictions:e.restrictions,components:e.tariff_price_components.map(c=>({
+            id:c.id,type:c.component_type,unit:c.unit,pricePerUnit:c.price_per_unit.toFixed(6),
+            stepSize:c.step_size,taxRate:c.tax_rate?.toFixed(4)??null}))}))};
+    });
+  }
+  tariffAssignments(actor:string,q:AdminListQueryDto){
+    return this.run(actor,async tx=>{
+      validateFilters(q,[],true);
+      const where=q.organizationId?{organization_id:q.organizationId}:{};
+      const [total,rows]=await Promise.all([tx.tariffAssignment.count({where}),
+        tx.tariffAssignment.findMany({where,orderBy:order(q),...page(q)})]);
+      return paginated(rows.map(r=>({id:r.id,organizationId:r.organization_id,
+        tariffId:r.tariff_id,stationId:r.station_id,evseId:r.evse_id,
+        connectorId:r.connector_id,priority:r.priority,validFrom:r.valid_from,
+        validTo:r.valid_to})),q.page,q.limit,total);
+    });
+  }
+  organizationBilling(actor:string,id:string){
+    return this.run(actor,async tx=>{
+      const org=await tx.organization.findUnique({where:{id},select:{id:true}});
+      if(!org)throw new ApiException('ORGANIZATION_NOT_FOUND','Organization missing',404);
+      const settings=await organizationBillingSettings(tx,id);
+      return {organizationId:id,countryCode:settings.countryCode,currency:settings.currency,
+        defaultTariffId:settings.defaultTariffId,
+        chargingRatePerKwh:settings.chargingRatePerKwh?.toFixed(6)??null,
+        chargingRateSource:settings.chargingRateSource,
+        deferredBillingEnabled:settings.deferredBillingEnabled,
+        billingSource:settings.billingSource,
+        reservationEnabled:settings.reservationEnabled,
+        reservationEnabledSource:settings.reservationEnabledSource,
+        reservationRequired:settings.reservationRequired,
+        reservationFee:settings.reservationFee?.toFixed(6)??null,
+        reservationFeeSource:settings.reservationFeeSource,
+        cancellationFee:settings.cancellationFee?.toFixed(6)??null,
+        cancellationFeeSource:settings.cancellationFeeSource,
+        taxRate:settings.taxRate?.toFixed(4)??null,
+        taxRateSource:settings.taxRateSource,
+        taxInclusive:settings.taxInclusive,
+        taxInclusiveSource:settings.taxInclusiveSource};
+    });
+  }
+  platformSettings(actor:string,q:AdminListQueryDto){
+    return this.run(actor,async tx=>{
+      validateFilters(q);
+      const [total,rows]=await Promise.all([tx.platformSetting.count(),
+        tx.platformSetting.findMany({orderBy:order(q),...page(q)})]);
+      return paginated(rows.map(r=>({id:r.id,countryCode:r.country_code,
+        currency:r.currency,chargingRatePerKwh:r.charging_rate_per_kwh?.toFixed(6)??null,
+        deferredBillingEnabled:r.deferred_billing_enabled,
+        reservationEnabled:r.reservation_enabled,reservationRequired:r.reservation_required,
+        slotMinutes:r.slot_minutes,maxDurationMinutes:r.max_duration_minutes,
+        maxAdvanceDays:r.max_advance_days,gracePeriodMinutes:r.grace_period_minutes,
+        cancellationCutoffMinutes:r.cancellation_cutoff_minutes,
+        noShowBehavior:r.no_show_behavior,noShowFee:r.no_show_fee?.toFixed(6)??null,
+        reservationFee:r.reservation_fee?.toFixed(6)??null,
+        cancellationFee:r.cancellation_fee?.toFixed(6)??null,
+        taxRate:r.tax_rate?.toFixed(4)??null,taxInclusive:r.tax_inclusive})),
+      q.page,q.limit,total);
+    });
+  }
+  platformSetting(actor:string,id:string){
+    return this.run(actor,async tx=>{
+      const r=await tx.platformSetting.findUnique({where:{id}});
+      if(!r)throw new ApiException('PLATFORM_SETTINGS_NOT_FOUND','Settings missing',404);
+      return {id:r.id,countryCode:r.country_code,currency:r.currency,
+        chargingRatePerKwh:r.charging_rate_per_kwh?.toFixed(6)??null,
+        deferredBillingEnabled:r.deferred_billing_enabled,
+        reservationEnabled:r.reservation_enabled,reservationRequired:r.reservation_required,
+        slotMinutes:r.slot_minutes,maxDurationMinutes:r.max_duration_minutes,
+        maxAdvanceDays:r.max_advance_days,gracePeriodMinutes:r.grace_period_minutes,
+        cancellationCutoffMinutes:r.cancellation_cutoff_minutes,
+        noShowBehavior:r.no_show_behavior,noShowFee:r.no_show_fee?.toFixed(6)??null,
+        reservationFee:r.reservation_fee?.toFixed(6)??null,
+        cancellationFee:r.cancellation_fee?.toFixed(6)??null,
+        taxRate:r.tax_rate?.toFixed(4)??null,taxInclusive:r.tax_inclusive};
+    });
+  }
 
   private async counts(tx: Tx) {
     return { users: await tx.user.count(), organizations: await tx.organization.count(),
@@ -42,10 +146,12 @@ export class AdminReadService {
       if(!station)throw new ApiException('STATION_NOT_FOUND','Station missing',404);
       const override=await tx.reservationPolicy.findFirst({
         where:{organization_id:station.organization_id,station_id:stationId}});
-      const effective=override??await tx.reservationPolicy.findFirst({
+      const organizationDefault=override?null:await tx.reservationPolicy.findFirst({
         where:{organization_id:station.organization_id,station_id:null}});
+      const effective=await effectiveReservationPolicy(tx,station.organization_id,stationId);
       if(!effective)return {stationId,configured:false,policy:null};
-      return {stationId,configured:true,source:override?'STATION':'ORGANIZATION',
+      return {stationId,configured:true,
+        source:override?'STATION':organizationDefault?'ORGANIZATION':'PLATFORM',
         policy:{id:effective.id,enabled:effective.enabled,
           feeMode:effective.reservation_fee.isZero()?'FREE':'PAID',
           reservationFee:effective.reservation_fee.toFixed(6),
