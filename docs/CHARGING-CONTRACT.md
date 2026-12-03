@@ -11,6 +11,11 @@ full OCPP command coverage or hardware field certification.
   station, EVSE/connector, confirmed reservation link (when applicable),
   `canStart` and a reason code based on station visibility, effective
   reservation policy, physical readiness and session ownership.
+- `GET /api/v1/stations/:id/tariffs?connectorId=<uuid>` returns the currently
+  effective configured price for that connector using the same resolver as
+  charging authorization and snapshot capture. The unfiltered endpoint lists
+  applicable configurations. Prices can change before authorization; the
+  captured session snapshot fixes the price used for its invoice.
 - Customer start is orchestrated by the authenticated OCPP start controller
   and outbox, not the older placeholder `ChargingService.start()` method.
   Customer stop is handled by the separate OCPP stop controller. Both retain

@@ -23,10 +23,18 @@ export async function effectiveReservationPolicy(tx:Prisma.TransactionClient,
   const specific=await tx.reservationPolicy.findFirst({where:{station_id:stationId,
     organization_id:organizationId}});
   if(specific)return specific;
+  const settings=await organizationBillingSettings(tx,organizationId);
   const own=await tx.reservationPolicy.findFirst({where:{organization_id:organizationId,
     station_id:null}});
-  if(own)return own;
-  const settings=await organizationBillingSettings(tx,organizationId);
+  if(own)return {...own,
+    enabled:settings.reservationEnabledSource==='ORGANIZATION'?
+      settings.reservationEnabled:own.enabled,
+    reservation_required:settings.reservationRequiredSource==='ORGANIZATION'?
+      settings.reservationRequired:own.reservation_required,
+    reservation_fee:settings.reservationFeeSource==='ORGANIZATION'?
+      settings.reservationFee!:own.reservation_fee,
+    late_cancellation_fee:settings.cancellationFeeSource==='ORGANIZATION'?
+      settings.cancellationFee!:own.late_cancellation_fee};
   const platform=await tx.platformSetting.findUnique({where:{country_code_currency:{
     country_code:settings.countryCode,currency:settings.currency}}});
   if(!platform||!settings.reservationEnabled||!platform.slot_minutes||

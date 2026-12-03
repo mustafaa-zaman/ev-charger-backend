@@ -308,7 +308,7 @@ try {
   assert.equal(createdOrg.json().data.status,'PENDING');
   const databaseOrg=await owner.query(`
     SELECT o.status,o.legal_name,o.registration_number,
-      s.public_station_listing,s.reservation_enabled,s.wallet_enabled
+      s.public_station_listing,s.reservation_enabled,s.reservation_enabled_override,s.wallet_enabled
     FROM organizations o JOIN organization_settings s ON s.organization_id=o.id
     WHERE o.id=$1`,[newOrgId]);
   assert.equal(databaseOrg.rows.length,1);
@@ -316,7 +316,8 @@ try {
   assert.equal(databaseOrg.rows[0].legal_name,null);
   assert.equal(databaseOrg.rows[0].registration_number,null);
   assert.equal(databaseOrg.rows[0].public_station_listing,false);
-  assert.equal(databaseOrg.rows[0].reservation_enabled,false);
+  assert.equal(databaseOrg.rows[0].reservation_enabled,true);
+  assert.equal(databaseOrg.rows[0].reservation_enabled_override,true);
   assert.equal(databaseOrg.rows[0].wallet_enabled,false);
   await markAdminMutation('POST /api/v1/admin/organizations',
     'ADMIN_ORGANIZATION_CREATED',newOrgId);
@@ -437,6 +438,11 @@ try {
   assert.equal((await call('GET',`/tariffs/${tariff}`)).json().data.tariff.id,tariff);
   assert.equal((await call('GET',`/tariffs/${expiredTariff}`)).statusCode,404);
   assert.equal(tariffRead.json().data[0].tariff.elements[0].components[0].pricePerUnit,'7.123456');
+  const effectiveConnectorTariff=await call('GET',`/stations/${near}/tariffs?connectorId=${c1}`);
+  assert.equal(effectiveConnectorTariff.statusCode,200,effectiveConnectorTariff.body);
+  assert.equal(effectiveConnectorTariff.json().data.length,1);
+  assert.equal(effectiveConnectorTariff.json().data[0].tariff.elements[0].components[0].pricePerUnit,'7.123456');
+  assert.equal((await call('GET',`/stations/${near}/tariffs?connectorId=${id()}`)).statusCode,404);
   assert.equal((await call('GET',`/stations/${privateStation}/tariffs`)).statusCode,404);
   authorizedProof.set('GET /api/v1/stations/{id}/tariffs',
     'Only active public tariff with exact decimal and INR');

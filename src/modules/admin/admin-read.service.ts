@@ -148,8 +148,7 @@ export class AdminReadService {
         where:{organization_id:station.organization_id,station_id:stationId}});
       const organizationDefault=override?null:await tx.reservationPolicy.findFirst({
         where:{organization_id:station.organization_id,station_id:null}});
-      const effective=override??organizationDefault??await effectiveReservationPolicy(tx,
-        station.organization_id,stationId);
+      const effective=await effectiveReservationPolicy(tx,station.organization_id,stationId);
       if(!effective)return {stationId,configured:false,policy:null};
       return {stationId,configured:true,
         source:override?'STATION':organizationDefault?'ORGANIZATION':'PLATFORM',

@@ -4,7 +4,7 @@ import { ApiDataResponse, ResponseMessage } from '../../common/api-response.js';
 import { Public } from '../../common/public.decorator.js';
 import type { AuthenticatedRequest } from '../auth/access.guard.js';
 import { AvailabilityResponseDto, ChargerResponseDto, CompatibilityQueryDto, CompatibilityResponseDto, ConnectorResponseDto, EvseResponseDto, FavoriteStationDto, FavoriteStatusDto, FavoritesQueryDto,
-  NearbyQueryDto, StationDetailDto, StationListQueryDto, StationResponseDto, TariffReadResponseDto } from './stations.dto.js';
+  NearbyQueryDto, StationDetailDto, StationListQueryDto, StationResponseDto, TariffReadResponseDto, StationTariffQueryDto } from './stations.dto.js';
 import { StationsService } from './stations.service.js';
 
 @ApiTags('stations') @Controller({ path: 'stations', version: '1' })
@@ -66,7 +66,9 @@ export class StationsController {
 
   @Get(':id/tariffs') @Public() @ApiOperation({ summary: 'Current public tariff unit components' })
   @ApiDataResponse(TariffReadResponseDto, { array: true })
-  tariffs(@Param('id', ParseUUIDPipe) id: string) { return this.stations.tariffs(id); }
+  tariffs(@Param('id', ParseUUIDPipe) id: string, @Query() query: StationTariffQueryDto) {
+    return this.stations.tariffs(id, query.connectorId);
+  }
 
   @Post(':id/favorite') @ApiBearerAuth() @ApiOperation({ summary: 'Add a public station to my favorites' })
   @ApiDataResponse(FavoriteStatusDto, { status: 201 })

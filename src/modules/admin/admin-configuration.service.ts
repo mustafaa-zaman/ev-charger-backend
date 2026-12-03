@@ -40,8 +40,8 @@ export class AdminConfigurationService {
         default_currency:b.currency,default_timezone:b.timezone,status:'PENDING',
       }});
       await tx.organizationSetting.create({data:{organization_id:org.id,
-        public_station_listing:false,reservation_enabled:false,
-        reservation_enabled_override:false,wallet_enabled:false}});
+        public_station_listing:false,reservation_enabled:true,
+        reservation_enabled_override:true,wallet_enabled:false}});
       await this.audit(tx,actor,org.id,'ADMIN_ORGANIZATION_CREATED','ORGANIZATION',
         org.id,{slug:org.slug,status:org.status});
       return {id:org.id,slug:org.slug,status:org.status};

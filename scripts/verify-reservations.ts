@@ -137,6 +137,29 @@ try{
     const initiallyMandatory=await qr.resolveQr(other,paidQr);
     assert.equal(initiallyMandatory.canStart,false);
     assert.equal(initiallyMandatory.reasonCode,'RESERVATION_REQUIRED');
+    const {OcppCustomerStartService:StartForPolicyTest}=await import('../dist/modules/ocpp/ocpp-customer-start.service.js');
+    const {ChargingTariffSnapshotService:TariffForPolicyTest}=await import('../dist/modules/charging/charging-tariff-snapshot.service.js');
+    const mandatoryStart=new StartForPolicyTest(prisma,new TariffForPolicyTest());
+    await assert.rejects(mandatoryStart.requestStart(other,{
+      connectorId:connectors[1]!,idempotencyKey:'mandatory-without-booking-01',
+    }),{code:'RESERVATION_REQUIRED'});
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM charging_sessions
+      WHERE user_id=$1`,[other])).rows[0].n,0);
+    await owner.query(`INSERT INTO platform_settings(id,country_code,currency,
+      reservation_enabled,reservation_required,slot_minutes,max_duration_minutes,
+      max_advance_days,no_show_behavior,reservation_fee,cancellation_fee)
+      VALUES($1,'IN','INR',true,true,30,120,30,'CREDIT',3,2)`,[randomUUID()]);
+    const {effectiveReservationPolicy}=await import('../dist/modules/reservations/reservations.service.js');
+    const inherited=await prisma.withPlatformTransaction(tx=>effectiveReservationPolicy(tx,org,randomUUID()));
+    assert.equal(inherited?.reservation_fee.toFixed(6),'3.000000');
+    assert.equal(inherited?.late_cancellation_fee.toFixed(6),'2.000000');
+    await owner.query(`UPDATE organization_settings SET reservation_fee_override=0,
+      cancellation_fee_override=1 WHERE organization_id=$1`,[org]);
+    const overridden=await prisma.withPlatformTransaction(tx=>effectiveReservationPolicy(tx,org,randomUUID()));
+    assert.equal(overridden?.reservation_fee.toFixed(6),'0.000000');
+    assert.equal(overridden?.late_cancellation_fee.toFixed(6),'1.000000');
+    await owner.query(`UPDATE organization_settings SET reservation_fee_override=NULL,
+      cancellation_fee_override=NULL WHERE organization_id=$1`,[org]);
     console.log('PASS reservation-optional direct charging and reservation-mandatory policy');
     const start=new Date(Math.ceil((Date.now()+20000)/300000)*300000);
     const end=new Date(start.getTime()+300000);

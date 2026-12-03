@@ -6,6 +6,7 @@ import { paginated } from '../../common/api-response.js';
 import { AuthService } from '../auth/auth.service.js';
 import type { NearbyQueryDto, StationListQueryDto } from './stations.dto.js';
 import { organizationBillingSettings } from '../charging/billing-settings.js';
+import { ChargingTariffSnapshotService } from '../charging/charging-tariff-snapshot.service.js';
 
 const stationSummary = { id: true, name: true, city: true, country_code: true,
   latitude: true, longitude: true } as const;
@@ -19,7 +20,8 @@ const FRESH_MS = 5 * 60_000;
 @Injectable()
 export class StationsService {
   constructor(@Inject(PrismaService) private readonly prisma: PrismaService,
-    @Inject(AuthService) private readonly auth: AuthService) {}
+    @Inject(AuthService) private readonly auth: AuthService,
+    @Inject(ChargingTariffSnapshotService) private readonly effectiveTariff: ChargingTariffSnapshotService) {}
 
   async list(query: StationListQueryDto, nearby?: NearbyQueryDto) {
     return this.prisma.withAnonymousTransaction(async (tx) => {
@@ -133,9 +135,27 @@ export class StationsService {
       faulted: statuses.filter((s) => s === 'FAULTED').length };
   }
 
-  async tariffs(id: string) {
+  async tariffs(id: string, connectorId?: string) {
     const station = await this.visibleStation(id);
     const now = new Date();
+    if (connectorId) return this.prisma.withPlatformTransaction(async tx => {
+      const allowed=await tx.$queryRaw<Array<{allowed:boolean}>>`
+        SELECT ev_public_station_visible(${id}::uuid) AS allowed`;
+      if(allowed[0]?.allowed!==true)throw new ApiException('STATION_NOT_FOUND','Station not found',404);
+      const connector=await tx.connector.findFirst({where:{id:connectorId,station_id:id},
+        select:{evse_id:true,organization_id:true}});
+      if(!connector)throw new ApiException('CONNECTOR_NOT_FOUND','Connector not on station',404);
+      const price=await this.effectiveTariff.resolve(tx,{organizationId:connector.organization_id,
+        stationId:id,evseId:connector.evse_id,connectorId,at:now});
+      return [{assignmentId:null,priority:0,scope:price.source,scopeId:connectorId,
+        pricedAt:now,tariff:{id:price.tariffId,name:'Effective charging price',
+          description:null,currency:price.currency,tariffType:'EFFECTIVE',
+          priceKind:'UNIT_COMPONENTS',estimate:false,elements:[{sequence:1,
+            restrictions:{},components:price.components.map(c=>({
+              componentType:c.type,pricePerUnit:c.pricePerUnit,
+              stepSize:c.stepSizeWh??c.stepSizeSeconds??1,
+              taxRate:c.taxRateFraction,unit:c.unit}))}]}}];
+    });
     const {rows,defaultTariff,settings}=await this.prisma.withPlatformTransaction(async tx=>{
       const allowed=await tx.$queryRaw<Array<{allowed:boolean}>>`
         SELECT ev_public_station_visible(${id}::uuid) AS allowed`;
