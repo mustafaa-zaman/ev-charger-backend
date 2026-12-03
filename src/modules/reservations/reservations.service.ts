@@ -38,8 +38,12 @@ export async function effectiveReservationPolicy(tx:Prisma.TransactionClient,
   const platform=await tx.platformSetting.findUnique({where:{country_code_currency:{
     country_code:settings.countryCode,currency:settings.currency}}});
   if(!platform||!settings.reservationEnabled||!platform.slot_minutes||
-    !platform.max_duration_minutes||!platform.max_advance_days||!platform.no_show_behavior)
+    !platform.max_duration_minutes||!platform.max_advance_days||!platform.no_show_behavior){
+    if(settings.reservationEnabled&&settings.reservationRequired)
+      throw new ApiException('RESERVATION_POLICY_INCOMPLETE',
+        'Mandatory reservation policy is not fully configured',503);
     return null;
+  }
   return {id:platform.id,organization_id:organizationId,station_id:null,
     enabled:settings.reservationEnabled,status:'ACTIVE',currency:settings.currency,
     reservation_required:settings.reservationRequired,

@@ -16,6 +16,10 @@ full OCPP command coverage or hardware field certification.
   charging authorization and snapshot capture. The unfiltered endpoint lists
   applicable configurations. Prices can change before authorization; the
   captured session snapshot fixes the price used for its invoice.
+- If reservations are mandatory but the inherited policy lacks required slot,
+  duration, advance-window or no-show configuration, QR eligibility and
+  customer charging start fail with `RESERVATION_POLICY_INCOMPLETE`. No charging
+  session or charger command is created.
 - Customer start is orchestrated by the authenticated OCPP start controller
   and outbox, not the older placeholder `ChargingService.start()` method.
   Customer stop is handled by the separate OCPP stop controller. Both retain

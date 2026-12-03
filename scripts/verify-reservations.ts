@@ -145,10 +145,25 @@ try{
     }),{code:'RESERVATION_REQUIRED'});
     assert.equal((await owner.query(`SELECT count(*)::int AS n FROM charging_sessions
       WHERE user_id=$1`,[other])).rows[0].n,0);
+    await owner.query(`CREATE TEMP TABLE saved_mandatory_policy AS
+      SELECT * FROM reservation_policies WHERE station_id=$1`,[stations[1]]);
+    await owner.query(`DELETE FROM reservation_policies WHERE station_id=$1`,[stations[1]]);
+    const platformPolicyId=randomUUID();
     await owner.query(`INSERT INTO platform_settings(id,country_code,currency,
-      reservation_enabled,reservation_required,slot_minutes,max_duration_minutes,
-      max_advance_days,no_show_behavior,reservation_fee,cancellation_fee)
-      VALUES($1,'IN','INR',true,true,30,120,30,'CREDIT',3,2)`,[randomUUID()]);
+      reservation_enabled,reservation_required,reservation_fee,cancellation_fee)
+      VALUES($1,'IN','INR',true,true,3,2)`,[platformPolicyId]);
+    await assert.rejects(qr.resolveQr(other,paidQr),{code:'RESERVATION_POLICY_INCOMPLETE'});
+    await assert.rejects(mandatoryStart.requestStart(other,{
+      connectorId:connectors[1]!,idempotencyKey:'incomplete-policy-start-01',
+    }),{code:'RESERVATION_POLICY_INCOMPLETE'});
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM charging_sessions
+      WHERE user_id=$1`,[other])).rows[0].n,0);
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM charger_commands
+      WHERE requested_by_user_id=$1`,[other])).rows[0].n,0);
+    await owner.query(`UPDATE platform_settings SET slot_minutes=30,
+      max_duration_minutes=120,max_advance_days=30,no_show_behavior='CREDIT'
+      WHERE id=$1`,[platformPolicyId]);
+    await owner.query(`INSERT INTO reservation_policies SELECT * FROM saved_mandatory_policy`);
     const {effectiveReservationPolicy}=await import('../dist/modules/reservations/reservations.service.js');
     const inherited=await prisma.withPlatformTransaction(tx=>effectiveReservationPolicy(tx,org,randomUUID()));
     assert.equal(inherited?.reservation_fee.toFixed(6),'3.000000');
