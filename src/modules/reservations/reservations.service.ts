@@ -6,6 +6,7 @@ import type { CreateReservationDto } from './reservations.dto.js';
 import { ApiException } from '../../common/api-exception.js';
 import { paginated } from '../../common/api-response.js';
 import { PrismaService } from '../../database/prisma.service.js';
+import { lockDeviceLifecycle } from '../ocpp/device-lifecycle-lock.js';
 import type { ReservationListQueryDto } from './reservations.dto.js';
 import { vehicleConnectorMatches } from '../vehicles/vehicle-compatibility.js';
 import { organizationBillingSettings } from '../charging/billing-settings.js';
@@ -214,6 +215,7 @@ export class ReservationsService {
         evse_numeric_id:true,status:true,
         charging_device:{select:{protocol_version:true}}}});
       if(!evse)throw new ApiException('EVSE_NOT_FOUND','EVSE unavailable',404);
+      await lockDeviceLifecycle(tx,evse.charging_device_id);
       await tx.$queryRaw`SELECT id FROM evses WHERE id=${input.evseId}::uuid FOR UPDATE`;
       const previous=await tx.reservation.findUnique({where:{reservation_code:code}});
       if(previous){

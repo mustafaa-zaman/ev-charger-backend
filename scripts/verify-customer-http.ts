@@ -120,6 +120,7 @@ await owner.query(`INSERT INTO qr_codes(id,organization_id,station_id,public_cod
 process.env.DATABASE_URL = appUrl.toString();
 process.env.AUTH_SIGNING_KEY_BASE64 = randomBytes(32).toString('base64');
 process.env.OTP_HASH_KEY_BASE64 = randomBytes(32).toString('base64');
+process.env.OCPP_PUBLIC_WSS_BASE_URL='wss://ocpp-fixture.example.test';
 const { AppModule } = await import('../dist/app.module.js');
 const { OTP_DELIVERY } = await import('../dist/modules/auth/auth.service.js');
 const { PrismaService } = await import('../dist/database/prisma.service.js');
@@ -894,7 +895,7 @@ try {
   const generatedPassword=configuredCharger.json().data.password as string;
   assert.match(generatedPassword,/^[A-Za-z0-9_-]{43}$/);
   assert.equal(configuredCharger.json().data.wssUrl,
-    `wss://server1.stoshi.net/ocpp/${chargerPayload.identity}`);
+    `wss://ocpp-fixture.example.test/ocpp/${chargerPayload.identity}`);
   const storedCredential=await owner.query('SELECT secret_reference FROM charger_credentials WHERE charging_device_id=$1',
     [configuredChargerId]);
   assert.equal(storedCredential.rows.length,1);
@@ -1176,6 +1177,20 @@ try {
   assert.equal((await owner.query('SELECT status FROM qr_codes WHERE id=$1',[raceQrId])).rows[0].status,
     'REVOKED');
   assert.equal((await call('GET',`/stations/${configuredStationId}`)).statusCode,404);
+  const heldReservation=id();
+  await owner.query(`INSERT INTO reservations(id,organization_id,user_id,station_id,
+    charging_device_id,evse_id,connector_id,reservation_code,status,starts_at,
+    ends_at,policy_snapshot,currency) VALUES($1,$2,$3,$4,$5,$6,$7,$8,
+    'PENDING',now()+interval '2 hours',now()+interval '3 hours','{}','INR')`,
+  [heldReservation,newOrgId,u1,configuredStationId,configuredChargerId,
+    configuredEvseId,configuredConnector.json().data.id,`held-${heldReservation.slice(0,24)}`]);
+  const blockedDecommission=await call('POST',
+    `/admin/chargers/${configuredChargerId}/decommission`,undefined,adminToken);
+  assert.equal(blockedDecommission.statusCode,409);
+  assert.equal(blockedDecommission.json().error.code,'CHARGER_ACTIVE_RESERVATIONS');
+  assert.equal((await call('POST',`/admin/chargers/${configuredChargerId}/credentials/${supplied.json().data.id}/revoke`,
+    undefined,adminToken)).statusCode,409);
+  await owner.query("UPDATE reservations SET status='CANCELLED' WHERE id=$1",[heldReservation]);
   assert.equal((await call('POST',`/admin/chargers/${configuredChargerId}/decommission`,
     undefined,adminToken)).statusCode,201);
   await markAdminMutation('POST /api/v1/admin/chargers/{id}/decommission',

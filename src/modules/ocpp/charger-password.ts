@@ -2,6 +2,7 @@ import { randomBytes, scrypt as scryptCallback, timingSafeEqual } from 'node:cry
 
 const OPTIONS = { N: 1 << 15, r: 8, p: 1, maxmem: 64 * 1024 * 1024 };
 const HASH_PATTERN = /^scrypt:v1:([a-f0-9]{32}):([a-f0-9]{128})$/;
+export const MAX_ACTIVE_CHARGER_CREDENTIALS=8;
 
 function derive(password:string,salt:Buffer):Promise<Buffer>{
   return new Promise((resolve,reject)=>scryptCallback(password,salt,64,OPTIONS,

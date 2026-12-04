@@ -9,6 +9,7 @@ import { decideChargingTransition } from '../charging/lifecycle.js';
 import { findRelevantChargingReservations } from '../reservations/charging-reservation-lookup.js';
 import { effectiveReservationPolicy } from '../reservations/reservations.service.js';
 import { vehicleConnectorMatches } from '../vehicles/vehicle-compatibility.js';
+import { lockDeviceLifecycle } from './device-lifecycle-lock.js';
 
 /**
  * Deferred charging: capture an immutable tariff when creating the session,
@@ -46,6 +47,7 @@ export class OcppCustomerStartService {
         },
       });
       if (!connector) throw new ApiException('CONNECTOR_NOT_FOUND','Connector not found',404);
+      await lockDeviceLifecycle(tx,connector.charging_device_id);
       await tx.$queryRaw`SELECT id FROM connectors WHERE id=${connector.id}::uuid FOR UPDATE`;
       const previous = await tx.chargerCommand.findFirst({
         where:{charging_device_id:connector.charging_device_id,idempotency_key:scopedKey},

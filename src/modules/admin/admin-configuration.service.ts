@@ -3,7 +3,10 @@ import { Injectable } from '@nestjs/common';
 import { Prisma } from '../../generated/prisma/client.js';
 import { ApiException } from '../../common/api-exception.js';
 import { PrismaService } from '../../database/prisma.service.js';
-import { generateChargerPassword, hashChargerPassword, isChargerPasswordHash } from '../ocpp/charger-password.js';
+import { chargerWssUrl } from '../../config/ocpp-endpoint.js';
+import { generateChargerPassword, hashChargerPassword, isChargerPasswordHash,
+  MAX_ACTIVE_CHARGER_CREDENTIALS } from '../ocpp/charger-password.js';
+import { lockDeviceLifecycle } from '../ocpp/device-lifecycle-lock.js';
 import { organizationBillingSettings } from '../charging/billing-settings.js';
 import type { AdminOrganizationCreateDto,AdminOrganizationSettingsDto,
   AdminOrganizationVerificationDto,
@@ -206,15 +209,19 @@ export class AdminConfigurationService {
     }
   }
   private connectionConfig(identity:string,version:'1.6J'|'2.0.1'){
-    return {wssUrl:`wss://server1.stoshi.net/ocpp/${encodeURIComponent(identity)}`,
+    return {wssUrl:chargerWssUrl(identity),
       websocketSubprotocol:version==='1.6J'?'ocpp1.6':'ocpp2.0.1',
       securityProfile:2,basicAuthUsername:identity};
   }
-  private async noActiveSessions(tx:Prisma.TransactionClient,id:string){
+  private async assertNoPhysicalWork(tx:Prisma.TransactionClient,id:string){
     if(await tx.chargingSession.count({where:{charging_device_id:id,
       status:{in:['PENDING','START_REQUESTED','CHARGING','STOP_REQUESTED']}}}))
       throw new ApiException('CHARGER_ACTIVE_SESSIONS',
         'Finish or reconcile active charging before changing credentials or commissioning state',409);
+    if(await tx.reservation.count({where:{charging_device_id:id,
+      status:{in:['PENDING','CONFIRMED','ACTIVE']}}}))
+      throw new ApiException('CHARGER_ACTIVE_RESERVATIONS',
+        'Finish or reconcile hardware-backed reservations before changing credentials',409);
   }
   async provisionCredential(actor:string,id:string,b:AdminChargerCredentialDto){
     const generated=!b.password;
@@ -224,9 +231,16 @@ export class AdminConfigurationService {
     if(until&&(!Number.isFinite(until.getTime())||until<=new Date()))
       throw new ApiException('INVALID_CREDENTIAL_EXPIRY','Expiry must be in the future',400);
     return this.prisma.withVerifiedPlatformTransaction(actor,async tx=>{
+      await lockDeviceLifecycle(tx,id);
       const device=await tx.chargingDevice.findUnique({where:{id},select:{
         organization_id:true,charge_point_identity:true,protocol_version:true}});
       if(!device)throw new ApiException('CHARGER_NOT_FOUND','Charger missing',404);
+      const active=await tx.chargerCredential.count({where:{charging_device_id:id,
+        credential_type:'BASIC_AUTH',revoked_at:null,
+        OR:[{valid_until:null},{valid_until:{gt:new Date()}}]}});
+      if(active>=MAX_ACTIVE_CHARGER_CREDENTIALS)
+        throw new ApiException('CHARGER_CREDENTIAL_LIMIT',
+          'Maximum active charger credentials reached; revoke or rotate one first',409);
       const row=await tx.chargerCredential.create({data:{charging_device_id:id,
         credential_type:'BASIC_AUTH',secret_reference:hash,valid_from:new Date(),valid_until:until}});
       await this.audit(tx,actor,device.organization_id,'ADMIN_CHARGER_CREDENTIAL_CREATED',
@@ -253,6 +267,7 @@ export class AdminConfigurationService {
     if(until&&(!Number.isFinite(until.getTime())||until<=new Date()))
       throw new ApiException('INVALID_CREDENTIAL_EXPIRY','Expiry must be in the future',400);
     return this.prisma.withVerifiedPlatformTransaction(actor,async tx=>{
+      await lockDeviceLifecycle(tx,id);
       const device=await tx.chargingDevice.findUnique({where:{id},select:{
         organization_id:true,charge_point_identity:true,protocol_version:true}});
       if(!device)throw new ApiException('CHARGER_NOT_FOUND','Charger missing',404);
@@ -260,7 +275,7 @@ export class AdminConfigurationService {
       const old=await tx.chargerCredential.findFirst({where:{id:credentialId,charging_device_id:id,
         credential_type:'BASIC_AUTH',revoked_at:null},select:{id:true}});
       if(!old)throw new ApiException('CHARGER_CREDENTIAL_NOT_FOUND','Active credential missing',404);
-      await this.noActiveSessions(tx,id);
+      await this.assertNoPhysicalWork(tx,id);
       const now=new Date();
       await tx.chargerCredential.update({where:{id:credentialId},data:{revoked_at:now,rotated_at:now}});
       const row=await tx.chargerCredential.create({data:{charging_device_id:id,
@@ -274,13 +289,14 @@ export class AdminConfigurationService {
   }
   async revokeCredential(actor:string,id:string,credentialId:string){
     return this.prisma.withVerifiedPlatformTransaction(actor,async tx=>{
+      await lockDeviceLifecycle(tx,id);
       const device=await tx.chargingDevice.findUnique({where:{id},select:{organization_id:true}});
       if(!device)throw new ApiException('CHARGER_NOT_FOUND','Charger missing',404);
       await tx.$queryRaw`SELECT id FROM charger_credentials WHERE id=${credentialId}::uuid FOR UPDATE`;
       const old=await tx.chargerCredential.findFirst({where:{id:credentialId,charging_device_id:id,
         credential_type:'BASIC_AUTH',revoked_at:null},select:{id:true}});
       if(!old)throw new ApiException('CHARGER_CREDENTIAL_NOT_FOUND','Active credential missing',404);
-      await this.noActiveSessions(tx,id);
+      await this.assertNoPhysicalWork(tx,id);
       await tx.chargerCredential.update({where:{id:credentialId},data:{revoked_at:new Date()}});
       await this.audit(tx,actor,device.organization_id,'ADMIN_CHARGER_CREDENTIAL_REVOKED',
         'CHARGING_DEVICE',id,{credentialId});
@@ -289,6 +305,7 @@ export class AdminConfigurationService {
   }
   async commissionCharger(actor:string,id:string){
     return this.prisma.withVerifiedPlatformTransaction(actor,async tx=>{
+      await lockDeviceLifecycle(tx,id);
       const device=await tx.chargingDevice.findUnique({where:{id},select:{
         id:true,organization_id:true,security_profile:true,
         station:{select:{status:true,organization:{select:{status:true}}}},
@@ -311,9 +328,10 @@ export class AdminConfigurationService {
   }
   async decommissionCharger(actor:string,id:string){
     return this.prisma.withVerifiedPlatformTransaction(actor,async tx=>{
+      await lockDeviceLifecycle(tx,id);
       const device=await tx.chargingDevice.findUnique({where:{id},select:{organization_id:true}});
       if(!device)throw new ApiException('CHARGER_NOT_FOUND','Charger missing',404);
-      await this.noActiveSessions(tx,id);
+      await this.assertNoPhysicalWork(tx,id);
       await tx.chargingDevice.update({where:{id},data:{commissioned_at:null}});
       await this.audit(tx,actor,device.organization_id,'ADMIN_CHARGER_DECOMMISSIONED',
         'CHARGING_DEVICE',id,{commissioned:false});

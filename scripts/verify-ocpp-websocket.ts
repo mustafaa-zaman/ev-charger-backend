@@ -161,6 +161,7 @@ try {
     VALUES($1,NULL,'SUPER_ADMIN','Super Admin','PLATFORM',true)`,[roleId]);
   await owner.query('INSERT INTO user_platform_roles(user_id,role_id) VALUES($1,$2)',[adminId,roleId]);
   const config=app.get(AdminConfigurationService);
+  const gateway=app.get(OcppGatewayService);
   for(const [version,protocol] of [['1.6J','ocpp1.6'],['2.0.1','ocpp2.0.1']] as const){
     const identity=`dynamic-${version.replaceAll('.','')}-${fixture}`;
     const registered=await config.provisionCharger(adminId,{stationId:station,identity,
@@ -206,12 +207,77 @@ try {
     assert.equal(rotations.filter(result=>result.status==='fulfilled').length,1);
     assert.equal(rotations.filter(result=>result.status==='rejected').length,1);
   }
+  const capacityIdentity=`capacity-${fixture}`;
+  const capacity=await config.provisionCharger(adminId,{stationId:station,
+    identity:capacityIdentity,protocolVersion:'1.6J'});
+  for(let i=1;i<7;i++)await config.provisionCredential(adminId,capacity.id,{});
+  const capacityRace=await Promise.allSettled([
+    config.provisionCredential(adminId,capacity.id,{}),
+    config.provisionCredential(adminId,capacity.id,{}),
+  ]);
+  assert.equal(capacityRace.filter(result=>result.status==='fulfilled').length,1);
+  assert.equal(capacityRace.filter(result=>result.status==='rejected'&&
+    (result.reason as {code?:string}).code==='CHARGER_CREDENTIAL_LIMIT').length,1);
+  await assert.rejects(config.provisionCredential(adminId,capacity.id,{}),
+    {code:'CHARGER_CREDENTIAL_LIMIT'});
+  await config.commissionCharger(adminId,capacity.id);
+  const oldest=await opened(connect(capacityIdentity,'ocpp1.6',capacity.password));
+  assert.equal((await exchange(oldest,[2,'capacity-boot','BootNotification',
+    {chargePointVendor:'Fixture',chargePointModel:'Capacity'}]))[0],3);
+  const recoveryEvse=randomUUID(),recoveryConnector=randomUUID(),recoverySession=randomUUID();
+  await owner.query(`INSERT INTO evses(id,organization_id,station_id,charging_device_id,
+    evse_uid,evse_numeric_id,status) VALUES($1,$2,$3,$4,'recovery-evse',1,'AVAILABLE')`,
+  [recoveryEvse,organization,station,capacity.id]);
+  await owner.query(`INSERT INTO connectors(id,organization_id,station_id,charging_device_id,
+    evse_id,connector_number,connector_standard,power_type,current_status)
+    VALUES($1,$2,$3,$4,$5,1,'IEC_62196_T2','AC_3_PHASE','AVAILABLE')`,
+  [recoveryConnector,organization,station,capacity.id,recoveryEvse]);
+  await owner.query(`INSERT INTO charging_sessions(id,organization_id,user_id,station_id,
+    charging_device_id,evse_id,connector_id,status,start_source,started_at,start_meter_wh,
+    created_at)
+    VALUES($1,$2,$3,$4,$5,$6,$7,'CHARGING','APP',now()-interval '13 hours',0,
+      now()-interval '13 hours')`,
+  [recoverySession,organization,customer,station,capacity.id,recoveryEvse,recoveryConnector]);
+  const oldestId=(await owner.query(`SELECT id FROM charger_credentials
+    WHERE charging_device_id=$1 ORDER BY created_at ASC LIMIT 1`,[capacity.id])).rows[0]?.id;
+  assert.ok(oldestId);
+  await owner.query('UPDATE charger_credentials SET valid_until=$2 WHERE id=$1',
+    [oldestId,new Date(Date.now()-12*60*60*1000)]);
+  assert.equal((await exchange(oldest,[2,'recovery-heartbeat','Heartbeat',{}]))[0],3);
+  const protectedChanges=await Promise.allSettled([
+    config.rotateCredential(adminId,capacity.id,oldestId,{}),
+    config.revokeCredential(adminId,capacity.id,oldestId),
+    config.decommissionCharger(adminId,capacity.id),
+  ]);
+  assert.equal(protectedChanges.filter(result=>result.status==='rejected'&&
+    (result.reason as {code?:string}).code==='CHARGER_ACTIVE_SESSIONS').length,3);
+  await assert.rejects(gateway.sendCommand(capacity.id,'1.6J','Reset',{type:'Soft'}),
+    /credential/i);
+  await owner.query("UPDATE charging_sessions SET status='COMPLETED' WHERE id=$1",[recoverySession]);
+  await owner.query(`INSERT INTO charging_sessions(id,organization_id,user_id,station_id,
+    charging_device_id,evse_id,connector_id,status,start_source,started_at,start_meter_wh)
+    VALUES($1,$2,$3,$4,$5,$6,$7,'CHARGING','APP',now(),0)`,
+  [randomUUID(),organization,customer,station,capacity.id,recoveryEvse,recoveryConnector]);
+  const expiredClose=once(oldest,'close');
+  oldest.send(JSON.stringify([2,'post-recovery-heartbeat','Heartbeat',{}]));
+  assert.equal((await expiredClose)[0],1008);
+  await rejected(connect(capacityIdentity,'ocpp1.6',capacity.password),401);
+  // Multiple distinct chargers behind one NAT address must not share a tiny
+  // per-IP budget; each still passes the bounded hash/DB admission path.
+  for(let i=0;i<32;i++){
+    const name=`nat-${i}-${fixture}`;
+    const registered=await config.provisionCharger(adminId,{stationId:station,
+      identity:name,protocolVersion:'1.6J'});
+    await config.commissionCharger(adminId,registered.id);
+    const socket=await opened(connect(name,'ocpp1.6',registered.password));
+    socket.close();
+    await once(socket,'close');
+  }
   await rejected(connect('unknown-device','ocpp1.6'),401);
   await rejected(connect(identity16,'ocpp2.0.1'),400);
   await rejected(connect(identity16,'ocpp1.6','wrong-secret'),401);
 
   const v16 = await opened(connect(identity16,'ocpp1.6'));
-  const gateway = app.get(OcppGatewayService);
   await assert.rejects(gateway.sendCommand(device16, '1.6J', 'Reset', { type: 'Soft' }),
     /not ready|credential/i);
   assert.equal(v16.protocol,'ocpp1.6');

@@ -25,6 +25,7 @@ const schema = z
     SWAGGER_ENABLED: z.enum(['true', 'false']).optional(),
     TLS_CERT_PATH: z.string().min(1).optional(),
     TLS_KEY_PATH: z.string().min(1).optional(),
+    OCPP_PUBLIC_WSS_BASE_URL: z.string().url().startsWith('wss://').optional(),
   })
   .superRefine((value, context) => {
     if (value.NODE_ENV === 'production' && !value.DATABASE_URL) {
@@ -37,6 +38,10 @@ const schema = z
     if (Boolean(value.TLS_CERT_PATH) !== Boolean(value.TLS_KEY_PATH)) {
       context.addIssue({ code: 'custom', path: ['TLS_CERT_PATH'],
         message: 'TLS_CERT_PATH and TLS_KEY_PATH must be configured together' });
+    }
+    if (value.NODE_ENV === 'production' && !value.OCPP_PUBLIC_WSS_BASE_URL) {
+      context.addIssue({code:'custom',path:['OCPP_PUBLIC_WSS_BASE_URL'],
+        message:'Public OCPP WSS endpoint is required in production'});
     }
   });
 
