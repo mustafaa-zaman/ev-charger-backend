@@ -116,7 +116,7 @@ Meter readings, charging events and raw accepted OCPP evidence remain available 
 
 ## Security boundaries
 
-Customer APIs require ownership checks; organization actions require membership, permission and station scope; platform-wide actions require explicit platform roles. Chargers authenticate with device-specific credentials over WSS/TLS. QR content identifies a resource but does not authorize charging. Payment webhooks are verified before effects. Secrets and sensitive customer data are protected and redacted. See [SAFETY.md](SAFETY.md) for threat controls.
+Customer APIs require ownership checks; organization actions require membership, permission and station scope; platform-wide actions require explicit platform roles. Super Admin charger registration writes a salted Basic Auth password hash in the existing `charger_credentials` table, scoped through the registered device to its station and organization. The device-specific password is returned only when generated and is never read back. Gateways authenticate over WSS/TLS and recheck credential and commissioning state during a live connection. PostgreSQL leases fence multi-instance device ownership. QR content identifies a resource but does not authorize charging. Payment webhooks are verified before effects. Secrets and sensitive customer data are protected and redacted. See [SAFETY.md](SAFETY.md) for threat controls.
 
 ## Remaining implementation priority
 

@@ -55,11 +55,18 @@ export class AdminStationClosureDto {
 }
 export class AdminChargerCreateDto {
   @ApiProperty() @IsUUID() stationId!:string;
-  @ApiProperty() @IsString() @Length(1,255) identity!:string;
+  @ApiProperty() @Matches(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$/) identity!:string;
   @ApiProperty() @IsIn(['1.6J','2.0.1']) protocolVersion!:'1.6J'|'2.0.1';
-  @ApiProperty() @Matches(/^[A-Z][A-Z0-9_]{0,99}$/) credentialEnvKey!:string;
+  @ApiPropertyOptional({writeOnly:true,description:'Optional device password; generated when omitted'})
+  @ValidateIf((_, value) => value !== undefined) @Matches(/^[\x21-\x7e]{16,128}$/) password?:string;
   @ApiPropertyOptional() @ValidateIf((_, value) => value !== undefined) @IsString() @Length(1,120) manufacturer?:string;
   @ApiPropertyOptional() @ValidateIf((_, value) => value !== undefined) @IsString() @Length(1,120) model?:string;
+}
+export class AdminChargerCredentialDto {
+  @ApiPropertyOptional({writeOnly:true,description:'Optional device password; generated when omitted'})
+  @ValidateIf((_, value) => value !== undefined) @Matches(/^[\x21-\x7e]{16,128}$/) password?:string;
+  @ApiPropertyOptional({description:'Credential expiry in ISO 8601 format'})
+  @ValidateIf((_, value) => value !== undefined) @IsISO8601() validUntil?:string;
 }
 export class AdminHardwareCapabilityDto {
   @ApiProperty() @IsString() @Length(2,100) capabilityKey!:string;
