@@ -1,4 +1,4 @@
-import { Body, Controller, Delete, Get, Param, ParseUUIDPipe, Patch, Post, Query, Req, UseGuards } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Header, Param, ParseUUIDPipe, Patch, Post, Query, Req, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { ApiStandardResponse, ResponseMessage } from '../../common/api-response.js';
 import type { AuthenticatedRequest } from '../auth/access.guard.js';
@@ -12,7 +12,7 @@ import { AdminConfigurationService } from './admin-configuration.service.js';
 import { AdminOrganizationCreateDto, AdminOrganizationSettingsDto,
   AdminOrganizationVerificationDto,
   AdminStationCreateDto, AdminStationUpdateDto, AdminStationHourDto,
-  AdminStationClosureDto, AdminChargerCreateDto, AdminHardwareCapabilityDto,
+  AdminStationClosureDto, AdminChargerCreateDto, AdminChargerCredentialDto, AdminHardwareCapabilityDto,
   AdminEvseCreateDto, AdminConnectorCreateDto, AdminQrIssueDto,
   AdminTariffCreateDto, AdminTariffAssignmentDto, AdminTariffUpdateDto,
   AdminTariffStatusDto, AdminTariffAssignmentUpdateDto, AdminBillingSettingsDto,
@@ -87,14 +87,42 @@ export class AdminController {
     return this.configuration.addClosure(this.actor(r),id,b);
   }
   @Post('chargers')
+  @Header('Cache-Control','no-store')
   provisionCharger(@Req() r:AuthenticatedRequest,
     @Body() b:AdminChargerCreateDto){
     return this.configuration.provisionCharger(this.actor(r),b);
+  }
+  @Post('chargers/:id/credentials')
+  @Header('Cache-Control','no-store')
+  provisionCredential(@Req() r:AuthenticatedRequest,@Param('id',ParseUUIDPipe) id:string,
+    @Body() b:AdminChargerCredentialDto){
+    return this.configuration.provisionCredential(this.actor(r),id,b);
+  }
+  @Get('chargers/:id/credentials')
+  @Header('Cache-Control','no-store')
+  credentials(@Req() r:AuthenticatedRequest,@Param('id',ParseUUIDPipe) id:string){
+    return this.configuration.credentials(this.actor(r),id);
+  }
+  @Post('chargers/:id/credentials/:credentialId/rotate')
+  @Header('Cache-Control','no-store')
+  rotateCredential(@Req() r:AuthenticatedRequest,@Param('id',ParseUUIDPipe) id:string,
+    @Param('credentialId',ParseUUIDPipe) credentialId:string,@Body() b:AdminChargerCredentialDto){
+    return this.configuration.rotateCredential(this.actor(r),id,credentialId,b);
+  }
+  @Post('chargers/:id/credentials/:credentialId/revoke')
+  revokeCredential(@Req() r:AuthenticatedRequest,@Param('id',ParseUUIDPipe) id:string,
+    @Param('credentialId',ParseUUIDPipe) credentialId:string){
+    return this.configuration.revokeCredential(this.actor(r),id,credentialId);
   }
   @Post('chargers/:id/commission')
   commissionCharger(@Req() r:AuthenticatedRequest,
     @Param('id',ParseUUIDPipe) id:string){
     return this.configuration.commissionCharger(this.actor(r),id);
+  }
+  @Post('chargers/:id/decommission')
+  decommissionCharger(@Req() r:AuthenticatedRequest,
+    @Param('id',ParseUUIDPipe) id:string){
+    return this.configuration.decommissionCharger(this.actor(r),id);
   }
   @Post('chargers/:id/capabilities')
   verifyCapability(@Req() r:AuthenticatedRequest,

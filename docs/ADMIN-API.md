@@ -19,6 +19,11 @@ List endpoints accept `page` (1–1,000,000), `limit` (1–100), `sortOrder` (`a
 | GET | /stations, /stations/:id | Station oversight |
 | PATCH | /stations/:id/status | Active/inactive/maintenance transitions |
 | GET | /chargers, /chargers/:id, /chargers/:id/status | Charger inventory and persisted connectivity evidence |
+| POST | /chargers | Atomically register a device and hashed Basic Auth credential; optionally supply a password |
+| POST/GET | /chargers/:id/credentials | Issue a new credential or list credential metadata only |
+| POST | /chargers/:id/credentials/:credentialId/rotate | Atomically revoke and replace one active credential |
+| POST | /chargers/:id/credentials/:credentialId/revoke | Revoke a credential |
+| POST | /chargers/:id/commission, /chargers/:id/decommission | Enable or safely disable WSS admission |
 | GET | /charging/sessions, /charging/sessions/:id | Recorded charging history |
 | GET | /payments, /wallet/transactions, /invoices | Recorded finance data only |
 | GET | /reviews | Review moderation queue |
@@ -41,6 +46,6 @@ New Admin-created organizations start with reservations enabled explicitly; stat
 
 Status changes and admin replies create audit log rows in the same database transaction. Suspending a user revokes active sessions. Charger status becomes `UNKNOWN` when heartbeat or connector evidence is stale. Reports return empty arrays for absent data. The revenue route reports **applied invoice settlements**, not gross sales, net revenue or cash received. It does not infer payment success or issue invoices.
 
-This API does not expose Organization/CPO dashboard management or charger credential provisioning. Super Admin role assignment is a trusted deployment/database administration step; no public self-elevation API exists. Real charger command support, hardware interoperability and OCA certification are outside these endpoints.
+Charger registration accepts `stationId`, globally unique `identity`, `protocolVersion` (`1.6J` or `2.0.1`), optional `manufacturer`, `model`, and optional `password` (16–128 printable ASCII characters). If omitted, a unique 32-byte random password is generated. The creation response returns the new device ID, WSS URL, subprotocol, security profile 2, Basic Auth username, and generated password once. An administrator can issue credentials for an existing charger without duplicating the device. Rotation and revocation reject active charging sessions. Credential metadata reads never include a password or hash. Commissioning requires an active station and organization and a currently valid hashed credential. A charger must be mapped to its real EVSE and connector numbers and have hardware capabilities verified before charging commands. Super Admin role assignment is a trusted deployment/database administration step; no public self-elevation API exists.
 
 Verification: `DB_VERIFY_DATABASE=ev_charger_customer_verify_<suffix> npx tsx scripts/verify-customer-http.ts` against a freshly migrated disposable database. The script covers customer and admin role denial, RLS, moderation, status transitions, session revocation, audit rows and Swagger paths.

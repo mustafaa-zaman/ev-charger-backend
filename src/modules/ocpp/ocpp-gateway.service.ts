@@ -1,4 +1,4 @@
-import { createHash, timingSafeEqual } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { OcppCommandRouter } from './ocpp-command-router.js';
 import type { Server as HttpServer, IncomingMessage } from 'node:http';
 import type { Duplex } from 'node:stream';
@@ -9,6 +9,7 @@ import { env } from '../../config/env.js';
 import { OcppFrameError, OcppPayloadError, OcppSchemaValidator,
   OcppUnsupportedActionError, parseOcppFrame, type OcppVersion } from './schema-validator.js';
 import { OcppDeviceRepository } from './ocpp-device.repository.js';
+import { verifyChargerPassword } from './charger-password.js';
 import type { ChargerIdentity } from './ocpp.types.js';
 import { normalizeStatus16 } from './ocpp16.adapter.js';
 import { normalizeStatus201 } from './ocpp201.adapter.js';
@@ -23,6 +24,7 @@ const MAX_FRAME_BYTES = 64 * 1024;
 const HEARTBEAT_INTERVAL_SECONDS = 60;
 const BOOT_TIMEOUT_MS = 30_000;
 const HEARTBEAT_TIMEOUT_MS = 3 * HEARTBEAT_INTERVAL_SECONDS * 1_000;
+type AuthenticatedCharger = ChargerIdentity & { credentialId:string };
 
 @Injectable()
 export class OcppGatewayService implements OnModuleDestroy {
@@ -31,6 +33,9 @@ export class OcppGatewayService implements OnModuleDestroy {
   private readonly commands = new OcppCommandRouter(this.schemas);
   private readonly connections = new Map<string, WebSocket>();
   private readonly connectionEpochs = new Map<string, bigint>();
+  private readonly connectionCredentials = new Map<string,string>();
+  private pendingHandshakes=0;
+  private readonly attempts=new Map<string,{count:number;resetAt:number}>();
   private readonly disconnectWrites = new Set<Promise<void>>();
   private readonly connectWrites = new Set<Promise<void>>();
   private readonly wss = new WebSocketServer({ noServer: true, maxPayload: MAX_FRAME_BYTES,
@@ -65,12 +70,17 @@ export class OcppGatewayService implements OnModuleDestroy {
 
   async isLocalLeaseValid(deviceId: string, version: OcppVersion): Promise<boolean> {
     const epoch = this.leases.localEpoch(deviceId);
+    const credentialId=this.connectionCredentials.get(deviceId);
     return epoch !== undefined && this.commands.ready(deviceId, version) &&
+      credentialId !== undefined && await this.devices.connectionAuthorized(deviceId,credentialId) &&
       this.leases.renew(deviceId, epoch);
   }
 
-  sendCommand(deviceId: string, version: OcppVersion, action: string,
+  async sendCommand(deviceId: string, version: OcppVersion, action: string,
     payload: Record<string, unknown>, timeoutMs?: number): Promise<Record<string, unknown>> {
+    const credentialId=this.connectionCredentials.get(deviceId);
+    if(!credentialId||!await this.devices.connectionAuthorized(deviceId,credentialId))
+      throw new Error('Charger credential is no longer active');
     return this.commands.sendCommand(deviceId, version, action, payload, timeoutMs);
   }
 
@@ -88,11 +98,27 @@ export class OcppGatewayService implements OnModuleDestroy {
     try { chargePointIdentity = decodeURIComponent(match[1]!); }
     catch { this.reject(socket, 400); return; }
     if (!chargePointIdentity || chargePointIdentity.length > 255 ||
-        /[\x00-\x1f\/]/.test(chargePointIdentity)) { this.reject(socket, 400); return; }
+        !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$/.test(chargePointIdentity)) {
+      this.reject(socket, 400); return;
+    }
     if (env.NODE_ENV === 'production' && !(request.socket as TLSSocket).encrypted) {
       this.reject(socket, 403); return;
     }
-    const identity = await this.authenticate(chargePointIdentity, request.headers.authorization);
+    const remote=request.socket.remoteAddress??'unknown';
+    const now=Date.now();
+    if(this.attempts.size>10_000){
+      for(const [key,value] of this.attempts)if(value.resetAt<=now)this.attempts.delete(key);
+      if(this.attempts.size>10_000)this.attempts.clear();
+    }
+    const window=this.attempts.get(remote);
+    const attempt=window&&window.resetAt>now?window:{count:0,resetAt:now+60_000};
+    attempt.count++;
+    this.attempts.set(remote,attempt);
+    if(attempt.count>30||this.pendingHandshakes>=4){this.reject(socket,429);return;}
+    this.pendingHandshakes++;
+    let identity:AuthenticatedCharger|null;
+    try{identity=await this.authenticate(chargePointIdentity,request.headers.authorization);}
+    finally{this.pendingHandshakes--;}
     if (!identity) { this.reject(socket, 401); return; }
     const offered = new Set((request.headers['sec-websocket-protocol'] ?? '')
       .split(',').map((part) => part.trim()).filter(Boolean));
@@ -101,7 +127,7 @@ export class OcppGatewayService implements OnModuleDestroy {
     this.wss.handleUpgrade(request, socket, head, (ws) => this.connected(identity, ws));
   }
 
-  private async authenticate(chargePointIdentity: string, authorization?: string): Promise<ChargerIdentity | null> {
+  private async authenticate(chargePointIdentity: string, authorization?: string): Promise<AuthenticatedCharger | null> {
     const basic = parseBasic(authorization);
     if (!basic || basic.username !== chargePointIdentity) return null;
     const device = await this.devices.findRegistered(chargePointIdentity);
@@ -109,21 +135,23 @@ export class OcppGatewayService implements OnModuleDestroy {
         device.station.organization.status !== 'ACTIVE' || device.security_profile !== 2 ||
         !['1.6J', '2.0.1'].includes(device.protocol_version)) return null;
     const now = new Date();
-    const valid = device.charger_credentials.some((credential) => {
+    let credentialId:string|undefined;
+    for(const credential of device.charger_credentials){
       if (credential.credential_type !== 'BASIC_AUTH' || credential.revoked_at ||
           credential.valid_from && credential.valid_from > now ||
           credential.valid_until && credential.valid_until <= now ||
-          !/^env:[A-Z][A-Z0-9_]{0,99}$/.test(credential.secret_reference)) return false;
-      const secret = process.env[credential.secret_reference.slice(4)];
-      return secret !== undefined && secret.length >= 16 && constantTimeEqual(secret, basic.password);
-    });
-    if (!valid) return null;
+          !credential.secret_reference.startsWith('scrypt:v1:'))continue;
+      if(await verifyChargerPassword(basic.password,credential.secret_reference)){
+        credentialId=credential.id;break;
+      }
+    }
+    if (!credentialId) return null;
     const version = device.protocol_version as OcppVersion;
     return { id: device.id, organizationId: device.organization_id, version,
-      protocol: version === '1.6J' ? 'ocpp1.6' : 'ocpp2.0.1' };
+      protocol: version === '1.6J' ? 'ocpp1.6' : 'ocpp2.0.1',credentialId };
   }
 
-  private connected(identity: ChargerIdentity, ws: WebSocket): void {
+  private connected(identity: AuthenticatedCharger, ws: WebSocket): void {
     // Before accepting any protocol frame, acquire DB-backed ownership.
     // A charger on another healthy node is not displaced; its successor
     // retries after the lease has actually expired.
@@ -147,6 +175,11 @@ export class OcppGatewayService implements OnModuleDestroy {
         return;
       }
       epoch = owned;
+      if(!await this.devices.connectionAuthorized(identity.id,identity.credentialId)){
+        await this.leases.release(identity.id,owned);
+        ws.close(1008,'Credential no longer active');
+        return;
+      }
       if (this.leases.localEpoch(identity.id) !== owned || ws.readyState !== WebSocket.OPEN) {
         await this.leases.release(identity.id, owned);
         return;
@@ -154,6 +187,7 @@ export class OcppGatewayService implements OnModuleDestroy {
       const previous = this.connections.get(identity.id);
       this.connections.set(identity.id, ws);
       this.connectionEpochs.set(identity.id, owned);
+      this.connectionCredentials.set(identity.id,identity.credentialId);
       this.commands.connected(identity.id, identity.version, ws);
       if (previous && previous !== ws) previous.close(1012, 'Replaced by newer epoch');
       connectionReady = true;
@@ -166,8 +200,10 @@ export class OcppGatewayService implements OnModuleDestroy {
     void connectWrite.finally(() => this.connectWrites.delete(connectWrite));
     const leaseCheck = setInterval(() => {
       if (!connectionReady || epoch === null || ws.readyState !== WebSocket.OPEN) return;
-      void this.leases.renew(identity.id, epoch).then((ok) => {
+      void Promise.all([this.leases.renew(identity.id, epoch),
+        this.devices.connectionAuthorized(identity.id,identity.credentialId)]).then(([ok,authorized]) => {
         if (!ok) ws.close(1012, 'Charger lease lost');
+        else if(!authorized)ws.close(1008,'Credential no longer active');
       }).catch((error: unknown) => {
         this.logger.error({ message: 'Charger lease renewal failed',
           errorType: error instanceof Error ? error.name : 'UnknownError' });
@@ -180,6 +216,9 @@ export class OcppGatewayService implements OnModuleDestroy {
       chain = chain.then(async () => {
         // A displaced socket must never commit evidence after its successor connects.
         if (this.connections.get(identity.id) !== ws || !connectionReady || epoch === null) return;
+        if(!await this.devices.connectionAuthorized(identity.id,identity.credentialId)){
+          ws.close(1008,'Credential no longer active');return;
+        }
         if (!await this.leases.renew(identity.id, epoch)) {
           ws.close(1012, 'Charger lease lost');
           return;
@@ -396,6 +435,7 @@ export class OcppGatewayService implements OnModuleDestroy {
       if (this.connections.get(identity.id) !== ws) return;
       this.connections.delete(identity.id);
       this.connectionEpochs.delete(identity.id);
+      this.connectionCredentials.delete(identity.id);
       if (epoch === null) return;
       const write = this.leases.release(identity.id, epoch).then(() => {}).catch((error: unknown) => {
         this.logger.error({ message: 'Charger lease release failed',
@@ -468,6 +508,7 @@ export class OcppGatewayService implements OnModuleDestroy {
     const sockets = [...this.connections.values()];
     this.connections.clear();
     this.connectionEpochs.clear();
+    this.connectionCredentials.clear();
     this.commands.shutdown();
     for (const ws of sockets) ws.terminate();
     // Drain connection acquisitions before releasing only our epochs.
@@ -477,7 +518,6 @@ export class OcppGatewayService implements OnModuleDestroy {
     await new Promise<void>((resolve) => this.wss.close(() => resolve()));
   }
 }
-
 function parseBasic(header?: string): { username: string; password: string } | null {
   if (!header || header.length > 1_024 || !/^Basic /i.test(header)) return null;
   const encoded = header.slice(6);
@@ -486,10 +526,4 @@ function parseBasic(header?: string): { username: string; password: string } | n
   const colon = value.indexOf(':');
   if (colon < 1 || colon === value.length - 1) return null;
   return { username: value.slice(0, colon), password: value.slice(colon + 1) };
-}
-
-function constantTimeEqual(expected: string, provided: string): boolean {
-  const a = createHash('sha256').update(expected).digest();
-  const b = createHash('sha256').update(provided).digest();
-  return timingSafeEqual(a, b);
 }

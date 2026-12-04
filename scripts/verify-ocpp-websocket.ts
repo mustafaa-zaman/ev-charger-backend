@@ -8,6 +8,7 @@ import pg from 'pg';
 import WebSocket from 'ws';
 import { Test } from '@nestjs/testing';
 import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
+import { hashChargerPassword } from '../src/modules/ocpp/charger-password.js';
 
 if (!/^ev_charger_ocpp_verify(?:_[a-z0-9]+)?$/.test(process.env.DB_VERIFY_DATABASE ?? '')) {
   throw new Error('Use the disposable OCPP verification database');
@@ -36,9 +37,11 @@ await owner.query(`INSERT INTO stations(id,organization_id,name,slug,address_lin
 await owner.query(`INSERT INTO charging_devices(id,organization_id,station_id,protocol_version,charge_point_identity,connection_status,security_profile,commissioned_at)
   VALUES ($1,$2,$3,'1.6J',$5,'DISCONNECTED',2,now()),
     ($4,$2,$3,'2.0.1',$6,'DISCONNECTED',2,now())`,[device16,organization,station,device201,identity16,identity201]);
+const fixtureSecret='fixture-secret-with-enough-entropy-12345';
 await owner.query(`INSERT INTO charger_credentials(id,charging_device_id,credential_type,secret_reference)
-  VALUES ($1,$2,'BASIC_AUTH','env:OCPP_TEST_SECRET'),($3,$4,'BASIC_AUTH','env:OCPP_TEST_SECRET')`,
-  [randomUUID(),device16,randomUUID(),device201]);
+  VALUES ($1,$2,'BASIC_AUTH',$5),($3,$4,'BASIC_AUTH',$6)`,
+  [randomUUID(),device16,randomUUID(),device201,
+    await hashChargerPassword(fixtureSecret),await hashChargerPassword(fixtureSecret)]);
 await owner.query(`INSERT INTO evses(id,organization_id,station_id,charging_device_id,evse_uid,evse_numeric_id,status)
   VALUES ($1,$3,$4,$5,'fixture-evse-16',1,'UNKNOWN'),($2,$3,$4,$6,'fixture-evse-201',1,'UNKNOWN')`,
   [evse16,evse201,organization,station,device16,device201]);
@@ -119,10 +122,10 @@ for(let i=3;i<=8;i++){
     VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,'START_REQUESTED','APP')`,
   [session,organization,customer,station,device201,evse,connector,token,authorization]);
 }
-process.env.OCPP_TEST_SECRET = 'fixture-secret-with-enough-entropy-12345';
 process.env.DATABASE_URL = appUrl.toString();
 const { AppModule } = await import('../dist/app.module.js');
 const { OcppGatewayService } = await import('../dist/modules/ocpp/ocpp-gateway.service.js');
+const { AdminConfigurationService } = await import('../dist/modules/admin/admin-configuration.service.js');
 const { ChargingEvidenceStore } = await import('../dist/modules/charging/charging-evidence.store.js');
 const module = await Test.createTestingModule({ imports: [AppModule] }).compile();
 const app = module.createNestApplication<NestFastifyApplication>(new FastifyAdapter());
@@ -132,7 +135,7 @@ await app.listen(0,'127.0.0.1');
 const url = (await app.getUrl()).replace(/^http/, 'ws');
 let appClosed = false;
 
-function connect(name: string, protocol: string, secret = process.env.OCPP_TEST_SECRET!) {
+function connect(name: string, protocol: string, secret = fixtureSecret) {
   const authorization = 'Basic ' + Buffer.from(`${name}:${secret}`).toString('base64');
   const ws = new WebSocket(`${url}/ocpp/${name}`, protocol, { headers: { authorization } });
   return ws;
@@ -151,14 +154,66 @@ async function rejected(ws: WebSocket, status: number) {
 }
 
 try {
+  const adminId=randomUUID(),roleId=randomUUID();
+  await owner.query("INSERT INTO users(id,first_name,email,status) VALUES ($1,'OCPP Admin',$2,'ACTIVE')",
+    [adminId,`ocpp-admin-${fixture}@example.test`]);
+  await owner.query(`INSERT INTO roles(id,organization_id,key,name,scope,is_system)
+    VALUES($1,NULL,'SUPER_ADMIN','Super Admin','PLATFORM',true)`,[roleId]);
+  await owner.query('INSERT INTO user_platform_roles(user_id,role_id) VALUES($1,$2)',[adminId,roleId]);
+  const config=app.get(AdminConfigurationService);
+  for(const [version,protocol] of [['1.6J','ocpp1.6'],['2.0.1','ocpp2.0.1']] as const){
+    const identity=`dynamic-${version.replaceAll('.','')}-${fixture}`;
+    const registered=await config.provisionCharger(adminId,{stationId:station,identity,
+      protocolVersion:version});
+    assert.match(registered.password??'',/^[A-Za-z0-9_-]{43}$/);
+    await config.commissionCharger(adminId,registered.id);
+    const dynamic=await opened(connect(identity,protocol,registered.password));
+    assert.equal(dynamic.protocol,protocol);
+    const boot=version==='1.6J'
+      ? [2,`dynamic-boot-${version}`,'BootNotification',
+        {chargePointVendor:'Fixture',chargePointModel:'Dynamic'}]
+      : [2,`dynamic-boot-${version}`,'BootNotification',
+        {chargingStation:{vendorName:'Fixture',model:'Dynamic'},reason:'PowerUp'}];
+    assert.equal((await exchange(dynamic,boot))[0],3);
+    const credentials=await config.credentials(adminId,registered.id);
+    assert.equal(credentials.length,1);
+    assert.equal(JSON.stringify(credentials).includes(registered.password??''),false);
+    const rotated=await config.rotateCredential(adminId,registered.id,credentials[0]!.id,{});
+    const revokedSocket=once(dynamic,'close');
+    dynamic.send(JSON.stringify([2,`post-rotate-${version}`,'Heartbeat',{}]));
+    assert.equal((await revokedSocket)[0],1008);
+    await rejected(connect(identity,protocol,registered.password),401);
+    const replacement=await opened(connect(identity,protocol,rotated.password));
+    await config.revokeCredential(adminId,registered.id,rotated.id);
+    const revokedReplacement=once(replacement,'close');
+    replacement.send(JSON.stringify([2,`post-revoke-${version}`,'BootNotification',
+      version==='1.6J'?{chargePointVendor:'Fixture',chargePointModel:'Dynamic'}:
+        {chargingStation:{vendorName:'Fixture',model:'Dynamic'},reason:'PowerUp'}]));
+    assert.equal((await revokedReplacement)[0],1008);
+    await rejected(connect(identity,protocol,rotated.password),401);
+    const expiring=await config.provisionCredential(adminId,registered.id,
+      {validUntil:'2099-01-01T00:00:00Z'});
+    await owner.query("UPDATE charger_credentials SET valid_until='2020-01-01T00:00:00Z' WHERE id=$1",
+      [expiring.id]);
+    await rejected(connect(identity,protocol,expiring.password),401);
+    await config.decommissionCharger(adminId,registered.id);
+    const disabled=await config.provisionCredential(adminId,registered.id,{});
+    await rejected(connect(identity,protocol,disabled.password),401);
+    const rotations=await Promise.allSettled([
+      config.rotateCredential(adminId,registered.id,disabled.id,{}),
+      config.rotateCredential(adminId,registered.id,disabled.id,{}),
+    ]);
+    assert.equal(rotations.filter(result=>result.status==='fulfilled').length,1);
+    assert.equal(rotations.filter(result=>result.status==='rejected').length,1);
+  }
   await rejected(connect('unknown-device','ocpp1.6'),401);
   await rejected(connect(identity16,'ocpp2.0.1'),400);
   await rejected(connect(identity16,'ocpp1.6','wrong-secret'),401);
 
   const v16 = await opened(connect(identity16,'ocpp1.6'));
   const gateway = app.get(OcppGatewayService);
-  assert.throws(() => gateway.sendCommand(device16, '1.6J', 'Reset', { type: 'Soft' }),
-    /not ready/i);
+  await assert.rejects(gateway.sendCommand(device16, '1.6J', 'Reset', { type: 'Soft' }),
+    /not ready|credential/i);
   assert.equal(v16.protocol,'ocpp1.6');
   assert.equal((await exchange(v16,[2,'preboot','Heartbeat',{}]))[2],'ProtocolError');
   const boot16 = [2,'boot-16','BootNotification',{chargePointVendor:'Fixture',chargePointModel:'Model 16'}];
@@ -176,7 +231,7 @@ try {
   const rivalUrl = (await rivalApp.getUrl()).replace(/^http/, 'ws');
   const rival = new WebSocket(`${rivalUrl}/ocpp/${identity16}`, 'ocpp1.6', {
     headers: { authorization: 'Basic ' + Buffer.from(
-      `${identity16}:${process.env.OCPP_TEST_SECRET}`).toString('base64') },
+      `${identity16}:${fixtureSecret}`).toString('base64') },
   });
   const rivalClosed = once(rival, 'close');
   await opened(rival);
@@ -702,9 +757,9 @@ try {
   assert.equal(command201[3].type,'OnIdle');
   v201.send(JSON.stringify([3,command201[1],{status:'Scheduled'}]));
   assert.deepEqual(await accepted201,{status:'Scheduled'});
-  assert.throws(() => gateway.sendCommand(device201,'2.0.1','RemoteStartTransaction',{}),
+  await assert.rejects(gateway.sendCommand(device201,'2.0.1','RemoteStartTransaction',{}),
     /not permitted/i);
-  assert.throws(() => gateway.sendCommand(device201,'2.0.1','Reset',{type:'Soft'}),
+  await assert.rejects(gateway.sendCommand(device201,'2.0.1','Reset',{type:'Soft'}),
     /schema/i);
 
   // Timeouts leave the physical outcome unknown; a bounded late reply is ignored.

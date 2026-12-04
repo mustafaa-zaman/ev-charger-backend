@@ -16,10 +16,27 @@ export class OcppDeviceRepository {
       select: { id: true, organization_id: true, protocol_version: true, security_profile: true,
         commissioned_at: true, station: { select: { status: true,
           organization: { select: { status: true } } } },
-        charger_credentials: { select: { credential_type: true, secret_reference: true,
-          valid_from: true, valid_until: true, revoked_at: true } },
+        charger_credentials: { where:{credential_type:'BASIC_AUTH',revoked_at:null},
+          orderBy:{created_at:'desc'},take:5,
+          select: { id:true,credential_type: true, secret_reference: true,
+            valid_from: true, valid_until: true, revoked_at: true } },
       },
     }));
+  }
+
+  async connectionAuthorized(deviceId:string,credentialId:string):Promise<boolean>{
+    return this.prisma.withPlatformTransaction(async tx=>{
+      const device=await tx.chargingDevice.findUnique({where:{id:deviceId},select:{
+        commissioned_at:true,security_profile:true,
+        station:{select:{status:true,organization:{select:{status:true}}}}}});
+      if(!device?.commissioned_at||device.security_profile!==2||
+        device.station.status!=='ACTIVE'||device.station.organization.status!=='ACTIVE')return false;
+      const credential=await tx.chargerCredential.findFirst({where:{id:credentialId,
+        charging_device_id:deviceId,credential_type:'BASIC_AUTH',revoked_at:null,
+        OR:[{valid_from:null},{valid_from:{lte:new Date()}}],
+        AND:[{OR:[{valid_until:null},{valid_until:{gt:new Date()}}]}]},select:{id:true}});
+      return !!credential;
+    });
   }
 
   async markConnected(id: string): Promise<void> {
