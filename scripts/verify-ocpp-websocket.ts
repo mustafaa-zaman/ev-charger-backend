@@ -125,6 +125,8 @@ for(let i=3;i<=8;i++){
 process.env.DATABASE_URL = appUrl.toString();
 const { AppModule } = await import('../dist/app.module.js');
 const { OcppGatewayService } = await import('../dist/modules/ocpp/ocpp-gateway.service.js');
+const { OcppAdmissionState } = await import('../dist/modules/ocpp/ocpp-admission-state.js');
+const { PrismaService } = await import('../dist/database/prisma.service.js');
 const { AdminConfigurationService } = await import('../dist/modules/admin/admin-configuration.service.js');
 const { ChargingEvidenceStore } = await import('../dist/modules/charging/charging-evidence.store.js');
 const module = await Test.createTestingModule({ imports: [AppModule] }).compile();
@@ -220,6 +222,20 @@ try {
     (result.reason as {code?:string}).code==='CHARGER_CREDENTIAL_LIMIT').length,1);
   await assert.rejects(config.provisionCredential(adminId,capacity.id,{}),
     {code:'CHARGER_CREDENTIAL_LIMIT'});
+  const expiredForCap=(await owner.query(`SELECT id FROM charger_credentials
+    WHERE charging_device_id=$1 ORDER BY created_at DESC LIMIT 1`,[capacity.id])).rows[0]?.id;
+  assert.ok(expiredForCap);
+  await owner.query(`UPDATE charger_credentials SET valid_until=now()-interval '1 minute'
+    WHERE id=$1`,[expiredForCap]);
+  await config.provisionCredential(adminId,capacity.id,{});
+  await assert.rejects(config.rotateCredential(adminId,capacity.id,expiredForCap,{}),
+    {code:'CHARGER_CREDENTIAL_LIMIT'});
+  assert.equal((await owner.query(`SELECT count(*)::int AS count FROM charger_credentials
+    WHERE charging_device_id=$1 AND revoked_at IS NULL
+      AND (valid_until IS NULL OR valid_until>now())`,[capacity.id])).rows[0].count,8);
+  assert.equal((await owner.query(`SELECT revoked_at FROM charger_credentials WHERE id=$1`,
+    [expiredForCap])).rows[0].revoked_at,null);
+  console.log('PASS expired credential rotation cannot exceed the active credential cap');
   await config.commissionCharger(adminId,capacity.id);
   const oldest=await opened(connect(capacityIdentity,'ocpp1.6',capacity.password));
   assert.equal((await exchange(oldest,[2,'capacity-boot','BootNotification',
@@ -244,6 +260,9 @@ try {
   await owner.query('UPDATE charger_credentials SET valid_until=$2 WHERE id=$1',
     [oldestId,new Date(Date.now()-12*60*60*1000)]);
   assert.equal((await exchange(oldest,[2,'recovery-heartbeat','Heartbeat',{}]))[0],3);
+  await assert.rejects(app.get(PrismaService).withPlatformTransaction(tx=>
+    app.get(OcppAdmissionState).assertActiveForNewWork(tx,capacity.id)),
+  {code:'CHARGER_CREDENTIAL_NOT_READY'});
   const protectedChanges=await Promise.allSettled([
     config.rotateCredential(adminId,capacity.id,oldestId,{}),
     config.revokeCredential(adminId,capacity.id,oldestId),

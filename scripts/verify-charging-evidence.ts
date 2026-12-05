@@ -51,12 +51,22 @@ try {
   process.env.DATABASE_URL = appUrl.toString();
   process.env.AUTH_SIGNING_KEY_BASE64 = randomBytes(32).toString('base64');
   process.env.OTP_HASH_KEY_BASE64 = randomBytes(32).toString('base64');
-  const [{ PrismaService },{ ChargingEvidenceStore },{ SimulatorAdapter }] = await Promise.all([
+  const [{ PrismaService },{ ChargingEvidenceStore },{ SimulatorAdapter },
+    {OcppAdmissionState},{hashChargerPassword}] = await Promise.all([
     import('../dist/database/prisma.service.js'),
     import('../dist/modules/charging/charging-evidence.store.js'),
     import('../dist/modules/charging/simulator.adapter.js'),
+    import('../dist/modules/ocpp/ocpp-admission-state.js'),
+    import('../dist/modules/ocpp/charger-password.js'),
   ]);
   const prisma = new PrismaService();
+  const admission=new OcppAdmissionState();
+  const admissionCredentialId=randomUUID();
+  await owner.query(`INSERT INTO charger_credentials(id,charging_device_id,
+    credential_type,secret_reference,valid_from)
+    VALUES($1,$2,'BASIC_AUTH',$3,now()-interval '1 minute')`,
+  [admissionCredentialId,ids.device,await hashChargerPassword('charging-evidence-fixture')]);
+  admission.bind(ids.device,admissionCredentialId,1n);
   try {
     const store = new ChargingEvidenceStore(prisma);
     const port = {
@@ -290,7 +300,7 @@ try {
       await import('../dist/modules/ocpp/ocpp-customer-start.service.js');
     const { ChargingTariffSnapshotService } =
       await import('../dist/modules/charging/charging-tariff-snapshot.service.js');
-    const pilot=new OcppCustomerStartService(prisma,new ChargingTariffSnapshotService());
+    const pilot=new OcppCustomerStartService(prisma,new ChargingTariffSnapshotService(),admission);
     const commandInput={connectorId:freeConnector,idempotencyKey:'free-start-fixture-123'};
     const beforePayments=Number((await owner.query('SELECT count(*)::int AS count FROM payments')).rows[0].count);
     const beforeInvoices=Number((await owner.query('SELECT count(*)::int AS count FROM invoices')).rows[0].count);
@@ -746,6 +756,7 @@ try {
     app.useGlobalFilters(new HttpExceptionFilter());
     try{
       await app.init();await app.getHttpAdapter().getInstance().ready();
+      app.get(OcppAdmissionState).bind(ids.device,admissionCredentialId,1n);
       const tokens=new SessionTokenService(prisma,
         Buffer.from(process.env.AUTH_SIGNING_KEY_BASE64,'base64'));
       const ownerToken=(await tokens.issue(ids.user)).accessToken;

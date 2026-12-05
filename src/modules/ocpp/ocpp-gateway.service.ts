@@ -10,6 +10,7 @@ import { OcppFrameError, OcppPayloadError, OcppSchemaValidator,
   OcppUnsupportedActionError, parseOcppFrame, type OcppVersion } from './schema-validator.js';
 import { OcppDeviceRepository } from './ocpp-device.repository.js';
 import { MAX_ACTIVE_CHARGER_CREDENTIALS, verifyChargerPassword } from './charger-password.js';
+import { OcppAdmissionState } from './ocpp-admission-state.js';
 import type { ChargerIdentity } from './ocpp.types.js';
 import { normalizeStatus16 } from './ocpp16.adapter.js';
 import { normalizeStatus201 } from './ocpp201.adapter.js';
@@ -54,7 +55,8 @@ export class OcppGatewayService implements OnModuleDestroy {
     private readonly transactions: OcppTransactionRepository,
     private readonly lifecycle: OcppLifecycleService,
     private readonly leases: OcppConnectionLeaseService,
-    private readonly sequences: Ocpp201SequenceService) {}
+    private readonly sequences: Ocpp201SequenceService,
+    private readonly admission: OcppAdmissionState) {}
 
   // Internal boundary only: authorization, capability checks and durable command
   // creation belong to the charging/orchestration layer added in a later stage.
@@ -197,6 +199,7 @@ export class OcppGatewayService implements OnModuleDestroy {
       this.connections.set(identity.id, ws);
       this.connectionEpochs.set(identity.id, owned);
       this.connectionCredentials.set(identity.id,identity.credentialId);
+      this.admission.bind(identity.id,identity.credentialId,owned);
       this.commands.connected(identity.id, identity.version, ws);
       if (previous && previous !== ws) previous.close(1012, 'Replaced by newer epoch');
       connectionReady = true;
@@ -445,6 +448,7 @@ export class OcppGatewayService implements OnModuleDestroy {
       this.connections.delete(identity.id);
       this.connectionEpochs.delete(identity.id);
       this.connectionCredentials.delete(identity.id);
+      if(epoch!==null)this.admission.unbind(identity.id,epoch);
       if (epoch === null) return;
       const write = this.leases.release(identity.id, epoch).then(() => {}).catch((error: unknown) => {
         this.logger.error({ message: 'Charger lease release failed',
@@ -517,6 +521,7 @@ export class OcppGatewayService implements OnModuleDestroy {
     const owned = [...this.connectionEpochs.entries()];
     const sockets = [...this.connections.values()];
     this.connections.clear();
+    for(const [id,token] of owned)this.admission.unbind(id,token);
     this.connectionEpochs.clear();
     this.connectionCredentials.clear();
     this.commands.shutdown();
