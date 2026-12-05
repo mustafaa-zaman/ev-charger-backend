@@ -24,18 +24,23 @@ try{
   process.env.OCPP_COMMAND_WORKER_ENABLED='true';
   process.env.OCPP_COMMAND_KEY_BASE64=randomBytes(32).toString('base64');
   const [{PrismaService},{ReservationsService},{OcppCommandOutbox},
-    {WalletService},{ChargingService}]=await Promise.all([
+    {WalletService},{ChargingService},{OcppAdmissionState},
+    {hashChargerPassword}]=await Promise.all([
       import('../dist/database/prisma.service.js'),
       import('../dist/modules/reservations/reservations.service.js'),
       import('../dist/modules/ocpp/ocpp-command-outbox.service.js'),
       import('../dist/modules/wallet/wallet.service.js'),
       import('../dist/modules/charging/charging.service.js'),
+      import('../dist/modules/ocpp/ocpp-admission-state.js'),
+      import('../dist/modules/ocpp/charger-password.js'),
     ]);
   const prisma=new PrismaService();
+  const admission=new OcppAdmissionState();
   try{
     const org=randomUUID(),user=randomUUID(),other=randomUUID();
     const stations=[randomUUID(),randomUUID()],devices=[randomUUID(),randomUUID()];
     const evses=[randomUUID(),randomUUID()],connectors=[randomUUID(),randomUUID()];
+    const credentialIds:string[]=[];
     await owner.query(`INSERT INTO users(id,first_name,email,status) VALUES
       ($1,'Reservation Customer','reservation-one@example.test','ACTIVE'),
       ($2,'Second Customer','reservation-two@example.test','ACTIVE')`,[user,other]);
@@ -57,6 +62,13 @@ try{
         commissioned_at,security_profile,last_heartbeat_at)
         VALUES($1,$2,$3,$4,$5,'CONNECTED',now(),2,now())`,
         [devices[i],org,stations[i],i?'2.0.1':'1.6J','reservation-charger-'+i]);
+      const credentialId=randomUUID();
+      credentialIds.push(credentialId);
+      await owner.query(`INSERT INTO charger_credentials(id,charging_device_id,
+        credential_type,secret_reference,valid_from)
+        VALUES($1,$2,'BASIC_AUTH',$3,now()-interval '1 minute')`,
+        [credentialId,devices[i],await hashChargerPassword(`reservation-fixture-${i}`)]);
+      admission.bind(devices[i]!,credentialId,1n);
       await owner.query(`INSERT INTO evses(id,organization_id,station_id,
         charging_device_id,evse_uid,evse_numeric_id,status)
         VALUES($1,$2,$3,$4,$5,1,'AVAILABLE')`,
@@ -80,7 +92,7 @@ try{
         [randomUUID(),org,stations[i],i?'42.000000':'0.000000',
           i?10:0,i?10:0]);
     }
-    const reservations=new ReservationsService(prisma);
+    const reservations=new ReservationsService(prisma,admission);
     const sent:Array<{device:string;version:string;action:string;payload:Record<string,unknown>}>=[];
     let rejectNextReserve=false,rejectNextCancel=false,
       timeoutNextReserve=false,timeoutNextCancel=false;
@@ -139,7 +151,7 @@ try{
     assert.equal(initiallyMandatory.reasonCode,'RESERVATION_REQUIRED');
     const {OcppCustomerStartService:StartForPolicyTest}=await import('../dist/modules/ocpp/ocpp-customer-start.service.js');
     const {ChargingTariffSnapshotService:TariffForPolicyTest}=await import('../dist/modules/charging/charging-tariff-snapshot.service.js');
-    const mandatoryStart=new StartForPolicyTest(prisma,new TariffForPolicyTest());
+    const mandatoryStart=new StartForPolicyTest(prisma,new TariffForPolicyTest(),admission);
     await assert.rejects(mandatoryStart.requestStart(other,{
       connectorId:connectors[1]!,idempotencyKey:'mandatory-without-booking-01',
     }),{code:'RESERVATION_REQUIRED'});
@@ -182,6 +194,39 @@ try{
       evseId:evses[idx]!,startsAt:start.toISOString(),
       endsAt:end.toISOString(),idempotencyKey:key,
     });
+    // Keep an older physical session on another EVSE while the authenticated
+    // socket's credential expires. Its recovery connection must admit no new
+    // start or booking on this device, even though it remains CONNECTED.
+    const recoveryEvse=randomUUID(),recoveryConnector=randomUUID(),recoverySession=randomUUID();
+    await owner.query(`INSERT INTO evses(id,organization_id,station_id,charging_device_id,
+      evse_uid,evse_numeric_id,status) VALUES($1,$2,$3,$4,'recovery-evse',2,'CHARGING')`,
+      [recoveryEvse,org,stations[0],devices[0]]);
+    await owner.query(`INSERT INTO connectors(id,organization_id,station_id,charging_device_id,
+      evse_id,connector_number,connector_standard,power_type,current_status)
+      VALUES($1,$2,$3,$4,$5,2,'IEC_62196_T2','AC_3_PHASE','CHARGING')`,
+      [recoveryConnector,org,stations[0],devices[0],recoveryEvse]);
+    await owner.query(`INSERT INTO charging_sessions(id,organization_id,user_id,station_id,
+      charging_device_id,evse_id,connector_id,status,start_source,created_at)
+      VALUES($1,$2,$3,$4,$5,$6,$7,'CHARGING','APP',now()-interval '2 minutes')`,
+      [recoverySession,org,user,stations[0],devices[0],recoveryEvse,recoveryConnector]);
+    await owner.query(`UPDATE charger_credentials SET valid_until=now()-interval '1 minute'
+      WHERE charging_device_id=$1`,[devices[0]]);
+    await assert.rejects(create(0,user,'recovery-booking-denied-123'),
+      {code:'CHARGER_CREDENTIAL_NOT_READY'});
+    await assert.rejects(mandatoryStart.requestStart(user,{
+      connectorId:connectors[0]!,idempotencyKey:'recovery-start-denied-123',
+    }),{code:'CHARGER_CREDENTIAL_NOT_READY'});
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM reservations
+      WHERE station_id=$1`,[stations[0]])).rows[0].n,0);
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM charging_sessions
+      WHERE evse_id=$1`,[evses[0]])).rows[0].n,0);
+    console.log('PASS expired recovery credential cannot admit new charging or reservations');
+    await owner.query(`UPDATE charger_credentials SET valid_until=NULL
+      WHERE charging_device_id=$1`,[devices[0]]);
+    await owner.query(`UPDATE charging_sessions SET status='COMPLETED' WHERE id=$1`,
+      [recoverySession]);
+    await prisma.withPlatformTransaction(tx=>admission.assertActiveForNewWork(tx,devices[0]!));
+    await prisma.withPlatformTransaction(tx=>admission.assertActiveForNewWork(tx,devices[1]!));
     const free=await create(0,user,'free-booking-fixture-123');
     const paid=await create(1,user,'paid-booking-fixture-123');
     assert.equal(free.status,'PENDING');
@@ -337,7 +382,7 @@ try{
         import('../dist/modules/charging/charging-draft-invoice.service.js'),
         import('../dist/modules/charging/charging-invoice-accrual.service.js'),
       ]);
-    const starts=new OcppCustomerStartService(prisma,new ChargingTariffSnapshotService());
+    const starts=new OcppCustomerStartService(prisma,new ChargingTariffSnapshotService(),admission);
     const started=await starts.requestStart(user,{
       connectorId:connectors[0]!,idempotencyKey:'linked-reservation-session-123',
     });
@@ -532,6 +577,8 @@ try{
     app.useGlobalFilters(new HttpExceptionFilter());
     try{
       await app.init();await app.getHttpAdapter().getInstance().ready();
+      for(let i=0;i<devices.length;i++)
+        app.get(OcppAdmissionState).bind(devices[i]!,credentialIds[i]!,1n);
       const tokens=new SessionTokenService(prisma,
         Buffer.from(process.env.AUTH_SIGNING_KEY_BASE64,'base64'));
       const ownerToken=(await tokens.issue(user)).accessToken;

@@ -7,6 +7,7 @@ import { ApiException } from '../../common/api-exception.js';
 import { paginated } from '../../common/api-response.js';
 import { PrismaService } from '../../database/prisma.service.js';
 import { lockDeviceLifecycle } from '../ocpp/device-lifecycle-lock.js';
+import { OcppAdmissionState } from '../ocpp/ocpp-admission-state.js';
 import type { ReservationListQueryDto } from './reservations.dto.js';
 import { vehicleConnectorMatches } from '../vehicles/vehicle-compatibility.js';
 import { organizationBillingSettings } from '../charging/billing-settings.js';
@@ -95,7 +96,8 @@ function operating(openingType:string,hours:Array<{
 
 @Injectable()
 export class ReservationsService {
-  constructor(@Inject(PrismaService) private readonly prisma: PrismaService) {}
+  constructor(@Inject(PrismaService) private readonly prisma: PrismaService,
+    private readonly admission:OcppAdmissionState) {}
   async slots(stationId:string,calendarDate?:string){
     if(!calendarDate||!/^\d{4}-\d{2}-\d{2}$/.test(calendarDate)||
       Number.isNaN(Date.parse(calendarDate+'T00:00:00Z')))
@@ -306,6 +308,7 @@ export class ReservationsService {
           throw new ApiException('VEHICLE_CONNECTOR_INCOMPATIBLE',
             'Selected vehicle connector is not compatible with this charger',409);
       }
+      await this.admission.assertActiveForNewWork(tx,evse.charging_device_id);
       const reservationId=randomUUID(),commandId=randomUUID();
       const tokenId=randomUUID(),token=randomBytes(10).toString('hex');
       const [next]=await tx.$queryRaw<Array<{id:number}>>`

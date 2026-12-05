@@ -223,6 +223,12 @@ export class AdminConfigurationService {
       throw new ApiException('CHARGER_ACTIVE_RESERVATIONS',
         'Finish or reconcile hardware-backed reservations before changing credentials',409);
   }
+  private activeCredentialCount(tx:Prisma.TransactionClient,id:string,now:Date){
+    return tx.chargerCredential.count({where:{charging_device_id:id,
+      credential_type:'BASIC_AUTH',revoked_at:null,
+      OR:[{valid_from:null},{valid_from:{lte:now}}],
+      AND:[{OR:[{valid_until:null},{valid_until:{gt:now}}]}]}});
+  }
   async provisionCredential(actor:string,id:string,b:AdminChargerCredentialDto){
     const generated=!b.password;
     const password=b.password??generateChargerPassword();
@@ -235,9 +241,7 @@ export class AdminConfigurationService {
       const device=await tx.chargingDevice.findUnique({where:{id},select:{
         organization_id:true,charge_point_identity:true,protocol_version:true}});
       if(!device)throw new ApiException('CHARGER_NOT_FOUND','Charger missing',404);
-      const active=await tx.chargerCredential.count({where:{charging_device_id:id,
-        credential_type:'BASIC_AUTH',revoked_at:null,
-        OR:[{valid_until:null},{valid_until:{gt:new Date()}}]}});
+      const active=await this.activeCredentialCount(tx,id,new Date());
       if(active>=MAX_ACTIVE_CHARGER_CREDENTIALS)
         throw new ApiException('CHARGER_CREDENTIAL_LIMIT',
           'Maximum active charger credentials reached; revoke or rotate one first',409);
@@ -273,10 +277,17 @@ export class AdminConfigurationService {
       if(!device)throw new ApiException('CHARGER_NOT_FOUND','Charger missing',404);
       await tx.$queryRaw`SELECT id FROM charger_credentials WHERE id=${credentialId}::uuid FOR UPDATE`;
       const old=await tx.chargerCredential.findFirst({where:{id:credentialId,charging_device_id:id,
-        credential_type:'BASIC_AUTH',revoked_at:null},select:{id:true}});
+        credential_type:'BASIC_AUTH',revoked_at:null},
+        select:{id:true,valid_from:true,valid_until:true}});
       if(!old)throw new ApiException('CHARGER_CREDENTIAL_NOT_FOUND','Active credential missing',404);
       await this.assertNoPhysicalWork(tx,id);
       const now=new Date();
+      const active=await this.activeCredentialCount(tx,id,now);
+      const oldActive=(!old.valid_from||old.valid_from<=now)&&
+        (!old.valid_until||old.valid_until>now);
+      if(active+(oldActive?0:1)>MAX_ACTIVE_CHARGER_CREDENTIALS)
+        throw new ApiException('CHARGER_CREDENTIAL_LIMIT',
+          'Maximum active charger credentials reached; revoke one before rotation',409);
       await tx.chargerCredential.update({where:{id:credentialId},data:{revoked_at:now,rotated_at:now}});
       const row=await tx.chargerCredential.create({data:{charging_device_id:id,
         credential_type:'BASIC_AUTH',secret_reference:hash,valid_from:now,valid_until:until}});
