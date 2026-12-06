@@ -1,7 +1,8 @@
 import { Body, Controller, Delete, Get, HttpCode, HttpStatus, Inject, Param, ParseUUIDPipe, Patch, Query, Req } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import type { AuthenticatedRequest } from '../auth/access.guard.js';
-import { SessionListQueryDto, UpdateProfileDto, UserProfileResponseDto, UserSessionResponseDto } from './users.dto.js';
+import { SessionListQueryDto, UpdateProfileDto, UserMeResponseDto,
+  UserProfileResponseDto, UserSessionResponseDto } from './users.dto.js';
 import { ApiDataResponse, ApiStandardResponse, ResponseMessage } from '../../common/api-response.js';
 import { UsersService } from './users.service.js';
 
@@ -13,7 +14,7 @@ export class UsersController {
 
   @Get()
   @ApiOperation({ summary: 'Own profile' })
-  @ApiDataResponse(UserProfileResponseDto)
+  @ApiDataResponse(UserMeResponseDto)
   me(@Req() request: AuthenticatedRequest) { return this.users.me(request.auth!.userId); }
 
   @Patch()

@@ -28,7 +28,25 @@ export class UsersService {
     const user = await this.prisma.withRlsContext({ userId }, (tx) =>
       tx.user.findUnique({ where: { id: userId }, select: profileSelect }));
     if (!user) throw new ApiException('USER_NOT_FOUND', 'User not found', 404);
-    return profileResponse(user);
+    // This fixed, JWT-scoped read uses platform context because customer RLS
+    // deliberately hides platform role assignments.
+    const roles=await this.prisma.withPlatformTransaction(async tx=>{
+      const platform=await tx.userPlatformRole.findMany({where:{user_id:userId,
+        role:{scope:'PLATFORM',key:'SUPER_ADMIN',is_system:true}},
+        select:{role:{select:{key:true}}}});
+      const memberships=await tx.organizationMember.findMany({where:{user_id:userId,
+        status:'ACTIVE',organization:{status:'ACTIVE'}},
+        select:{organization_id:true,access_scope:true,role:{select:{key:true}}},
+        orderBy:[{organization_id:'asc'},{role_id:'asc'}]});
+      return [
+        ...platform.map(({role})=>({key:role.key,scope:'PLATFORM' as const,
+          organizationId:null,accessScope:null})),
+        ...memberships.map(({role,organization_id,access_scope})=>({
+          key:role.key,scope:'ORGANIZATION' as const,organizationId:organization_id,
+          accessScope:access_scope as 'ALL_STATIONS'|'ASSIGNED_STATIONS'})),
+      ];
+    });
+    return {...profileResponse(user),roles};
   }
 
   async update(userId: string, input: UpdateProfileDto) {

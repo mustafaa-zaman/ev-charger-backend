@@ -76,6 +76,18 @@ export class UserProfileResponseDto {
   @ApiProperty({ format: 'date-time' }) createdAt!: Date;
 }
 
+export class UserRoleResponseDto {
+  @ApiProperty() key!: string;
+  @ApiProperty({ enum: ['PLATFORM', 'ORGANIZATION'] }) scope!: 'PLATFORM' | 'ORGANIZATION';
+  @ApiProperty({ format: 'uuid', nullable: true }) organizationId!: string | null;
+  @ApiProperty({ enum: ['ALL_STATIONS', 'ASSIGNED_STATIONS'], nullable: true })
+  accessScope!: 'ALL_STATIONS' | 'ASSIGNED_STATIONS' | null;
+}
+
+export class UserMeResponseDto extends UserProfileResponseDto {
+  @ApiProperty({ type: () => [UserRoleResponseDto] }) roles!: UserRoleResponseDto[];
+}
+
 export class UserSessionResponseDto {
   @ApiProperty({ format: 'uuid' }) id!: string;
   @ApiPropertyOptional({ nullable: true }) deviceId?: string | null;

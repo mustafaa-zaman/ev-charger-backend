@@ -238,6 +238,21 @@ async function rejectMassAssignment(method:'POST'|'PATCH',path:string,payload:ob
     `Mass-assignment field ${field} rejected without database changes`);
 }
 try {
+  assert.deepEqual((await call('GET','/users/me',undefined,t1)).json().data.roles,[]);
+  assert.deepEqual((await call('GET','/users/me',undefined,t2)).json().data.roles,[{
+    key:'OWNER',scope:'ORGANIZATION',organizationId:org,accessScope:'ALL_STATIONS',
+  }]);
+  assert.deepEqual((await call('GET','/users/me',undefined,adminToken)).json().data.roles,[{
+    key:'SUPER_ADMIN',scope:'PLATFORM',organizationId:null,accessScope:null,
+  }]);
+  await owner.query("UPDATE organization_members SET status='SUSPENDED' WHERE id=$1",
+    [organizationMembership]);
+  assert.deepEqual((await call('GET','/users/me',undefined,t2)).json().data.roles,[]);
+  await owner.query("UPDATE organization_members SET status='ACTIVE' WHERE id=$1",
+    [organizationMembership]);
+  await owner.query("UPDATE organizations SET status='SUSPENDED' WHERE id=$1",[org]);
+  assert.deepEqual((await call('GET','/users/me',undefined,t2)).json().data.roles,[]);
+  await owner.query("UPDATE organizations SET status='ACTIVE' WHERE id=$1",[org]);
   assert.equal((await call('GET','/admin/stats')).statusCode,401);
   assert.equal((await call('GET','/admin/stats',undefined,t1)).statusCode,403);
   assert.equal((await call('GET','/admin/stats',undefined,t2)).statusCode,403);
