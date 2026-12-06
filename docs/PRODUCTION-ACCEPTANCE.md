@@ -103,14 +103,19 @@ The current PR head has no root `init` file or `node init` package script.
 CI rejects their return, runs `npm ci --ignore-scripts`, checks tracked
 environment secrets and gates high-severity production dependency advisories.
 History shows the obfuscated `init` file and execution hooks were removed in
-`d7a088f`; an earlier removal also exists in repository history. Before that
-removal, `dev`, `build` and `start` invoked `node init`, so execution on a
-developer machine, CI runner or deployment that ran those commands is
-**possible**. The repository review does not prove whether it actually ran or
-whether any credential was exposed. No removed payload was executed during
-this review. The owner must inspect affected run/deployment logs and, if
-execution or exposure is confirmed, approve credential rotation and incident
-remediation. Do not rewrite history or destroy that evidence.
+`d7a088f`; an earlier removal also exists in repository history. Merge commit
+`2eb7514` for PR #10 reintroduced the *same Git blobs* for `init` and
+`eslint.config.mjs`, added `node init` to package scripts and removed `.env`
+ignore patterns. PR #12 restores the trusted files without weakening the CI
+guard. Vercel production deployment `dpl_8Ukn8oZrcCuShsawjRxCoFpr7Efg`
+for `2eb7514` has a build event showing `npm run build` followed by
+`node init && npm run generate && tsc -p tsconfig.build.json`.
+The payload was not executed during this review. It references `process.env`,
+so production build credential exposure is possible. Available logs do not
+prove whether any value was transmitted. Preserve deployment and Git evidence;
+the owner must investigate egress and rotate exposed production credentials
+through the established secure procedure after containment. Do not rewrite
+history or destroy evidence.
 
 The current automated checks and protocol fixture tests do not establish
 hardware interoperability, OCA certification, security incident closure or

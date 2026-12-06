@@ -3,11 +3,15 @@ import { Injectable } from '@nestjs/common';
 import { Prisma } from '../../generated/prisma/client.js';
 import { ApiException } from '../../common/api-exception.js';
 import { PrismaService } from '../../database/prisma.service.js';
+import { chargerWssUrl } from '../../config/ocpp-endpoint.js';
+import { generateChargerPassword, hashChargerPassword, isChargerPasswordHash,
+  MAX_ACTIVE_CHARGER_CREDENTIALS } from '../ocpp/charger-password.js';
+import { lockDeviceLifecycle } from '../ocpp/device-lifecycle-lock.js';
 import { organizationBillingSettings } from '../charging/billing-settings.js';
 import type { AdminOrganizationCreateDto,AdminOrganizationSettingsDto,
   AdminOrganizationVerificationDto,
   AdminStationCreateDto,AdminStationUpdateDto,AdminStationHourDto,
-  AdminStationClosureDto,AdminChargerCreateDto,AdminHardwareCapabilityDto,
+  AdminStationClosureDto,AdminChargerCreateDto,AdminChargerCredentialDto,AdminHardwareCapabilityDto,
   AdminEvseCreateDto,AdminConnectorCreateDto,AdminQrIssueDto,
   AdminTariffCreateDto,AdminTariffAssignmentDto,AdminTariffUpdateDto,
   AdminTariffAssignmentUpdateDto,AdminBillingSettingsDto,
@@ -172,13 +176,15 @@ export class AdminConfigurationService {
     });
   }
   async provisionCharger(actor:string,b:AdminChargerCreateDto){
-    if((process.env[b.credentialEnvKey]??'').length<16)
-      throw new ApiException('CHARGER_CREDENTIAL_NOT_CONFIGURED',
-        'Secure 16+ character secret must be configured in environment first',503);
-    return this.prisma.withVerifiedPlatformTransaction(actor,async tx=>{
+    const generated=!b.password;
+    const password=b.password??generateChargerPassword();
+    const hash=await hashChargerPassword(password);
+    try{return await this.prisma.withVerifiedPlatformTransaction(actor,async tx=>{
       const station=await tx.station.findUnique({where:{id:b.stationId},
         select:{id:true,organization_id:true}});
       if(!station)throw new ApiException('STATION_NOT_FOUND','Station missing',404);
+      if(await tx.chargingDevice.findUnique({where:{charge_point_identity:b.identity},select:{id:true}}))
+        throw new ApiException('CHARGER_IDENTITY_CONFLICT','Charge Point Identity already registered',409);
       const charger=await tx.chargingDevice.create({data:{
         organization_id:station.organization_id,station_id:b.stationId,
         charge_point_identity:b.identity,protocol_version:b.protocolVersion,
@@ -187,35 +193,160 @@ export class AdminConfigurationService {
       }});
       await tx.chargerCredential.create({data:{
         charging_device_id:charger.id,credential_type:'BASIC_AUTH',
-        secret_reference:'env:'+b.credentialEnvKey,valid_from:new Date(),
+        secret_reference:hash,valid_from:new Date(),
       }});
       await this.audit(tx,actor,station.organization_id,'ADMIN_CHARGER_PROVISIONED',
         'CHARGING_DEVICE',charger.id,{identity:charger.charge_point_identity,
           protocolVersion:charger.protocol_version,credentialConfigured:true});
-      return {id:charger.id,stationId:b.stationId,
+      return {id:charger.id,stationId:b.stationId,identity:charger.charge_point_identity,
         protocolVersion:charger.protocol_version,status:'DISCONNECTED',
-        commissioned:false};
+        commissioned:false,...this.connectionConfig(b.identity,b.protocolVersion),
+        ...(generated?{password}:{})};
+    });}catch(error){
+      if(error instanceof Prisma.PrismaClientKnownRequestError&&error.code==='P2002')
+        throw new ApiException('CHARGER_IDENTITY_CONFLICT','Charge Point Identity already registered',409);
+      throw error;
+    }
+  }
+  private connectionConfig(identity:string,version:'1.6J'|'2.0.1'){
+    return {wssUrl:chargerWssUrl(identity),
+      websocketSubprotocol:version==='1.6J'?'ocpp1.6':'ocpp2.0.1',
+      securityProfile:2,basicAuthUsername:identity};
+  }
+  private async assertNoPhysicalWork(tx:Prisma.TransactionClient,id:string){
+    if(await tx.chargingSession.count({where:{charging_device_id:id,
+      status:{in:['PENDING','START_REQUESTED','CHARGING','STOP_REQUESTED']}}}))
+      throw new ApiException('CHARGER_ACTIVE_SESSIONS',
+        'Finish or reconcile active charging before changing credentials or commissioning state',409);
+    if(await tx.reservation.count({where:{charging_device_id:id,
+      status:{in:['PENDING','CONFIRMED','ACTIVE']}}}))
+      throw new ApiException('CHARGER_ACTIVE_RESERVATIONS',
+        'Finish or reconcile hardware-backed reservations before changing credentials',409);
+  }
+  private activeCredentialCount(tx:Prisma.TransactionClient,id:string,now:Date){
+    return tx.chargerCredential.count({where:{charging_device_id:id,
+      credential_type:'BASIC_AUTH',revoked_at:null,
+      OR:[{valid_from:null},{valid_from:{lte:now}}],
+      AND:[{OR:[{valid_until:null},{valid_until:{gt:now}}]}]}});
+  }
+  async provisionCredential(actor:string,id:string,b:AdminChargerCredentialDto){
+    const generated=!b.password;
+    const password=b.password??generateChargerPassword();
+    const hash=await hashChargerPassword(password);
+    const until=b.validUntil?new Date(b.validUntil):null;
+    if(until&&(!Number.isFinite(until.getTime())||until<=new Date()))
+      throw new ApiException('INVALID_CREDENTIAL_EXPIRY','Expiry must be in the future',400);
+    return this.prisma.withVerifiedPlatformTransaction(actor,async tx=>{
+      await lockDeviceLifecycle(tx,id);
+      const device=await tx.chargingDevice.findUnique({where:{id},select:{
+        organization_id:true,charge_point_identity:true,protocol_version:true}});
+      if(!device)throw new ApiException('CHARGER_NOT_FOUND','Charger missing',404);
+      const active=await this.activeCredentialCount(tx,id,new Date());
+      if(active>=MAX_ACTIVE_CHARGER_CREDENTIALS)
+        throw new ApiException('CHARGER_CREDENTIAL_LIMIT',
+          'Maximum active charger credentials reached; revoke or rotate one first',409);
+      const row=await tx.chargerCredential.create({data:{charging_device_id:id,
+        credential_type:'BASIC_AUTH',secret_reference:hash,valid_from:new Date(),valid_until:until}});
+      await this.audit(tx,actor,device.organization_id,'ADMIN_CHARGER_CREDENTIAL_CREATED',
+        'CHARGING_DEVICE',id,{credentialId:row.id,expiresAt:until?.toISOString()??null});
+      return {id:row.id,chargingDeviceId:id,
+        ...this.connectionConfig(device.charge_point_identity,device.protocol_version as '1.6J'|'2.0.1'),
+        ...(generated?{password}:{})};
+    });
+  }
+  async credentials(actor:string,id:string){
+    return this.prisma.withVerifiedPlatformTransaction(actor,async tx=>{
+      if(!await tx.chargingDevice.findUnique({where:{id},select:{id:true}}))
+        throw new ApiException('CHARGER_NOT_FOUND','Charger missing',404);
+      return tx.chargerCredential.findMany({where:{charging_device_id:id},
+        select:{id:true,credential_type:true,valid_from:true,valid_until:true,
+          rotated_at:true,revoked_at:true,created_at:true},orderBy:{created_at:'desc'},take:100});
+    });
+  }
+  async rotateCredential(actor:string,id:string,credentialId:string,b:AdminChargerCredentialDto){
+    const generated=!b.password;
+    const password=b.password??generateChargerPassword();
+    const hash=await hashChargerPassword(password);
+    const until=b.validUntil?new Date(b.validUntil):null;
+    if(until&&(!Number.isFinite(until.getTime())||until<=new Date()))
+      throw new ApiException('INVALID_CREDENTIAL_EXPIRY','Expiry must be in the future',400);
+    return this.prisma.withVerifiedPlatformTransaction(actor,async tx=>{
+      await lockDeviceLifecycle(tx,id);
+      const device=await tx.chargingDevice.findUnique({where:{id},select:{
+        organization_id:true,charge_point_identity:true,protocol_version:true}});
+      if(!device)throw new ApiException('CHARGER_NOT_FOUND','Charger missing',404);
+      await tx.$queryRaw`SELECT id FROM charger_credentials WHERE id=${credentialId}::uuid FOR UPDATE`;
+      const old=await tx.chargerCredential.findFirst({where:{id:credentialId,charging_device_id:id,
+        credential_type:'BASIC_AUTH',revoked_at:null},
+        select:{id:true,valid_from:true,valid_until:true}});
+      if(!old)throw new ApiException('CHARGER_CREDENTIAL_NOT_FOUND','Active credential missing',404);
+      await this.assertNoPhysicalWork(tx,id);
+      const now=new Date();
+      const active=await this.activeCredentialCount(tx,id,now);
+      const oldActive=(!old.valid_from||old.valid_from<=now)&&
+        (!old.valid_until||old.valid_until>now);
+      if(active+(oldActive?0:1)>MAX_ACTIVE_CHARGER_CREDENTIALS)
+        throw new ApiException('CHARGER_CREDENTIAL_LIMIT',
+          'Maximum active charger credentials reached; revoke one before rotation',409);
+      await tx.chargerCredential.update({where:{id:credentialId},data:{revoked_at:now,rotated_at:now}});
+      const row=await tx.chargerCredential.create({data:{charging_device_id:id,
+        credential_type:'BASIC_AUTH',secret_reference:hash,valid_from:now,valid_until:until}});
+      await this.audit(tx,actor,device.organization_id,'ADMIN_CHARGER_CREDENTIAL_ROTATED',
+        'CHARGING_DEVICE',id,{oldCredentialId:credentialId,newCredentialId:row.id});
+      return {id:row.id,chargingDeviceId:id,
+        ...this.connectionConfig(device.charge_point_identity,device.protocol_version as '1.6J'|'2.0.1'),
+        ...(generated?{password}:{})};
+    });
+  }
+  async revokeCredential(actor:string,id:string,credentialId:string){
+    return this.prisma.withVerifiedPlatformTransaction(actor,async tx=>{
+      await lockDeviceLifecycle(tx,id);
+      const device=await tx.chargingDevice.findUnique({where:{id},select:{organization_id:true}});
+      if(!device)throw new ApiException('CHARGER_NOT_FOUND','Charger missing',404);
+      await tx.$queryRaw`SELECT id FROM charger_credentials WHERE id=${credentialId}::uuid FOR UPDATE`;
+      const old=await tx.chargerCredential.findFirst({where:{id:credentialId,charging_device_id:id,
+        credential_type:'BASIC_AUTH',revoked_at:null},select:{id:true}});
+      if(!old)throw new ApiException('CHARGER_CREDENTIAL_NOT_FOUND','Active credential missing',404);
+      await this.assertNoPhysicalWork(tx,id);
+      await tx.chargerCredential.update({where:{id:credentialId},data:{revoked_at:new Date()}});
+      await this.audit(tx,actor,device.organization_id,'ADMIN_CHARGER_CREDENTIAL_REVOKED',
+        'CHARGING_DEVICE',id,{credentialId});
+      return {id:credentialId,revoked:true};
     });
   }
   async commissionCharger(actor:string,id:string){
     return this.prisma.withVerifiedPlatformTransaction(actor,async tx=>{
+      await lockDeviceLifecycle(tx,id);
       const device=await tx.chargingDevice.findUnique({where:{id},select:{
         id:true,organization_id:true,security_profile:true,
         station:{select:{status:true,organization:{select:{status:true}}}},
         charger_credentials:{where:{credential_type:'BASIC_AUTH',revoked_at:null},
-          select:{secret_reference:true}},
+          select:{secret_reference:true,valid_from:true,valid_until:true}},
       }});
       if(!device)throw new ApiException('CHARGER_NOT_FOUND','Charger missing',404);
       if(device.station.status!=='ACTIVE'||device.station.organization.status!=='ACTIVE'||
         device.security_profile!==2||!device.charger_credentials.some(c=>
-          c.secret_reference.startsWith('env:')&&
-          (process.env[c.secret_reference.slice(4)]??'').length>=16))
+          isChargerPasswordHash(c.secret_reference)&&
+          (!c.valid_from||c.valid_from<=new Date())&&
+          (!c.valid_until||c.valid_until>new Date())))
         throw new ApiException('CHARGER_NOT_COMMISSIONABLE',
           'Station and secure credentials must be approved first',409);
       await tx.chargingDevice.update({where:{id},data:{commissioned_at:new Date()}});
       await this.audit(tx,actor,device.organization_id,'ADMIN_CHARGER_COMMISSIONED',
         'CHARGING_DEVICE',id,{commissioned:true});
       return {id,commissioned:true};
+    });
+  }
+  async decommissionCharger(actor:string,id:string){
+    return this.prisma.withVerifiedPlatformTransaction(actor,async tx=>{
+      await lockDeviceLifecycle(tx,id);
+      const device=await tx.chargingDevice.findUnique({where:{id},select:{organization_id:true}});
+      if(!device)throw new ApiException('CHARGER_NOT_FOUND','Charger missing',404);
+      await this.assertNoPhysicalWork(tx,id);
+      await tx.chargingDevice.update({where:{id},data:{commissioned_at:null}});
+      await this.audit(tx,actor,device.organization_id,'ADMIN_CHARGER_DECOMMISSIONED',
+        'CHARGING_DEVICE',id,{commissioned:false});
+      return {id,commissioned:false};
     });
   }
   async capability(actor:string,deviceId:string,b:AdminHardwareCapabilityDto){
@@ -237,9 +368,16 @@ export class AdminConfigurationService {
   }
   async addEvse(actor:string,deviceId:string,b:AdminEvseCreateDto){
     return this.prisma.withVerifiedPlatformTransaction(actor,async tx=>{
+      await tx.$queryRaw`SELECT 1 FROM (SELECT pg_advisory_xact_lock(
+        hashtextextended(${deviceId+':mapping'},0))) AS locked`;
       const device=await tx.chargingDevice.findUnique({where:{id:deviceId},
-        select:{organization_id:true,station_id:true}});
+        select:{organization_id:true,station_id:true,protocol_version:true}});
       if(!device)throw new ApiException('CHARGER_NOT_FOUND','Charger missing',404);
+      if(device.protocol_version==='1.6J'&&b.numericId!==1)
+        throw new ApiException('INVALID_EVSE_MAPPING','OCPP 1.6J uses logical EVSE 1',400);
+      if(await tx.evse.findFirst({where:{charging_device_id:deviceId,
+        evse_numeric_id:b.numericId},select:{id:true}}))
+        throw new ApiException('EVSE_MAPPING_CONFLICT','Physical EVSE number already mapped',409);
       const evse=await tx.evse.create({data:{
         organization_id:device.organization_id,station_id:device.station_id,
         charging_device_id:deviceId,evse_uid:b.evseUid,
@@ -252,10 +390,18 @@ export class AdminConfigurationService {
   }
   async addConnector(actor:string,deviceId:string,b:AdminConnectorCreateDto){
     return this.prisma.withVerifiedPlatformTransaction(actor,async tx=>{
+      await tx.$queryRaw`SELECT 1 FROM (SELECT pg_advisory_xact_lock(
+        hashtextextended(${deviceId+':mapping'},0))) AS locked`;
       const evse=await tx.evse.findUnique({where:{id:b.evseId},select:{
-        organization_id:true,station_id:true,charging_device_id:true}});
+        organization_id:true,station_id:true,charging_device_id:true,
+        charging_device:{select:{protocol_version:true}}}});
       if(!evse||evse.charging_device_id!==deviceId)
         throw new ApiException('EVSE_NOT_FOUND','EVSE not on this charger',404);
+      if(evse.charging_device.protocol_version==='1.6J'&&
+        await tx.connector.findFirst({where:{charging_device_id:deviceId,
+          connector_number:b.connectorNumber},select:{id:true}}))
+        throw new ApiException('CONNECTOR_MAPPING_CONFLICT',
+          'OCPP 1.6J connector number already mapped on this charger',409);
       const row=await tx.connector.create({data:{
         organization_id:evse.organization_id,station_id:evse.station_id,
         charging_device_id:deviceId,evse_id:b.evseId,

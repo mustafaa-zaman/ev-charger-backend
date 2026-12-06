@@ -8,6 +8,7 @@ import pg from 'pg';
 import WebSocket from 'ws';
 import { Test } from '@nestjs/testing';
 import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
+import { hashChargerPassword } from '../src/modules/ocpp/charger-password.js';
 
 if (!/^ev_charger_ocpp_verify(?:_[a-z0-9]+)?$/.test(process.env.DB_VERIFY_DATABASE ?? '')) {
   throw new Error('Use the disposable OCPP verification database');
@@ -36,9 +37,11 @@ await owner.query(`INSERT INTO stations(id,organization_id,name,slug,address_lin
 await owner.query(`INSERT INTO charging_devices(id,organization_id,station_id,protocol_version,charge_point_identity,connection_status,security_profile,commissioned_at)
   VALUES ($1,$2,$3,'1.6J',$5,'DISCONNECTED',2,now()),
     ($4,$2,$3,'2.0.1',$6,'DISCONNECTED',2,now())`,[device16,organization,station,device201,identity16,identity201]);
+const fixtureSecret='fixture-secret-with-enough-entropy-12345';
 await owner.query(`INSERT INTO charger_credentials(id,charging_device_id,credential_type,secret_reference)
-  VALUES ($1,$2,'BASIC_AUTH','env:OCPP_TEST_SECRET'),($3,$4,'BASIC_AUTH','env:OCPP_TEST_SECRET')`,
-  [randomUUID(),device16,randomUUID(),device201]);
+  VALUES ($1,$2,'BASIC_AUTH',$5),($3,$4,'BASIC_AUTH',$6)`,
+  [randomUUID(),device16,randomUUID(),device201,
+    await hashChargerPassword(fixtureSecret),await hashChargerPassword(fixtureSecret)]);
 await owner.query(`INSERT INTO evses(id,organization_id,station_id,charging_device_id,evse_uid,evse_numeric_id,status)
   VALUES ($1,$3,$4,$5,'fixture-evse-16',1,'UNKNOWN'),($2,$3,$4,$6,'fixture-evse-201',1,'UNKNOWN')`,
   [evse16,evse201,organization,station,device16,device201]);
@@ -119,10 +122,12 @@ for(let i=3;i<=8;i++){
     VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,'START_REQUESTED','APP')`,
   [session,organization,customer,station,device201,evse,connector,token,authorization]);
 }
-process.env.OCPP_TEST_SECRET = 'fixture-secret-with-enough-entropy-12345';
 process.env.DATABASE_URL = appUrl.toString();
 const { AppModule } = await import('../dist/app.module.js');
 const { OcppGatewayService } = await import('../dist/modules/ocpp/ocpp-gateway.service.js');
+const { OcppAdmissionState } = await import('../dist/modules/ocpp/ocpp-admission-state.js');
+const { PrismaService } = await import('../dist/database/prisma.service.js');
+const { AdminConfigurationService } = await import('../dist/modules/admin/admin-configuration.service.js');
 const { ChargingEvidenceStore } = await import('../dist/modules/charging/charging-evidence.store.js');
 const module = await Test.createTestingModule({ imports: [AppModule] }).compile();
 const app = module.createNestApplication<NestFastifyApplication>(new FastifyAdapter());
@@ -132,7 +137,7 @@ await app.listen(0,'127.0.0.1');
 const url = (await app.getUrl()).replace(/^http/, 'ws');
 let appClosed = false;
 
-function connect(name: string, protocol: string, secret = process.env.OCPP_TEST_SECRET!) {
+function connect(name: string, protocol: string, secret = fixtureSecret) {
   const authorization = 'Basic ' + Buffer.from(`${name}:${secret}`).toString('base64');
   const ws = new WebSocket(`${url}/ocpp/${name}`, protocol, { headers: { authorization } });
   return ws;
@@ -151,14 +156,149 @@ async function rejected(ws: WebSocket, status: number) {
 }
 
 try {
+  const adminId=randomUUID(),roleId=randomUUID();
+  await owner.query("INSERT INTO users(id,first_name,email,status) VALUES ($1,'OCPP Admin',$2,'ACTIVE')",
+    [adminId,`ocpp-admin-${fixture}@example.test`]);
+  await owner.query(`INSERT INTO roles(id,organization_id,key,name,scope,is_system)
+    VALUES($1,NULL,'SUPER_ADMIN','Super Admin','PLATFORM',true)`,[roleId]);
+  await owner.query('INSERT INTO user_platform_roles(user_id,role_id) VALUES($1,$2)',[adminId,roleId]);
+  const config=app.get(AdminConfigurationService);
+  const gateway=app.get(OcppGatewayService);
+  for(const [version,protocol] of [['1.6J','ocpp1.6'],['2.0.1','ocpp2.0.1']] as const){
+    const identity=`dynamic-${version.replaceAll('.','')}-${fixture}`;
+    const registered=await config.provisionCharger(adminId,{stationId:station,identity,
+      protocolVersion:version});
+    assert.match(registered.password??'',/^[A-Za-z0-9_-]{43}$/);
+    await config.commissionCharger(adminId,registered.id);
+    const dynamic=await opened(connect(identity,protocol,registered.password));
+    assert.equal(dynamic.protocol,protocol);
+    const boot=version==='1.6J'
+      ? [2,`dynamic-boot-${version}`,'BootNotification',
+        {chargePointVendor:'Fixture',chargePointModel:'Dynamic'}]
+      : [2,`dynamic-boot-${version}`,'BootNotification',
+        {chargingStation:{vendorName:'Fixture',model:'Dynamic'},reason:'PowerUp'}];
+    assert.equal((await exchange(dynamic,boot))[0],3);
+    const credentials=await config.credentials(adminId,registered.id);
+    assert.equal(credentials.length,1);
+    assert.equal(JSON.stringify(credentials).includes(registered.password??''),false);
+    const rotated=await config.rotateCredential(adminId,registered.id,credentials[0]!.id,{});
+    const revokedSocket=once(dynamic,'close');
+    dynamic.send(JSON.stringify([2,`post-rotate-${version}`,'Heartbeat',{}]));
+    assert.equal((await revokedSocket)[0],1008);
+    await rejected(connect(identity,protocol,registered.password),401);
+    const replacement=await opened(connect(identity,protocol,rotated.password));
+    await config.revokeCredential(adminId,registered.id,rotated.id);
+    const revokedReplacement=once(replacement,'close');
+    replacement.send(JSON.stringify([2,`post-revoke-${version}`,'BootNotification',
+      version==='1.6J'?{chargePointVendor:'Fixture',chargePointModel:'Dynamic'}:
+        {chargingStation:{vendorName:'Fixture',model:'Dynamic'},reason:'PowerUp'}]));
+    assert.equal((await revokedReplacement)[0],1008);
+    await rejected(connect(identity,protocol,rotated.password),401);
+    const expiring=await config.provisionCredential(adminId,registered.id,
+      {validUntil:'2099-01-01T00:00:00Z'});
+    await owner.query("UPDATE charger_credentials SET valid_until='2020-01-01T00:00:00Z' WHERE id=$1",
+      [expiring.id]);
+    await rejected(connect(identity,protocol,expiring.password),401);
+    await config.decommissionCharger(adminId,registered.id);
+    const disabled=await config.provisionCredential(adminId,registered.id,{});
+    await rejected(connect(identity,protocol,disabled.password),401);
+    const rotations=await Promise.allSettled([
+      config.rotateCredential(adminId,registered.id,disabled.id,{}),
+      config.rotateCredential(adminId,registered.id,disabled.id,{}),
+    ]);
+    assert.equal(rotations.filter(result=>result.status==='fulfilled').length,1);
+    assert.equal(rotations.filter(result=>result.status==='rejected').length,1);
+  }
+  const capacityIdentity=`capacity-${fixture}`;
+  const capacity=await config.provisionCharger(adminId,{stationId:station,
+    identity:capacityIdentity,protocolVersion:'1.6J'});
+  for(let i=1;i<7;i++)await config.provisionCredential(adminId,capacity.id,{});
+  const capacityRace=await Promise.allSettled([
+    config.provisionCredential(adminId,capacity.id,{}),
+    config.provisionCredential(adminId,capacity.id,{}),
+  ]);
+  assert.equal(capacityRace.filter(result=>result.status==='fulfilled').length,1);
+  assert.equal(capacityRace.filter(result=>result.status==='rejected'&&
+    (result.reason as {code?:string}).code==='CHARGER_CREDENTIAL_LIMIT').length,1);
+  await assert.rejects(config.provisionCredential(adminId,capacity.id,{}),
+    {code:'CHARGER_CREDENTIAL_LIMIT'});
+  const expiredForCap=(await owner.query(`SELECT id FROM charger_credentials
+    WHERE charging_device_id=$1 ORDER BY created_at DESC LIMIT 1`,[capacity.id])).rows[0]?.id;
+  assert.ok(expiredForCap);
+  await owner.query(`UPDATE charger_credentials SET valid_until=now()-interval '1 minute'
+    WHERE id=$1`,[expiredForCap]);
+  await config.provisionCredential(adminId,capacity.id,{});
+  await assert.rejects(config.rotateCredential(adminId,capacity.id,expiredForCap,{}),
+    {code:'CHARGER_CREDENTIAL_LIMIT'});
+  assert.equal((await owner.query(`SELECT count(*)::int AS count FROM charger_credentials
+    WHERE charging_device_id=$1 AND revoked_at IS NULL
+      AND (valid_until IS NULL OR valid_until>now())`,[capacity.id])).rows[0].count,8);
+  assert.equal((await owner.query(`SELECT revoked_at FROM charger_credentials WHERE id=$1`,
+    [expiredForCap])).rows[0].revoked_at,null);
+  console.log('PASS expired credential rotation cannot exceed the active credential cap');
+  await config.commissionCharger(adminId,capacity.id);
+  const oldest=await opened(connect(capacityIdentity,'ocpp1.6',capacity.password));
+  assert.equal((await exchange(oldest,[2,'capacity-boot','BootNotification',
+    {chargePointVendor:'Fixture',chargePointModel:'Capacity'}]))[0],3);
+  const recoveryEvse=randomUUID(),recoveryConnector=randomUUID(),recoverySession=randomUUID();
+  await owner.query(`INSERT INTO evses(id,organization_id,station_id,charging_device_id,
+    evse_uid,evse_numeric_id,status) VALUES($1,$2,$3,$4,'recovery-evse',1,'AVAILABLE')`,
+  [recoveryEvse,organization,station,capacity.id]);
+  await owner.query(`INSERT INTO connectors(id,organization_id,station_id,charging_device_id,
+    evse_id,connector_number,connector_standard,power_type,current_status)
+    VALUES($1,$2,$3,$4,$5,1,'IEC_62196_T2','AC_3_PHASE','AVAILABLE')`,
+  [recoveryConnector,organization,station,capacity.id,recoveryEvse]);
+  await owner.query(`INSERT INTO charging_sessions(id,organization_id,user_id,station_id,
+    charging_device_id,evse_id,connector_id,status,start_source,started_at,start_meter_wh,
+    created_at)
+    VALUES($1,$2,$3,$4,$5,$6,$7,'CHARGING','APP',now()-interval '13 hours',0,
+      now()-interval '13 hours')`,
+  [recoverySession,organization,customer,station,capacity.id,recoveryEvse,recoveryConnector]);
+  const oldestId=(await owner.query(`SELECT id FROM charger_credentials
+    WHERE charging_device_id=$1 ORDER BY created_at ASC LIMIT 1`,[capacity.id])).rows[0]?.id;
+  assert.ok(oldestId);
+  await owner.query('UPDATE charger_credentials SET valid_until=$2 WHERE id=$1',
+    [oldestId,new Date(Date.now()-12*60*60*1000)]);
+  assert.equal((await exchange(oldest,[2,'recovery-heartbeat','Heartbeat',{}]))[0],3);
+  await assert.rejects(app.get(PrismaService).withPlatformTransaction(tx=>
+    app.get(OcppAdmissionState).assertActiveForNewWork(tx,capacity.id)),
+  {code:'CHARGER_CREDENTIAL_NOT_READY'});
+  const protectedChanges=await Promise.allSettled([
+    config.rotateCredential(adminId,capacity.id,oldestId,{}),
+    config.revokeCredential(adminId,capacity.id,oldestId),
+    config.decommissionCharger(adminId,capacity.id),
+  ]);
+  assert.equal(protectedChanges.filter(result=>result.status==='rejected'&&
+    (result.reason as {code?:string}).code==='CHARGER_ACTIVE_SESSIONS').length,3);
+  await assert.rejects(gateway.sendCommand(capacity.id,'1.6J','Reset',{type:'Soft'}),
+    /credential/i);
+  await owner.query("UPDATE charging_sessions SET status='COMPLETED' WHERE id=$1",[recoverySession]);
+  await owner.query(`INSERT INTO charging_sessions(id,organization_id,user_id,station_id,
+    charging_device_id,evse_id,connector_id,status,start_source,started_at,start_meter_wh)
+    VALUES($1,$2,$3,$4,$5,$6,$7,'CHARGING','APP',now(),0)`,
+  [randomUUID(),organization,customer,station,capacity.id,recoveryEvse,recoveryConnector]);
+  const expiredClose=once(oldest,'close');
+  oldest.send(JSON.stringify([2,'post-recovery-heartbeat','Heartbeat',{}]));
+  assert.equal((await expiredClose)[0],1008);
+  await rejected(connect(capacityIdentity,'ocpp1.6',capacity.password),401);
+  // Multiple distinct chargers behind one NAT address must not share a tiny
+  // per-IP budget; each still passes the bounded hash/DB admission path.
+  for(let i=0;i<32;i++){
+    const name=`nat-${i}-${fixture}`;
+    const registered=await config.provisionCharger(adminId,{stationId:station,
+      identity:name,protocolVersion:'1.6J'});
+    await config.commissionCharger(adminId,registered.id);
+    const socket=await opened(connect(name,'ocpp1.6',registered.password));
+    socket.close();
+    await once(socket,'close');
+  }
   await rejected(connect('unknown-device','ocpp1.6'),401);
   await rejected(connect(identity16,'ocpp2.0.1'),400);
   await rejected(connect(identity16,'ocpp1.6','wrong-secret'),401);
 
   const v16 = await opened(connect(identity16,'ocpp1.6'));
-  const gateway = app.get(OcppGatewayService);
-  assert.throws(() => gateway.sendCommand(device16, '1.6J', 'Reset', { type: 'Soft' }),
-    /not ready/i);
+  await assert.rejects(gateway.sendCommand(device16, '1.6J', 'Reset', { type: 'Soft' }),
+    /not ready|credential/i);
   assert.equal(v16.protocol,'ocpp1.6');
   assert.equal((await exchange(v16,[2,'preboot','Heartbeat',{}]))[2],'ProtocolError');
   const boot16 = [2,'boot-16','BootNotification',{chargePointVendor:'Fixture',chargePointModel:'Model 16'}];
@@ -176,7 +316,7 @@ try {
   const rivalUrl = (await rivalApp.getUrl()).replace(/^http/, 'ws');
   const rival = new WebSocket(`${rivalUrl}/ocpp/${identity16}`, 'ocpp1.6', {
     headers: { authorization: 'Basic ' + Buffer.from(
-      `${identity16}:${process.env.OCPP_TEST_SECRET}`).toString('base64') },
+      `${identity16}:${fixtureSecret}`).toString('base64') },
   });
   const rivalClosed = once(rival, 'close');
   await opened(rival);
@@ -702,9 +842,9 @@ try {
   assert.equal(command201[3].type,'OnIdle');
   v201.send(JSON.stringify([3,command201[1],{status:'Scheduled'}]));
   assert.deepEqual(await accepted201,{status:'Scheduled'});
-  assert.throws(() => gateway.sendCommand(device201,'2.0.1','RemoteStartTransaction',{}),
+  await assert.rejects(gateway.sendCommand(device201,'2.0.1','RemoteStartTransaction',{}),
     /not permitted/i);
-  assert.throws(() => gateway.sendCommand(device201,'2.0.1','Reset',{type:'Soft'}),
+  await assert.rejects(gateway.sendCommand(device201,'2.0.1','Reset',{type:'Soft'}),
     /schema/i);
 
   // Timeouts leave the physical outcome unknown; a bounded late reply is ignored.

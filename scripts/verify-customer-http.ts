@@ -120,6 +120,7 @@ await owner.query(`INSERT INTO qr_codes(id,organization_id,station_id,public_cod
 process.env.DATABASE_URL = appUrl.toString();
 process.env.AUTH_SIGNING_KEY_BASE64 = randomBytes(32).toString('base64');
 process.env.OTP_HASH_KEY_BASE64 = randomBytes(32).toString('base64');
+process.env.OCPP_PUBLIC_WSS_BASE_URL='wss://ocpp-fixture.example.test';
 const { AppModule } = await import('../dist/app.module.js');
 const { OTP_DELIVERY } = await import('../dist/modules/auth/auth.service.js');
 const { PrismaService } = await import('../dist/database/prisma.service.js');
@@ -791,7 +792,7 @@ try {
       payload:{startsAt:'2030-01-01T00:00:00Z',endsAt:'2030-01-02T00:00:00Z',reason:null},table:'station_closures'},
     {path:'/admin/chargers',route:'/admin/chargers',
       payload:{stationId:near,identity:'null-model-fixture',protocolVersion:'1.6J',
-        credentialEnvKey:'TEST_CHARGER_SECRET',manufacturer:null},table:'charging_devices'},
+        manufacturer:null},table:'charging_devices'},
     {path:'/admin/qr',route:'/admin/qr',
       payload:{stationId:near,evseId:null},table:'qr_codes'},
     {path:'/admin/tariffs/assignments',route:'/admin/tariffs/assignments',
@@ -882,18 +883,33 @@ try {
     adminToken)).statusCode,201);
   await markAdminMutation('POST /api/v1/admin/stations/{id}/closures',
     'ADMIN_STATION_CLOSURE',configuredStationId);
-  const credentialKey='SQA_CHARGER_SECRET';
-  process.env[credentialKey]=randomBytes(32).toString('hex');
-  delete process.env.SQA_MISSING_SECRET;
   const chargerPayload={stationId:configuredStationId,identity:`sqa-charger-${id()}`,
-    protocolVersion:'1.6J',credentialEnvKey:credentialKey};
+    protocolVersion:'1.6J'};
   await deniedWithoutEffects('POST','/admin/chargers',
-    {...chargerPayload,credentialEnvKey:'SQA_MISSING_SECRET'},adminToken,503,
+    {...chargerPayload,credentialEnvKey:'SQA_MISSING_SECRET'},adminToken,400,
     'SELECT id FROM charging_devices WHERE station_id=$1',[configuredStationId],
-    '/admin/chargers','Missing charger credential cannot provision hardware');
+    '/admin/chargers','Application secret references cannot provision hardware');
   const configuredCharger=await call('POST','/admin/chargers',chargerPayload,adminToken);
   assert.equal(configuredCharger.statusCode,201,configuredCharger.body);
   const configuredChargerId=configuredCharger.json().data.id as string;
+  const generatedPassword=configuredCharger.json().data.password as string;
+  assert.match(generatedPassword,/^[A-Za-z0-9_-]{43}$/);
+  assert.equal(configuredCharger.json().data.wssUrl,
+    `wss://ocpp-fixture.example.test/ocpp/${chargerPayload.identity}`);
+  const storedCredential=await owner.query('SELECT secret_reference FROM charger_credentials WHERE charging_device_id=$1',
+    [configuredChargerId]);
+  assert.equal(storedCredential.rows.length,1);
+  assert.match(storedCredential.rows[0].secret_reference,/^scrypt:v1:/);
+  assert.equal(storedCredential.rows[0].secret_reference.includes(generatedPassword),false);
+  assert.equal((await call('POST','/admin/chargers',chargerPayload,adminToken)).statusCode,409);
+  const initialCredentials=await call('GET',`/admin/chargers/${configuredChargerId}/credentials`,
+    undefined,adminToken);
+  assert.equal(initialCredentials.statusCode,200);
+  assert.equal(initialCredentials.body.includes(generatedPassword),false);
+  assert.equal(initialCredentials.body.includes('scrypt:v1:'),false);
+  authorizedProof.set('GET /api/v1/admin/chargers/{id}/credentials',
+    'Super Admin reads credential metadata without password or hash');
+  const initialCredentialId=initialCredentials.json().data[0].id as string;
   await assertAdminAudit('ADMIN_CHARGER_PROVISIONED',configuredChargerId);
   authorizedProof.set('POST /api/v1/admin/chargers',
     'Super Admin provisions registered charger with attributed audit row');
@@ -906,6 +922,36 @@ try {
   assert.equal((await call('POST',`/admin/chargers/${configuredChargerId}/commission`,
     undefined,adminToken)).json().data.commissioned,true);
   await assertAdminAudit('ADMIN_CHARGER_COMMISSIONED',configuredChargerId);
+  const rotatedCredential=await call('POST',
+    `/admin/chargers/${configuredChargerId}/credentials/${initialCredentialId}/rotate`,{},adminToken);
+  assert.equal(rotatedCredential.statusCode,201,rotatedCredential.body);
+  assert.notEqual(rotatedCredential.json().data.password,generatedPassword);
+  assert.equal((await owner.query('SELECT revoked_at IS NOT NULL AS revoked FROM charger_credentials WHERE id=$1',
+    [initialCredentialId])).rows[0].revoked,true);
+  const replacementId=rotatedCredential.json().data.id as string;
+  await markAdminMutation('POST /api/v1/admin/chargers/{id}/credentials/{credentialId}/rotate',
+    'ADMIN_CHARGER_CREDENTIAL_ROTATED',configuredChargerId);
+  assert.equal((await call('POST',`/admin/chargers/${configuredChargerId}/credentials/${replacementId}/revoke`,
+    undefined,adminToken)).statusCode,201);
+  await markAdminMutation('POST /api/v1/admin/chargers/{id}/credentials/{credentialId}/revoke',
+    'ADMIN_CHARGER_CREDENTIAL_REVOKED',configuredChargerId);
+  assert.equal((await call('POST',`/admin/chargers/${configuredChargerId}/commission`,
+    undefined,adminToken)).statusCode,409);
+  const supplied=await call('POST',`/admin/chargers/${configuredChargerId}/credentials`,
+    {password:'fixture-new-device-password-12345'},adminToken);
+  assert.equal(supplied.statusCode,201);
+  assert.equal('password' in supplied.json().data,false);
+  await markAdminMutation('POST /api/v1/admin/chargers/{id}/credentials',
+    'ADMIN_CHARGER_CREDENTIAL_CREATED',configuredChargerId);
+  const existingDeviceCredential=await call('POST',`/admin/chargers/${d1}/credentials`,{},adminToken);
+  assert.equal(existingDeviceCredential.statusCode,201);
+  assert.equal((await call('GET',`/admin/chargers/${d1}/credentials`,undefined,t1)).statusCode,403);
+  assert.equal((await call('POST',`/admin/chargers/${d1}/credentials/${existingDeviceCredential.json().data.id}/revoke`,
+    undefined,adminToken)).statusCode,409);
+  assert.equal((await call('POST',`/admin/chargers/${d1}/decommission`,
+    undefined,adminToken)).statusCode,409);
+  assert.equal((await call('POST',`/admin/chargers/${configuredChargerId}/commission`,
+    undefined,adminToken)).statusCode,201);
   authorizedProof.set('POST /api/v1/admin/chargers/{id}/commission',
     'Approved charger commission persists and writes one attributed audit row');
   assert.equal((await call('POST',`/admin/chargers/${configuredChargerId}/capabilities`,
@@ -1131,6 +1177,24 @@ try {
   assert.equal((await owner.query('SELECT status FROM qr_codes WHERE id=$1',[raceQrId])).rows[0].status,
     'REVOKED');
   assert.equal((await call('GET',`/stations/${configuredStationId}`)).statusCode,404);
+  const heldReservation=id();
+  await owner.query(`INSERT INTO reservations(id,organization_id,user_id,station_id,
+    charging_device_id,evse_id,connector_id,reservation_code,status,starts_at,
+    ends_at,policy_snapshot,currency) VALUES($1,$2,$3,$4,$5,$6,$7,$8,
+    'PENDING',now()+interval '2 hours',now()+interval '3 hours','{}','INR')`,
+  [heldReservation,newOrgId,u1,configuredStationId,configuredChargerId,
+    configuredEvseId,configuredConnector.json().data.id,`held-${heldReservation.slice(0,24)}`]);
+  const blockedDecommission=await call('POST',
+    `/admin/chargers/${configuredChargerId}/decommission`,undefined,adminToken);
+  assert.equal(blockedDecommission.statusCode,409);
+  assert.equal(blockedDecommission.json().error.code,'CHARGER_ACTIVE_RESERVATIONS');
+  assert.equal((await call('POST',`/admin/chargers/${configuredChargerId}/credentials/${supplied.json().data.id}/revoke`,
+    undefined,adminToken)).statusCode,409);
+  await owner.query("UPDATE reservations SET status='CANCELLED' WHERE id=$1",[heldReservation]);
+  assert.equal((await call('POST',`/admin/chargers/${configuredChargerId}/decommission`,
+    undefined,adminToken)).statusCode,201);
+  await markAdminMutation('POST /api/v1/admin/chargers/{id}/decommission',
+    'ADMIN_CHARGER_DECOMMISSIONED',configuredChargerId);
   const publishOrg=await call('PATCH',`/admin/organizations/${newOrgId}/settings`,
     {publicStationListing:true,reservationEnabled:false,walletEnabled:false},adminToken);
   assert.equal(publishOrg.statusCode,200,publishOrg.body);
@@ -1141,7 +1205,6 @@ try {
     {publicStationListing:false,reservationEnabled:false,walletEnabled:false},
     adminToken)).statusCode,200);
   assert.equal((await call('GET',`/stations/${configuredStationId}`)).statusCode,404);
-  delete process.env[credentialKey];
   assert.equal((await call('GET','/stations/favorites')).statusCode,401);
   assert.equal((await call('POST',`/stations/${near}/favorite`)).statusCode,401);
   const badVehicle = await call('POST','/vehicles',{ brand:'',model:'X' },t1);
@@ -1543,6 +1606,10 @@ try {
       'PATCH /api/v1/admin/stations/{id}/status',
       'PATCH /api/v1/admin/stations/{id}/reservation-policy',
       'POST /api/v1/admin/chargers/{id}/commission',
+      'POST /api/v1/admin/chargers/{id}/credentials',
+      'POST /api/v1/admin/chargers/{id}/credentials/{credentialId}/rotate',
+      'POST /api/v1/admin/chargers/{id}/credentials/{credentialId}/revoke',
+      'POST /api/v1/admin/chargers/{id}/decommission',
       'POST /api/v1/admin/chargers/{id}/capabilities',
       'POST /api/v1/admin/chargers/{id}/evses',
       'POST /api/v1/admin/chargers/{id}/connectors',

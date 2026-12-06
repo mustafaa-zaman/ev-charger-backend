@@ -5,21 +5,57 @@ import type { ChargerIdentity } from './ocpp.types.js';
 import type { StatusEvidence } from './status-evidence.js';
 import { InvalidStatusEvidenceError } from './status-evidence.js';
 import { sanitizedOcppAudit } from './ocpp-audit.js';
+import { MAX_ACTIVE_CHARGER_CREDENTIALS } from './charger-password.js';
+
+const ACTIVE_EVIDENCE_GRACE_MS=24*60*60*1000;
 
 @Injectable()
 export class OcppDeviceRepository {
   constructor(private readonly prisma: PrismaService) {}
 
   findRegistered(chargePointIdentity: string) {
+    const now=new Date();
     return this.prisma.withPlatformTransaction((tx) => tx.chargingDevice.findUnique({
       where: { charge_point_identity: chargePointIdentity },
       select: { id: true, organization_id: true, protocol_version: true, security_profile: true,
         commissioned_at: true, station: { select: { status: true,
           organization: { select: { status: true } } } },
-        charger_credentials: { select: { credential_type: true, secret_reference: true,
-          valid_from: true, valid_until: true, revoked_at: true } },
+        charger_credentials: { where:{credential_type:'BASIC_AUTH',revoked_at:null,
+          OR:[{valid_from:null},{valid_from:{lte:now}}],
+          AND:[{OR:[{valid_until:null},{valid_until:{gt:now}}]}]},
+          orderBy:{created_at:'desc'},take:MAX_ACTIVE_CHARGER_CREDENTIALS+1,
+          select: { id:true,credential_type: true, secret_reference: true,
+            valid_from: true, valid_until: true, revoked_at: true } },
       },
     }));
+  }
+
+  async connectionAuthorized(deviceId:string,credentialId:string,
+    allowEvidenceRecovery=false):Promise<boolean>{
+    return this.prisma.withPlatformTransaction(async tx=>{
+      const device=await tx.chargingDevice.findUnique({where:{id:deviceId},select:{
+        commissioned_at:true,security_profile:true,
+        station:{select:{status:true,organization:{select:{status:true}}}}}});
+      if(!device?.commissioned_at||device.security_profile!==2||
+        device.station.status!=='ACTIVE'||device.station.organization.status!=='ACTIVE')return false;
+      const credential=await tx.chargerCredential.findFirst({where:{id:credentialId,
+        charging_device_id:deviceId,credential_type:'BASIC_AUTH',revoked_at:null,
+        OR:[{valid_from:null},{valid_from:{lte:new Date()}}]},
+        select:{id:true,valid_until:true}});
+      if(!credential)return false;
+      if(!credential.valid_until||credential.valid_until>new Date())return true;
+      if(!allowEvidenceRecovery||Date.now()-credential.valid_until.getTime()>ACTIVE_EVIDENCE_GRACE_MS)
+        return false;
+      const [sessions,reservations]=await Promise.all([
+        tx.chargingSession.count({where:{charging_device_id:deviceId,
+          status:{in:['PENDING','START_REQUESTED','CHARGING','STOP_REQUESTED']},
+          created_at:{lte:credential.valid_until}}}),
+        tx.reservation.count({where:{charging_device_id:deviceId,
+          status:{in:['PENDING','CONFIRMED','ACTIVE']},
+          created_at:{lte:credential.valid_until}}}),
+      ]);
+      return sessions>0||reservations>0;
+    });
   }
 
   async markConnected(id: string): Promise<void> {

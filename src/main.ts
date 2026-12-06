@@ -15,7 +15,10 @@ import { OcppGatewayService } from './modules/ocpp/ocpp-gateway.service.js';
 async function bootstrap(): Promise<void> {
   const app = await NestFactory.create<NestFastifyApplication>(
     AppModule,
-    new FastifyAdapter({ logger: true, trustProxy: false,
+    new FastifyAdapter({ logger: { redact: {
+      paths:['req.headers.authorization','req.headers.cookie','req.body.password',
+        'res.body.password','response.body.password'],censor:'[Redacted]',
+    } }, trustProxy: false,
       ...(env.TLS_CERT_PATH && env.TLS_KEY_PATH ? { https: {
         cert: readFileSync(env.TLS_CERT_PATH), key: readFileSync(env.TLS_KEY_PATH),
       } } : {}) }),

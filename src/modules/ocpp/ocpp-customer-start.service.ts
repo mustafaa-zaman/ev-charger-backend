@@ -9,6 +9,8 @@ import { decideChargingTransition } from '../charging/lifecycle.js';
 import { findRelevantChargingReservations } from '../reservations/charging-reservation-lookup.js';
 import { effectiveReservationPolicy } from '../reservations/reservations.service.js';
 import { vehicleConnectorMatches } from '../vehicles/vehicle-compatibility.js';
+import { lockDeviceLifecycle } from './device-lifecycle-lock.js';
+import { OcppAdmissionState } from './ocpp-admission-state.js';
 
 /**
  * Deferred charging: capture an immutable tariff when creating the session,
@@ -18,7 +20,8 @@ import { vehicleConnectorMatches } from '../vehicles/vehicle-compatibility.js';
 @Injectable()
 export class OcppCustomerStartService {
   constructor(private readonly prisma: PrismaService,
-    private readonly tariffs: ChargingTariffSnapshotService) {}
+    private readonly tariffs: ChargingTariffSnapshotService,
+    private readonly admission: OcppAdmissionState) {}
 
   async requestStart(userId: string, input: {
     connectorId: string; vehicleId?: string; idempotencyKey: string;
@@ -46,6 +49,7 @@ export class OcppCustomerStartService {
         },
       });
       if (!connector) throw new ApiException('CONNECTOR_NOT_FOUND','Connector not found',404);
+      await lockDeviceLifecycle(tx,connector.charging_device_id);
       await tx.$queryRaw`SELECT id FROM connectors WHERE id=${connector.id}::uuid FOR UPDATE`;
       const previous = await tx.chargerCommand.findFirst({
         where:{charging_device_id:connector.charging_device_id,idempotency_key:scopedKey},
@@ -183,6 +187,7 @@ export class OcppCustomerStartService {
       if (version==='2.0.1' && !connector.evse.evse_numeric_id) {
         throw new ApiException('EVSE_NOT_CONFIGURED','OCPP 2.0.1 EVSE ID missing',409);
       }
+      await this.admission.assertActiveForNewWork(tx,connector.charging_device_id);
       const sessionId=randomUUID(), commandId=randomUUID();
       const authorizationId=randomUUID();
       let tokenId:string=randomUUID(),token=randomBytes(10).toString('hex');
