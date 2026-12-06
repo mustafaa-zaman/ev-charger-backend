@@ -96,6 +96,12 @@ try {
   const loginResponse = openApi.paths['/api/v1/auth/otp/verify']?.post?.responses?.['200'];
   assert.ok(loginResponse && 'content' in loginResponse);
   assert.ok(openApi.paths['/api/v1/users/me/sessions']?.get?.responses?.['200']);
+  const meSchema=openApi.components?.schemas?.UserMeResponseDto as
+    {properties?:Record<string,unknown>}|undefined;
+  assert.ok(meSchema?.properties?.roles);
+  const patchSchema=openApi.components?.schemas?.UserProfileResponseDto as
+    {properties?:Record<string,unknown>}|undefined;
+  assert.equal(patchSchema?.properties?.roles,undefined);
   assert.ok(openApi.components?.schemas?.AuthTokensDto);
   assert.ok(openApi.components?.schemas?.ApiErrorResponseDto);
   const requested = await call('POST', '/auth/otp/request', {
@@ -145,7 +151,9 @@ try {
   })).statusCode,401);
   assert.deepEqual(await databaseDigest(),beforeOtpReplay,
     'Consumed OTP replay changed database state');
-  assert.equal((await call('GET', '/users/me', undefined, accessToken)).json().data.email, 'http-test@example.com');
+  const ownProfile=(await call('GET', '/users/me', undefined, accessToken)).json().data;
+  assert.equal(ownProfile.email, 'http-test@example.com');
+  assert.deepEqual(ownProfile.roles,[]);
   const updated = await call('PATCH', '/users/me', { firstName: 'Updated' }, accessToken);
   assert.equal(updated.statusCode, 200, updated.body);
   assert.equal(updated.json().data.firstName, 'Updated');
