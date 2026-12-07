@@ -68,6 +68,8 @@ jobs:
       - run: node --import tsx --test tests/charging-billing.test.ts
       - run: npm run test:ocpp-schema
       - run: npm run test:ocpp-adapters
+      - run: node --import tsx --test tests/connector-start-eligibility.test.ts
+      - run: node --import tsx --test tests/evse-status-projection.test.ts
       - run: node --import tsx --test tests/charger-password.test.ts
       - run: node --import tsx --test tests/ocpp16-transaction-id.test.ts
       - run: node --import tsx --test tests/reservation-weekday.test.ts

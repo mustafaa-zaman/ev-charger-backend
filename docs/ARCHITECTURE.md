@@ -1,6 +1,6 @@
 # EV Charging Platform — Backend Architecture
 
-**Status:** Backend foundation, Auth/User, customer Vehicle, Station, financial read, support, review, promotion, history/SSE and platform Super Admin oversight HTTP APIs, database schema and charging contract/simulator are implemented. Authenticated OCPP 1.6J/2.0.1 WebSocket transport handles Boot, Heartbeat and connector StatusNotification with version-specific schema validation. Google is the only enabled social provider; Apple/Facebook, operator dashboards, real charging control, payment collection, remaining OCPP workflows and OCPI remain future work.
+**Status:** Backend foundation, Auth/User, customer Vehicle, Station, financial read, support, review, promotion, history/SSE and platform Super Admin oversight HTTP APIs are implemented. Authenticated OCPP 1.6J/2.0.1 WebSocket transport, charger provisioning, status/transaction evidence, customer start/stop, durable command outbox and deferred billing are implemented; physical charger interoperability still requires supervised validation. Google is the only enabled social provider; Apple/Facebook, operator dashboards, payment collection and OCPI remain future work.
 **Related:** [Project requirements](PROJECT-DETAILS.md), [database](DATABASE.md), [rules](RULES.md), [safety](SAFETY.md).
 
 ## Product and ownership model
@@ -83,14 +83,16 @@ Modules expose explicit business interfaces. Transactions enforce cross-module i
 1. App sends current or manually chosen coordinates, bounded radius and filters. It need not save a live location in a user profile.
 2. API uses PostGIS ST_DWithin on stations.location with a GiST index; filters eligible public/active stations and optional country, connector and power criteria.
 3. The station list returns one marker per station and geographic distance; separate details, connector, availability and tariff endpoints return their respective data.
-4. Availability uses stored connector/device state and five-minute heartbeat/status freshness; stale or unknown readings are UNKNOWN. The tariff endpoint returns actual currently valid public unit components and effective configured organization/platform rates without inventing a price estimate. New charging uses connector, EVSE, station, organization default, then matching platform country/currency pricing. Nullable organization overrides inherit dynamically; immutable session snapshots preserve historical amounts.
+4. Availability uses stored connector/EVSE state, a recent device heartbeat, and accepted connector status received on the current WebSocket connection. Charger timestamps order physical status against transaction end; server receipt time establishes connection freshness despite charger clock skew. An out-of-order or replayed status cannot refresh the accepted connector state. Unknown status and controller faults block new starts. The tariff endpoint returns actual currently valid public unit components and effective configured organization/platform rates without inventing a price estimate. New charging uses connector, EVSE, station, organization default, then matching platform country/currency pricing. Nullable organization overrides inherit dynamically; immutable session snapshots preserve historical amounts.
 5. App requests station details and directions separately. Road distance/time require a routing provider.
 
 The station_availability read model is deferred until measured map-query cost justifies it.
 
 ### Direct OCPP charging
 
-The protocol-neutral command/evidence boundary and state transitions are defined in [CHARGING-CONTRACT.md](CHARGING-CONTRACT.md). Customer charging APIs will call the charging service, which can dispatch to the simulator or a version-specific OCPP adapter without changing the customer route contract.
+The protocol-neutral command/evidence boundary and state transitions are defined in [CHARGING-CONTRACT.md](CHARGING-CONTRACT.md). Customer charging APIs call the charging service, which dispatches through the simulator or version-specific OCPP adapter without changing the customer route contract.
+
+The isolated OCPP 1.6J multi-EVSE simulator topology models separate Admin API EVSE/connector rows on one charger. OCPP 1.6J StatusNotification itself carries only a charger-wide connectorId, so real hardware must use unambiguous connector numbers; the simulator's EVSE labels do not imply that a physical 1.6J charger transmits EVSE IDs.
 
 Scan QR or select resource -> validate user, station, connector, capability, tariff, reservation and funding rule -> create authorization, pending session and durable outbox event in one DB transaction -> route version-specific command to the authenticated charger -> record command acknowledgement -> wait for charger transaction evidence -> enter CHARGING -> ingest timestamped meter values -> receive final transaction/meter evidence -> enter COMPLETED -> calculate from immutable tariff snapshot -> capture/debit once -> allocate settled funds to invoice -> notify customer.
 

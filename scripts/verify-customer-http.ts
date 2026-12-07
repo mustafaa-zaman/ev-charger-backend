@@ -58,8 +58,11 @@ for (const [sid,oid,name,city,lat,lon,isPublic] of [
     VALUES ($1,$2,$3,$4,'Test Street',$5,'IN',$6,$7,'Asia/Kolkata','ACTIVE','24_HOURS',$8)`,
     [sid,oid,name,name.toLowerCase().replaceAll(' ','-'),city,lat,lon,isPublic]);
 }
-await owner.query(`INSERT INTO charging_devices(id,organization_id,station_id,protocol_version,charge_point_identity,connection_status,last_heartbeat_at)
-  VALUES ($1,$2,$3,'1.6J','fixture-fresh','CONNECTED',now()),($4,$2,$3,'1.6J','fixture-stale','CONNECTED',now()-interval '1 hour')`,[d1,org,near,d2]);
+await owner.query(`INSERT INTO charging_devices(id,organization_id,station_id,protocol_version,
+  charge_point_identity,connection_status,last_connected_at,last_heartbeat_at)
+  VALUES ($1,$2,$3,'1.6J','fixture-fresh','CONNECTED',now()-interval '1 minute',now()),
+    ($4,$2,$3,'1.6J','fixture-stale','CONNECTED',now()-interval '2 hours',
+      now()-interval '1 hour')`,[d1,org,near,d2]);
 await owner.query(`INSERT INTO charging_devices(id,organization_id,station_id,protocol_version,charge_point_identity,connection_status)
   VALUES ($1,$2,$3,'1.6J','fixture-private','DISCONNECTED')`,[privateDevice,org,privateStation]);
 for (const [eid,did] of [[e1,d1],[e2,d2]]) await owner.query(`INSERT INTO evses(id,organization_id,station_id,charging_device_id,evse_uid,status)
@@ -404,7 +407,7 @@ try {
   negativeProof.set('GET /api/v1/stations/nearby',
     'Out-of-range latitude rejected before spatial query');
   assert.equal((await call('GET','/stations?q=Delhi&connectorStandard=CCS2&minPowerKw=40')).json().meta.total,1);
-  assert.equal((await call('GET','/stations?availability=AVAILABLE')).json().meta.total,1);
+  assert.equal((await call('GET','/stations?availability=AVAILABLE')).json().meta.total,0);
   assert.equal((await call('GET','/stations?availability=INVALID')).statusCode,400);
   const injectionSearch = await call('GET',`/stations?q=${encodeURIComponent("' OR 1=1 --")}`);
   assert.equal(injectionSearch.statusCode,200,injectionSearch.body);
@@ -443,10 +446,11 @@ try {
   negativeProof.set('GET /api/v1/chargers/{id}/status','Private-station charger status is hidden');
   assert.equal((await call('GET',`/chargers/${id()}/status`)).statusCode,404);
   const availability = await call('GET',`/stations/${near}/availability`);
-  assert.equal(availability.json().data.available,1);
+  assert.equal(availability.json().data.available,0);
   assert.equal(availability.json().data.unknown,1);
+  assert.equal(availability.json().data.charging,1);
   authorizedProof.set('GET /api/v1/stations/{id}/availability',
-    'Available and stale UNKNOWN counts from persisted evidence');
+    'Active charging and stale UNKNOWN counts from persisted evidence');
   const tariffRead = await call('GET',`/stations/${near}/tariffs`);
   assert.equal(tariffRead.statusCode,200,tariffRead.body);
   assert.equal(tariffRead.json().data.length,1);

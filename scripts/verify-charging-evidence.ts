@@ -171,8 +171,15 @@ try {
     const tokenHash=createHash('sha256').update(token).digest('hex');
     const tokenId=randomUUID(), authId=randomUUID(), commandSession=randomUUID();
     await owner.query(`UPDATE charging_devices SET commissioned_at=now(),security_profile=2,
-      protocol_version='1.6J',last_heartbeat_at=now(),connection_status='CONNECTED' WHERE id=$1`,
+      protocol_version='1.6J',last_heartbeat_at=now(),last_connected_at=now()-interval '10 seconds',
+      connection_status='CONNECTED' WHERE id=$1`,
       [ids.device]);
+    const {OcppDeviceRepository}=await import('../dist/modules/ocpp/ocpp-device.repository.js');
+    const statusRepository=new OcppDeviceRepository(prisma);
+    await statusRepository.recordStatus({id:ids.device,
+      organizationId:ids.org,version:'1.6J',protocol:'ocpp1.6'},
+    'charging-fixture-available',{connectorId:1,status:'Available',errorCode:'NoError'},
+    {connectorNumber:1,status:'AVAILABLE',errorCode:null,info:null,reportedAt:new Date()});
     await owner.query(`INSERT INTO charger_capabilities(
       id,charging_device_id,capability_key,is_supported,verified_at)
       VALUES ($1,$2,'remoteStart',true,now())`,
@@ -280,8 +287,8 @@ try {
       VALUES ($1,$2,$3,$4,'free-evse-fixture',2,'AVAILABLE')`,
       [freeEvse,ids.org,ids.station,ids.device]);
     await owner.query(`INSERT INTO connectors(id,organization_id,station_id,
-      charging_device_id,evse_id,connector_number,connector_standard,power_type,current_status)
-      VALUES ($1,$2,$3,$4,$5,1,'IEC_62196_T2','AC_3_PHASE','AVAILABLE')`,
+      charging_device_id,evse_id,connector_number,connector_standard,power_type,current_status,last_status_at)
+      VALUES ($1,$2,$3,$4,$5,1,'IEC_62196_T2','AC_3_PHASE','AVAILABLE',now()-interval '5 seconds')`,
       [freeConnector,ids.org,ids.station,ids.device,freeEvse]);
     const chargingTariff=randomUUID(),chargingElement=randomUUID();
     await owner.query(`INSERT INTO tariffs(id,organization_id,name,currency,tariff_type,is_public,status)
@@ -394,11 +401,28 @@ try {
     assert.equal(customerStop.status,'STOP_REQUESTED');
     assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
       [initiated.sessionId])).rows[0].status,'STOP_REQUESTED');
+    const physicalStopAt=new Date();
     await store.ingest({sessionId:initiated.sessionId,port:freePort,
-      eventKey:'pilot-physical-end-1',occurredAt:new Date(),source:'OCPP_1_6J',
+      eventKey:'pilot-physical-end-1',occurredAt:physicalStopAt,source:'OCPP_1_6J',
       type:'TRANSACTION_ENDED',protocolTransactionId:'1002',meterWh:'1450'});
     assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
       [initiated.sessionId])).rows[0].status,'COMPLETED');
+    assert.equal((await owner.query('SELECT status FROM evses WHERE id=$1',
+      [freeEvse])).rows[0].status,'FINISHING');
+    await statusRepository.recordStatus({id:ids.device,organizationId:ids.org,
+      version:'1.6J',protocol:'ocpp1.6'},'delayed-pre-stop-available',
+    {connectorId:1,status:'Available',errorCode:'NoError'},
+    {evseNumericId:2,connectorNumber:1,status:'AVAILABLE',errorCode:null,
+      info:null,reportedAt:new Date(physicalStopAt.getTime()-1)});
+    assert.equal((await owner.query('SELECT status FROM evses WHERE id=$1',
+      [freeEvse])).rows[0].status,'FINISHING');
+    await statusRepository.recordStatus({id:ids.device,organizationId:ids.org,
+      version:'1.6J',protocol:'ocpp1.6'},'free-port-recovered',
+    {connectorId:1,status:'Available',errorCode:'NoError'},
+    {evseNumericId:2,connectorNumber:1,status:'AVAILABLE',errorCode:null,
+      info:null,reportedAt:new Date(physicalStopAt.getTime()+1)});
+    assert.equal((await owner.query('SELECT status FROM evses WHERE id=$1',
+      [freeEvse])).rows[0].status,'AVAILABLE');
     const { ChargingInvoiceAccrualService } =
       await import('../dist/modules/charging/charging-invoice-accrual.service.js');
     const accrual = new ChargingInvoiceAccrualService(prisma,new ChargingDraftInvoiceService(prisma));
@@ -453,6 +477,47 @@ try {
       WHERE s.id=$1`,[neverSent.sessionId])).rows[0];
     assert.equal(recovered.status,'FAILED');
     assert.equal(recovered.token_status,'REVOKED');
+
+    const faulted=await pilot.requestStart(ids.user,{
+      connectorId:freeConnector,idempotencyKey:'pilot-fault-before-send-123',
+    });
+    const beforeFaultDispatch=calls.length;
+    await statusRepository.recordStatus({id:ids.device,organizationId:ids.org,
+      version:'1.6J',protocol:'ocpp1.6'},'free-port-fault-before-dispatch',
+    {connectorId:1,status:'Faulted',errorCode:'GroundFailure'},
+    {evseNumericId:2,connectorNumber:1,status:'FAULTED',errorCode:'GroundFailure',
+      info:null,reportedAt:new Date()});
+    await outbox.dispatch(faulted.commandId);
+    assert.equal(calls.length,beforeFaultDispatch);
+    assert.deepEqual((await owner.query(`SELECT status,error_code FROM charger_commands
+      WHERE id=$1`,[faulted.commandId])).rows[0],{
+      status:'REJECTED',error_code:'COMMAND_PRECONDITION_CHANGED'});
+    await owner.query(`UPDATE charging_sessions SET updated_at=now()-interval '3 minutes'
+      WHERE id=$1`,[faulted.sessionId]);
+    assert.equal(await reconciliation.recoverNeverSent(),1);
+    await statusRepository.recordStatus({id:ids.device,organizationId:ids.org,
+      version:'1.6J',protocol:'ocpp1.6'},'free-port-fault-cleared',
+    {connectorId:1,status:'Available',errorCode:'NoError'},
+    {evseNumericId:2,connectorNumber:1,status:'AVAILABLE',errorCode:null,
+      info:null,reportedAt:new Date(Date.now()+1)});
+    console.log('PASS fault after start request blocks worker dispatch with proven-unsent recovery');
+
+    const suspended=await pilot.requestStart(ids.user,{
+      connectorId:freeConnector,idempotencyKey:'pilot-suspend-before-send-123'});
+    const beforeSuspendDispatch=calls.length;
+    await owner.query("UPDATE organizations SET status='SUSPENDED' WHERE id=$1",[ids.org]);
+    await outbox.dispatch(suspended.commandId);
+    assert.equal(calls.length,beforeSuspendDispatch);
+    assert.deepEqual((await owner.query(`SELECT status,error_code FROM charger_commands
+      WHERE id=$1`,[suspended.commandId])).rows[0],{
+      status:'REJECTED',error_code:'COMMAND_PRECONDITION_CHANGED'});
+    await assert.rejects(pilot.requestStart(ids.user,{
+      connectorId:freeConnector,idempotencyKey:'pilot-new-while-suspended-123'}));
+    await owner.query("UPDATE organizations SET status='ACTIVE' WHERE id=$1",[ids.org]);
+    await owner.query(`UPDATE charging_sessions SET updated_at=now()-interval '3 minutes'
+      WHERE id=$1`,[suspended.sessionId]);
+    assert.equal(await reconciliation.recoverNeverSent(),1);
+    console.log('PASS suspension prevents proven-unsent remote start dispatch');
 
     const ambiguous = await pilot.requestStart(ids.user,{
       connectorId:freeConnector,idempotencyKey:'pilot-ambiguous-outcome-123',
@@ -529,9 +594,32 @@ try {
     await store.ingest({sessionId:gapSession,port:gapPort,
       eventKey:'meterless-start-201',occurredAt:gapStart,source:'OCPP_2_0_1',
       type:'TRANSACTION_STARTED',protocolTransactionId:gapTx});
-    await store.ingest({sessionId:gapSession,port:gapPort,
-      eventKey:'meterless-end-201',occurredAt:gapEnd,source:'OCPP_2_0_1',
-      type:'TRANSACTION_ENDED',protocolTransactionId:gapTx});
+    // Model the database portion of a concurrent StatusNotification while its
+    // device/EVSE locks are held. Completion must see this newer connector
+    // evidence after the status transaction commits, never overwrite it.
+    const statusWriter=new pg.Client({connectionString:ownerUrl.toString()});
+    await statusWriter.connect();
+    try {
+      await statusWriter.query('BEGIN');
+      await statusWriter.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))',
+        [`device-lifecycle:${ids.device}`]);
+      await statusWriter.query('SELECT id FROM evses WHERE id=$1 FOR UPDATE',[gapEvse]);
+      await statusWriter.query(`UPDATE connectors SET current_status='AVAILABLE',
+        last_status_at=$2 WHERE id=$1`,[gapConnector,new Date(gapEnd.getTime()+1)]);
+      await statusWriter.query(`UPDATE evses SET status='CHARGING' WHERE id=$1`,[gapEvse]);
+      const ending=store.ingest({sessionId:gapSession,port:gapPort,
+        eventKey:'meterless-end-201',occurredAt:gapEnd,source:'OCPP_2_0_1',
+        type:'TRANSACTION_ENDED',protocolTransactionId:gapTx});
+      // A read-committed projection can race with an uncommitted status frame.
+      await new Promise(resolve=>setTimeout(resolve,150));
+      await statusWriter.query('COMMIT');
+      await ending;
+    } finally {
+      await statusWriter.query('ROLLBACK').catch(()=>{});
+      await statusWriter.end();
+    }
+    assert.equal((await owner.query('SELECT status FROM evses WHERE id=$1',
+      [gapEvse])).rows[0].status,'AVAILABLE');
     assert.equal(await rejected.recoverMissingMeters(),0);
     const { OcppOperationsService } =
       await import('../dist/modules/ocpp/ocpp-operations.service.js');
@@ -698,8 +786,8 @@ try {
       VALUES($1,$2,$3,$4,'http-evse-fixture',3,'AVAILABLE')`,
       [httpEvse,ids.org,ids.station,ids.device]);
     await owner.query(`INSERT INTO connectors(id,organization_id,station_id,
-      charging_device_id,evse_id,connector_number,connector_standard,power_type,current_status)
-      VALUES($1,$2,$3,$4,$5,1,'IEC_62196_T2','AC_3_PHASE','AVAILABLE')`,
+      charging_device_id,evse_id,connector_number,connector_standard,power_type,current_status,last_status_at)
+      VALUES($1,$2,$3,$4,$5,1,'IEC_62196_T2','AC_3_PHASE','AVAILABLE',now())`,
       [httpConnector,ids.org,ids.station,ids.device,httpEvse]);
     await owner.query('DELETE FROM tariff_assignments WHERE tariff_id=$1',[chargingTariff]);
     const missingPrice=()=>prisma.withPlatformTransaction(tx=>

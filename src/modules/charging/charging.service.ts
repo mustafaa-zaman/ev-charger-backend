@@ -9,6 +9,7 @@ import { PrismaService } from '../../database/prisma.service.js';
 import type { ChargingListQueryDto } from './charging.dto.js';
 import { AuthService } from '../auth/auth.service.js';
 import { ChargingTariffSnapshotService } from './charging-tariff-snapshot.service.js';
+import { connectorStartEligible } from '../ocpp/connector-start-eligibility.js';
 
 const sessionSelect = { id: true, station_id: true, connector_id: true,
   vehicle_id: true, status: true, started_at: true, stopped_at: true,
@@ -76,7 +77,8 @@ export class ChargingService {
           ...(qr.connector_id ? { id: qr.connector_id } : {}),
         },
         select: { id: true, evse_id: true, charging_device_id: true,
-          current_status: true, evse: { select: { status: true } } },
+          current_status: true,last_status_at:true,connector_number:true,
+          evse: { select: { status: true,evse_numeric_id:true } } },
         orderBy: [{ evse_id: 'asc' }, { connector_number: 'asc' }],
       });
 
@@ -86,6 +88,7 @@ export class ChargingService {
           tx.chargingDevice.findUnique({ where: { id: port.charging_device_id },
             select: { commissioned_at: true, security_profile: true,
               connection_status: true, last_heartbeat_at: true, protocol_version: true,
+              last_connected_at:true,
               charger_capabilities: { where: {
                 capability_key: 'remoteStart', is_supported: true,
                 verified_at: { not: null } }, select: { id: true } },
@@ -127,9 +130,8 @@ export class ChargingService {
           continue;
         }
 
-        const allowedStates = booked ? ['AVAILABLE', 'RESERVED'] : ['AVAILABLE'];
-        if (!allowedStates.includes(port.current_status) ||
-          !allowedStates.includes(port.evse.status)) continue;
+        if (!await connectorStartEligible(tx,port,device.protocol_version,
+          !!booked,device.last_connected_at)) continue;
 
         if (booked) {
           const snapshot = booked.policy_snapshot as { chargingTokenId?: string };

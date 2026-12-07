@@ -8,6 +8,7 @@ import { paginated } from '../../common/api-response.js';
 import { PrismaService } from '../../database/prisma.service.js';
 import { lockDeviceLifecycle } from '../ocpp/device-lifecycle-lock.js';
 import { OcppAdmissionState } from '../ocpp/ocpp-admission-state.js';
+import { connectorHardwareEvidenceSafe } from '../ocpp/connector-start-eligibility.js';
 import type { ReservationListQueryDto } from './reservations.dto.js';
 import { vehicleConnectorMatches } from '../vehicles/vehicle-compatibility.js';
 import { organizationBillingSettings } from '../charging/billing-settings.js';
@@ -127,11 +128,13 @@ export class ReservationsService {
       const ports=await tx.evse.findMany({where:{station_id:stationId,
         status:{in:['AVAILABLE',...PHYSICALLY_BUSY]}},
         include:{charging_device:{select:{protocol_version:true,commissioned_at:true,
-          connection_status:true,last_heartbeat_at:true,security_profile:true,
+          connection_status:true,last_heartbeat_at:true,last_connected_at:true,
+          security_profile:true,
           charger_capabilities:{where:{capability_key:{in:['reserveNow','cancelReservation']},
             is_supported:true,verified_at:{not:null}},select:{capability_key:true}}}},
           connectors:{where:{current_status:{in:['AVAILABLE',...PHYSICALLY_BUSY]}},
-            select:{id:true,current_status:true},orderBy:{connector_number:'asc'}},
+            select:{id:true,connector_number:true,current_status:true,last_status_at:true},
+            orderBy:{connector_number:'asc'}},
         }});
       const valid=ports.filter(p=>p.charging_device.commissioned_at&&
         p.charging_device.security_profile===2&&
@@ -143,6 +146,18 @@ export class ReservationsService {
           p.charging_device.charger_capabilities.some(x=>x.capability_key===k))&&
         p.connectors.length);
       if(!valid.length)return {stationId,reservable:false,
+        reasonCode:'HARDWARE_RESERVATION_UNAVAILABLE',slots:[]};
+      const controllerCache=new Map<string,Promise<boolean>>();
+      const safePorts=await Promise.all(valid.map(async port=>({
+        ...port,connectors:(await Promise.all(port.connectors.map(async connector=>
+          await connectorHardwareEvidenceSafe(tx,{
+            ...connector,charging_device_id:port.charging_device_id,
+            evse:{status:port.status},
+          },port.charging_device.protocol_version,
+          port.charging_device.last_connected_at,controllerCache)?connector:null)))
+          .filter((connector):connector is typeof port.connectors[number]=>connector!==null),
+      })));
+      if(!safePorts.some(port=>port.connectors.length))return {stationId,reservable:false,
         reasonCode:'HARDWARE_RESERVATION_UNAVAILABLE',slots:[]};
       const anchor=Date.parse(calendarDate+'T00:00:00Z');
       const lower=new Date(anchor-36*3600000),upper=new Date(anchor+60*3600000);
@@ -171,7 +186,7 @@ export class ReservationsService {
           local.minute%policy.slot_minutes!==0||
           !operating(station.opening_type,hours,at,end,station.timezone)||
           closures.some(c=>c.starts_at<end&&c.ends_at>at))continue;
-        for(const port of valid){
+        for(const port of safePorts){
           if(bookings.some(b=>b.evse_id===port.id&&b.starts_at<end&&b.ends_at>at))continue;
           const ongoing=charging.filter(c=>c.evse_id===port.id);
           const uncertainEnd=ongoing.length>0;
@@ -212,13 +227,18 @@ export class ReservationsService {
     return this.prisma.withPlatformTransaction(async tx=>{
       const user=await tx.user.findUnique({where:{id:userId},select:{status:true}});
       if(user?.status!=='ACTIVE')throw new ApiException('USER_INACTIVE','User inactive',403);
-      const evse=await tx.evse.findUnique({where:{id:input.evseId},select:{
+      let evse=await tx.evse.findUnique({where:{id:input.evseId},select:{
         id:true,organization_id:true,station_id:true,charging_device_id:true,
         evse_numeric_id:true,status:true,
         charging_device:{select:{protocol_version:true}}}});
       if(!evse)throw new ApiException('EVSE_NOT_FOUND','EVSE unavailable',404);
       await lockDeviceLifecycle(tx,evse.charging_device_id);
       await tx.$queryRaw`SELECT id FROM evses WHERE id=${input.evseId}::uuid FOR UPDATE`;
+      evse=await tx.evse.findUnique({where:{id:input.evseId},select:{
+        id:true,organization_id:true,station_id:true,charging_device_id:true,
+        evse_numeric_id:true,status:true,
+        charging_device:{select:{protocol_version:true}}}});
+      if(!evse)throw new ApiException('EVSE_NOT_FOUND','EVSE unavailable',404);
       const previous=await tx.reservation.findUnique({where:{reservation_code:code}});
       if(previous){
         if(previous.user_id!==userId||previous.evse_id!==evse.id||
@@ -259,25 +279,32 @@ export class ReservationsService {
         tx.connector.findMany({where:{evse_id:evse.id,
           current_status:{in:['AVAILABLE',...PHYSICALLY_BUSY]}},
           select:{id:true,connector_number:true,connector_standard:true,power_type:true,
-            current_status:true},
+            current_status:true,last_status_at:true},
           orderBy:{connector_number:'asc'}}),
       ]);
       const device=await tx.chargingDevice.findUnique({where:{id:evse.charging_device_id},
         select:{commissioned_at:true,security_profile:true,connection_status:true,
-          last_heartbeat_at:true,protocol_version:true,
+          last_heartbeat_at:true,last_connected_at:true,protocol_version:true,
           charger_capabilities:{where:{
             capability_key:{in:['reserveNow','cancelReservation']},
             is_supported:true,verified_at:{not:null}},select:{capability_key:true}}}});
       const uncertainEnd=!!charging;
       const sufficientlyFuture=start.getTime()-now.getTime()>ARRIVAL_RESERVATION_HORIZON_MS;
+      const controllerCache=new Map<string,Promise<boolean>>();
+      const safePorts=device ? (await Promise.all(ports.map(async port=>
+        await connectorHardwareEvidenceSafe(tx,{
+          ...port,charging_device_id:evse.charging_device_id,
+          evse:{status:evse.status},
+        },device.protocol_version,device.last_connected_at,controllerCache)?port:null)))
+        .filter((port):port is typeof ports[number]=>port!==null) : [];
       // Never treat a current physical session as a known future occupancy
       // interval: its end is unverified. A future reservation is only PENDING
       // and is confirmed solely after a later charger ReserveNow acceptance.
-      const availablePort=ports.find(p=>p.current_status==='AVAILABLE'&&
+      const availablePort=safePorts.find(p=>p.current_status==='AVAILABLE'&&
         evse.status==='AVAILABLE');
       const speculativePort=uncertainEnd&&sufficientlyFuture&&
         ['AVAILABLE',...PHYSICALLY_BUSY].includes(evse.status)?
-          ports.find(p=>p.current_status==='AVAILABLE'||
+          safePorts.find(p=>p.current_status==='AVAILABLE'||
             PHYSICALLY_BUSY.some(state=>state===p.current_status)):undefined;
       let connector=availablePort??speculativePort;
       if(!device||!device.commissioned_at||device.security_profile!==2||
@@ -299,9 +326,9 @@ export class ReservationsService {
             charging_type:true}}}});
         await tx.$queryRaw`SELECT set_config('app.user_id', '', true)`;
         if(!vehicle)throw new ApiException('VEHICLE_NOT_FOUND','Vehicle unavailable',404);
-        connector=ports.find(p=>p.current_status==='AVAILABLE'&&
+        connector=safePorts.find(p=>p.current_status==='AVAILABLE'&&
           evse.status==='AVAILABLE'&&vehicleConnectorMatches(vehicle.vehicle_connectors,p))??
-          (uncertainEnd&&sufficientlyFuture?ports.find(p=>
+          (uncertainEnd&&sufficientlyFuture?safePorts.find(p=>
             (p.current_status==='AVAILABLE'||PHYSICALLY_BUSY.some(state=>state===p.current_status))&&
             vehicleConnectorMatches(vehicle.vehicle_connectors,p)):undefined);
         if(!connector)

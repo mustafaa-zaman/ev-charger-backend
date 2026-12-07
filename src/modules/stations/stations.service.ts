@@ -24,20 +24,47 @@ export class StationsService {
     @Inject(ChargingTariffSnapshotService) private readonly effectiveTariff: ChargingTariffSnapshotService) {}
 
   async list(query: StationListQueryDto, nearby?: NearbyQueryDto) {
+    // Only the availability projection needs access to private live sessions
+    // and controller events. Public station rows and pagination use public RLS.
+    const availableIds=query.availability ? await this.prisma.withPlatformTransaction(tx=>
+      tx.$queryRaw<Array<{station_id:string}>>(Prisma.sql`
+        SELECT DISTINCT c.station_id FROM connectors c
+        JOIN charging_devices d ON d.id=c.charging_device_id
+        JOIN evses e ON e.id=c.evse_id
+        WHERE c.current_status='AVAILABLE' AND e.status='AVAILABLE'
+          ${query.connectorStandard ? Prisma.sql`AND c.connector_standard=${query.connectorStandard}` : Prisma.empty}
+          ${query.minPowerKw !== undefined ? Prisma.sql`AND c.max_power_kw>=${query.minPowerKw}` : Prisma.empty}
+          AND c.last_status_at<=now()+interval '1 minute'
+          AND (EXISTS (SELECT 1 FROM connector_status_history h
+            WHERE h.connector_id=c.id AND h.recorded_at=c.last_status_at
+              AND h.source='OCPP'
+              AND h.created_at>=d.last_connected_at)
+            OR (c.last_status_at>=d.last_connected_at AND NOT EXISTS
+              (SELECT 1 FROM connector_status_history h WHERE h.connector_id=c.id)))
+          AND d.connection_status='CONNECTED' AND d.last_heartbeat_at>=now()-interval '5 minutes'
+          AND NOT EXISTS (SELECT 1 FROM charging_sessions active_session
+            WHERE active_session.evse_id=e.id AND active_session.status IN
+              ('PENDING','START_REQUESTED','CHARGING','STOP_REQUESTED'))
+          AND COALESCE((SELECT latest.payload->>'status' FROM charger_events latest
+            WHERE latest.charging_device_id=d.id AND latest.action='ControllerStatus'
+              AND latest.direction='IN'
+            ORDER BY (latest.payload->>'reportedAt')::timestamptz DESC,
+              latest.received_at DESC LIMIT 1),'AVAILABLE')='AVAILABLE'
+          AND NOT EXISTS (SELECT 1 FROM station_closures sc WHERE sc.station_id=c.station_id
+            AND sc.starts_at<=now() AND sc.ends_at>now())`)) : null;
+    if(availableIds?.length===0)return paginated([],query.page,query.limit,0);
     return this.prisma.withAnonymousTransaction(async (tx) => {
       const conditions: Prisma.Sql[] = [Prisma.sql`s.is_public AND s.status='ACTIVE' AND ev_public_station_visible(s.id)`];
+      if(availableIds)conditions.push(Prisma.sql`s.id IN (${Prisma.join(
+        availableIds.map(row=>Prisma.sql`${row.station_id}::uuid`))})`);
       if (query.q) conditions.push(Prisma.sql`(s.name ILIKE ${'%' + query.q.trim() + '%'} OR s.city ILIKE ${'%' + query.q.trim() + '%'})`);
       if (query.countryCode) conditions.push(Prisma.sql`s.country_code=${query.countryCode}`);
       if (query.connectorStandard || query.minPowerKw !== undefined || query.availability) conditions.push(Prisma.sql`EXISTS (
         SELECT 1 FROM connectors c JOIN charging_devices d ON d.id=c.charging_device_id
+          JOIN evses e ON e.id=c.evse_id
         WHERE c.station_id=s.id
         ${query.connectorStandard ? Prisma.sql`AND c.connector_standard=${query.connectorStandard}` : Prisma.empty}
         ${query.minPowerKw !== undefined ? Prisma.sql`AND c.max_power_kw>=${query.minPowerKw}` : Prisma.empty}
-        ${query.availability ? Prisma.sql`AND c.current_status='AVAILABLE'
-          AND c.last_status_at>=now()-interval '5 minutes'
-          AND d.connection_status='CONNECTED' AND d.last_heartbeat_at>=now()-interval '5 minutes'
-          AND NOT EXISTS (SELECT 1 FROM station_closures sc WHERE sc.station_id=s.id
-            AND sc.starts_at<=now() AND sc.ends_at>now())` : Prisma.empty}
       )`);
       const point = nearby ? Prisma.sql`ST_SetSRID(ST_MakePoint(${nearby.longitude}, ${nearby.latitude}),4326)::geography` : null;
       if (nearby && point) conditions.push(Prisma.sql`ST_DWithin(s.location, ${point}, ${nearby.radiusMeters})`);
@@ -103,10 +130,40 @@ export class StationsService {
     await this.visibleStation(id);
     const devices = await this.prisma.withAnonymousTransaction((tx) => tx.chargingDevice.findMany({
       where: { station_id: id }, select: { id: true, manufacturer: true, model: true,
-        connection_status: true, last_heartbeat_at: true, evses: { select: { id: true, evse_uid: true,
+        connection_status: true, last_connected_at:true,last_heartbeat_at: true,
+        evses: { select: { id: true, evse_uid: true,status:true,
           connectors: { select: { id: true, connector_number: true, connector_standard: true,
             power_type: true, max_power_kw: true, current_status: true, last_status_at: true } } } } },
     }));
+    const {controllers,activeSessions,freshPorts}=await this.prisma.withPlatformTransaction(async tx=>{
+      const allowed=await tx.$queryRaw<Array<{allowed:boolean}>>`
+        SELECT ev_public_station_visible(${id}::uuid) AS allowed`;
+      if(allowed[0]?.allowed!==true)
+        throw new ApiException('STATION_NOT_FOUND','Station not found',404);
+      const controllers=devices.length?await tx.$queryRaw<Array<
+        {charging_device_id:string;status:string}>>`
+        SELECT DISTINCT ON (charging_device_id) charging_device_id,
+          payload->>'status' AS status FROM charger_events
+        WHERE charging_device_id IN (${Prisma.join(devices.map(d=>d.id))})
+          AND action='ControllerStatus' AND direction='IN'
+        ORDER BY charging_device_id,(payload->>'reportedAt')::timestamptz DESC,
+          received_at DESC`:[];
+      const activeSessions=await tx.chargingSession.findMany({where:{station_id:id,
+        status:{in:['PENDING','START_REQUESTED','CHARGING','STOP_REQUESTED']}},
+        select:{evse_id:true,status:true}});
+      const freshPorts=await tx.$queryRaw<Array<{id:string}>>`
+        SELECT c.id FROM connectors c JOIN charging_devices d ON d.id=c.charging_device_id
+        WHERE c.station_id=${id}::uuid AND c.last_status_at<=now()+interval '1 minute'
+          AND (EXISTS (SELECT 1 FROM connector_status_history h
+            WHERE h.connector_id=c.id AND h.recorded_at=c.last_status_at
+              AND h.source='OCPP' AND h.created_at>=d.last_connected_at)
+            OR (c.last_status_at>=d.last_connected_at AND NOT EXISTS
+              (SELECT 1 FROM connector_status_history h WHERE h.connector_id=c.id)))`;
+      return {controllers,activeSessions,freshPorts};
+    });
+    const controllerStatus=new Map(controllers.map(c=>[c.charging_device_id,c.status]));
+    const busyEvse=new Map(activeSessions.map(s=>[s.evse_id,s.status]));
+    const freshPortIds=new Set(freshPorts.map(port=>port.id));
     const now = Date.now();
     return devices.map((d) => {
       const fresh = d.last_heartbeat_at && now - d.last_heartbeat_at.getTime() <= FRESH_MS;
@@ -117,8 +174,12 @@ export class StationsService {
           connectors: e.connectors.map((c) => ({ id: c.id, connectorNumber: c.connector_number,
             connectorStandard: c.connector_standard, powerType: c.power_type,
             maxPowerKw: c.max_power_kw?.toString() ?? null,
-            status: connected && c.last_status_at && now - c.last_status_at.getTime() <= FRESH_MS
-              ? c.current_status : 'UNKNOWN' })) })) };
+            status: busyEvse.get(e.id)==='CHARGING'||busyEvse.get(e.id)==='STOP_REQUESTED'
+              ? 'CHARGING' : busyEvse.has(e.id) ? 'UNKNOWN' :
+              connected && controllerStatus.get(d.id)!=='FAULTED' &&
+              controllerStatus.get(d.id)!=='UNAVAILABLE' && freshPortIds.has(c.id)
+              ? c.current_status==='AVAILABLE' && e.status!=='AVAILABLE'
+                ? 'UNKNOWN' : c.current_status : 'UNKNOWN' })) })) };
     });
   }
 

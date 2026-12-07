@@ -6,6 +6,11 @@ import type { StatusEvidence } from './status-evidence.js';
 import { InvalidStatusEvidenceError } from './status-evidence.js';
 import { sanitizedOcppAudit } from './ocpp-audit.js';
 import { MAX_ACTIVE_CHARGER_CREDENTIALS } from './charger-password.js';
+import { lockDeviceLifecycle } from './device-lifecycle-lock.js';
+import { diagnosticId } from './ocpp-diagnostics.js';
+import { projectedEvseStatus } from './evse-status-projection.js';
+import { connectorHardwareEvidenceSafe, connectorStartEligible } from
+  './connector-start-eligibility.js';
 
 const ACTIVE_EVIDENCE_GRACE_MS=24*60*60*1000;
 
@@ -13,13 +18,134 @@ const ACTIVE_EVIDENCE_GRACE_MS=24*60*60*1000;
 export class OcppDeviceRepository {
   constructor(private readonly prisma: PrismaService) {}
 
+  /** Final new-work admission at the serialized socket boundary. A queued
+   * SENDING command has no sent_at marker until every check below succeeds. */
+  async commandTargetHardwareReady(deviceId:string,version:string,action:string,
+    commandId?:string,options?:{markDispatch?:boolean;wireTokenHash?:string}):Promise<boolean>{
+    if(!commandId)return false;
+    return this.prisma.withPlatformTransaction(async tx=>{
+      const [command,device]=await Promise.all([
+        tx.chargerCommand.findUnique({where:{id:commandId},select:{
+          organization_id:true,charging_device_id:true,charging_session_id:true,
+          command_type:true,command_payload:true,status:true,expires_at:true,
+          requested_by_user_id:true,sent_at:true,
+        }}),
+        tx.chargingDevice.findUnique({where:{id:deviceId},select:{
+          organization_id:true,station_id:true,protocol_version:true,
+          commissioned_at:true,security_profile:true,last_connected_at:true,
+          last_heartbeat_at:true,
+          station:{select:{status:true,organization:{select:{status:true}}}},
+        }}),
+      ]);
+      const now=new Date();
+      if(!command||!device||command.charging_device_id!==deviceId||
+          command.organization_id!==device.organization_id||
+          command.status!=='SENDING'||!command.expires_at||command.expires_at<=now||
+          device.protocol_version!==version||
+          !device.commissioned_at||device.security_profile!==2||
+          device.station.status!=='ACTIVE'||
+          device.station.organization.status!=='ACTIVE'||
+          !device.last_heartbeat_at||
+          now.getTime()-device.last_heartbeat_at.getTime()>180_000)return false;
+      const finalize=async(eligible:boolean)=>{
+        if(!eligible)return false;
+        if(!options?.markDispatch)return true;
+        // The update rechecks expiry after all reads, immediately before the
+        // router attempts its socket write. No queued start has sent_at set.
+        const marked=await tx.chargerCommand.updateMany({where:{id:commandId,
+          status:'SENDING',sent_at:null,expires_at:{gt:new Date()}},
+          data:{sent_at:new Date()}});
+        return marked.count===1;
+      };
+      if(action==='RemoteStartTransaction'||action==='RequestStartTransaction'){
+        if(command.command_type!=='REMOTE_START'||!command.charging_session_id)return false;
+        const session=await tx.chargingSession.findUnique({
+          where:{id:command.charging_session_id},select:{
+            user_id:true,organization_id:true,station_id:true,charging_device_id:true,
+            status:true,reservation_id:true,charging_token_id:true,
+            charging_token:{select:{token_uid_hash:true,status:true,
+              valid_from:true,valid_until:true}},
+            authorization:{select:{charging_token_id:true,status:true,
+              authorized_at:true,expires_at:true}},
+            reservation:{select:{status:true,ends_at:true,connector_id:true}},
+            connector:{select:{id:true,charging_device_id:true,
+              connector_number:true,current_status:true,last_status_at:true,
+              evse:{select:{evse_numeric_id:true,status:true}}}},
+          }});
+        const target=command.command_payload as {
+          connectorNumber?:unknown;evseNumericId?:unknown;tokenFingerprint?:unknown};
+        const token=session?.charging_token,authorization=session?.authorization;
+        return finalize(!!session&&session.user_id===command.requested_by_user_id&&
+          !!token&&token.status==='ACTIVE'&&
+          (!token.valid_from||token.valid_from<=now)&&
+          (!token.valid_until||token.valid_until>now)&&
+          target.tokenFingerprint===token.token_uid_hash&&
+          (!options?.markDispatch||options.wireTokenHash===token.token_uid_hash)&&
+          !!authorization&&authorization.status==='AUTHORIZED'&&
+          authorization.charging_token_id===session.charging_token_id&&
+          !!authorization.authorized_at&&authorization.authorized_at<=now&&
+          authorization.expires_at>now&&
+          (!session.reservation_id||!!session.reservation&&
+            session.reservation.status==='CONFIRMED'&&
+            session.reservation.ends_at>now&&
+            (!session.reservation.connector_id||
+              session.reservation.connector_id===session.connector.id))&&
+          session.organization_id===command.organization_id&&
+          session.station_id===device.station_id&&
+          session.charging_device_id===deviceId&&
+          session.status==='START_REQUESTED'&&
+          target.connectorNumber===session.connector.connector_number&&
+          (version==='1.6J'||
+            target.evseNumericId===session.connector.evse.evse_numeric_id)&&
+          await connectorStartEligible(tx,session.connector,version,
+            !!session.reservation_id,device.last_connected_at));
+      }
+      if(action!=='ReserveNow'||command.command_type!=='RESERVE')return false;
+      const payload=command.command_payload as {
+        reservationId?:unknown;connectorNumber?:unknown;evseNumericId?:unknown};
+      if(typeof payload.reservationId!=='string'||
+          !/^[0-9a-f-]{36}$/i.test(payload.reservationId))return false;
+      const reservation=await tx.reservation.findUnique({
+        where:{id:payload.reservationId},select:{
+          user_id:true,organization_id:true,station_id:true,charging_device_id:true,
+          status:true,ends_at:true,policy_snapshot:true,
+          connector:{select:{id:true,charging_device_id:true,
+            connector_number:true,current_status:true,last_status_at:true,
+            evse:{select:{evse_numeric_id:true,status:true}}}},
+        }});
+      const port=reservation?.connector;
+      const tokenId=(reservation?.policy_snapshot as {chargingTokenId?:unknown}|undefined)?.chargingTokenId;
+      const token=typeof tokenId==='string'?await tx.chargingToken.findUnique({
+        where:{id:tokenId},select:{user_id:true,issuer_organization_id:true,
+          token_uid_hash:true,status:true,valid_from:true,valid_until:true}}):null;
+      return finalize(!!reservation&&!!token&&token.user_id===reservation.user_id&&
+        token.issuer_organization_id===reservation.organization_id&&
+        token.status==='ACTIVE'&&
+        (!token.valid_from||token.valid_from<=now)&&
+        (!token.valid_until||token.valid_until>now)&&
+        (!options?.markDispatch||options.wireTokenHash===token.token_uid_hash)&&
+        command.requested_by_user_id===reservation.user_id&&
+        reservation.organization_id===command.organization_id&&
+        reservation.station_id===device.station_id&&
+        reservation.charging_device_id===deviceId&&
+        reservation.status==='PENDING'&&reservation.ends_at>now&&!!port&&
+        payload.connectorNumber===port.connector_number&&
+        (version==='1.6J'||payload.evseNumericId===port.evse.evse_numeric_id)&&
+        ['AVAILABLE','PREPARING','CHARGING','SUSPENDED_EV','SUSPENDED_EVSE','FINISHING']
+          .includes(port.current_status)&&
+        ['AVAILABLE','PREPARING','CHARGING','SUSPENDED_EV','SUSPENDED_EVSE','FINISHING']
+          .includes(port.evse.status)&&
+        await connectorHardwareEvidenceSafe(tx,port,version,device.last_connected_at));
+    });
+  }
+
   findRegistered(chargePointIdentity: string) {
     const now=new Date();
     return this.prisma.withPlatformTransaction((tx) => tx.chargingDevice.findUnique({
       where: { charge_point_identity: chargePointIdentity },
       select: { id: true, organization_id: true, protocol_version: true, security_profile: true,
-        commissioned_at: true, station: { select: { status: true,
-          organization: { select: { status: true } } } },
+        last_connected_at:true,
+        commissioned_at: true,
         charger_credentials: { where:{credential_type:'BASIC_AUTH',revoked_at:null,
           OR:[{valid_from:null},{valid_from:{lte:now}}],
           AND:[{OR:[{valid_until:null},{valid_until:{gt:now}}]}]},
@@ -36,23 +162,41 @@ export class OcppDeviceRepository {
       const device=await tx.chargingDevice.findUnique({where:{id:deviceId},select:{
         commissioned_at:true,security_profile:true,
         station:{select:{status:true,organization:{select:{status:true}}}}}});
-      if(!device?.commissioned_at||device.security_profile!==2||
-        device.station.status!=='ACTIVE'||device.station.organization.status!=='ACTIVE')return false;
+      if(!device?.commissioned_at||device.security_profile!==2)return false;
+      const operational=device.station.status==='ACTIVE'&&
+        device.station.organization.status==='ACTIVE';
       const credential=await tx.chargerCredential.findFirst({where:{id:credentialId,
         charging_device_id:deviceId,credential_type:'BASIC_AUTH',revoked_at:null,
         OR:[{valid_from:null},{valid_from:{lte:new Date()}}]},
         select:{id:true,valid_until:true}});
       if(!credential)return false;
-      if(!credential.valid_until||credential.valid_until>new Date())return true;
-      if(!allowEvidenceRecovery||Date.now()-credential.valid_until.getTime()>ACTIVE_EVIDENCE_GRACE_MS)
-        return false;
+      const valid=!credential.valid_until||credential.valid_until>new Date();
+      if(operational&&valid)return true;
+      if(!allowEvidenceRecovery || !valid &&
+          Date.now()-credential.valid_until!.getTime()>ACTIVE_EVIDENCE_GRACE_MS)return false;
+      const activePhysical=await tx.chargingSession.findFirst({where:{
+        charging_device_id:deviceId,
+        ...(valid?{}:{created_at:{lte:credential.valid_until!}}),
+        OR:[
+          {status:{in:['CHARGING','STOP_REQUESTED']}},
+          {status:'START_REQUESTED',charger_commands:{some:{
+            command_type:'REMOTE_START',sent_at:{not:null},
+            status:{in:['SENDING','ACKNOWLEDGED','UNKNOWN']}}}},
+          {status:'COMPLETED',end_meter_wh:null,
+            completed_at:{gte:new Date(Date.now()-ACTIVE_EVIDENCE_GRACE_MS)}},
+        ],
+      },select:{id:true}});
+      if(activePhysical)return true;
+      if(!operational)return false;
+      // An expired credential on an otherwise active site may also close
+      // hardware-backed reservations created before its expiry.
       const [sessions,reservations]=await Promise.all([
         tx.chargingSession.count({where:{charging_device_id:deviceId,
           status:{in:['PENDING','START_REQUESTED','CHARGING','STOP_REQUESTED']},
-          created_at:{lte:credential.valid_until}}}),
+          created_at:{lte:credential.valid_until!}}}),
         tx.reservation.count({where:{charging_device_id:deviceId,
           status:{in:['PENDING','CONFIRMED','ACTIVE']},
-          created_at:{lte:credential.valid_until}}}),
+          created_at:{lte:credential.valid_until!}}}),
       ]);
       return sessions>0||reservations>0;
     });
@@ -91,21 +235,48 @@ export class OcppDeviceRepository {
   async recordStatus(identity: ChargerIdentity, messageId: string, raw: unknown,
     evidence: StatusEvidence): Promise<void> {
     await this.prisma.withPlatformTransaction(async (tx) => {
+      await lockDeviceLifecycle(tx,identity.id);
+      if (evidence.connectorNumber === 0) {
+        if (identity.version !== '1.6J' ||
+            !['AVAILABLE','UNAVAILABLE','FAULTED'].includes(evidence.status))
+          throw new InvalidStatusEvidenceError('Invalid controller status');
+        const controllerRaw=raw as {info?:string;vendorErrorCode?:string};
+        await tx.chargerEvent.create({data:this.event(identity,'ControllerStatus',messageId,{
+          connectorId:0,status:evidence.status,errorCode:evidence.errorCode,
+          reportedAt:evidence.reportedAt.toISOString(),
+          ...(controllerRaw.vendorErrorCode?{
+            vendorErrorFingerprint:diagnosticId(controllerRaw.vendorErrorCode)}:{}),
+          ...(controllerRaw.info?{infoFingerprint:diagnosticId(controllerRaw.info)}:{}),
+        })});
+        return;
+      }
       const matching = await tx.connector.findMany({ where: {
         charging_device_id: identity.id, connector_number: evidence.connectorNumber,
         ...(evidence.evseNumericId === undefined ? {} : { evse: { evse_numeric_id: evidence.evseNumericId } }),
-      }, select: { id: true, organization_id: true, last_status_at: true }, take: 2 });
+      }, select: { id: true, evse_id:true, organization_id: true }, take: 2 });
       if (matching.length !== 1) throw new InvalidStatusEvidenceError('Unmapped connector');
       const connector = matching[0]!;
-      await tx.chargerEvent.create({ data: this.event(identity, 'StatusNotification', messageId, raw) });
+      await tx.$queryRaw`SELECT id FROM evses WHERE id=${connector.evse_id}::uuid FOR UPDATE`;
+      const current=await tx.connector.findUnique({where:{id:connector.id},
+        select:{last_status_at:true}});
+      const newer=!current?.last_status_at || evidence.reportedAt>current.last_status_at;
+      const reported=raw as {status?:string;connectorStatus?:string};
+      await tx.chargerEvent.create({ data: this.event(identity, 'StatusNotification', messageId,{
+        connectorId:evidence.connectorNumber,
+        ...(evidence.evseNumericId?{evseId:evidence.evseNumericId}:{}),
+        status:evidence.status,reportedStatus:reported.status??reported.connectorStatus,
+        errorCode:evidence.errorCode,reportedAt:evidence.reportedAt.toISOString(),
+      }) });
       await tx.connectorStatusHistory.create({ data: {
         organization_id: connector.organization_id, connector_id: connector.id,
-        status: evidence.status, error_code: evidence.errorCode, info: evidence.info,
-        source: 'OCPP', recorded_at: evidence.reportedAt,
+        status: evidence.status, error_code: evidence.errorCode, info: null,
+        source: newer?'OCPP':'OCPP_STALE', recorded_at: evidence.reportedAt,
       } });
-      if (!connector.last_status_at || evidence.reportedAt > connector.last_status_at) {
+      if (newer) {
         await tx.connector.update({ where: { id: connector.id },
           data: { current_status: evidence.status, last_status_at: evidence.reportedAt } });
+        const projected=await projectedEvseStatus(tx,connector.evse_id);
+        await tx.evse.update({where:{id:connector.evse_id},data:{status:projected}});
       }
     });
   }
