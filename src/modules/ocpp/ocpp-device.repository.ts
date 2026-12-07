@@ -102,8 +102,7 @@ export class OcppDeviceRepository {
       where: { charge_point_identity: chargePointIdentity },
       select: { id: true, organization_id: true, protocol_version: true, security_profile: true,
         last_connected_at:true,
-        commissioned_at: true, station: { select: { status: true,
-          organization: { select: { status: true } } } },
+        commissioned_at: true,
         charger_credentials: { where:{credential_type:'BASIC_AUTH',revoked_at:null,
           OR:[{valid_from:null},{valid_from:{lte:now}}],
           AND:[{OR:[{valid_until:null},{valid_until:{gt:now}}]}]},
@@ -217,6 +216,7 @@ export class OcppDeviceRepository {
       await tx.$queryRaw`SELECT id FROM evses WHERE id=${connector.evse_id}::uuid FOR UPDATE`;
       const current=await tx.connector.findUnique({where:{id:connector.id},
         select:{last_status_at:true}});
+      const newer=!current?.last_status_at || evidence.reportedAt>current.last_status_at;
       const reported=raw as {status?:string;connectorStatus?:string};
       await tx.chargerEvent.create({ data: this.event(identity, 'StatusNotification', messageId,{
         connectorId:evidence.connectorNumber,
@@ -227,9 +227,9 @@ export class OcppDeviceRepository {
       await tx.connectorStatusHistory.create({ data: {
         organization_id: connector.organization_id, connector_id: connector.id,
         status: evidence.status, error_code: evidence.errorCode, info: null,
-        source: 'OCPP', recorded_at: evidence.reportedAt,
+        source: newer?'OCPP':'OCPP_STALE', recorded_at: evidence.reportedAt,
       } });
-      if (!current?.last_status_at || evidence.reportedAt > current.last_status_at) {
+      if (newer) {
         await tx.connector.update({ where: { id: connector.id },
           data: { current_status: evidence.status, last_status_at: evidence.reportedAt } });
         const projected=await projectedEvseStatus(tx,connector.evse_id);

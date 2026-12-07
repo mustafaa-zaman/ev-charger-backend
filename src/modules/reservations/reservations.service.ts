@@ -147,13 +147,14 @@ export class ReservationsService {
         p.connectors.length);
       if(!valid.length)return {stationId,reservable:false,
         reasonCode:'HARDWARE_RESERVATION_UNAVAILABLE',slots:[]};
+      const controllerCache=new Map<string,Promise<boolean>>();
       const safePorts=await Promise.all(valid.map(async port=>({
         ...port,connectors:(await Promise.all(port.connectors.map(async connector=>
           await connectorHardwareEvidenceSafe(tx,{
             ...connector,charging_device_id:port.charging_device_id,
-            evse:{evse_numeric_id:port.evse_numeric_id,status:port.status},
+            evse:{status:port.status},
           },port.charging_device.protocol_version,
-          port.charging_device.last_connected_at)?connector:null)))
+          port.charging_device.last_connected_at,controllerCache)?connector:null)))
           .filter((connector):connector is typeof port.connectors[number]=>connector!==null),
       })));
       if(!safePorts.some(port=>port.connectors.length))return {stationId,reservable:false,
@@ -289,11 +290,12 @@ export class ReservationsService {
             is_supported:true,verified_at:{not:null}},select:{capability_key:true}}}});
       const uncertainEnd=!!charging;
       const sufficientlyFuture=start.getTime()-now.getTime()>ARRIVAL_RESERVATION_HORIZON_MS;
+      const controllerCache=new Map<string,Promise<boolean>>();
       const safePorts=device ? (await Promise.all(ports.map(async port=>
         await connectorHardwareEvidenceSafe(tx,{
           ...port,charging_device_id:evse.charging_device_id,
-          evse:{evse_numeric_id:evse.evse_numeric_id,status:evse.status},
-        },device.protocol_version,device.last_connected_at)?port:null)))
+          evse:{status:evse.status},
+        },device.protocol_version,device.last_connected_at,controllerCache)?port:null)))
         .filter((port):port is typeof ports[number]=>port!==null) : [];
       // Never treat a current physical session as a known future occupancy
       // interval: its end is unverified. A future reservation is only PENDING

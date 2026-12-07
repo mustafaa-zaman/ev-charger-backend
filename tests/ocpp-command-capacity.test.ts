@@ -107,11 +107,34 @@ test('a queued CALL can expire before any socket write and is never sent',async(
   router.shutdown();
 });
 
+test('socket replacement during final admission cannot dispatch an old queued frame',async()=>{
+  const router=new OcppCommandRouter(new OcppSchemaValidator());
+  const sent:string[]=[];
+  const original={readyState:WebSocket.OPEN,
+    send:(raw:string,done:(error?:Error)=>void)=>{sent.push(raw);done();},
+    close:()=>{}} as unknown as WebSocket;
+  const replacement=fakeSocket();
+  router.connected('charger','1.6J',original);
+  router.bootAccepted('charger',original);
+  let release!: (allowed:boolean)=>void;
+  const admission=new Promise<boolean>(resolve=>{release=resolve;});
+  const pending=router.sendCommand('charger','1.6J','RemoteStartTransaction',
+    {idTag:'safe-token',connectorId:1},5_000,undefined,()=>admission);
+  const unsent=assert.rejects(pending,OcppCommandNotSentError);
+  router.connected('charger','1.6J',replacement);
+  release(true);
+  await unsent;
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(sent.length,0);
+  router.shutdown();
+});
+
 test('expired credentials reject new commands as proven unsent before router dispatch',async()=>{
   const devices={connectionAuthorized:async(_deviceId:string,_credentialId:string,
     allowRecovery=false)=>allowRecovery};
+  const leases={localEpoch:()=>1n,valid:async()=>true};
   const gateway=new OcppGatewayService(devices as never,undefined as never,
-    undefined as never,undefined as never,undefined as never,undefined as never);
+    undefined as never,leases as never,undefined as never,undefined as never);
   const internals=gateway as unknown as {
     connectionCredentials:Map<string,string>;
     commands:{sendCommand:()=>Promise<Record<string,unknown>>};
@@ -140,12 +163,13 @@ test('gateway classifies a router preflight rejection as unsent',async()=>{
     'RemoteStartTransaction',{idTag:'test'},15_000),OcppCommandNotSentError);
 });
 
-test('new physical work cannot wait behind a prior CALL and send after suspension',async()=>{
-  let active=true;
+test('queued physical work dispatches after occupancy clears only while admission remains valid',async()=>{
+  const active=true;
   const devices={connectionAuthorized:async()=>active,
     commandTargetHardwareReady:async()=>true};
+  const leases={localEpoch:()=>1n,valid:async()=>true};
   const gateway=new OcppGatewayService(devices as never,undefined as never,
-    undefined as never,undefined as never,undefined as never,undefined as never);
+    undefined as never,leases as never,undefined as never,undefined as never);
   const internal=gateway as unknown as {
     connectionCredentials:Map<string,string>;commands:OcppCommandRouter;
   };
@@ -163,6 +187,43 @@ test('new physical work cannot wait behind a prior CALL and send after suspensio
     const second=gateway.sendCommand('charger','1.6J','RemoteStartTransaction',
       {idTag:'safe-token',connectorId:1},5_000,
       {commandId:'start-command',sessionId:'start-session'});
+    await new Promise(resolve=>setImmediate(resolve));
+    const firstId=JSON.parse(sent[0]!)[1] as string;
+    internal.commands.receiveResponse('charger',socket,{type:'CALLRESULT',
+      messageId:firstId,payload:{status:'Accepted'}});
+    assert.deepEqual(await first,{status:'Accepted'});
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(sent.length,2);
+    const secondId=JSON.parse(sent[1]!)[1] as string;
+    internal.commands.receiveResponse('charger',socket,{type:'CALLRESULT',
+      messageId:secondId,payload:{status:'Accepted'}});
+    assert.deepEqual(await second,{status:'Accepted'});
+  }finally{internal.commands.shutdown();}
+});
+
+test('queued physical work is proven unsent if organization suspends before socket dispatch',async()=>{
+  let active=true;
+  const devices={connectionAuthorized:async()=>active,
+    commandTargetHardwareReady:async()=>true};
+  const leases={localEpoch:()=>1n,valid:async()=>true};
+  const gateway=new OcppGatewayService(devices as never,undefined as never,
+    undefined as never,leases as never,undefined as never,undefined as never);
+  const internal=gateway as unknown as {
+    connectionCredentials:Map<string,string>;commands:OcppCommandRouter;
+  };
+  const sent:string[]=[];
+  const socket={readyState:WebSocket.OPEN,
+    send:(raw:string,done:(error?:Error)=>void)=>{sent.push(raw);done();},
+    close:()=>{}} as unknown as WebSocket;
+  internal.connectionCredentials.set('charger','credential');
+  internal.commands.connected('charger','1.6J',socket);
+  internal.commands.bootAccepted('charger',socket);
+  try {
+    const first=gateway.sendCommand('charger','1.6J','Reset',{type:'Soft'},5_000);
+    await new Promise(resolve=>setImmediate(resolve));
+    const second=gateway.sendCommand('charger','1.6J','RemoteStartTransaction',
+      {idTag:'safe-token',connectorId:1},5_000,
+      {commandId:'start-command',sessionId:'start-session'});
     const rejected=assert.rejects(second,OcppCommandNotSentError);
     await new Promise(resolve=>setImmediate(resolve));
     active=false;
@@ -170,10 +231,48 @@ test('new physical work cannot wait behind a prior CALL and send after suspensio
     internal.commands.receiveResponse('charger',socket,{type:'CALLRESULT',
       messageId:firstId,payload:{status:'Accepted'}});
     assert.deepEqual(await first,{status:'Accepted'});
-    assert.equal(sent.length,1);
     await rejected;
-  }finally{internal.commands.shutdown();}
+    assert.equal(sent.length,1);
+  } finally { internal.commands.shutdown(); }
 });
+
+for(const changed of ['credential','controller fault','lease'] as const){
+  test(`queued start is unsent if ${changed} changes before dispatch`,async()=>{
+    let authorized=true,hardware=true,lease=true;
+    const devices={connectionAuthorized:async()=>authorized,
+      commandTargetHardwareReady:async()=>hardware};
+    const leases={localEpoch:()=>1n,valid:async()=>lease};
+    const gateway=new OcppGatewayService(devices as never,undefined as never,
+      undefined as never,leases as never,undefined as never,undefined as never);
+    const internal=gateway as unknown as {
+      connectionCredentials:Map<string,string>;commands:OcppCommandRouter;
+    };
+    const sent:string[]=[];
+    const socket={readyState:WebSocket.OPEN,
+      send:(raw:string,done:(error?:Error)=>void)=>{sent.push(raw);done();},
+      close:()=>{}} as unknown as WebSocket;
+    internal.connectionCredentials.set('charger','credential');
+    internal.commands.connected('charger','1.6J',socket);
+    internal.commands.bootAccepted('charger',socket);
+    try {
+      const first=gateway.sendCommand('charger','1.6J','Reset',{type:'Soft'},5_000);
+      await new Promise(resolve=>setImmediate(resolve));
+      const next=gateway.sendCommand('charger','1.6J','RemoteStartTransaction',
+        {idTag:'safe-token',connectorId:1},5_000,{commandId:'start-command'});
+      const unsent=assert.rejects(next,OcppCommandNotSentError);
+      await new Promise(resolve=>setImmediate(resolve));
+      if(changed==='credential')authorized=false;
+      if(changed==='controller fault')hardware=false;
+      if(changed==='lease')lease=false;
+      const firstId=JSON.parse(sent[0]!)[1] as string;
+      internal.commands.receiveResponse('charger',socket,{type:'CALLRESULT',
+        messageId:firstId,payload:{status:'Accepted'}});
+      await first;
+      await unsent;
+      assert.equal(sent.length,1);
+    } finally { internal.commands.shutdown(); }
+  });
+}
 
 test('diagnostic fields keep safe identifiers but never echo token-like protocol input',()=>{
   const uuid='123e4567-e89b-42d3-a456-426614174000';

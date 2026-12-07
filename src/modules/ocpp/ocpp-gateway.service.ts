@@ -106,10 +106,20 @@ export class OcppGatewayService implements OnModuleDestroy {
         sessionId:trace?.sessionId,errorCode:'COMMAND_PRECONDITION_CHANGED'});
       throw new OcppCommandNotSentError('Charger hardware admission changed before send');
     }
-    // Router rejections before it returns a pending promise have not reached
-    // the socket. Preserve that fact for durable command reconciliation.
+    // Recheck at the serialized socket boundary: a prior CALL may hold this
+    // command in memory while the organization, credential, target or lease changes.
+    const beforeSend=async()=>{
+      if(this.connectionCredentials.get(deviceId)!==credentialId || !credentialId ||
+          !await this.devices.connectionAuthorized(deviceId,credentialId,recoveryAllowed))
+        return false;
+      const epoch=this.leases.localEpoch(deviceId);
+      if(epoch===undefined || !await this.leases.valid(deviceId,epoch))return false;
+      return !newWork || this.devices.commandTargetHardwareReady(
+        deviceId,version,action,trace?.commandId);
+    };
+    // Router preflight failures and rejected queued checks are proven unsent.
     try { return this.commands.sendCommand(deviceId, version, action, payload,
-      timeoutMs, trace, newWork); }
+      timeoutMs, trace, beforeSend); }
     catch(error){
       this.logger.warn({message:'OCPP command rejected before dispatch',
         chargerId:deviceId,action:diagnosticAction(action),commandId:trace?.commandId,

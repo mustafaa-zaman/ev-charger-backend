@@ -171,7 +171,7 @@ try {
     const tokenHash=createHash('sha256').update(token).digest('hex');
     const tokenId=randomUUID(), authId=randomUUID(), commandSession=randomUUID();
     await owner.query(`UPDATE charging_devices SET commissioned_at=now(),security_profile=2,
-      protocol_version='1.6J',last_heartbeat_at=now(),last_connected_at=now()-interval '1 second',
+      protocol_version='1.6J',last_heartbeat_at=now(),last_connected_at=now()-interval '10 seconds',
       connection_status='CONNECTED' WHERE id=$1`,
       [ids.device]);
     const {OcppDeviceRepository}=await import('../dist/modules/ocpp/ocpp-device.repository.js');
@@ -288,7 +288,7 @@ try {
       [freeEvse,ids.org,ids.station,ids.device]);
     await owner.query(`INSERT INTO connectors(id,organization_id,station_id,
       charging_device_id,evse_id,connector_number,connector_standard,power_type,current_status,last_status_at)
-      VALUES ($1,$2,$3,$4,$5,1,'IEC_62196_T2','AC_3_PHASE','AVAILABLE',now())`,
+      VALUES ($1,$2,$3,$4,$5,1,'IEC_62196_T2','AC_3_PHASE','AVAILABLE',now()-interval '5 seconds')`,
       [freeConnector,ids.org,ids.station,ids.device,freeEvse]);
     const chargingTariff=randomUUID(),chargingElement=randomUUID();
     await owner.query(`INSERT INTO tariffs(id,organization_id,name,currency,tariff_type,is_public,status)
@@ -594,16 +594,30 @@ try {
     await store.ingest({sessionId:gapSession,port:gapPort,
       eventKey:'meterless-start-201',occurredAt:gapStart,source:'OCPP_2_0_1',
       type:'TRANSACTION_STARTED',protocolTransactionId:gapTx});
-    await statusRepository.recordStatus({id:ids.device,organizationId:ids.org,
-      version:'2.0.1',protocol:'ocpp2.0.1'},'available-before-delayed-end',
-    {evseId:3,connectorId:3,connectorStatus:'Available'},
-    {evseNumericId:3,connectorNumber:3,status:'AVAILABLE',errorCode:null,
-      info:null,reportedAt:new Date(gapEnd.getTime()+1)});
-    assert.equal((await owner.query('SELECT status FROM evses WHERE id=$1',
-      [gapEvse])).rows[0].status,'CHARGING');
-    await store.ingest({sessionId:gapSession,port:gapPort,
-      eventKey:'meterless-end-201',occurredAt:gapEnd,source:'OCPP_2_0_1',
-      type:'TRANSACTION_ENDED',protocolTransactionId:gapTx});
+    // Model the database portion of a concurrent StatusNotification while its
+    // device/EVSE locks are held. Completion must see this newer connector
+    // evidence after the status transaction commits, never overwrite it.
+    const statusWriter=new pg.Client({connectionString:ownerUrl.toString()});
+    await statusWriter.connect();
+    try {
+      await statusWriter.query('BEGIN');
+      await statusWriter.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))',
+        [`device-lifecycle:${ids.device}`]);
+      await statusWriter.query('SELECT id FROM evses WHERE id=$1 FOR UPDATE',[gapEvse]);
+      await statusWriter.query(`UPDATE connectors SET current_status='AVAILABLE',
+        last_status_at=$2 WHERE id=$1`,[gapConnector,new Date(gapEnd.getTime()+1)]);
+      await statusWriter.query(`UPDATE evses SET status='CHARGING' WHERE id=$1`,[gapEvse]);
+      const ending=store.ingest({sessionId:gapSession,port:gapPort,
+        eventKey:'meterless-end-201',occurredAt:gapEnd,source:'OCPP_2_0_1',
+        type:'TRANSACTION_ENDED',protocolTransactionId:gapTx});
+      // A read-committed projection can race with an uncommitted status frame.
+      await new Promise(resolve=>setTimeout(resolve,150));
+      await statusWriter.query('COMMIT');
+      await ending;
+    } finally {
+      await statusWriter.query('ROLLBACK').catch(()=>{});
+      await statusWriter.end();
+    }
     assert.equal((await owner.query('SELECT status FROM evses WHERE id=$1',
       [gapEvse])).rows[0].status,'AVAILABLE');
     assert.equal(await rejected.recoverMissingMeters(),0);

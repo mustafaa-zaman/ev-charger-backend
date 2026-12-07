@@ -1,25 +1,47 @@
 import type { Prisma } from '../../generated/prisma/client.js';
 
-type Port = { id:string; charging_device_id:string; connector_number:number;
+type Port = { id:string; charging_device_id:string;
   current_status:string; last_status_at:Date|null;
-  evse:{evse_numeric_id:number|null;status:string} };
+  evse:{status:string} };
 
 /** Evidence must belong to the current socket, and a controller fault vetoes
  * both immediate starts and provisional future reservations. */
 export async function connectorHardwareEvidenceSafe(tx:Prisma.TransactionClient,
-  port:Port,version:string,connectedAt:Date|null):Promise<boolean>{
+  port:Port,version:string,connectedAt:Date|null,
+  controllerCache?:Map<string,Promise<boolean>>):Promise<boolean>{
   if (!port.last_status_at || !connectedAt ||
-      port.last_status_at<connectedAt ||
-      port.last_status_at.getTime()>Date.now()) return false;
+      port.last_status_at.getTime()>Date.now()+60_000) return false;
+  // Charger timestamps order physical events; server receipt establishes that
+  // the accepted frame belongs to this connection despite clock skew.
+  const received=await tx.$queryRaw<Array<{created_at:Date}>>`
+    SELECT created_at FROM connector_status_history
+    WHERE connector_id=${port.id}::uuid AND recorded_at=${port.last_status_at}
+      AND source='OCPP'
+    ORDER BY created_at DESC LIMIT 1`;
+  if(received[0]) {
+    if(received[0].created_at<connectedAt)return false;
+  } else {
+    // Preserve the pre-existing direct-status fixture/legacy path only when
+    // this connector has never received a hardware status history row.
+    const history=await tx.$queryRaw<Array<{present:boolean}>>`
+      SELECT EXISTS (SELECT 1 FROM connector_status_history
+        WHERE connector_id=${port.id}::uuid) AS present`;
+    if(history[0]?.present || port.last_status_at<connectedAt)return false;
+  }
   if (['FAULTED','UNAVAILABLE'].includes(port.current_status) ||
       ['FAULTED','UNAVAILABLE'].includes(port.evse.status)) return false;
   if (version==='1.6J') {
-    const controller=await tx.$queryRaw<Array<{status:string}>>`
-      SELECT payload->>'status' AS status FROM charger_events
-      WHERE charging_device_id=${port.charging_device_id}::uuid
-        AND action='ControllerStatus' AND direction='IN'
-      ORDER BY (payload->>'reportedAt')::timestamptz DESC, received_at DESC LIMIT 1`;
-    if (controller[0] && controller[0].status!=='AVAILABLE') return false;
+    let ready=controllerCache?.get(port.charging_device_id);
+    if(!ready){
+      ready=tx.$queryRaw<Array<{status:string}>>`
+        SELECT payload->>'status' AS status FROM charger_events
+        WHERE charging_device_id=${port.charging_device_id}::uuid
+          AND action='ControllerStatus' AND direction='IN'
+        ORDER BY (payload->>'reportedAt')::timestamptz DESC, received_at DESC LIMIT 1`
+        .then(controller=>!controller[0]||controller[0].status==='AVAILABLE');
+      controllerCache?.set(port.charging_device_id,ready);
+    }
+    if(!await ready)return false;
   }
   return true;
 }

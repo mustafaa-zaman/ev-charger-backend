@@ -284,11 +284,8 @@ export class OcppCommandOutbox {
   async dispatch(commandId: string): Promise<void> {
     const readiness = await this.prisma.withPlatformTransaction((tx) =>
       tx.chargerCommand.findUnique({where:{id:commandId},
-        select:{charging_device_id:true,protocol_version:true,status:true}}));
-    if (readiness && ['RESERVE','CANCEL_RESERVATION'].includes(
-      (await this.prisma.withPlatformTransaction(tx => tx.chargerCommand.findUnique({
-        where:{id:commandId},select:{command_type:true},
-      })))?.command_type ?? '')) {
+        select:{charging_device_id:true,protocol_version:true,status:true,command_type:true}}));
+    if (readiness && ['RESERVE','CANCEL_RESERVATION'].includes(readiness.command_type)) {
       await this.dispatchReservation(commandId);
       return;
     }

@@ -4,6 +4,7 @@ import { PrismaService } from '../../database/prisma.service.js';
 import type { ChargerEvidence } from './contract.js';
 import { decideChargingTransition, type LifecycleInput, type ChargingStatus } from './lifecycle.js';
 import { projectedEvseStatus } from '../ocpp/evse-status-projection.js';
+import { lockDeviceLifecycle } from '../ocpp/device-lifecycle-lock.js';
 
 export class UnmatchedChargingEvidenceError extends Error {}
 
@@ -22,6 +23,9 @@ export class ChargingEvidenceStore {
     const meter = 'meterWh' in evidence && evidence.meterWh !== undefined ?
       this.parseWh(evidence.meterWh) : undefined;
     await this.prisma.withPlatformTransaction(async (tx) => {
+      // StatusNotification uses the same device lock before projecting this
+      // EVSE. Acquire it before the session row to keep lock order consistent.
+      await lockDeviceLifecycle(tx,evidence.port.deviceId);
       await tx.$queryRaw`SELECT id FROM charging_sessions WHERE id = ${evidence.sessionId}::uuid FOR UPDATE`;
       const session = await tx.chargingSession.findUnique({
         where: { id: evidence.sessionId },

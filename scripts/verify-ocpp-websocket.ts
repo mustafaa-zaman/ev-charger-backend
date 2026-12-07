@@ -239,8 +239,12 @@ try {
       isSupported:true});
     await owner.query(`UPDATE charging_devices SET last_connected_at=now()-interval '7 minutes'
       WHERE id=$1`,[registered.id]);
-    await owner.query(`UPDATE connectors SET last_status_at=now()-interval '6 minutes'
-      WHERE id=$1`,[freshConnector.id]);
+    const idleStatusAt=new Date(Date.now()-6*60_000);
+    await owner.query(`UPDATE connectors SET last_status_at=$2
+      WHERE id=$1`,[freshConnector.id,idleStatusAt]);
+    await owner.query(`UPDATE connector_status_history
+      SET recorded_at=$2
+      WHERE connector_id=$1 AND source='OCPP'`,[freshConnector.id,idleStatusAt]);
     const idleQr=await config.issueQr(adminId,{stationId:station,
       evseId:freshEvse.id,connectorId:freshConnector.id});
     process.env.OCPP_COMMAND_WORKER_ENABLED='true';
