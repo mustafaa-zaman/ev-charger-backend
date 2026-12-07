@@ -38,6 +38,16 @@ type SessionMatch = {
 };
 type TokenIdentity = { value: string; type: string };
 
+const dispatchedStart: Prisma.ChargerCommandWhereInput = {
+  command_type: 'REMOTE_START', sent_at: { not: null },
+  OR: [
+    { status: { in: ['SENDING', 'ACKNOWLEDGED'] } },
+    { status: 'UNKNOWN', error_code: {
+      notIn: ['EXPIRED_BEFORE_SEND', 'COMMAND_PRECONDITION_CHANGED'],
+    } },
+  ],
+};
+
 export class OcppLifecycleRejectedError extends Error {}
 
 function safeMeter(value: number): string {
@@ -89,13 +99,8 @@ export class OcppLifecycleService {
         status: { in: options.states },
         ...(options.tokenHash ? { charging_token: { token_uid_hash: options.tokenHash } } : {}),
         ...(options.remoteStartId !== undefined ? { charger_commands: { some: {
-          command_type: 'REMOTE_START',
+          ...dispatchedStart,
           command_payload: { path: ['remoteStartId'], equals: options.remoteStartId },
-          OR: [
-            { status: { in: ['SENDING', 'ACKNOWLEDGED'] }, sent_at:{not:null} },
-            { status: 'UNKNOWN', sent_at: { not: null },
-              error_code: { notIn: ['EXPIRED_BEFORE_SEND', 'COMMAND_PRECONDITION_CHANGED'] } },
-          ],
         } } } : {}),
         ...(options.protocolTransactionId !== undefined ?
           { protocol_transaction_id: options.protocolTransactionId } : {}),
@@ -148,6 +153,38 @@ export class OcppLifecycleService {
       session.authorization.expires_at>at;
   }
 
+  /** A recovery socket belongs to the charger; admission still belongs to
+   * the exact session. A sent_at marker can mean an in-flight send, so it is
+   * retained as potentially dispatched unless a pre-send failure was proven. */
+  private async startAdmissionAllowed(identity: ChargerIdentity,
+    session: SessionMatch): Promise<boolean> {
+    const [device, credential] = await this.prisma.withPlatformTransaction(tx => Promise.all([
+      tx.chargingDevice.findUnique({ where: { id: session.charging_device_id },
+        select: { station_id: true, organization_id: true,
+          station: { select: { status: true,
+            organization: { select: { status: true } } } } },
+      }),
+      identity.credentialId ? tx.chargerCredential.findUnique({
+        where: { id: identity.credentialId },
+        select: { charging_device_id: true, valid_until: true, revoked_at: true },
+      }) : Promise.resolve(null),
+    ]));
+    if (!device || device.organization_id !== session.organization_id ||
+        device.station_id !== session.station_id) return false;
+    if (device.station.status === 'ACTIVE' &&
+        device.station.organization.status === 'ACTIVE' &&
+        (!identity.credentialId || credential?.charging_device_id === identity.id &&
+          !credential.revoked_at &&
+          (!credential.valid_until || credential.valid_until > new Date()))) return true;
+    const command = await this.prisma.withPlatformTransaction(tx =>
+      tx.chargerCommand.findFirst({ where: {
+        ...dispatchedStart, charging_session_id: session.id,
+        charging_device_id: session.charging_device_id,
+        organization_id: session.organization_id,
+      }, select: { id: true } }));
+    return !!command;
+  }
+
   async authorize(identity: ChargerIdentity, token: TokenIdentity): Promise<boolean> {
     if (!token.value || !['RFID','APP','OTHER','Central','ISO14443','ISO15693','KeyCode'].includes(token.type)) return false;
     const now = new Date();
@@ -155,7 +192,9 @@ export class OcppLifecycleService {
     const sessions = await this.matches(identity, {
       states: ['START_REQUESTED', 'CHARGING', 'STOP_REQUESTED'], tokenHash,
     });
-    return sessions.length === 1 && this.authorized(sessions[0]!, token, now);
+    return sessions.length === 1 && this.authorized(sessions[0]!, token, now) &&
+      (sessions[0]!.status !== 'START_REQUESTED' ||
+        await this.startAdmissionAllowed(identity, sessions[0]!));
   }
 
   /** TransactionEvent authorization is scoped to the exact physical
@@ -265,6 +304,9 @@ export class OcppLifecycleService {
     const session = this.one(await this.matches(identity, {
       states: ['START_REQUESTED'], connectorNumber: payload.connectorId,
     }));
+    if (!await this.startAdmissionAllowed(identity, session)) {
+      throw new OcppLifecycleRejectedError('Start not eligible for recovery');
+    }
     if (!this.authorized(session, { value: payload.idTag, type: 'APP' }, startedAt)) {
       throw new OcppLifecycleRejectedError('Start not authorized');
     }
@@ -427,6 +469,9 @@ export class OcppLifecycleService {
           {tokenHash:createHash('sha256').update(payload.idToken.idToken).digest('hex')}:{}),
       });
       session = this.one(candidates);
+      if (!await this.startAdmissionAllowed(identity, session)) {
+        throw new OcppLifecycleRejectedError('Start not eligible for recovery');
+      }
       const auth=session.authorization, credential=session.charging_token;
       const approved=!!auth && auth.status === 'AUTHORIZED' && !!auth.authorized_at &&
           auth.authorized_at <= startedOrEndedAt && auth.expires_at > startedOrEndedAt &&

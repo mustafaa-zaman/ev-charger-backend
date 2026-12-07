@@ -378,7 +378,103 @@ try {
       [freshEvse.id])).rows[0].status,'CHARGING');
     assert.ok((await owner.query(`SELECT count(*)::int AS n FROM meter_values
       WHERE charging_session_id=$1`,[started.sessionId])).rows[0].n>=1);
+    // The same authenticated socket must not admit a different, unsent
+    // session merely because EVSE A has a physical transaction to recover.
+    const recoveryEvse=randomUUID(),recoveryConnector=randomUUID();
+    const recoveryTokenId=randomUUID(),recoveryAuth=randomUUID();
+    const recoverySession=randomUUID(),recoveryCommand=randomUUID();
+    const recoveryToken=`R${fixture}${version==='1.6J'?'a':'b'}`;
+    const recoveryPort=version==='1.6J'?3:1;
+    await owner.query(`INSERT INTO evses(id,organization_id,station_id,charging_device_id,
+      evse_uid,evse_numeric_id,status) VALUES($1,$2,$3,$4,$5,2,'UNKNOWN')`,
+    [recoveryEvse,organization,station,registered.id,`recovery-${version}-${fixture}`]);
+    await owner.query(`INSERT INTO connectors(id,organization_id,station_id,
+      charging_device_id,evse_id,connector_number,connector_standard,power_type,current_status)
+      VALUES($1,$2,$3,$4,$5,$6,'IEC_62196_T2','AC_3_PHASE','UNKNOWN')`,
+    [recoveryConnector,organization,station,registered.id,recoveryEvse,recoveryPort]);
+    await owner.query(`INSERT INTO charging_tokens(id,user_id,token_uid_hash,token_type,status)
+      VALUES($1,$2,$3,'APP','ACTIVE')`,
+    [recoveryTokenId,customer,createHash('sha256').update(recoveryToken).digest('hex')]);
+    await owner.query(`INSERT INTO charging_authorizations(id,user_id,charging_token_id,
+      organization_id,station_id,charging_device_id,evse_id,connector_id,
+      authorization_method,status,authorized_at,expires_at)
+      VALUES($1,$2,$3,$4,$5,$6,$7,$8,'APP','AUTHORIZED',now()-interval '1 minute',
+        now()+interval '1 hour')`,
+    [recoveryAuth,customer,recoveryTokenId,organization,station,registered.id,
+      recoveryEvse,recoveryConnector]);
+    await owner.query(`INSERT INTO charging_sessions(id,organization_id,user_id,station_id,
+      charging_device_id,evse_id,connector_id,charging_token_id,authorization_id,
+      status,start_source) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,'START_REQUESTED','APP')`,
+    [recoverySession,organization,customer,station,registered.id,recoveryEvse,
+      recoveryConnector,recoveryTokenId,recoveryAuth]);
+    await owner.query(`INSERT INTO charger_commands(id,organization_id,charging_device_id,
+      charging_session_id,command_type,protocol_version,command_payload,status,
+      idempotency_key,requested_at) VALUES($1,$2,$3,$4,'REMOTE_START',$5,$6::jsonb,
+        'PENDING',$7,now())`,
+    [recoveryCommand,organization,registered.id,recoverySession,version,
+      JSON.stringify(version==='1.6J'?{}:{remoteStartId:777}),
+      `recovery-${version}-${fixture}`]);
+    // A third EVSE receives an actual authenticated remote-start dispatch
+    // before suspension, but its physical Started event is delayed.
+    const delayedEvse=randomUUID(),delayedConnector=randomUUID();
+    const delayedPort=version==='1.6J'?4:1;
+    await owner.query(`INSERT INTO evses(id,organization_id,station_id,charging_device_id,
+      evse_uid,evse_numeric_id,status) VALUES($1,$2,$3,$4,$5,3,'UNKNOWN')`,
+    [delayedEvse,organization,station,registered.id,`delayed-${version}-${fixture}`]);
+    await owner.query(`INSERT INTO connectors(id,organization_id,station_id,
+      charging_device_id,evse_id,connector_number,connector_standard,power_type,current_status)
+      VALUES($1,$2,$3,$4,$5,$6,'IEC_62196_T2','AC_3_PHASE','UNKNOWN')`,
+    [delayedConnector,organization,station,registered.id,delayedEvse,delayedPort]);
+    assert.equal((await exchange(dynamic,[2,`delayed-available-${version}`,
+      'StatusNotification',version==='1.6J'?{
+        connectorId:delayedPort,status:'Available',errorCode:'NoError',
+        timestamp:new Date().toISOString(),
+      }:{evseId:3,connectorId:1,connectorStatus:'Available',
+        timestamp:new Date().toISOString()}]))[0],3);
+    const delayed=await app.get(OcppCustomerStartService).requestStart(customer,{
+      connectorId:delayedConnector,
+      idempotencyKey:`delayed-${version==='1.6J'?'16':'201'}-${fixture}`});
+    const delayedOutbound=once(dynamic,'message');
+    const delayedDispatch=app.get(OcppCommandOutbox).dispatch(delayed.commandId);
+    const delayedCall=JSON.parse((await delayedOutbound)[0].toString()) as
+      [number,string,string,Record<string,unknown>];
+    dynamic.send(JSON.stringify([3,delayedCall[1],{status:'Accepted'}]));
+    await delayedDispatch;
+    assert.deepEqual((await owner.query(`SELECT status,sent_at IS NOT NULL AS sent
+      FROM charger_commands WHERE id=$1`,[delayed.commandId])).rows[0],
+    {status:'ACKNOWLEDGED',sent:true});
+    assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
+      [delayed.sessionId])).rows[0].status,'START_REQUESTED');
     await app.get(AdminActionsService).organizationStatus(adminId,organization,'SUSPENDED');
+    const recoveryAuthorize=async (suffix:string) => exchange(dynamic,
+      [2,`recovery-authorize-${version}-${suffix}`,'Authorize',
+        version==='1.6J'?{idTag:recoveryToken}:
+          {idToken:{idToken:recoveryToken,type:'Central'}}]);
+    const recoveryStart=async (suffix:string) => exchange(dynamic,
+      version==='1.6J'?[2,`recovery-start-${version}-${suffix}`,'StartTransaction',{
+        connectorId:recoveryPort,idTag:recoveryToken,meterStart:0,
+        timestamp:new Date().toISOString()}]:
+        [2,`recovery-start-${version}-${suffix}`,'TransactionEvent',{
+          eventType:'Started',timestamp:new Date().toISOString(),
+          triggerReason:'RemoteStart',seqNo:0,
+          transactionInfo:{transactionId:`r-${suffix}-${fixture}`},
+          evse:{id:2,connectorId:1},idToken:{idToken:recoveryToken,type:'Central'},
+          meterValue:[{timestamp:new Date().toISOString(),sampledValue:[{
+            value:0,context:'Transaction.Begin'}]}],
+        }]);
+    const pendingAuth=await recoveryAuthorize('pending');
+    assert.equal((pendingAuth[2] as {idTagInfo?:{status:string};
+      idTokenInfo?:{status:string}}).idTagInfo?.status ??
+      (pendingAuth[2] as {idTokenInfo:{status:string}}).idTokenInfo.status,'Invalid');
+    assert.equal((await recoveryStart('pending'))[0],4);
+    assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
+      [recoverySession])).rows[0].status,'START_REQUESTED');
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM meter_values
+      WHERE charging_session_id=$1`,[recoverySession])).rows[0].n,0);
+    assert.ok((await owner.query(`SELECT count(*)::int AS n FROM charger_events
+      WHERE charging_device_id=$1 AND action=$2 AND message_id=$3 AND processing_status='REJECTED'`,
+    [registered.id,version==='1.6J'?'StartTransaction':'TransactionEvent',
+      `recovery-start-${version}-pending`])).rows[0].n>=1);
     await assert.rejects(app.get(ChargingService).resolveQr(customer,issued.code),
       {code:'QR_CODE_NOT_FOUND'});
     await assert.rejects(app.get(OcppCustomerStartService).requestStart(customer,{
@@ -410,6 +506,65 @@ try {
       version==='1.6J'?{chargePointVendor:'Fixture',chargePointModel:'Dynamic'}:
         {chargingStation:{vendorName:'Fixture',model:'Dynamic'},reason:'PowerUp'}]))[0],3);
     assert.equal((await exchange(dynamic,[2,`recovery-heart-${version}`,'Heartbeat',{}]))[0],3);
+    assert.equal((await recoveryAuthorize('reconnect'))[0],3);
+    assert.equal((await recoveryStart('reconnect'))[0],4);
+    await owner.query(`UPDATE charger_commands SET status='REJECTED',sent_at=now(),
+      error_code='CHARGER_REJECTED' WHERE id=$1`,[recoveryCommand]);
+    const rejectedAuth=await recoveryAuthorize('rejected');
+    assert.equal((rejectedAuth[2] as {idTagInfo?:{status:string};
+      idTokenInfo?:{status:string}}).idTagInfo?.status ??
+      (rejectedAuth[2] as {idTokenInfo:{status:string}}).idTokenInfo.status,'Invalid');
+    assert.equal((await recoveryStart('rejected'))[0],4);
+    await owner.query(`UPDATE charger_commands SET status='UNKNOWN',
+      error_code='EXPIRED_BEFORE_SEND' WHERE id=$1`,[recoveryCommand]);
+    assert.equal((await recoveryStart('proven-unsent'))[0],4);
+    assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
+      [recoverySession])).rows[0].status,'START_REQUESTED');
+    const delayedToken=version==='1.6J'
+      ? delayedCall[3].idTag as string
+      : (delayedCall[3].idToken as {idToken:string}).idToken;
+    const acceptedAuth=await exchange(dynamic,[2,`delayed-authorize-${version}`,
+      'Authorize',version==='1.6J'?{idTag:delayedToken}:
+        {idToken:{idToken:delayedToken,type:'Central'}}]);
+    assert.equal((acceptedAuth[2] as {idTagInfo?:{status:string};
+      idTokenInfo?:{status:string}}).idTagInfo?.status ??
+      (acceptedAuth[2] as {idTokenInfo:{status:string}}).idTokenInfo.status,'Accepted');
+    const recoveredStart=version==='1.6J'
+      ? await exchange(dynamic,[2,`delayed-start-${version}`,'StartTransaction',{
+        connectorId:delayedPort,idTag:delayedToken,meterStart:0,
+        timestamp:new Date().toISOString()}])
+      : await exchange(dynamic,[2,`delayed-start-${version}`,'TransactionEvent',{
+        eventType:'Started',timestamp:new Date().toISOString(),
+        triggerReason:'RemoteStart',seqNo:0,
+        transactionInfo:{transactionId:`d-${fixture}`,
+          remoteStartId:delayedCall[3].remoteStartId},
+        evse:{id:3,connectorId:1},idToken:delayedCall[3].idToken,
+        meterValue:[{timestamp:new Date().toISOString(),sampledValue:[{
+          value:0,context:'Transaction.Begin'}]}],
+      }]);
+    assert.equal(recoveredStart[0],3);
+    assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
+      [delayed.sessionId])).rows[0].status,'CHARGING');
+    const recoveryProtocolTransaction=version==='1.6J'
+      ? (recoveredStart[2] as {transactionId:number}).transactionId:undefined;
+    const recoveredEnd=version==='1.6J'
+      ? await exchange(dynamic,[2,`delayed-end-${version}`,'StopTransaction',{
+        transactionId:recoveryProtocolTransaction,meterStop:500,
+        timestamp:new Date().toISOString()}])
+      : await exchange(dynamic,[2,`delayed-end-${version}`,'TransactionEvent',{
+        eventType:'Ended',timestamp:new Date().toISOString(),triggerReason:'EVDeparted',
+        seqNo:1,transactionInfo:{transactionId:`d-${fixture}`},
+        evse:{id:3,connectorId:1},meterValue:[{timestamp:new Date().toISOString(),
+          sampledValue:[{value:500,context:'Transaction.End'}]}],
+      }]);
+    assert.equal(recoveredEnd[0],3);
+    assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
+      [delayed.sessionId])).rows[0].status,'COMPLETED');
+    assert.ok((await owner.query(`SELECT count(*)::int AS n FROM meter_values
+      WHERE charging_session_id=$1`,[delayed.sessionId])).rows[0].n>=1);
+    console.log(`PASS ${version} suspended recovery: unsent denied, dispatched physical evidence completed`);
+    await owner.query("UPDATE charging_sessions SET status='FAILED' WHERE id=$1",
+      [recoverySession]);
     const stopped=await app.get(OcppCustomerStopService).requestStop(customer,
       started.sessionId,`fresh-stop-${version.replaceAll('.','')}`);
     const outboundStop=once(dynamic,'message');

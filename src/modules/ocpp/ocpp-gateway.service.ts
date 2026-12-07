@@ -520,7 +520,8 @@ export class OcppGatewayService implements OnModuleDestroy {
                 error instanceof UnmatchedTransactionEvidenceError ||
                 error instanceof OcppLifecycleRejectedError ||
                 error instanceof Ocpp201SequenceRejectedError ? 'PropertyConstraintViolation' : 'InternalError';
-          if(error instanceof InvalidMeterEvidenceError &&
+          if((error instanceof InvalidMeterEvidenceError ||
+              error instanceof OcppLifecycleRejectedError) &&
               ['MeterValues','TransactionEvent','StopTransaction','StartTransaction']
                 .includes(frame.action)){
             try{
@@ -528,7 +529,7 @@ export class OcppGatewayService implements OnModuleDestroy {
                 frame.payload,false,{callError:{code,
                   description:'Request could not be processed'}},'REJECTED');
             }catch{
-              this.logger.error({message:'Invalid meter evidence audit failed',...charger,
+              this.logger.error({message:'Rejected transaction evidence audit failed',...charger,
                 ocppMessageId:diagnosticId(frame.messageId),
                 action:diagnosticAction(frame.action)});
             }
