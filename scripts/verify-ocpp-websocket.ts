@@ -138,6 +138,7 @@ const { ReservationsService } = await import('../dist/modules/reservations/reser
 const { OcppCustomerStartService } = await import('../dist/modules/ocpp/ocpp-customer-start.service.js');
 const { OcppCustomerStopService } = await import('../dist/modules/ocpp/ocpp-customer-stop.service.js');
 const { OcppCommandOutbox } = await import('../dist/modules/ocpp/ocpp-command-outbox.service.js');
+const { OcppDeviceRepository } = await import('../dist/modules/ocpp/ocpp-device.repository.js');
 const module = await Test.createTestingModule({ imports: [AppModule] }).compile();
 const app = module.createNestApplication<NestFastifyApplication>(new FastifyAdapter());
 await app.init();
@@ -447,9 +448,43 @@ try {
     assert.deepEqual((await owner.query(`SELECT status,sent_at IS NOT NULL AS sent
       FROM charger_commands WHERE id=$1`,[delayed.commandId])).rows[0],
     {status:'ACKNOWLEDGED',sent:true});
+    const dispatchReady=()=>app.get(OcppDeviceRepository).commandTargetHardwareReady(
+      registered.id,version,version==='1.6J'?'RemoteStartTransaction':
+        'RequestStartTransaction',delayed.commandId);
+    await owner.query(`UPDATE charger_commands SET status='SENDING',sent_at=NULL,
+      expires_at=now()+interval '30 seconds' WHERE id=$1`,[delayed.commandId]);
+    assert.equal(await dispatchReady(),true);
+    await owner.query(`UPDATE charger_commands SET expires_at=now()-interval '5 minutes'
+      WHERE id=$1`,[delayed.commandId]);
+    assert.equal(await dispatchReady(),false);
+    await owner.query(`UPDATE charger_commands SET expires_at=now()+interval '30 seconds'
+      WHERE id=$1`,[delayed.commandId]);
+    const delayedAuth=(await owner.query(`SELECT authorization_id,charging_token_id
+      FROM charging_sessions WHERE id=$1`,[delayed.sessionId])).rows[0];
+    await owner.query(`UPDATE charging_authorizations SET expires_at=now()-interval '5 minutes'
+      WHERE id=$1`,[delayedAuth.authorization_id]);
+    assert.equal(await dispatchReady(),false);
+    await owner.query(`UPDATE charging_authorizations SET expires_at=now()+interval '1 hour',
+      status='REVOKED' WHERE id=$1`,[delayedAuth.authorization_id]);
+    assert.equal(await dispatchReady(),false);
+    await owner.query(`UPDATE charging_authorizations SET status='AUTHORIZED'
+      WHERE id=$1`,[delayedAuth.authorization_id]);
+    await owner.query(`UPDATE charging_tokens SET valid_until=now()-interval '5 minutes'
+      WHERE id=$1`,[delayedAuth.charging_token_id]);
+    assert.equal(await dispatchReady(),false);
+    await owner.query(`UPDATE charging_tokens SET valid_until=now()+interval '1 hour',
+      status='REVOKED' WHERE id=$1`,[delayedAuth.charging_token_id]);
+    assert.equal(await dispatchReady(),false);
+    await owner.query(`UPDATE charging_tokens SET status='ACTIVE'
+      WHERE id=$1`,[delayedAuth.charging_token_id]);
+    assert.equal(await dispatchReady(),true);
+    await owner.query(`UPDATE charger_commands SET status='ACKNOWLEDGED',sent_at=now()
+      WHERE id=$1`,[delayed.commandId]);
     assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
       [delayed.sessionId])).rows[0].status,'START_REQUESTED');
     await app.get(AdminActionsService).organizationStatus(adminId,organization,'SUSPENDED');
+    await owner.query(`UPDATE charger_commands SET status='SENDING',sent_at=NULL,
+      expires_at=now()+interval '30 seconds' WHERE id=$1`,[recoveryCommand]);
     const recoveryAuthorize=async (suffix:string) => exchange(dynamic,
       [2,`recovery-authorize-${version}-${suffix}`,'Authorize',
         version==='1.6J'?{idTag:recoveryToken}:
@@ -471,6 +506,8 @@ try {
       idTokenInfo?:{status:string}}).idTagInfo?.status ??
       (pendingAuth[2] as {idTokenInfo:{status:string}}).idTokenInfo.status,'Invalid');
     assert.equal((await recoveryStart('pending'))[0],4);
+    await owner.query(`UPDATE charger_commands SET status='PENDING' WHERE id=$1`,
+      [recoveryCommand]);
     assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
       [recoverySession])).rows[0].status,'START_REQUESTED');
     assert.equal((await owner.query(`SELECT count(*)::int AS n FROM meter_values
@@ -641,6 +678,47 @@ try {
     assert.equal((await exchange(dynamic,[2,`dispatch-recover-${version}`,
       'StatusNotification',status(2,'Available',new Date().toISOString())]))[0],3);
     console.log(`PASS ${version} final send vetoes connector fault after command claim`);
+    // Hold the serialized socket with one unanswered CALL. The next start is
+    // claimed but cannot cross the final send boundary before its DB deadline.
+    const blockerFrame=once(dynamic,'message');
+    const blocker=gateway.sendCommand(registered.id,version,'Reset',
+      {type:version==='1.6J'?'Soft':'Immediate'},5_000);
+    const blockerCall=JSON.parse((await blockerFrame)[0].toString()) as
+      [number,string,string,Record<string,unknown>];
+    assert.equal(blockerCall[2],'Reset');
+    const queuedStart=await app.get(OcppCustomerStartService).requestStart(customer,{
+      connectorId:secondConnector.id,
+      idempotencyKey:`queue-expiry-${version==='1.6J'?'16':'201'}-${fixture}`});
+    const queuedDispatch=app.get(OcppCommandOutbox).dispatch(queuedStart.commandId);
+    for(let attempt=0;attempt<50;attempt++){
+      const state=(await owner.query(`SELECT status,sent_at FROM charger_commands WHERE id=$1`,
+        [queuedStart.commandId])).rows[0] as {status:string;sent_at:Date|null};
+      if(state.status==='SENDING'){
+        assert.equal(state.sent_at,null);
+        break;
+      }
+      if(attempt===49)throw new Error('Queued start was not claimed');
+      await new Promise(resolve=>setTimeout(resolve,20));
+    }
+    await owner.query(`UPDATE charger_commands SET expires_at=now()-interval '5 minutes'
+      WHERE id=$1`,[queuedStart.commandId]);
+    const queuedFrames:string[]=[];
+    const captureQueued=(data:WebSocket.RawData)=>{
+      const frame=JSON.parse(data.toString()) as unknown[];
+      if(frame[0]===2)queuedFrames.push(String(frame[2]));
+    };
+    dynamic.on('message',captureQueued);
+    dynamic.send(JSON.stringify([3,blockerCall[1],{status:'Accepted'}]));
+    await blocker;
+    try{await queuedDispatch;}finally{dynamic.off('message',captureQueued);}
+    assert.equal(queuedFrames.some(action=>
+      action==='RemoteStartTransaction'||action==='RequestStartTransaction'),false);
+    assert.deepEqual((await owner.query(`SELECT status,error_code,sent_at FROM charger_commands
+      WHERE id=$1`,[queuedStart.commandId])).rows[0],
+    {status:'UNKNOWN',error_code:'EXPIRED_BEFORE_SEND',sent_at:null});
+    await owner.query("UPDATE charging_sessions SET status='FAILED' WHERE id=$1",
+      [queuedStart.sessionId]);
+    console.log(`PASS ${version} queued persisted expiry prevents socket dispatch`);
     console.log(`PASS fresh ${version} Admin UNKNOWN -> WSS status -> QR -> start -> meter -> stop -> EVSE recovery`);
     process.env.OCPP_COMMAND_WORKER_ENABLED='false';
     const credentials=await config.credentials(adminId,registered.id);

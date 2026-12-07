@@ -302,6 +302,22 @@ try{
         [commandId]);
       assert.equal(await statusRepository.commandTargetHardwareReady(devices[index]!,
         index?'2.0.1':'1.6J','ReserveNow',commandId),true);
+      const commandExpiry=(await owner.query(`SELECT expires_at FROM charger_commands
+        WHERE id=$1`,[commandId])).rows[0].expires_at as Date;
+      await owner.query(`UPDATE charger_commands SET expires_at=now()-interval '5 minutes'
+        WHERE id=$1`,[commandId]);
+      assert.equal(await statusRepository.commandTargetHardwareReady(devices[index]!,
+        index?'2.0.1':'1.6J','ReserveNow',commandId),false);
+      await owner.query(`UPDATE charger_commands SET expires_at=$2
+        WHERE id=$1`,[commandId,commandExpiry]);
+      const reservationToken=(await owner.query(`SELECT policy_snapshot->>'chargingTokenId' AS id
+        FROM reservations WHERE id=$1`,[booking.id])).rows[0].id as string;
+      await owner.query(`UPDATE charging_tokens SET status='REVOKED' WHERE id=$1`,
+        [reservationToken]);
+      assert.equal(await statusRepository.commandTargetHardwareReady(devices[index]!,
+        index?'2.0.1':'1.6J','ReserveNow',commandId),false);
+      await owner.query(`UPDATE charging_tokens SET status='ACTIVE' WHERE id=$1`,
+        [reservationToken]);
       if(index===0){
         await statusRepository.recordStatus(controllerIdentity,'dispatch-reservation-fault',
           {connectorId:0,status:'Faulted',errorCode:'GroundFailure'},

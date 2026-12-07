@@ -1,6 +1,6 @@
 # Customer Vehicle and Station Discovery API
 
-**Status:** Implemented customer read and ownership endpoints. Base path: `/api/v1`. All normal REST responses use `{ "success": true, "message": "Operation successful", "data": ... }`; errors use `{ "success": false, "message": "...", "data": null, "error": { "code": "..." } }` with the matching HTTP status. Paginated results add `meta: { page, limit, total, totalPages }`. Public fields use camelCase. Swagger is available at `/api/docs` when enabled.
+**Status:** Implemented customer discovery, charging and reservation endpoints. Base path: `/api/v1`. All normal REST responses use `{ "success": true, "message": "Operation successful", "data": ... }`; errors use `{ "success": false, "message": "...", "data": null, "error": { "code": "..." } }` with the matching HTTP status. Paginated results add `meta: { page, limit, total, totalPages }`. Public fields use camelCase. Swagger is available at `/api/docs` when enabled.
 
 ## Vehicles (bearer JWT required)
 
@@ -33,7 +33,7 @@ Create requires `brand` and `model`; optional fields are `modelYear`, `registrat
 
 `/stations` supports `q` (station name or city), `countryCode` (two uppercase letters), `connectorStandard`, `minPowerKw`, `availability=AVAILABLE`, `sortBy=name|createdAt`, `sortOrder=asc|desc`, `page` and `limit`. `/stations/nearby` also requires `latitude` and `longitude`, with optional `radiusMeters` (100–50,000; default 10,000); it always sorts by geographic distance. Pagination defaults to page 1, limit 20, max limit 100. `distanceMeters` is a PostGIS geographic distance, not road distance. Example: `GET /api/v1/stations/nearby?latitude=28.6139&longitude=77.2090&radiusMeters=10000&page=1`.
 
-Only public ACTIVE stations belonging to ACTIVE organizations with public listing enabled are visible. Private/ineligible IDs return `STATION_NOT_FOUND` (404). No organization settings, credentials or private tariff fields are serialized. Charger/connector state is `UNKNOWN` when the connection or heartbeat is stale, or connector status evidence is absent, predates the latest connection, or conflicts with the EVSE state. An active charging session is shown as charging, and a pending start is never advertised as available. An unchanged status on the same healthy connection remains evidence; Heartbeat alone does not prove availability. An active closure makes the availability summary `UNAVAILABLE`. No estimated price, driving time or battery state is fabricated. Pricing returns assignment scope and unit components as decimal strings, ISO currency and `priceKind: "UNIT_COMPONENTS"`, `estimate: false`; callers must interpret tariff restrictions and priority before a charge. Fixed/variable components are represented by their actual `componentType`, `unit`, `stepSize` and `pricePerUnit` fields.
+Only public ACTIVE stations belonging to ACTIVE organizations with public listing enabled are visible. Private/ineligible IDs return `STATION_NOT_FOUND` (404). No organization settings, credentials or private tariff fields are serialized. Charger/connector state is `UNKNOWN` when the connection or heartbeat is stale, or accepted connector status was not received on the current connection, or conflicts with the EVSE state. Charger timestamps order physical events while server receipt establishes connection freshness. An active charging session is shown as charging, and a pending start is never advertised as available. An unchanged status on the same healthy connection remains evidence; Heartbeat alone does not prove availability. An active closure makes the availability summary `UNAVAILABLE`. No estimated price, driving time or battery state is fabricated. Pricing returns assignment scope and unit components as decimal strings, ISO currency and `priceKind: "UNIT_COMPONENTS"`, `estimate: false`; callers must interpret tariff restrictions and priority before a charge. Fixed/variable components are represented by their actual `componentType`, `unit`, `stepSize` and `pricePerUnit` fields.
 
 ## Favorites (bearer JWT required)
 
@@ -54,19 +54,20 @@ All paths below also use `/api/v1`. Bearer JWT is required except public station
 
 | Method | Path | Current behavior |
 | --- | --- | --- |
-| POST | `/charging/qr/resolve` | Resolve SHA-256 hashed active QR code to a public resource; `canStart: false` |
-| POST | `/charging/sessions/start` | 503 `CHARGING_INTEGRATION_UNAVAILABLE` until a charger target is approved |
-| POST | `/charging/sessions/:id/stop` | 503 for an owned session; 404 for another user's session |
+| POST | `/charging/qr/resolve` | `{ "code": "..." }` resolves an active QR to station, EVSE, connector and eligible customer reservation; `canStart` and `reasonCode` reflect current hardware, policy and tariff eligibility, without dispatching a command |
+| POST | `/charging/sessions/start` | `{ "connectorId": "uuid", "vehicleId"?: "uuid", "idempotencyKey": "..." }` returns `{ "sessionId", "commandId", "status": "START_REQUESTED" }`; physical charging begins only after correlated charger evidence |
+| POST | `/charging/sessions/:id/stop` | `{ "idempotencyKey": "..." }` returns `{ "sessionId", "commandId", "status": "STOP_REQUESTED" }` for an owned active physical session; charger acknowledgement alone does not complete it |
 | GET | `/charging/sessions` | Paginated owned session history |
 | GET | `/charging/sessions/:id` | Owned persisted physical state |
 | GET | `/charging/sessions/:id/meter-values` | Paginated persisted meter evidence |
 | GET | `/charging/sessions/:id/events` | Paginated owned lifecycle events; raw event payload is withheld |
 | GET | `/charging/sessions/:id/live` | Bearer-authenticated SSE snapshots from persisted session and latest meter evidence; polls every two seconds and closes at a terminal state or after one minute |
 | GET | `/charging/sessions/:id/summary` | Physical summary and separate payment status; settlement is `null` until proven |
-| GET | `/stations/:id/reservation-slots` | `reservable: false`, empty slots; reason is `RESERVATIONS_DISABLED` when operator settings/policy are off, otherwise `HARDWARE_RESERVATION_UNAVAILABLE` until hardware support is verified |
-| POST | `/reservations` | 503 `RESERVATION_INTEGRATION_UNAVAILABLE` |
+| GET | `/stations/:id/reservation-slots` | `?date=YYYY-MM-DD` returns `reservable`, `reasonCode` and eligible slots with fee/currency and provisional physical-end flags; disabled policy returns `RESERVATIONS_DISABLED`, insufficient hardware evidence returns `HARDWARE_RESERVATION_UNAVAILABLE` |
+| POST | `/reservations` | `{ "evseId": "uuid", "startsAt": "ISO datetime", "endsAt": "ISO datetime", "vehicleId"?: "uuid", "idempotencyKey": "..." }` creates a `PENDING` booking; charger ReserveNow acceptance is required for confirmation |
 | GET | `/reservations`, `/reservations/:id` | Paginated owned reservations and detail |
-| POST | `/reservations/:id/cancel` | 503 for owned reservations until hardware cancellation and fee effects are integrated |
+| GET | `/reservations/notifications`, `/reservations/:id/events` | Owned booking notices and status history |
+| POST | `/reservations/:id/cancel` | Cancels an unsent pending booking or returns `CANCEL_REQUESTED` for a confirmed booking; hardware cancellation and fee effects follow the existing policy |
 | GET | `/wallet`, `/wallet/transactions`, `/wallet/transactions/:id` | Owned balances and recorded transaction history; amounts are decimal strings |
 | GET | `/payment-methods`, `/payments/history`, `/payments/:id` | Masked methods and owned recorded payment attempts |
 | POST | `/payments/intents` | 503 `PAYMENT_PROVIDER_UNAVAILABLE`; no provider configured and no fake capture |
@@ -83,10 +84,10 @@ All paths below also use `/api/v1`. Bearer JWT is required except public station
 
 Example: `GET /api/v1/wallet` returns `{"success":true,"message":"Operation successful","data":{"wallets":[{"id":"uuid","currency":"INR","balance":"0","status":"ACTIVE"}]}}`. `POST /api/v1/payments/intents` with a valid body currently returns HTTP 503 and `{ "success": false, "message": "Verified payment provider is not configured", "data": null, "error": { "code": "PAYMENT_PROVIDER_UNAVAILABLE" } }`.
 
-No simulator allowlist or new environment variable is introduced. Charging start/stop remain disabled by default until approved charger IDs and the integration rules are supplied. Reservation creation/cancellation likewise avoid unsupported hardware claims. Tax and rounding rules are not final, so new invoice issuance is deferred. Wallet postings and payment captures cannot be initiated by these customer endpoints. The `is_public` coupon flag defaults to false; an operator must explicitly publish an offer before public listing.
+Charging start/stop and reservation creation require the persistent OCPP command worker to be enabled; otherwise start/stop return `CHARGING_INTEGRATION_UNAVAILABLE` (503) and booking creation returns `RESERVATION_INTEGRATION_UNAVAILABLE` (503). A connected commissioned charger, current hardware evidence, verified capabilities and applicable organization/reservation policy are still required. Ineligible starts can return `CONNECTOR_UNAVAILABLE`, `RESERVATION_REQUIRED` or `EVSE_BUSY` (409); an unowned stop returns `CHARGING_SESSION_NOT_FOUND` (404), and a non-active stop returns `CHARGING_NOT_ACTIVE` (409). An unavailable booking slot returns `RESERVATION_SLOT_UNAVAILABLE` (409). Commands, meter evidence and deferred invoices remain separate from payment capture. The `is_public` coupon flag defaults to false; an operator must explicitly publish an offer before public listing.
 
 ## Verification
 
-Run `npx prisma validate`, `npm run typecheck`, `npm run lint`, `npm run build`, `npm run test:auth`, `npm run test:charging`, `npm run test:ocpp-schema`, `npm run test:ocpp-adapters` and `npm run test:coverage`. The CI workflow migrates disposable PostGIS databases and runs customer/Admin HTTP, RLS, financial and OCPP WebSocket fixtures. Each script must only target its isolated disposable database. Platform Super Admin oversight is documented in [Admin API](ADMIN-API.md); Organization/CPO dashboard management, live charger control, payment collection, additional OCPP handlers and OCPI remain future work.
+Run `npx prisma validate`, `npm run typecheck`, `npm run lint`, `npm run build`, `npm run test:auth`, `npm run test:charging`, `npm run test:ocpp-schema`, `npm run test:ocpp-adapters` and `npm run test:coverage`. The CI workflow migrates disposable PostGIS databases and runs customer/Admin HTTP, RLS, financial and OCPP WebSocket fixtures. Each script must only target its isolated disposable database. Platform Super Admin oversight is documented in [Admin API](ADMIN-API.md); Organization/CPO dashboard management, payment collection, additional OCPP handlers and OCPI remain future work.
 
 Customer mobile authentication uses `POST /api/v1/auth/otp/request` and `/verify` with `channel: "SMS"` when TextBee is configured. A verified SMS or Email OTP can register a customer without `firstName`; profile completion is optional through `PATCH /api/v1/users/me`. Existing email/Google customers can add a verified mobile number using protected `/api/v1/auth/phone/link/request` and `/verify`; see [Auth contract](AUTH-CONTRACT.md).

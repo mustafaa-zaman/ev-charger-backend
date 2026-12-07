@@ -402,7 +402,7 @@ export class OcppCommandOutbox {
         }
       }
       await tx.chargerCommand.update({where:{id:row.id},data:{
-        status:'SENDING', sent_at:now,
+        status:'SENDING', sent_at:row.command_type==='REMOTE_START'?null:now,
       }});
       return row;
     });
@@ -430,9 +430,14 @@ export class OcppCommandOutbox {
       if (!await this.gateway.isLocalLeaseValid(command.charging_device_id, version)) {
         throw new UnsafeOcppCommandError('Local charger ownership lost before dispatch');
       }
+      const remaining=command.expires_at?.getTime()??0;
+      const dispatchTimeout=command.command_type==='REMOTE_START'?
+        Math.min(15_000,remaining-Date.now()):15_000;
+      if(dispatchTimeout<50)throw new OcppCommandNotSentError(
+        'Charger command expired before socket dispatch');
       gatewayInvoked=true;
       const result = await this.gateway.sendCommand(
-        command.charging_device_id, version, payload.action, outbound, 15_000,
+        command.charging_device_id, version, payload.action, outbound, dispatchTimeout,
         {commandId:command.id,sessionId:command.charging_session_id??undefined});
       const accepted = result.status === 'Accepted';
       await this.prisma.withPlatformTransaction(async (tx) => {
@@ -454,6 +459,7 @@ export class OcppCommandOutbox {
         const updated = await tx.chargerCommand.updateMany({
           where:{id:command.id,status:'SENDING'},data:{
             status:'UNKNOWN', error_code:neverSent?'EXPIRED_BEFORE_SEND':'COMMAND_OUTCOME_UNKNOWN',
+            ...(neverSent?{sent_at:null}:{}),
           },
         });
         if (updated.count) {
@@ -475,7 +481,8 @@ export class OcppCommandOutbox {
   private async dispatchReservation(commandId:string):Promise<void>{
     const row=await this.prisma.withPlatformTransaction(tx=>tx.chargerCommand.findUnique({
       where:{id:commandId},select:{id:true,charging_device_id:true,organization_id:true,
-        command_type:true,command_payload:true,protocol_version:true,status:true,requested_at:true},
+        command_type:true,command_payload:true,protocol_version:true,status:true,
+        requested_at:true,expires_at:true},
     }));
     if(!row || row.status!=='PENDING')return;
     const payload=row.command_payload as {
@@ -508,7 +515,7 @@ export class OcppCommandOutbox {
           (row.command_type==='RESERVE' ? reservation.status!=='PENDING' ||
             reservation.ends_at<=new Date() : !['CONFIRMED','NO_SHOW'].includes(reservation.status)))return false;
       await tx.chargerCommand.update({where:{id:commandId},data:{
-        status:'SENDING',sent_at:new Date(),
+        status:'SENDING',sent_at:row.command_type==='RESERVE'?null:new Date(),
       }});
       return true;
     });
@@ -529,9 +536,14 @@ export class OcppCommandOutbox {
       }else{
         wire={reservationId:payload.ocppReservationId};
       }
+      const remaining=row.expires_at?.getTime()??0;
+      const dispatchTimeout=row.command_type==='RESERVE'?
+        Math.min(15_000,remaining-Date.now()):15_000;
+      if(dispatchTimeout<50)throw new OcppCommandNotSentError(
+        'Reservation command expired before socket dispatch');
       gatewayInvoked=true;
       const result=await this.gateway.sendCommand(row.charging_device_id,version,
-        payload.action,wire,15_000,{commandId});
+        payload.action,wire,dispatchTimeout,{commandId});
       const accepted=result.status==='Accepted';
       await this.prisma.withPlatformTransaction(async tx=>{
         await tx.$queryRaw`SELECT id FROM reservations WHERE id=${payload.reservationId}::uuid FOR UPDATE`;
@@ -659,7 +671,8 @@ export class OcppCommandOutbox {
       await this.prisma.withPlatformTransaction(async tx=>{
         const updated=await tx.chargerCommand.updateMany({
           where:{id:commandId,status:'SENDING'},
-          data:{status:'UNKNOWN',error_code:neverSent?'EXPIRED_BEFORE_SEND':'COMMAND_OUTCOME_UNKNOWN'},
+          data:{status:'UNKNOWN',error_code:neverSent?'EXPIRED_BEFORE_SEND':'COMMAND_OUTCOME_UNKNOWN',
+            ...(neverSent?{sent_at:null}:{})},
         });
         if(updated.count)await tx.outboxEvent.create({data:{
           aggregate_type:'CHARGER_COMMAND',aggregate_id:commandId,
@@ -678,26 +691,28 @@ export class OcppCommandOutbox {
       const stale = await tx.chargerCommand.findMany({
         where: {OR:[
           {status:'SENDING',sent_at:{lt:new Date(now.getTime()-60_000)}},
+          {status:'SENDING',sent_at:null,updated_at:{lt:new Date(now.getTime()-60_000)}},
           {status:'PENDING',expires_at:{lt:now}},
         ]},
         orderBy:[{requested_at:'asc'},{id:'asc'}],
-        take:100,select:{id:true,status:true,charging_device_id:true,
+        take:100,select:{id:true,status:true,sent_at:true,charging_device_id:true,
           charging_session_id:true,command_type:true},
       });
       for (const row of stale) {
+        const neverSent=row.status==='PENDING'||!row.sent_at;
         const updated = await tx.chargerCommand.updateMany({
-          where:{id:row.id,status:row.status},data:{status:'UNKNOWN',
-            error_code:row.status==='PENDING'?'EXPIRED_BEFORE_SEND':'SENDING_STALE'},
+          where:{id:row.id,status:row.status,sent_at:row.sent_at},data:{status:'UNKNOWN',
+            error_code:neverSent?'EXPIRED_BEFORE_SEND':'SENDING_STALE'},
         });
         if (updated.count) this.logger.warn({
           message:'OCPP command expired without a resolved dispatch outcome',
           chargerId:row.charging_device_id,commandId:row.id,
           sessionId:row.charging_session_id,commandType:row.command_type,
-          errorCode:row.status==='PENDING'?'EXPIRED_BEFORE_SEND':'SENDING_STALE'});
+          errorCode:neverSent?'EXPIRED_BEFORE_SEND':'SENDING_STALE'});
         if (updated.count) await tx.outboxEvent.create({data:{
           aggregate_type:'CHARGER_COMMAND',aggregate_id:row.id,
           event_type:'OCPP_COMMAND_RECONCILIATION_REQUIRED',
-          payload:{commandId:row.id,reason:row.status==='PENDING'?
+          payload:{commandId:row.id,reason:neverSent?
             'EXPIRED_BEFORE_SEND':'SENDING_STALE'},occurred_at:now,
         }});
       }

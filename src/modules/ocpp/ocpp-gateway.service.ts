@@ -108,6 +108,11 @@ export class OcppGatewayService implements OnModuleDestroy {
     }
     // Recheck at the serialized socket boundary: a prior CALL may hold this
     // command in memory while the organization, credential, target or lease changes.
+    const wireToken=typeof payload.idTag==='string'?payload.idTag:
+      typeof payload.idToken==='object'&&payload.idToken!==null&&
+      typeof (payload.idToken as {idToken?:unknown}).idToken==='string'?
+        (payload.idToken as {idToken:string}).idToken:undefined;
+    const wireTokenHash=wireToken?createHash('sha256').update(wireToken).digest('hex'):undefined;
     const beforeSend=async()=>{
       if(this.connectionCredentials.get(deviceId)!==credentialId || !credentialId ||
           !await this.devices.connectionAuthorized(deviceId,credentialId,recoveryAllowed))
@@ -115,7 +120,7 @@ export class OcppGatewayService implements OnModuleDestroy {
       const epoch=this.leases.localEpoch(deviceId);
       if(epoch===undefined || !await this.leases.valid(deviceId,epoch))return false;
       return !newWork || this.devices.commandTargetHardwareReady(
-        deviceId,version,action,trace?.commandId);
+        deviceId,version,action,trace?.commandId,{markDispatch:true,wireTokenHash});
     };
     // Router preflight failures and rejected queued checks are proven unsent.
     try { return this.commands.sendCommand(deviceId, version, action, payload,
