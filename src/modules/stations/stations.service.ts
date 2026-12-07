@@ -38,6 +38,9 @@ export class StationsService {
           AND e.status='AVAILABLE'
           AND c.last_status_at>=d.last_connected_at AND c.last_status_at<=now()
           AND d.connection_status='CONNECTED' AND d.last_heartbeat_at>=now()-interval '5 minutes'
+          AND NOT EXISTS (SELECT 1 FROM charging_sessions active_session
+            WHERE active_session.evse_id=e.id AND active_session.status IN
+              ('PENDING','START_REQUESTED','CHARGING','STOP_REQUESTED'))
           AND COALESCE((SELECT latest.payload->>'status' FROM charger_events latest
             WHERE latest.charging_device_id=d.id AND latest.action='ControllerStatus'
               AND latest.direction='IN'
@@ -115,20 +118,26 @@ export class StationsService {
           connectors: { select: { id: true, connector_number: true, connector_standard: true,
             power_type: true, max_power_kw: true, current_status: true, last_status_at: true } } } } },
     }));
-    const controllers=await this.prisma.withPlatformTransaction(async tx=>{
+    const {controllers,activeSessions}=await this.prisma.withPlatformTransaction(async tx=>{
       const allowed=await tx.$queryRaw<Array<{allowed:boolean}>>`
         SELECT ev_public_station_visible(${id}::uuid) AS allowed`;
       if(allowed[0]?.allowed!==true)
         throw new ApiException('STATION_NOT_FOUND','Station not found',404);
-      return devices.length?tx.$queryRaw<Array<{charging_device_id:string;status:string}>>`
+      const controllers=devices.length?await tx.$queryRaw<Array<
+        {charging_device_id:string;status:string}>>`
         SELECT DISTINCT ON (charging_device_id) charging_device_id,
           payload->>'status' AS status FROM charger_events
         WHERE charging_device_id IN (${Prisma.join(devices.map(d=>d.id))})
           AND action='ControllerStatus' AND direction='IN'
         ORDER BY charging_device_id,(payload->>'reportedAt')::timestamptz DESC,
           received_at DESC`:[];
+      const activeSessions=await tx.chargingSession.findMany({where:{station_id:id,
+        status:{in:['PENDING','START_REQUESTED','CHARGING','STOP_REQUESTED']}},
+        select:{evse_id:true,status:true}});
+      return {controllers,activeSessions};
     });
     const controllerStatus=new Map(controllers.map(c=>[c.charging_device_id,c.status]));
+    const busyEvse=new Map(activeSessions.map(s=>[s.evse_id,s.status]));
     const now = Date.now();
     return devices.map((d) => {
       const fresh = d.last_heartbeat_at && now - d.last_heartbeat_at.getTime() <= FRESH_MS;
@@ -139,7 +148,9 @@ export class StationsService {
           connectors: e.connectors.map((c) => ({ id: c.id, connectorNumber: c.connector_number,
             connectorStandard: c.connector_standard, powerType: c.power_type,
             maxPowerKw: c.max_power_kw?.toString() ?? null,
-            status: connected && controllerStatus.get(d.id)!=='FAULTED' &&
+            status: busyEvse.get(e.id)==='CHARGING'||busyEvse.get(e.id)==='STOP_REQUESTED'
+              ? 'CHARGING' : busyEvse.has(e.id) ? 'UNKNOWN' :
+              connected && controllerStatus.get(d.id)!=='FAULTED' &&
               controllerStatus.get(d.id)!=='UNAVAILABLE' && c.last_status_at &&
               d.last_connected_at && c.last_status_at>=d.last_connected_at &&
               c.last_status_at.getTime()<=now
