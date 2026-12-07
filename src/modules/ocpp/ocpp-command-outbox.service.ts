@@ -124,7 +124,8 @@ export class OcppCommandOutbox {
         },
       });
       if (!device || !device.commissioned_at || device.security_profile !== 2 ||
-          device.station.status !== 'ACTIVE' || device.station.organization.status !== 'ACTIVE' ||
+          (input.action==='REMOTE_START' &&
+            (device.station.status !== 'ACTIVE' || device.station.organization.status !== 'ACTIVE')) ||
           device.connection_status !== 'CONNECTED' || !device.last_heartbeat_at ||
           now.getTime() - device.last_heartbeat_at.getTime() > 180_000 ||
           (device.protocol_version !== '1.6J' && device.protocol_version !== '2.0.1')) {
@@ -340,9 +341,14 @@ export class OcppCommandOutbox {
               current_status:true,last_status_at:true,
               evse:{select:{status:true,evse_numeric_id:true}}}}) : null,
           tx.chargingDevice.findUnique({where:{id:row.charging_device_id},
-            select:{last_connected_at:true}}),
+            select:{last_connected_at:true,last_heartbeat_at:true,
+              station:{select:{status:true,organization:{select:{status:true}}}}}}),
         ]);
-        if (!port || !device || !await connectorStartEligible(tx,port,
+        if (!port || !device || device.station.status!=='ACTIVE' ||
+            device.station.organization.status!=='ACTIVE' ||
+            !device.last_heartbeat_at ||
+            now.getTime()-device.last_heartbeat_at.getTime()>180_000 ||
+            !await connectorStartEligible(tx,port,
           row.protocol_version,!!session?.reservation_id,device.last_connected_at)) {
           await tx.chargerCommand.update({where:{id:row.id},data:{
             status:'REJECTED',error_code:'COMMAND_PRECONDITION_CHANGED',
@@ -491,6 +497,16 @@ export class OcppCommandOutbox {
         select:{status:true}});
       const reservation=await tx.reservation.findUnique({
         where:{id:payload.reservationId},select:{status:true,ends_at:true}});
+      if(row.command_type==='RESERVE'){
+        const device=await tx.chargingDevice.findUnique({where:{id:row.charging_device_id},
+          select:{station:{select:{status:true,organization:{select:{status:true}}}}}});
+        if(!device || device.station.status!=='ACTIVE' ||
+            device.station.organization.status!=='ACTIVE'){
+          await tx.chargerCommand.updateMany({where:{id:commandId,status:'PENDING'},
+            data:{status:'REJECTED',error_code:'COMMAND_PRECONDITION_CHANGED'}});
+          return false;
+        }
+      }
       if(current?.status!=='PENDING' || !reservation ||
           (row.command_type==='RESERVE' ? reservation.status!=='PENDING' ||
             reservation.ends_at<=new Date() : !['CONFIRMED','NO_SHOW'].includes(reservation.status)))return false;

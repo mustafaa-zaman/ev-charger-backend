@@ -10,8 +10,7 @@ export async function connectorStartEligible(tx:Prisma.TransactionClient, port:P
   const state=port.current_status, evseState=port.evse.status;
   if (!port.last_status_at || !connectedAt ||
       port.last_status_at<connectedAt ||
-      port.last_status_at.getTime()>Date.now() ||
-      Date.now()-port.last_status_at.getTime()>5*60_000) return false;
+      port.last_status_at.getTime()>Date.now()) return false;
   if (['FAULTED','UNAVAILABLE','CHARGING','SUSPENDED_EV','SUSPENDED_EVSE','FINISHING']
     .includes(state) || ['FAULTED','UNAVAILABLE','CHARGING','SUSPENDED_EV',
       'SUSPENDED_EVSE','FINISHING'].includes(evseState)) return false;

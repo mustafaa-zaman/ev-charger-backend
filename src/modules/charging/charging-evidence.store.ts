@@ -3,6 +3,7 @@ import { Prisma } from '../../generated/prisma/client.js';
 import { PrismaService } from '../../database/prisma.service.js';
 import type { ChargerEvidence } from './contract.js';
 import { decideChargingTransition, type LifecycleInput, type ChargingStatus } from './lifecycle.js';
+import { projectedEvseStatus } from '../ocpp/evse-status-projection.js';
 
 export class UnmatchedChargingEvidenceError extends Error {}
 
@@ -151,9 +152,10 @@ export class ChargingEvidenceStore {
       if (evidence.type==='TRANSACTION_STARTED') {
         await tx.evse.update({where:{id:session.evse_id},data:{status:'CHARGING'}});
       } else if (evidence.type==='TRANSACTION_ENDED') {
-        // Ended proves the transaction stopped, not that the plug is clear.
-        // Wait for a newer physical status before making this EVSE startable.
-        await tx.evse.update({where:{id:session.evse_id},data:{status:'FINISHING'}});
+        // A prior Available frame is usable only if its hardware timestamp
+        // follows this physical end on the same connector.
+        const projected=await projectedEvseStatus(tx,session.evse_id);
+        await tx.evse.update({where:{id:session.evse_id},data:{status:projected}});
       }
       if(evidence.type==='TRANSACTION_ENDED' && session.reservation_id){
         const moved=await tx.reservation.updateMany({

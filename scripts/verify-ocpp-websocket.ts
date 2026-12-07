@@ -128,9 +128,13 @@ const { OcppGatewayService } = await import('../dist/modules/ocpp/ocpp-gateway.s
 const { OcppAdmissionState } = await import('../dist/modules/ocpp/ocpp-admission-state.js');
 const { PrismaService } = await import('../dist/database/prisma.service.js');
 const { AdminConfigurationService } = await import('../dist/modules/admin/admin-configuration.service.js');
+const { AdminActionsService } = await import('../dist/modules/admin/admin-actions.service.js');
 const { ChargingEvidenceStore } = await import('../dist/modules/charging/charging-evidence.store.js');
 const { connectorStartEligible } = await import('../dist/modules/ocpp/connector-start-eligibility.js');
 const { ChargingService } = await import('../dist/modules/charging/charging.service.js');
+const { StationsService } = await import('../dist/modules/stations/stations.service.js');
+const { StationListQueryDto } = await import('../dist/modules/stations/stations.dto.js');
+const { ReservationsService } = await import('../dist/modules/reservations/reservations.service.js');
 const { OcppCustomerStartService } = await import('../dist/modules/ocpp/ocpp-customer-start.service.js');
 const { OcppCustomerStopService } = await import('../dist/modules/ocpp/ocpp-customer-stop.service.js');
 const { OcppCommandOutbox } = await import('../dist/modules/ocpp/ocpp-command-outbox.service.js');
@@ -152,7 +156,7 @@ async function opened(ws: WebSocket): Promise<WebSocket> {
   return ws;
 }
 async function exchange(ws: WebSocket, frame: unknown): Promise<unknown[]> {
-  const reply = once(ws,'message');
+  const reply = once(ws,'message',{signal:AbortSignal.timeout(15_000)});
   ws.send(JSON.stringify(frame));
   return JSON.parse((await reply)[0].toString());
 }
@@ -173,6 +177,28 @@ try {
     charging_rate_per_kwh,deferred_billing_enabled)
     VALUES($1,'IN','INR',10,true)`,[randomUUID()]);
   process.env.OCPP_COMMAND_KEY_BASE64=randomBytes(32).toString('base64');
+  const unaffectedOrg=randomUUID(),unaffectedStation=randomUUID();
+  await owner.query(`INSERT INTO organizations(id,name,slug,country_code,
+    default_currency,default_timezone,status)
+    VALUES($1,'Unaffected OCPP organization',$2,'IN','INR','Asia/Kolkata','ACTIVE')`,
+  [unaffectedOrg,`unaffected-${fixture}`]);
+  await owner.query(`INSERT INTO stations(id,organization_id,name,slug,address_line_1,
+    city,country_code,latitude,longitude,timezone,status,opening_type,is_public)
+    VALUES($1,$2,'Unaffected Station',$3,'Test Street','Delhi','IN',28.6,77.2,
+      'Asia/Kolkata','ACTIVE','24_HOURS',true)`,
+  [unaffectedStation,unaffectedOrg,`unaffected-station-${fixture}`]);
+  const unaffectedIdentity=`unaffected-${fixture}`;
+  const unaffected=await config.provisionCharger(adminId,{stationId:unaffectedStation,
+    identity:unaffectedIdentity,protocolVersion:'1.6J'});
+  const unaffectedEvse=await config.addEvse(adminId,unaffected.id,{
+    evseUid:`unaffected-${fixture}`,numericId:1});
+  const unaffectedPort=await config.addConnector(adminId,unaffected.id,{
+    evseId:unaffectedEvse.id,connectorNumber:1,
+    standard:'IEC_62196_T2',powerType:'AC_3_PHASE'});
+  await config.commissionCharger(adminId,unaffected.id);
+  await config.capability(adminId,unaffected.id,{capabilityKey:'remoteStart',isSupported:true});
+  const unaffectedQr=await config.issueQr(adminId,{stationId:unaffectedStation,
+    evseId:unaffectedEvse.id,connectorId:unaffectedPort.id});
   for(const [version,protocol] of [['1.6J','ocpp1.6'],['2.0.1','ocpp2.0.1']] as const){
     const identity=`dynamic-${version.replaceAll('.','')}-${fixture}`;
     const registered=await config.provisionCharger(adminId,{stationId:station,identity,
@@ -188,7 +214,7 @@ try {
       FROM evses e JOIN connectors c ON c.evse_id=e.id WHERE c.id=$1`,
       [freshConnector.id])).rows[0],{evse_status:'UNKNOWN',connector_status:'UNKNOWN'});
     await config.commissionCharger(adminId,registered.id);
-    const dynamic=await opened(connect(identity,protocol,registered.password));
+    let dynamic=await opened(connect(identity,protocol,registered.password));
     assert.equal(dynamic.protocol,protocol);
     const boot=version==='1.6J'
       ? [2,`dynamic-boot-${version}`,'BootNotification',
@@ -205,6 +231,25 @@ try {
       status(1,'Available',stamp(0))]))[0],3);
     assert.equal((await owner.query('SELECT status FROM evses WHERE id=$1',
       [freshEvse.id])).rows[0].status,'AVAILABLE');
+    // Advance only evidence timestamps in the disposable database: a charger
+    // can remain idle without another event-driven StatusNotification.
+    await config.capability(adminId,registered.id,{capabilityKey:'triggerMessage',
+      isSupported:version==='1.6J'});
+    await config.capability(adminId,registered.id,{capabilityKey:'remoteStart',
+      isSupported:true});
+    await owner.query(`UPDATE charging_devices SET last_connected_at=now()-interval '7 minutes'
+      WHERE id=$1`,[registered.id]);
+    await owner.query(`UPDATE connectors SET last_status_at=now()-interval '6 minutes'
+      WHERE id=$1`,[freshConnector.id]);
+    const idleQr=await config.issueQr(adminId,{stationId:station,
+      evseId:freshEvse.id,connectorId:freshConnector.id});
+    process.env.OCPP_COMMAND_WORKER_ENABLED='true';
+    assert.equal((await app.get(ChargingService).resolveQr(customer,idleQr.code)).canStart,true);
+    assert.equal((await app.get(StationsService).availability(station)).available>=1,true);
+    const idleQuery=new StationListQueryDto();
+    idleQuery.availability='AVAILABLE';
+    assert.ok((await app.get(StationsService).list(idleQuery)).data.some(row=>row.id===station));
+    process.env.OCPP_COMMAND_WORKER_ENABLED='false';
     assert.equal((await exchange(dynamic,[2,`fresh-stale-${version}`,'StatusNotification',
       status(1,'Faulted','2020-01-01T00:00:00Z')]))[0],3);
     assert.equal((await owner.query('SELECT current_status FROM connectors WHERE id=$1',
@@ -222,6 +267,10 @@ try {
           AND message_id='fresh-controller-fault-16'`,[registered.id])).rows[0].payload;
       assert.equal(controllerAudit.includes('private-device-diagnostic'),false);
       assert.equal(controllerAudit.includes('GroundFailure'),true);
+      const publiclyReported=(await app.get(StationsService).chargers(station))
+        .find(device=>device.id===registered.id);
+      assert.ok(publiclyReported?.evses.every(evse=>evse.connectors.every(
+        connector=>connector.status==='UNKNOWN')));
       const eligible=()=>app.get(PrismaService).withPlatformTransaction(async tx=>{
         const [port,device]=await Promise.all([
           tx.connector.findUniqueOrThrow({where:{id:secondConnector.id},select:{
@@ -329,6 +378,38 @@ try {
       [freshEvse.id])).rows[0].status,'CHARGING');
     assert.ok((await owner.query(`SELECT count(*)::int AS n FROM meter_values
       WHERE charging_session_id=$1`,[started.sessionId])).rows[0].n>=1);
+    await app.get(AdminActionsService).organizationStatus(adminId,organization,'SUSPENDED');
+    await assert.rejects(app.get(ChargingService).resolveQr(customer,issued.code),
+      {code:'QR_CODE_NOT_FOUND'});
+    await assert.rejects(app.get(OcppCustomerStartService).requestStart(customer,{
+      connectorId:freshConnector.id,idempotencyKey:`suspended-${version.replaceAll('.','')}`}));
+    const bookingStart=new Date(Date.now()+60*60_000);
+    bookingStart.setUTCMinutes(0,0,0);
+    await assert.rejects(app.get(ReservationsService).create(customer,{
+      evseId:freshEvse.id,startsAt:bookingStart.toISOString(),
+      endsAt:new Date(bookingStart.getTime()+30*60_000).toISOString(),
+      idempotencyKey:`suspended-book-${version.replaceAll('.','')}`}));
+    if(version==='1.6J'){
+      const other=await opened(connect(unaffectedIdentity,'ocpp1.6',unaffected.password));
+      assert.equal((await exchange(other,[2,'other-boot','BootNotification',
+        {chargePointVendor:'Fixture',chargePointModel:'Independent'}]))[0],3);
+      assert.equal((await exchange(other,[2,'other-heart','Heartbeat',{}]))[0],3);
+      assert.equal((await exchange(other,[2,'other-status','StatusNotification',
+        {connectorId:1,status:'Available',errorCode:'NoError',
+          timestamp:new Date().toISOString()}]))[0],3);
+      assert.equal((await app.get(ChargingService).resolveQr(customer,unaffectedQr.code)).canStart,true);
+      const otherClosed=once(other,'close');
+      other.close();
+      await otherClosed;
+    }
+    const closed=once(dynamic,'close');
+    dynamic.close();
+    await closed;
+    dynamic=await opened(connect(identity,protocol,registered.password));
+    assert.equal((await exchange(dynamic,[2,`recovery-boot-${version}`,'BootNotification',
+      version==='1.6J'?{chargePointVendor:'Fixture',chargePointModel:'Dynamic'}:
+        {chargingStation:{vendorName:'Fixture',model:'Dynamic'},reason:'PowerUp'}]))[0],3);
+    assert.equal((await exchange(dynamic,[2,`recovery-heart-${version}`,'Heartbeat',{}]))[0],3);
     const stopped=await app.get(OcppCustomerStopService).requestStop(customer,
       started.sessionId,`fresh-stop-${version.replaceAll('.','')}`);
     const outboundStop=once(dynamic,'message');
@@ -352,6 +433,7 @@ try {
       [started.sessionId])).rows[0].status,'COMPLETED');
     assert.equal((await owner.query('SELECT status FROM evses WHERE id=$1',
       [freshEvse.id])).rows[0].status,'FINISHING');
+    await app.get(AdminActionsService).organizationStatus(adminId,organization,'ACTIVE');
     assert.equal((await exchange(dynamic,[2,`fresh-poststop-${version}`,
       'StatusNotification',status(2,'Available',stamp(6000))]))[0],3);
     assert.equal((await owner.query('SELECT status FROM evses WHERE id=$1',

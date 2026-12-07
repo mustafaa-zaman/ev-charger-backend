@@ -8,6 +8,7 @@ import { sanitizedOcppAudit } from './ocpp-audit.js';
 import { MAX_ACTIVE_CHARGER_CREDENTIALS } from './charger-password.js';
 import { lockDeviceLifecycle } from './device-lifecycle-lock.js';
 import { diagnosticId } from './ocpp-diagnostics.js';
+import { projectedEvseStatus } from './evse-status-projection.js';
 
 const ACTIVE_EVIDENCE_GRACE_MS=24*60*60*1000;
 
@@ -39,23 +40,41 @@ export class OcppDeviceRepository {
       const device=await tx.chargingDevice.findUnique({where:{id:deviceId},select:{
         commissioned_at:true,security_profile:true,
         station:{select:{status:true,organization:{select:{status:true}}}}}});
-      if(!device?.commissioned_at||device.security_profile!==2||
-        device.station.status!=='ACTIVE'||device.station.organization.status!=='ACTIVE')return false;
+      if(!device?.commissioned_at||device.security_profile!==2)return false;
+      const operational=device.station.status==='ACTIVE'&&
+        device.station.organization.status==='ACTIVE';
       const credential=await tx.chargerCredential.findFirst({where:{id:credentialId,
         charging_device_id:deviceId,credential_type:'BASIC_AUTH',revoked_at:null,
         OR:[{valid_from:null},{valid_from:{lte:new Date()}}]},
         select:{id:true,valid_until:true}});
       if(!credential)return false;
-      if(!credential.valid_until||credential.valid_until>new Date())return true;
-      if(!allowEvidenceRecovery||Date.now()-credential.valid_until.getTime()>ACTIVE_EVIDENCE_GRACE_MS)
-        return false;
+      const valid=!credential.valid_until||credential.valid_until>new Date();
+      if(operational&&valid)return true;
+      if(!allowEvidenceRecovery || !valid &&
+          Date.now()-credential.valid_until!.getTime()>ACTIVE_EVIDENCE_GRACE_MS)return false;
+      const activePhysical=await tx.chargingSession.findFirst({where:{
+        charging_device_id:deviceId,
+        ...(valid?{}:{created_at:{lte:credential.valid_until!}}),
+        OR:[
+          {status:{in:['CHARGING','STOP_REQUESTED']}},
+          {status:'START_REQUESTED',charger_commands:{some:{
+            command_type:'REMOTE_START',sent_at:{not:null},
+            status:{in:['SENDING','ACKNOWLEDGED','UNKNOWN']}}}},
+          {status:'COMPLETED',end_meter_wh:null,
+            completed_at:{gte:new Date(Date.now()-ACTIVE_EVIDENCE_GRACE_MS)}},
+        ],
+      },select:{id:true}});
+      if(activePhysical)return true;
+      if(!operational)return false;
+      // An expired credential on an otherwise active site may also close
+      // hardware-backed reservations created before its expiry.
       const [sessions,reservations]=await Promise.all([
         tx.chargingSession.count({where:{charging_device_id:deviceId,
           status:{in:['PENDING','START_REQUESTED','CHARGING','STOP_REQUESTED']},
-          created_at:{lte:credential.valid_until}}}),
+          created_at:{lte:credential.valid_until!}}}),
         tx.reservation.count({where:{charging_device_id:deviceId,
           status:{in:['PENDING','CONFIRMED','ACTIVE']},
-          created_at:{lte:credential.valid_until}}}),
+          created_at:{lte:credential.valid_until!}}}),
       ]);
       return sessions>0||reservations>0;
     });
@@ -133,17 +152,7 @@ export class OcppDeviceRepository {
       if (!current?.last_status_at || evidence.reportedAt > current.last_status_at) {
         await tx.connector.update({ where: { id: connector.id },
           data: { current_status: evidence.status, last_status_at: evidence.reportedAt } });
-        const [ports,active]=await Promise.all([
-          tx.connector.findMany({where:{evse_id:connector.evse_id},
-            select:{current_status:true}}),
-          tx.chargingSession.findFirst({where:{evse_id:connector.evse_id,
-            status:{in:['CHARGING','STOP_REQUESTED']}},
-            select:{status:true}}),
-        ]);
-        const statuses=ports.map(p=>p.current_status);
-        const projected=active ? 'CHARGING' :
-          ['CHARGING','SUSPENDED_EV','SUSPENDED_EVSE','FINISHING','PREPARING','RESERVED',
-            'AVAILABLE','FAULTED','UNAVAILABLE','UNKNOWN'].find(s=>statuses.includes(s)) ?? 'UNKNOWN';
+        const projected=await projectedEvseStatus(tx,connector.evse_id);
         await tx.evse.update({where:{id:connector.evse_id},data:{status:projected}});
       }
     });

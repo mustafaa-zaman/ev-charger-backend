@@ -401,16 +401,28 @@ try {
     assert.equal(customerStop.status,'STOP_REQUESTED');
     assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
       [initiated.sessionId])).rows[0].status,'STOP_REQUESTED');
+    const physicalStopAt=new Date();
     await store.ingest({sessionId:initiated.sessionId,port:freePort,
-      eventKey:'pilot-physical-end-1',occurredAt:new Date(),source:'OCPP_1_6J',
+      eventKey:'pilot-physical-end-1',occurredAt:physicalStopAt,source:'OCPP_1_6J',
       type:'TRANSACTION_ENDED',protocolTransactionId:'1002',meterWh:'1450'});
     assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
       [initiated.sessionId])).rows[0].status,'COMPLETED');
+    assert.equal((await owner.query('SELECT status FROM evses WHERE id=$1',
+      [freeEvse])).rows[0].status,'FINISHING');
+    await statusRepository.recordStatus({id:ids.device,organizationId:ids.org,
+      version:'1.6J',protocol:'ocpp1.6'},'delayed-pre-stop-available',
+    {connectorId:1,status:'Available',errorCode:'NoError'},
+    {evseNumericId:2,connectorNumber:1,status:'AVAILABLE',errorCode:null,
+      info:null,reportedAt:new Date(physicalStopAt.getTime()-1)});
+    assert.equal((await owner.query('SELECT status FROM evses WHERE id=$1',
+      [freeEvse])).rows[0].status,'FINISHING');
     await statusRepository.recordStatus({id:ids.device,organizationId:ids.org,
       version:'1.6J',protocol:'ocpp1.6'},'free-port-recovered',
     {connectorId:1,status:'Available',errorCode:'NoError'},
     {evseNumericId:2,connectorNumber:1,status:'AVAILABLE',errorCode:null,
-      info:null,reportedAt:new Date()});
+      info:null,reportedAt:new Date(physicalStopAt.getTime()+1)});
+    assert.equal((await owner.query('SELECT status FROM evses WHERE id=$1',
+      [freeEvse])).rows[0].status,'AVAILABLE');
     const { ChargingInvoiceAccrualService } =
       await import('../dist/modules/charging/charging-invoice-accrual.service.js');
     const accrual = new ChargingInvoiceAccrualService(prisma,new ChargingDraftInvoiceService(prisma));
@@ -490,6 +502,23 @@ try {
       info:null,reportedAt:new Date(Date.now()+1)});
     console.log('PASS fault after start request blocks worker dispatch with proven-unsent recovery');
 
+    const suspended=await pilot.requestStart(ids.user,{
+      connectorId:freeConnector,idempotencyKey:'pilot-suspend-before-send-123'});
+    const beforeSuspendDispatch=calls.length;
+    await owner.query("UPDATE organizations SET status='SUSPENDED' WHERE id=$1",[ids.org]);
+    await outbox.dispatch(suspended.commandId);
+    assert.equal(calls.length,beforeSuspendDispatch);
+    assert.deepEqual((await owner.query(`SELECT status,error_code FROM charger_commands
+      WHERE id=$1`,[suspended.commandId])).rows[0],{
+      status:'REJECTED',error_code:'COMMAND_PRECONDITION_CHANGED'});
+    await assert.rejects(pilot.requestStart(ids.user,{
+      connectorId:freeConnector,idempotencyKey:'pilot-new-while-suspended-123'}));
+    await owner.query("UPDATE organizations SET status='ACTIVE' WHERE id=$1",[ids.org]);
+    await owner.query(`UPDATE charging_sessions SET updated_at=now()-interval '3 minutes'
+      WHERE id=$1`,[suspended.sessionId]);
+    assert.equal(await reconciliation.recoverNeverSent(),1);
+    console.log('PASS suspension prevents proven-unsent remote start dispatch');
+
     const ambiguous = await pilot.requestStart(ids.user,{
       connectorId:freeConnector,idempotencyKey:'pilot-ambiguous-outcome-123',
     });
@@ -565,9 +594,18 @@ try {
     await store.ingest({sessionId:gapSession,port:gapPort,
       eventKey:'meterless-start-201',occurredAt:gapStart,source:'OCPP_2_0_1',
       type:'TRANSACTION_STARTED',protocolTransactionId:gapTx});
+    await statusRepository.recordStatus({id:ids.device,organizationId:ids.org,
+      version:'2.0.1',protocol:'ocpp2.0.1'},'available-before-delayed-end',
+    {evseId:3,connectorId:3,connectorStatus:'Available'},
+    {evseNumericId:3,connectorNumber:3,status:'AVAILABLE',errorCode:null,
+      info:null,reportedAt:new Date(gapEnd.getTime()+1)});
+    assert.equal((await owner.query('SELECT status FROM evses WHERE id=$1',
+      [gapEvse])).rows[0].status,'CHARGING');
     await store.ingest({sessionId:gapSession,port:gapPort,
       eventKey:'meterless-end-201',occurredAt:gapEnd,source:'OCPP_2_0_1',
       type:'TRANSACTION_ENDED',protocolTransactionId:gapTx});
+    assert.equal((await owner.query('SELECT status FROM evses WHERE id=$1',
+      [gapEvse])).rows[0].status,'AVAILABLE');
     assert.equal(await rejected.recoverMissingMeters(),0);
     const { OcppOperationsService } =
       await import('../dist/modules/ocpp/ocpp-operations.service.js');

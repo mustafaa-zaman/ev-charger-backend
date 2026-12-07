@@ -22,12 +22,12 @@ test('1.6J allows fresh cable-first evidence but controller faults veto starts',
     status:'CHARGING'}},'1.6J',false,new Date(now.getTime()-1000)),false);
 });
 
-test('reconnect, stale status and ambiguous 2.0.1 Occupied remain blocked',async()=>{
+test('idle status remains current on one connection; reconnect and Occupied remain blocked',async()=>{
   assert.equal(await connectorStartEligible(tx(),port,'2.0.1',false,
     new Date(now.getTime()+1000)),false);
   assert.equal(await connectorStartEligible(tx(),{...port,
     last_status_at:new Date(now.getTime()-6*60_000)},'2.0.1',false,
-    new Date(now.getTime()-7*60_000)),false);
+    new Date(now.getTime()-7*60_000)),true);
   assert.equal(await connectorStartEligible(tx(),{...port,current_status:'UNKNOWN',
     evse:{...port.evse,status:'UNKNOWN'}},'2.0.1',false,
     new Date(now.getTime()-1000)),false);

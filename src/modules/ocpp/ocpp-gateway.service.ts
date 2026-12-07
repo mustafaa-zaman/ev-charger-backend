@@ -179,8 +179,7 @@ export class OcppGatewayService implements OnModuleDestroy {
     const basic = parseBasic(authorization);
     if (!basic || basic.username !== chargePointIdentity) return null;
     const device = await this.devices.findRegistered(chargePointIdentity);
-    if (!device || !device.commissioned_at || device.station.status !== 'ACTIVE' ||
-        device.station.organization.status !== 'ACTIVE' || device.security_profile !== 2 ||
+    if (!device || !device.commissioned_at || device.security_profile !== 2 ||
         !['1.6J', '2.0.1'].includes(device.protocol_version)) return null;
     if(device.charger_credentials.length>MAX_ACTIVE_CHARGER_CREDENTIALS){
       this.logger.error({message:'Charger active credential limit exceeded',chargerId:device.id});
@@ -198,6 +197,7 @@ export class OcppGatewayService implements OnModuleDestroy {
       }
     }
     if (!credentialId) return null;
+    if(!await this.devices.connectionAuthorized(device.id,credentialId,true))return null;
     const version = device.protocol_version as OcppVersion;
     return { id: device.id, organizationId: device.organization_id, version,
       protocol: version === '1.6J' ? 'ocpp1.6' : 'ocpp2.0.1',credentialId,
@@ -238,7 +238,7 @@ export class OcppGatewayService implements OnModuleDestroy {
         return;
       }
       epoch = owned;
-      if(!await this.devices.connectionAuthorized(identity.id,identity.credentialId)){
+      if(!await this.devices.connectionAuthorized(identity.id,identity.credentialId,true)){
         this.logger.warn({message:'OCPP charger credential became inactive',
           ...charger,errorCode:'CREDENTIAL_INACTIVE'});
         await this.leases.release(identity.id,owned);
