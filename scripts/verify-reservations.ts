@@ -124,6 +124,11 @@ try{
       id:devices[0]!,organizationId:org,version:'1.6J',protocol:'ocpp1.6'},
     messageId,{connectorId:1,status:'Available',errorCode:'NoError'},
     {connectorNumber:1,status:'AVAILABLE',errorCode:null,info:null,reportedAt:new Date()});
+    const reportAvailableAfter=async(messageId:string,endedAt:Date)=>{
+      await new Promise(resolve=>setTimeout(resolve,
+        Math.max(0,endedAt.getTime()-Date.now()+5)));
+      await reportAvailable(messageId);
+    };
     const qr=new ChargingService(prisma,{} as never,
       new (await import('../dist/modules/charging/charging-tariff-snapshot.service.js')).ChargingTariffSnapshotService());
     const chargingTariff=randomUUID(),chargingElement=randomUUID();
@@ -405,7 +410,7 @@ try{
     const store=new ChargingEvidenceStore(prisma);
     const port={organizationId:org,stationId:stations[0]!,deviceId:devices[0]!,
       evseId:evses[0]!,connectorId:connectors[0]!};
-    const initial=new Date(),last=new Date(initial.getTime()+60000);
+    const initial=new Date(),last=new Date(initial.getTime()+50);
     await store.ingest({sessionId:started.sessionId,port,source:'OCPP_1_6J',
       eventKey:'reservation-physical-start',type:'TRANSACTION_STARTED',
       occurredAt:initial,protocolTransactionId:'9001',meterWh:'100'});
@@ -433,7 +438,7 @@ try{
       '14.000000');
     console.log('PASS linked reservation idTag, physical completion, separate charging invoice and wallet debt');
     // A physical end remains FINISHING until the charger reports Available.
-    await reportAvailable('reservation-physical-disconnect');
+    await reportAvailableAfter('reservation-physical-disconnect',last);
     const rejectedBooking=await create(0,user,'reserve-rejected-1234');
     rejectNextReserve=true;
     assert.ok(await commands.drainLocalPending(16)>=1);
@@ -746,11 +751,12 @@ try{
       eventKey:'retry-booking-physical-start',type:'TRANSACTION_STARTED',
       occurredAt:retryStartAt,protocolTransactionId:'9101',meterWh:'0'});
     assert.equal((await bookingState(rejectedStartBooking.id)).status,'ACTIVE');
+    const retryEndAt=new Date(retryStartAt.getTime()+50);
     await store.ingest({sessionId:retriedStart.sessionId,port,source:'OCPP_1_6J',
       eventKey:'retry-booking-physical-end',type:'TRANSACTION_ENDED',
-      occurredAt:new Date(retryStartAt.getTime()+60000),
+      occurredAt:retryEndAt,
       protocolTransactionId:'9101',meterWh:'100'});
-    await reportAvailable('reservation-retry-physical-disconnect');
+    await reportAvailableAfter('reservation-retry-physical-disconnect',retryEndAt);
     assert.equal((await bookingState(rejectedStartBooking.id)).status,'COMPLETED');
     assert.equal((await owner.query(`SELECT count(*)::int AS n FROM invoices
       WHERE reservation_id=$1`,[rejectedStartBooking.id])).rows[0].n,0);
@@ -782,11 +788,12 @@ try{
       eventKey:'unknown-delayed-physical-start',type:'TRANSACTION_STARTED',
       occurredAt:delayedAt,protocolTransactionId:'9102',meterWh:'0'});
     assert.equal((await bookingState(neverSentBooking.id)).status,'ACTIVE');
+    const delayedEndAt=new Date(delayedAt.getTime()+50);
     await store.ingest({sessionId:retryAfterUnsent.sessionId,port,source:'OCPP_1_6J',
       eventKey:'unknown-delayed-physical-end',type:'TRANSACTION_ENDED',
-      occurredAt:new Date(delayedAt.getTime()+60000),
+      occurredAt:delayedEndAt,
       protocolTransactionId:'9102',meterWh:'0'});
-    await reportAvailable('reservation-delayed-physical-disconnect');
+    await reportAvailableAfter('reservation-delayed-physical-disconnect',delayedEndAt);
     assert.equal((await bookingState(neverSentBooking.id)).status,'COMPLETED');
     console.log('PASS never-sent recovery and UNKNOWN delayed physical confirmation');
 
