@@ -5,6 +5,9 @@ import { OcppSchemaValidator } from '../src/modules/ocpp/schema-validator.js';
 import { OcppCommandRouter, OcppCommandNotSentError, OcppCommandUnavailableError } from
   '../src/modules/ocpp/ocpp-command-router.js';
 import { OcppGatewayService } from '../src/modules/ocpp/ocpp-gateway.service.js';
+import { diagnosticAction, diagnosticCode, diagnosticId, diagnosticPort,
+  diagnosticUntrustedIdentity } from
+  '../src/modules/ocpp/ocpp-diagnostics.js';
 
 function fakeSocket(): WebSocket {
   return {
@@ -134,4 +137,80 @@ test('gateway classifies a router preflight rejection as unsent',async()=>{
   internals.connectionCredentials.set('charger','valid-credential');
   await assert.rejects(gateway.sendCommand('charger','1.6J',
     'RemoteStartTransaction',{idTag:'test'},15_000),OcppCommandNotSentError);
+});
+
+test('diagnostic fields keep safe identifiers but never echo token-like protocol input',()=>{
+  const uuid='123e4567-e89b-42d3-a456-426614174000';
+  assert.equal(diagnosticId(uuid),uuid);
+  const secret='Bearer-sensitive-charger-token';
+  assert.match(diagnosticId(secret)??'',/^sha256:[0-9a-f]{16}$/);
+  assert.equal((diagnosticId(secret)??'').includes(secret),false);
+  assert.match(diagnosticUntrustedIdentity(secret),/^sha256:[0-9a-f]{16}$/);
+  assert.equal(diagnosticAction('BootNotification'),'BootNotification');
+  assert.equal(diagnosticAction('idToken=secret'),'[invalid]');
+  assert.equal(diagnosticCode('PropertyConstraintViolation'),'PropertyConstraintViolation');
+  assert.equal(diagnosticCode('secret value'),'INVALID_CODE');
+  assert.deepEqual(diagnosticPort({evseId:2,connectorId:1,idToken:'private'}),
+    {evseNumericId:2,connectorNumber:1});
+  assert.deepEqual(diagnosticPort({evseId:'private',connectorId:-1}),{});
+});
+
+test('outgoing command logs correlate safe command, session and OCPP message IDs',async()=>{
+  const router=new OcppCommandRouter(new OcppSchemaValidator());
+  const events:Record<string,unknown>[]=[];
+  (router as unknown as {logger:{log:(entry:Record<string,unknown>)=>void;
+    warn:(entry:Record<string,unknown>)=>void}}).logger={
+    log:entry=>events.push(entry),warn:entry=>events.push(entry)};
+  let sent='';
+  const socket={readyState:WebSocket.OPEN,
+    send:(raw:string,done:(error?:Error)=>void)=>{sent=raw;done();},
+    close:()=>{}} as unknown as WebSocket;
+  router.connected('charger-id','1.6J',socket);
+  router.bootAccepted('charger-id',socket);
+  const pending=router.sendCommand('charger-id','1.6J','Reset',{type:'Soft'},5_000,
+    {commandId:'command-id',sessionId:'session-id'});
+  const messageId=JSON.parse(sent)[1] as string;
+  assert.equal(router.receiveResponse('charger-id',socket,{type:'CALLRESULT',
+    messageId,payload:{status:'Rejected'}}),true);
+  await pending;
+  assert.deepEqual(events.map(e=>e.message),
+    ['OCPP command dispatching','OCPP command response received']);
+  assert.equal(events[0]?.commandId,'command-id');
+  assert.equal(events[0]?.sessionId,'session-id');
+  assert.equal(events[0]?.ocppMessageId,messageId);
+  assert.equal(events[1]?.responseStatus,'Rejected');
+  assert.equal(JSON.stringify(events).includes('Soft'),false);
+  router.shutdown();
+});
+
+test('upgrade diagnostics identify auth and subprotocol failures without logging headers',async()=>{
+  const gateway=new OcppGatewayService(undefined as never,undefined as never,
+    undefined as never,undefined as never,undefined as never,undefined as never);
+  const events:Record<string,unknown>[]=[];
+  const internal=gateway as unknown as {
+    logger:{warn:(entry:Record<string,unknown>)=>void};
+    authenticate:()=>Promise<unknown>;
+    handleUpgrade:(request:unknown,socket:unknown,head:Buffer)=>Promise<void>;
+  };
+  internal.logger={warn:entry=>events.push(entry)};
+  const statuses:string[]=[];
+  const socket={remoteAddress:'127.0.0.1',encrypted:true,
+    end:(response:string)=>statuses.push(response)};
+  const request={url:'/ocpp/TEST-CHARGER',socket,
+    headers:{authorization:'Basic SECRET_MUST_NOT_APPEAR',
+      'sec-websocket-protocol':'ocpp1.6'}};
+  internal.authenticate=async()=>null;
+  await internal.handleUpgrade(request,socket,Buffer.alloc(0));
+  assert.match(statuses[0]??'',/401/);
+  assert.equal(events[0]?.errorCode,'AUTHENTICATION_FAILED');
+  assert.equal(events[0]?.chargePointIdentity,undefined);
+  assert.match(String(events[0]?.chargePointIdentityHash),/^sha256:[0-9a-f]{16}$/);
+  internal.authenticate=async()=>({id:'device-id',organizationId:'org-id',
+    version:'2.0.1',protocol:'ocpp2.0.1',credentialId:'private',
+    chargePointIdentity:'TEST-CHARGER'});
+  await internal.handleUpgrade(request,socket,Buffer.alloc(0));
+  assert.match(statuses[1]??'',/400/);
+  assert.equal(events[1]?.errorCode,'SUBPROTOCOL_MISMATCH');
+  assert.equal(JSON.stringify(events).includes('SECRET_MUST_NOT_APPEAR'),false);
+  assert.equal(JSON.stringify(events).includes('private'),false);
 });

@@ -412,7 +412,8 @@ export class OcppCommandOutbox {
       }
       gatewayInvoked=true;
       const result = await this.gateway.sendCommand(
-        command.charging_device_id, version, payload.action, outbound, 15_000);
+        command.charging_device_id, version, payload.action, outbound, 15_000,
+        {commandId:command.id,sessionId:command.charging_session_id??undefined});
       const accepted = result.status === 'Accepted';
       await this.prisma.withPlatformTransaction(async (tx) => {
         await tx.chargerCommand.updateMany({where:{id:command.id,status:'SENDING'},data:{
@@ -425,6 +426,9 @@ export class OcppCommandOutbox {
       const neverSent=!gatewayInvoked || error instanceof OcppCommandNotSentError;
       this.logger.warn({message:neverSent?'Remote charger command was not sent':
         'Remote charger command outcome requires reconciliation',
+        chargerId:command.charging_device_id,commandId:command.id,
+        sessionId:command.charging_session_id,action:payload.action,
+        errorCode:neverSent?'EXPIRED_BEFORE_SEND':'COMMAND_OUTCOME_UNKNOWN',
         errorType:error instanceof Error?error.name:'UnknownError'});
       await this.prisma.withPlatformTransaction(async (tx) => {
         const updated = await tx.chargerCommand.updateMany({
@@ -497,7 +501,7 @@ export class OcppCommandOutbox {
       }
       gatewayInvoked=true;
       const result=await this.gateway.sendCommand(row.charging_device_id,version,
-        payload.action,wire,15_000);
+        payload.action,wire,15_000,{commandId});
       const accepted=result.status==='Accepted';
       await this.prisma.withPlatformTransaction(async tx=>{
         await tx.$queryRaw`SELECT id FROM reservations WHERE id=${payload.reservationId}::uuid FOR UPDATE`;
@@ -619,7 +623,9 @@ export class OcppCommandOutbox {
       const neverSent=!gatewayInvoked || error instanceof OcppCommandNotSentError;
       this.logger.warn({message:neverSent?'Reservation command was not sent':
         'Reservation command outcome uncertain',
-        commandId,errorType:error instanceof Error?error.name:'UnknownError'});
+        chargerId:row.charging_device_id,commandId,action:payload.action,
+        errorCode:neverSent?'EXPIRED_BEFORE_SEND':'COMMAND_OUTCOME_UNKNOWN',
+        errorType:error instanceof Error?error.name:'UnknownError'});
       await this.prisma.withPlatformTransaction(async tx=>{
         const updated=await tx.chargerCommand.updateMany({
           where:{id:commandId,status:'SENDING'},
@@ -645,13 +651,19 @@ export class OcppCommandOutbox {
           {status:'PENDING',expires_at:{lt:now}},
         ]},
         orderBy:[{requested_at:'asc'},{id:'asc'}],
-        take:100,select:{id:true,status:true},
+        take:100,select:{id:true,status:true,charging_device_id:true,
+          charging_session_id:true,command_type:true},
       });
       for (const row of stale) {
         const updated = await tx.chargerCommand.updateMany({
           where:{id:row.id,status:row.status},data:{status:'UNKNOWN',
             error_code:row.status==='PENDING'?'EXPIRED_BEFORE_SEND':'SENDING_STALE'},
         });
+        if (updated.count) this.logger.warn({
+          message:'OCPP command expired without a resolved dispatch outcome',
+          chargerId:row.charging_device_id,commandId:row.id,
+          sessionId:row.charging_session_id,commandType:row.command_type,
+          errorCode:row.status==='PENDING'?'EXPIRED_BEFORE_SEND':'SENDING_STALE'});
         if (updated.count) await tx.outboxEvent.create({data:{
           aggregate_type:'CHARGER_COMMAND',aggregate_id:row.id,
           event_type:'OCPP_COMMAND_RECONCILIATION_REQUIRED',

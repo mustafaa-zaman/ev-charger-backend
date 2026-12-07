@@ -18,6 +18,7 @@ export class OcppDeviceRepository {
     return this.prisma.withPlatformTransaction((tx) => tx.chargingDevice.findUnique({
       where: { charge_point_identity: chargePointIdentity },
       select: { id: true, organization_id: true, protocol_version: true, security_profile: true,
+        last_connected_at:true,
         commissioned_at: true, station: { select: { status: true,
           organization: { select: { status: true } } } },
         charger_credentials: { where:{credential_type:'BASIC_AUTH',revoked_at:null,

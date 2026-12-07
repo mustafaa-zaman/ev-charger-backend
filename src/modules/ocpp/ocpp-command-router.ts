@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import WebSocket from 'ws';
+import { Logger } from '@nestjs/common';
 import { OcppSchemaValidator, type OcppFrame, type OcppVersion } from './schema-validator.js';
+import { diagnosticCode, diagnosticId } from './ocpp-diagnostics.js';
 
 // Internal transport only: callers must persist/authorize commands and verify
 // charger capabilities before using this router. No public command API exists.
@@ -32,9 +34,11 @@ export class OcppCommandProtocolError extends Error {}
 export class OcppRemoteCommandError extends Error {
   constructor(readonly ocppCode: string) { super('Charger returned an OCPP CALLERROR'); }
 }
+export interface OcppCommandTrace { commandId?:string;sessionId?:string }
 
 interface PendingCommand {
   action: string;
+  trace?: OcppCommandTrace;
   timeout: ReturnType<typeof setTimeout>;
   resolve(value: Record<string, unknown>): void;
   reject(reason: Error): void;
@@ -43,6 +47,7 @@ interface PendingCommand {
 interface QueuedCommand {
   id: string;
   action: string;
+  trace?: OcppCommandTrace;
   frame: string;
   timeoutMs: number;
   timeout: ReturnType<typeof setTimeout>;
@@ -51,6 +56,7 @@ interface QueuedCommand {
 }
 
 interface ConnectionState {
+  deviceId:string;
   socket: WebSocket;
   version: OcppVersion;
   booted: boolean;
@@ -62,13 +68,14 @@ interface ConnectionState {
 type ResponseFrame = Extract<OcppFrame, { type: 'CALLRESULT' | 'CALLERROR' }>;
 
 export class OcppCommandRouter {
+  private readonly logger=new Logger(OcppCommandRouter.name);
   private readonly states = new Map<string, ConnectionState>();
   constructor(private readonly schemas: OcppSchemaValidator) {}
 
   connected(deviceId: string, version: OcppVersion, socket: WebSocket): void {
     const previous = this.states.get(deviceId);
     if (previous) this.rejectAll(previous, new OcppCommandUnavailableError('Charger connection replaced'));
-    this.states.set(deviceId, { socket, version, booted: false,
+    this.states.set(deviceId, { deviceId,socket, version, booted: false,
       pending: new Map(), queue: [], expired: new Set() });
   }
 
@@ -103,7 +110,8 @@ export class OcppCommandRouter {
   }
 
   sendCommand(deviceId: string, version: OcppVersion, action: string,
-    payload: Record<string, unknown>, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<Record<string, unknown>> {
+    payload: Record<string, unknown>, timeoutMs = DEFAULT_TIMEOUT_MS,
+    trace?:OcppCommandTrace): Promise<Record<string, unknown>> {
     const state = this.states.get(deviceId);
     if (!state || !state.booted || state.version !== version || state.socket.readyState !== WebSocket.OPEN) {
       throw new OcppCommandUnavailableError('Charger is not ready for commands');
@@ -126,31 +134,44 @@ export class OcppCommandRouter {
         const index=state.queue.findIndex(job=>job.id===messageId);
         if(index<0)return;
         state.queue.splice(index,1);
+        this.logger.warn({message:'OCPP command expired before dispatch',chargerId:deviceId,
+          commandId:trace?.commandId,sessionId:trace?.sessionId,
+          ocppMessageId:diagnosticId(messageId),action,errorCode:'QUEUE_TIMEOUT'});
         reject(new OcppCommandNotSentError('Charger command expired in queue before sending'));
       },timeoutMs);
       timeout.unref();
-      state.queue.push({id:messageId,action,frame,timeoutMs,timeout,resolve,reject});
-      this.pump(state);
+      state.queue.push({id:messageId,action,frame,timeoutMs,timeout,resolve,reject,trace});
+      this.pump(deviceId,state);
     });
   }
 
-  private pump(state: ConnectionState): void {
+  private pump(deviceId:string,state: ConnectionState): void {
     if(state.pending.size || !state.queue.length)return;
     const job=state.queue.shift()!;
     clearTimeout(job.timeout);
     if(!state.booted || state.socket.readyState!==WebSocket.OPEN){
+      this.logger.warn({message:'OCPP command not dispatched',chargerId:deviceId,
+        commandId:job.trace?.commandId,sessionId:job.trace?.sessionId,
+        ocppMessageId:diagnosticId(job.id),action:job.action,errorCode:'SOCKET_UNAVAILABLE'});
       job.reject(new OcppCommandNotSentError('Charger disconnected before command was sent'));
-      this.pump(state);
+      this.pump(deviceId,state);
       return;
     }
     const timeout=setTimeout(()=>{
       if(!state.pending.delete(job.id))return;
       this.rememberExpired(state,job.id);
+      this.logger.warn({message:'OCPP command response timed out',chargerId:deviceId,
+        commandId:job.trace?.commandId,sessionId:job.trace?.sessionId,
+        ocppMessageId:diagnosticId(job.id),action:job.action,errorCode:'RESPONSE_TIMEOUT'});
       job.reject(new OcppCommandTimeoutError('Charger command timed out; physical outcome is unknown'));
-      this.pump(state);
+      this.pump(deviceId,state);
     },job.timeoutMs);
     timeout.unref();
-    state.pending.set(job.id,{action:job.action,timeout,resolve:job.resolve,reject:job.reject});
+    state.pending.set(job.id,{action:job.action,timeout,resolve:job.resolve,reject:job.reject,
+      trace:job.trace});
+    this.logger.log({message:'OCPP command dispatching',chargerId:deviceId,
+      commandId:job.trace?.commandId,sessionId:job.trace?.sessionId,
+      ocppMessageId:diagnosticId(job.id),action:job.action});
     try{
       state.socket.send(job.frame,(error?:Error)=>{
         if(error)this.failOne(state,job.id,
@@ -170,19 +191,32 @@ export class OcppCommandRouter {
     state.pending.delete(frame.messageId);
     clearTimeout(pending.timeout);
     if (frame.type === 'CALLERROR') {
+      this.logger.warn({message:'OCPP charger rejected command',chargerId:deviceId,
+        commandId:pending.trace?.commandId,sessionId:pending.trace?.sessionId,
+        ocppMessageId:diagnosticId(frame.messageId),action:pending.action,
+        errorCode:diagnosticCode(frame.code)});
       pending.reject(new OcppRemoteCommandError(frame.code));
-      this.pump(state);
+      this.pump(deviceId,state);
       return true;
     }
     try {
       this.schemas.validate(state.version, pending.action, 'Response', frame.payload);
     } catch {
+      this.logger.warn({message:'Invalid OCPP command response',chargerId:deviceId,
+        commandId:pending.trace?.commandId,sessionId:pending.trace?.sessionId,
+        ocppMessageId:diagnosticId(frame.messageId),action:pending.action,
+        errorCode:'INVALID_RESPONSE'});
       pending.reject(new OcppCommandProtocolError('Charger returned an invalid command response'));
       socket.close(1002, 'Invalid command response');
       return true;
     }
     pending.resolve(frame.payload as Record<string, unknown>);
-    this.pump(state);
+    const status=(frame.payload as {status?:unknown}).status;
+    this.logger.log({message:'OCPP command response received',chargerId:deviceId,
+      commandId:pending.trace?.commandId,sessionId:pending.trace?.sessionId,
+      ocppMessageId:diagnosticId(frame.messageId),action:pending.action,
+      responseStatus:status==='Accepted'||status==='Rejected'||status==='Scheduled'?status:'OTHER'});
+    this.pump(deviceId,state);
     return true;
   }
 
@@ -191,8 +225,12 @@ export class OcppCommandRouter {
     if (!pending) return;
     state.pending.delete(id);
     clearTimeout(pending.timeout);
+    this.logger.warn({message:'OCPP command socket outcome unavailable',
+      chargerId:state.deviceId,commandId:pending.trace?.commandId,
+      sessionId:pending.trace?.sessionId,ocppMessageId:diagnosticId(id),
+      action:pending.action,errorType:reason.constructor.name});
     pending.reject(reason);
-    this.pump(state);
+    this.pump(state.deviceId,state);
   }
 
   private rejectAll(state: ConnectionState, reason: Error): void {
