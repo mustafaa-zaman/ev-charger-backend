@@ -6,6 +6,8 @@ import type { StatusEvidence } from './status-evidence.js';
 import { InvalidStatusEvidenceError } from './status-evidence.js';
 import { sanitizedOcppAudit } from './ocpp-audit.js';
 import { MAX_ACTIVE_CHARGER_CREDENTIALS } from './charger-password.js';
+import { lockDeviceLifecycle } from './device-lifecycle-lock.js';
+import { diagnosticId } from './ocpp-diagnostics.js';
 
 const ACTIVE_EVIDENCE_GRACE_MS=24*60*60*1000;
 
@@ -92,21 +94,57 @@ export class OcppDeviceRepository {
   async recordStatus(identity: ChargerIdentity, messageId: string, raw: unknown,
     evidence: StatusEvidence): Promise<void> {
     await this.prisma.withPlatformTransaction(async (tx) => {
+      await lockDeviceLifecycle(tx,identity.id);
+      if (evidence.connectorNumber === 0) {
+        if (identity.version !== '1.6J' ||
+            !['AVAILABLE','UNAVAILABLE','FAULTED'].includes(evidence.status))
+          throw new InvalidStatusEvidenceError('Invalid controller status');
+        const controllerRaw=raw as {info?:string;vendorErrorCode?:string};
+        await tx.chargerEvent.create({data:this.event(identity,'ControllerStatus',messageId,{
+          connectorId:0,status:evidence.status,errorCode:evidence.errorCode,
+          reportedAt:evidence.reportedAt.toISOString(),
+          ...(controllerRaw.vendorErrorCode?{
+            vendorErrorFingerprint:diagnosticId(controllerRaw.vendorErrorCode)}:{}),
+          ...(controllerRaw.info?{infoFingerprint:diagnosticId(controllerRaw.info)}:{}),
+        })});
+        return;
+      }
       const matching = await tx.connector.findMany({ where: {
         charging_device_id: identity.id, connector_number: evidence.connectorNumber,
         ...(evidence.evseNumericId === undefined ? {} : { evse: { evse_numeric_id: evidence.evseNumericId } }),
-      }, select: { id: true, organization_id: true, last_status_at: true }, take: 2 });
+      }, select: { id: true, evse_id:true, organization_id: true }, take: 2 });
       if (matching.length !== 1) throw new InvalidStatusEvidenceError('Unmapped connector');
       const connector = matching[0]!;
-      await tx.chargerEvent.create({ data: this.event(identity, 'StatusNotification', messageId, raw) });
+      await tx.$queryRaw`SELECT id FROM evses WHERE id=${connector.evse_id}::uuid FOR UPDATE`;
+      const current=await tx.connector.findUnique({where:{id:connector.id},
+        select:{last_status_at:true}});
+      const reported=raw as {status?:string;connectorStatus?:string};
+      await tx.chargerEvent.create({ data: this.event(identity, 'StatusNotification', messageId,{
+        connectorId:evidence.connectorNumber,
+        ...(evidence.evseNumericId?{evseId:evidence.evseNumericId}:{}),
+        status:evidence.status,reportedStatus:reported.status??reported.connectorStatus,
+        errorCode:evidence.errorCode,reportedAt:evidence.reportedAt.toISOString(),
+      }) });
       await tx.connectorStatusHistory.create({ data: {
         organization_id: connector.organization_id, connector_id: connector.id,
-        status: evidence.status, error_code: evidence.errorCode, info: evidence.info,
+        status: evidence.status, error_code: evidence.errorCode, info: null,
         source: 'OCPP', recorded_at: evidence.reportedAt,
       } });
-      if (!connector.last_status_at || evidence.reportedAt > connector.last_status_at) {
+      if (!current?.last_status_at || evidence.reportedAt > current.last_status_at) {
         await tx.connector.update({ where: { id: connector.id },
           data: { current_status: evidence.status, last_status_at: evidence.reportedAt } });
+        const [ports,active]=await Promise.all([
+          tx.connector.findMany({where:{evse_id:connector.evse_id},
+            select:{current_status:true}}),
+          tx.chargingSession.findFirst({where:{evse_id:connector.evse_id,
+            status:{in:['CHARGING','STOP_REQUESTED']}},
+            select:{status:true}}),
+        ]);
+        const statuses=ports.map(p=>p.current_status);
+        const projected=active ? 'CHARGING' :
+          ['CHARGING','SUSPENDED_EV','SUSPENDED_EVSE','FINISHING','PREPARING','RESERVED',
+            'AVAILABLE','FAULTED','UNAVAILABLE','UNKNOWN'].find(s=>statuses.includes(s)) ?? 'UNKNOWN';
+        await tx.evse.update({where:{id:connector.evse_id},data:{status:projected}});
       }
     });
   }

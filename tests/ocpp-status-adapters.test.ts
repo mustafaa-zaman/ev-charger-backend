@@ -13,8 +13,12 @@ test('1.6J maps physical connector status and preserves error evidence', () => {
   assert.equal(evidence.errorCode, 'GroundFailure');
   assert.equal(evidence.info, 'Ground fault');
   assert.equal(evidence.reportedAt.toISOString(), '2026-01-01T00:00:00.000Z');
-  assert.throws(() => normalizeStatus16({ connectorId: 0, status: 'Available', errorCode: 'NoError' }),
-    InvalidStatusEvidenceError);
+  assert.equal(normalizeStatus16({ connectorId: 0, status: 'Available',
+    errorCode: 'NoError' }).connectorNumber,0);
+  assert.equal(normalizeStatus16({ connectorId: 0, status: 'Faulted',
+    errorCode: 'GroundFailure' }).status,'FAULTED');
+  assert.throws(() => normalizeStatus16({ connectorId: 0, status: 'Preparing',
+    errorCode: 'NoError' }),InvalidStatusEvidenceError);
 });
 
 test('2.0.1 keeps EVSE identity and does not treat Occupied as charging', () => {

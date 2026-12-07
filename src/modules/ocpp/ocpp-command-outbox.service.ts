@@ -7,6 +7,7 @@ import { OcppCommandNotSentError } from './ocpp-command-router.js';
 import type { OcppVersion } from './schema-validator.js';
 import { validOcpp16TransactionId } from './ocpp16-transaction-id.js';
 import { organizationBillingSettings } from '../charging/billing-settings.js';
+import { connectorStartEligible } from './connector-start-eligibility.js';
 
 export class UnsafeOcppCommandError extends Error {}
 
@@ -313,6 +314,7 @@ export class OcppCommandOutbox {
       const session = row.charging_session_id ? await tx.chargingSession.findUnique({
         where:{id:row.charging_session_id},
         select:{status:true,protocol_transaction_id:true,organization_id:true,
+          connector_id:true,reservation_id:true,
           charging_token:{select:{token_uid_hash:true,status:true,valid_from:true,valid_until:true}},
           authorization:{select:{status:true,authorized_at:true,expires_at:true}},
         },
@@ -332,6 +334,21 @@ export class OcppCommandOutbox {
         return null;
       }
       if (row.command_type === 'REMOTE_START') {
+        const [port,device]=await Promise.all([
+          session?.connector_id ? tx.connector.findUnique({where:{id:session.connector_id},
+            select:{id:true,charging_device_id:true,connector_number:true,
+              current_status:true,last_status_at:true,
+              evse:{select:{status:true,evse_numeric_id:true}}}}) : null,
+          tx.chargingDevice.findUnique({where:{id:row.charging_device_id},
+            select:{last_connected_at:true}}),
+        ]);
+        if (!port || !device || !await connectorStartEligible(tx,port,
+          row.protocol_version,!!session?.reservation_id,device.last_connected_at)) {
+          await tx.chargerCommand.update({where:{id:row.id},data:{
+            status:'REJECTED',error_code:'COMMAND_PRECONDITION_CHANGED',
+          }});
+          return null;
+        }
         const token=session?.charging_token, auth=session?.authorization;
         const tokenFingerprint=payload.tokenFingerprint;
         if (!token || token.status !== 'ACTIVE' ||

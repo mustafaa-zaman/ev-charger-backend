@@ -59,8 +59,8 @@ try{
         [stations[i],org,i?'Paid Station':'Free Station',i?'paid-fixture':'free-fixture']);
       await owner.query(`INSERT INTO charging_devices(id,organization_id,station_id,
         protocol_version,charge_point_identity,connection_status,
-        commissioned_at,security_profile,last_heartbeat_at)
-        VALUES($1,$2,$3,$4,$5,'CONNECTED',now(),2,now())`,
+        commissioned_at,security_profile,last_heartbeat_at,last_connected_at)
+        VALUES($1,$2,$3,$4,$5,'CONNECTED',now(),2,now(),now()-interval '1 second')`,
         [devices[i],org,stations[i],i?'2.0.1':'1.6J','reservation-charger-'+i]);
       const credentialId=randomUUID();
       credentialIds.push(credentialId);
@@ -75,8 +75,8 @@ try{
         [evses[i],org,stations[i],devices[i],'reservation-evse-'+i]);
       await owner.query(`INSERT INTO connectors(id,organization_id,station_id,
         charging_device_id,evse_id,connector_number,connector_standard,
-        power_type,current_status) VALUES(
-        $1,$2,$3,$4,$5,1,'IEC_62196_T2','AC_3_PHASE','AVAILABLE')`,
+        power_type,current_status,last_status_at) VALUES(
+        $1,$2,$3,$4,$5,1,'IEC_62196_T2','AC_3_PHASE','AVAILABLE',now())`,
         [connectors[i],org,stations[i],devices[i],evses[i]]);
       for(const key of ['reserveNow','cancelReservation','remoteStart']){
         await owner.query(`INSERT INTO charger_capabilities(
@@ -362,7 +362,7 @@ try{
       ends_at=now()+interval '5 minutes' WHERE id=$1`,[free.id]);
     // The matching confirmed reservation must be eligible, including when
     // the charger reports the reserved port as RESERVED rather than AVAILABLE.
-    await owner.query(`UPDATE connectors SET current_status='RESERVED' WHERE id=$1`,
+    await owner.query(`UPDATE connectors SET current_status='RESERVED',last_status_at=now() WHERE id=$1`,
       [connectors[0]]);
     await owner.query(`UPDATE evses SET status='RESERVED' WHERE id=$1`,
       [evses[0]]);
@@ -426,7 +426,7 @@ try{
       '14.000000');
     console.log('PASS linked reservation idTag, physical completion, separate charging invoice and wallet debt');
     // Test fixture charger returns to AVAILABLE after physical disconnect.
-    await owner.query(`UPDATE connectors SET current_status='AVAILABLE' WHERE id=$1`,
+    await owner.query(`UPDATE connectors SET current_status='AVAILABLE',last_status_at=now() WHERE id=$1`,
       [connectors[0]]);
     await owner.query(`UPDATE evses SET status='AVAILABLE' WHERE id=$1`,
       [evses[0]]);
@@ -511,7 +511,7 @@ try{
     await owner.query(`UPDATE charging_sessions SET status='COMPLETED' WHERE id=$1`,
       [activeId]);
     await owner.query(`UPDATE evses SET status='AVAILABLE' WHERE id=$1`,[evses[0]]);
-    await owner.query(`UPDATE connectors SET current_status='AVAILABLE' WHERE id=$1`,
+    await owner.query(`UPDATE connectors SET current_status='AVAILABLE',last_status_at=now() WHERE id=$1`,
       [connectors[0]]);
     const closeId=randomUUID(),closeFrom=new Date(Date.now()+5*60000),
       closeUntil=new Date(closeFrom.getTime()+5*60000);
@@ -604,8 +604,8 @@ try{
         ($1,'IEC_62196_T2','AC'),($2,'CHADEMO','DC'),($3,'CCS2','DC')`,
         [compatibleVehicle,incompatibleVehicle,dcVehicle]);
       await owner.query(`INSERT INTO connectors(id,organization_id,station_id,
-        charging_device_id,evse_id,connector_number,connector_standard,power_type,current_status)
-        VALUES($1,$2,$3,$4,$5,2,'CCS2','DC','AVAILABLE')`,
+        charging_device_id,evse_id,connector_number,connector_standard,power_type,current_status,last_status_at)
+        VALUES($1,$2,$3,$4,$5,2,'CCS2','DC','AVAILABLE',now())`,
         [dcConnector,org,stations[0],devices[0],evses[0]]);
       const bookingBody={evseId:evses[0]!,startsAt:new Date(startMs).toISOString(),
         endsAt:new Date(startMs+300000).toISOString(),

@@ -3,7 +3,7 @@ import 'dotenv/config';
 import 'reflect-metadata';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import pg from 'pg';
 import WebSocket from 'ws';
 import { Test } from '@nestjs/testing';
@@ -129,6 +129,11 @@ const { OcppAdmissionState } = await import('../dist/modules/ocpp/ocpp-admission
 const { PrismaService } = await import('../dist/database/prisma.service.js');
 const { AdminConfigurationService } = await import('../dist/modules/admin/admin-configuration.service.js');
 const { ChargingEvidenceStore } = await import('../dist/modules/charging/charging-evidence.store.js');
+const { connectorStartEligible } = await import('../dist/modules/ocpp/connector-start-eligibility.js');
+const { ChargingService } = await import('../dist/modules/charging/charging.service.js');
+const { OcppCustomerStartService } = await import('../dist/modules/ocpp/ocpp-customer-start.service.js');
+const { OcppCustomerStopService } = await import('../dist/modules/ocpp/ocpp-customer-stop.service.js');
+const { OcppCommandOutbox } = await import('../dist/modules/ocpp/ocpp-command-outbox.service.js');
 const module = await Test.createTestingModule({ imports: [AppModule] }).compile();
 const app = module.createNestApplication<NestFastifyApplication>(new FastifyAdapter());
 await app.init();
@@ -164,11 +169,24 @@ try {
   await owner.query('INSERT INTO user_platform_roles(user_id,role_id) VALUES($1,$2)',[adminId,roleId]);
   const config=app.get(AdminConfigurationService);
   const gateway=app.get(OcppGatewayService);
+  await owner.query(`INSERT INTO platform_settings(id,country_code,currency,
+    charging_rate_per_kwh,deferred_billing_enabled)
+    VALUES($1,'IN','INR',10,true)`,[randomUUID()]);
+  process.env.OCPP_COMMAND_KEY_BASE64=randomBytes(32).toString('base64');
   for(const [version,protocol] of [['1.6J','ocpp1.6'],['2.0.1','ocpp2.0.1']] as const){
     const identity=`dynamic-${version.replaceAll('.','')}-${fixture}`;
     const registered=await config.provisionCharger(adminId,{stationId:station,identity,
       protocolVersion:version});
     assert.match(registered.password??'',/^[A-Za-z0-9_-]{43}$/);
+    const freshEvse=await config.addEvse(adminId,registered.id,{
+      evseUid:`fresh-${version}-${fixture}`,numericId:1});
+    const freshConnector=await config.addConnector(adminId,registered.id,{
+      evseId:freshEvse.id,connectorNumber:1,standard:'IEC_62196_T2',powerType:'AC_3_PHASE'});
+    const secondConnector=await config.addConnector(adminId,registered.id,{
+      evseId:freshEvse.id,connectorNumber:2,standard:'IEC_62196_T2',powerType:'AC_3_PHASE'});
+    assert.deepEqual((await owner.query(`SELECT e.status AS evse_status,c.current_status AS connector_status
+      FROM evses e JOIN connectors c ON c.evse_id=e.id WHERE c.id=$1`,
+      [freshConnector.id])).rows[0],{evse_status:'UNKNOWN',connector_status:'UNKNOWN'});
     await config.commissionCharger(adminId,registered.id);
     const dynamic=await opened(connect(identity,protocol,registered.password));
     assert.equal(dynamic.protocol,protocol);
@@ -178,6 +196,168 @@ try {
       : [2,`dynamic-boot-${version}`,'BootNotification',
         {chargingStation:{vendorName:'Fixture',model:'Dynamic'},reason:'PowerUp'}];
     assert.equal((await exchange(dynamic,boot))[0],3);
+    assert.equal((await exchange(dynamic,[2,`fresh-heart-${version}`,'Heartbeat',{}]))[0],3);
+    const status=(port:number,state:string,stamp:string)=>version==='1.6J'
+      ? {connectorId:port,errorCode:'NoError',status:state,timestamp:stamp}
+      : {evseId:1,connectorId:port,connectorStatus:state,timestamp:stamp};
+    const stamp=(offset:number)=>new Date(Date.now()+offset).toISOString();
+    assert.equal((await exchange(dynamic,[2,`fresh-available-${version}`,'StatusNotification',
+      status(1,'Available',stamp(0))]))[0],3);
+    assert.equal((await owner.query('SELECT status FROM evses WHERE id=$1',
+      [freshEvse.id])).rows[0].status,'AVAILABLE');
+    assert.equal((await exchange(dynamic,[2,`fresh-stale-${version}`,'StatusNotification',
+      status(1,'Faulted','2020-01-01T00:00:00Z')]))[0],3);
+    assert.equal((await owner.query('SELECT current_status FROM connectors WHERE id=$1',
+      [freshConnector.id])).rows[0].current_status,'AVAILABLE');
+    if(version==='1.6J'){
+      assert.equal((await exchange(dynamic,[2,'fresh-preparing-16','StatusNotification',
+        status(2,'Preparing',stamp(1000))]))[0],3);
+      assert.equal((await owner.query('SELECT status FROM evses WHERE id=$1',
+        [freshEvse.id])).rows[0].status,'PREPARING');
+      assert.equal((await exchange(dynamic,[2,'fresh-controller-fault-16','StatusNotification',
+        {connectorId:0,status:'Faulted',errorCode:'GroundFailure',
+          info:'private-device-diagnostic',timestamp:stamp(1000)}]))[0],3);
+      const controllerAudit=(await owner.query(`SELECT payload::text AS payload
+        FROM charger_events WHERE charging_device_id=$1 AND action='ControllerStatus'
+          AND message_id='fresh-controller-fault-16'`,[registered.id])).rows[0].payload;
+      assert.equal(controllerAudit.includes('private-device-diagnostic'),false);
+      assert.equal(controllerAudit.includes('GroundFailure'),true);
+      const eligible=()=>app.get(PrismaService).withPlatformTransaction(async tx=>{
+        const [port,device]=await Promise.all([
+          tx.connector.findUniqueOrThrow({where:{id:secondConnector.id},select:{
+            id:true,charging_device_id:true,connector_number:true,current_status:true,
+            last_status_at:true,evse:{select:{evse_numeric_id:true,status:true}}}}),
+          tx.chargingDevice.findUniqueOrThrow({where:{id:registered.id},
+            select:{last_connected_at:true}}),
+        ]);
+        return connectorStartEligible(tx,port,version,false,device.last_connected_at);
+      });
+      assert.equal(await eligible(),false);
+      assert.equal((await exchange(dynamic,[2,'fresh-controller-recover-16','StatusNotification',
+        {connectorId:0,status:'Available',errorCode:'NoError',timestamp:stamp(2000)}]))[0],3);
+      const preparingAt=(await owner.query('SELECT last_status_at FROM connectors WHERE id=$1',
+        [secondConnector.id])).rows[0].last_status_at as Date;
+      await new Promise(resolve=>setTimeout(resolve,
+        Math.max(0,preparingAt.getTime()-Date.now()+5)));
+      assert.equal(await eligible(),true);
+      assert.equal((await exchange(dynamic,[2,'fresh-stale-controller-16',
+        'StatusNotification',{connectorId:0,status:'Faulted',errorCode:'GroundFailure',
+          timestamp:'2020-01-01T00:00:00Z'}]))[0],3);
+      assert.equal(await eligible(),true);
+      assert.equal((await owner.query('SELECT status FROM evses WHERE id=$1',
+        [freshEvse.id])).rows[0].status,'PREPARING');
+    }else{
+      assert.equal((await exchange(dynamic,[2,'fresh-occupied-201','StatusNotification',
+        status(1,'Occupied',stamp(1000))]))[0],3);
+      assert.equal((await owner.query('SELECT current_status FROM connectors WHERE id=$1',
+        [freshConnector.id])).rows[0].current_status,'UNKNOWN');
+    }
+    assert.equal((await exchange(dynamic,[2,`fresh-second-available-${version}`,
+      'StatusNotification',status(2,'Available',stamp(3000))]))[0],3);
+    assert.equal((await owner.query('SELECT status FROM evses WHERE id=$1',
+      [freshEvse.id])).rows[0].status,'AVAILABLE');
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM connectors
+      WHERE evse_id=$1 AND id=$2`,[freshEvse.id,secondConnector.id])).rows[0].n,1);
+    // Complete fresh provisioning -> WSS -> status -> QR -> remote command ->
+    // physical transaction -> meter -> stop on the isolated simulator only.
+    if(version==='1.6J')assert.equal((await exchange(dynamic,[2,'cable-first-16',
+      'StatusNotification',status(2,'Preparing',stamp(4000))]))[0],3);
+    await config.capability(adminId,registered.id,{capabilityKey:'remoteStart',isSupported:true});
+    await config.capability(adminId,registered.id,{capabilityKey:'remoteStop',isSupported:true});
+    const issued=await config.issueQr(adminId,{stationId:station,
+      evseId:freshEvse.id,connectorId:secondConnector.id});
+    const latest=(await owner.query('SELECT last_status_at FROM connectors WHERE id=$1',
+      [secondConnector.id])).rows[0].last_status_at as Date;
+    await new Promise(resolve=>setTimeout(resolve,
+      Math.max(0,latest.getTime()-Date.now()+5)));
+    process.env.OCPP_COMMAND_WORKER_ENABLED='true';
+    if(version==='2.0.1'){
+      const occupiedQr=await config.issueQr(adminId,{stationId:station,
+        evseId:freshEvse.id,connectorId:freshConnector.id});
+      assert.equal((await app.get(ChargingService).resolveQr(customer,occupiedQr.code)).canStart,false);
+    }
+    const qr=await app.get(ChargingService).resolveQr(customer,issued.code);
+    assert.equal(qr.canStart,true,`${version} QR: ${qr.reasonCode}`);
+    const started=await app.get(OcppCustomerStartService).requestStart(customer,{
+      connectorId:secondConnector.id,idempotencyKey:`fresh-start-${version.replaceAll('.','')}`});
+    assert.deepEqual(await app.get(OcppCustomerStartService).requestStart(customer,{
+      connectorId:secondConnector.id,idempotencyKey:`fresh-start-${version.replaceAll('.','')}`}),started);
+    await assert.rejects(app.get(OcppCustomerStartService).requestStart(customer,{
+      connectorId:secondConnector.id,idempotencyKey:`fresh-duplicate-${version.replaceAll('.','')}`}),
+    {code:'EVSE_BUSY'});
+    const outboundStart=once(dynamic,'message');
+    const dispatchStart=app.get(OcppCommandOutbox).dispatch(started.commandId);
+    const startCall=JSON.parse((await outboundStart)[0].toString()) as
+      [number,string,string,Record<string,unknown>];
+    assert.equal(startCall[2],version==='1.6J'?'RemoteStartTransaction':'RequestStartTransaction');
+    dynamic.send(JSON.stringify([3,startCall[1],{status:'Accepted'}]));
+    await dispatchStart;
+    const transactionId=`fresh-${version}-${fixture}`;
+    let protocolTransactionId:string;
+    if(version==='1.6J'){
+      const physical=await exchange(dynamic,[2,'fresh-physical-start-16','StartTransaction',{
+        connectorId:2,idTag:startCall[3].idTag,meterStart:0,
+        timestamp:new Date().toISOString()}]);
+      assert.equal(physical[0],3);
+      protocolTransactionId=String((physical[2] as {transactionId:number}).transactionId);
+      assert.equal((await exchange(dynamic,[2,'fresh-meter-16','MeterValues',{
+        connectorId:2,transactionId:Number(protocolTransactionId),meterValue:[{
+          timestamp:new Date().toISOString(),sampledValue:[{value:'1000',unit:'Wh'}],
+        }],
+      }]))[0],3);
+    }else{
+      const physical=await exchange(dynamic,[2,'fresh-physical-start-201','TransactionEvent',{
+        eventType:'Started',timestamp:new Date().toISOString(),triggerReason:'RemoteStart',
+        seqNo:0,transactionInfo:{transactionId,remoteStartId:startCall[3].remoteStartId},
+        evse:{id:1,connectorId:2},idToken:startCall[3].idToken,
+        meterValue:[{timestamp:new Date().toISOString(),sampledValue:[{value:0,
+          context:'Transaction.Begin'}]}],
+      }]);
+      assert.equal(physical[0],3);
+      assert.deepEqual(physical[2],{idTokenInfo:{status:'Accepted'}});
+      protocolTransactionId=transactionId;
+      assert.equal((await exchange(dynamic,[2,'fresh-meter-201','TransactionEvent',{
+        eventType:'Updated',timestamp:new Date().toISOString(),
+        triggerReason:'MeterValuePeriodic',seqNo:1,
+        transactionInfo:{transactionId},evse:{id:1,connectorId:2},
+        meterValue:[{timestamp:new Date().toISOString(),sampledValue:[{value:1000}]}],
+      }]))[0],3);
+    }
+    assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
+      [started.sessionId])).rows[0].status,'CHARGING');
+    assert.equal((await owner.query('SELECT status FROM evses WHERE id=$1',
+      [freshEvse.id])).rows[0].status,'CHARGING');
+    assert.ok((await owner.query(`SELECT count(*)::int AS n FROM meter_values
+      WHERE charging_session_id=$1`,[started.sessionId])).rows[0].n>=1);
+    const stopped=await app.get(OcppCustomerStopService).requestStop(customer,
+      started.sessionId,`fresh-stop-${version.replaceAll('.','')}`);
+    const outboundStop=once(dynamic,'message');
+    const dispatchStop=app.get(OcppCommandOutbox).dispatch(stopped.commandId);
+    const stopCall=JSON.parse((await outboundStop)[0].toString()) as [number,string,string,unknown];
+    assert.equal(stopCall[2],version==='1.6J'?'RemoteStopTransaction':'RequestStopTransaction');
+    dynamic.send(JSON.stringify([3,stopCall[1],{status:'Accepted'}]));
+    await dispatchStop;
+    const ended=version==='1.6J'
+      ? await exchange(dynamic,[2,'fresh-physical-stop-16','StopTransaction',{
+        transactionId:Number(protocolTransactionId),meterStop:1500,
+        timestamp:new Date().toISOString(),reason:'Remote'}])
+      : await exchange(dynamic,[2,'fresh-physical-stop-201','TransactionEvent',{
+        eventType:'Ended',timestamp:new Date().toISOString(),triggerReason:'RemoteStop',
+        seqNo:2,transactionInfo:{transactionId,stoppedReason:'Remote'},
+        evse:{id:1,connectorId:2},meterValue:[{timestamp:new Date().toISOString(),
+          sampledValue:[{value:1500,context:'Transaction.End'}]}],
+      }]);
+    assert.equal(ended[0],3);
+    assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
+      [started.sessionId])).rows[0].status,'COMPLETED');
+    assert.equal((await owner.query('SELECT status FROM evses WHERE id=$1',
+      [freshEvse.id])).rows[0].status,'FINISHING');
+    assert.equal((await exchange(dynamic,[2,`fresh-poststop-${version}`,
+      'StatusNotification',status(2,'Available',stamp(6000))]))[0],3);
+    assert.equal((await owner.query('SELECT status FROM evses WHERE id=$1',
+      [freshEvse.id])).rows[0].status,'AVAILABLE');
+    console.log(`PASS fresh ${version} Admin UNKNOWN -> WSS status -> QR -> start -> meter -> stop -> EVSE recovery`);
+    process.env.OCPP_COMMAND_WORKER_ENABLED='false';
     const credentials=await config.credentials(adminId,registered.id);
     assert.equal(credentials.length,1);
     assert.equal(JSON.stringify(credentials).includes(registered.password??''),false);
@@ -187,6 +367,22 @@ try {
     assert.equal((await revokedSocket)[0],1008);
     await rejected(connect(identity,protocol,registered.password),401);
     const replacement=await opened(connect(identity,protocol,rotated.password));
+    assert.equal((await exchange(replacement,[2,`fresh-reconnect-boot-${version}`,
+      'BootNotification',version==='1.6J'
+        ? {chargePointVendor:'Fixture',chargePointModel:'Dynamic'}
+        : {chargingStation:{vendorName:'Fixture',model:'Dynamic'},reason:'PowerUp'}]))[0],3);
+    assert.equal((await exchange(replacement,[2,`fresh-reconnect-heart-${version}`,
+      'Heartbeat',{}]))[0],3);
+    process.env.OCPP_COMMAND_WORKER_ENABLED='true';
+    assert.equal((await app.get(ChargingService).resolveQr(customer,issued.code)).canStart,false);
+    const previousStatus=(await owner.query('SELECT last_status_at FROM connectors WHERE id=$1',
+      [secondConnector.id])).rows[0].last_status_at as Date;
+    await new Promise(resolve=>setTimeout(resolve,
+      Math.max(0,previousStatus.getTime()-Date.now()+5)));
+    assert.equal((await exchange(replacement,[2,`fresh-reconnect-status-${version}`,
+      'StatusNotification',status(2,'Available',new Date().toISOString())]))[0],3);
+    assert.equal((await app.get(ChargingService).resolveQr(customer,issued.code)).canStart,true);
+    process.env.OCPP_COMMAND_WORKER_ENABLED='false';
     await config.revokeCredential(adminId,registered.id,rotated.id);
     const revokedReplacement=once(replacement,'close');
     replacement.send(JSON.stringify([2,`post-revoke-${version}`,'BootNotification',
@@ -332,7 +528,12 @@ try {
   assert.equal((await exchange(v16,[2,'stale-16','StatusNotification',
     {connectorId:1,errorCode:'OtherError',status:'Faulted',timestamp:'2020-01-01T00:00:00Z'}]))[0],3);
   assert.equal((await exchange(v16,[2,'status-0','StatusNotification',
-    {connectorId:0,errorCode:'NoError',status:'Available'}]))[2],'PropertyConstraintViolation');
+    {connectorId:0,errorCode:'NoError',status:'Available'}]))[0],3);
+  assert.equal((await owner.query(`SELECT count(*)::int AS n FROM connectors
+    WHERE charging_device_id=$1 AND connector_number=0`,[device16])).rows[0].n,0);
+  assert.equal((await owner.query(`SELECT payload->>'status' AS status FROM charger_events
+    WHERE charging_device_id=$1 AND action='ControllerStatus'
+    ORDER BY received_at DESC LIMIT 1`,[device16])).rows[0].status,'AVAILABLE');
   assert.equal((await exchange(v16,[2,'unsupported-16','Reset',{type:'Soft'}]))[2],'NotImplemented');
   // Valid meter frames must not be accepted without a matching funded/authorized active session.
   const meter16 = [2,'active-meter-16','MeterValues',{

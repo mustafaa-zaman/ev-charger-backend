@@ -11,6 +11,7 @@ import { effectiveReservationPolicy } from '../reservations/reservations.service
 import { vehicleConnectorMatches } from '../vehicles/vehicle-compatibility.js';
 import { lockDeviceLifecycle } from './device-lifecycle-lock.js';
 import { OcppAdmissionState } from './ocpp-admission-state.js';
+import { connectorStartEligible } from './connector-start-eligibility.js';
 
 /**
  * Deferred charging: capture an immutable tariff when creating the session,
@@ -41,16 +42,25 @@ export class OcppCustomerStartService {
         throw new ApiException('USER_INACTIVE','User not eligible to start charging',403);
       }
       // Lock charger target to serialize pilot starts for the same physical port.
-      const connector = await tx.connector.findUnique({where:{id:input.connectorId},
+      let connector = await tx.connector.findUnique({where:{id:input.connectorId},
         select:{id:true,organization_id:true,station_id:true,charging_device_id:true,
           evse_id:true,connector_number:true,connector_standard:true,power_type:true,
-          current_status:true,
+          current_status:true,last_status_at:true,
           evse:{select:{evse_numeric_id:true,status:true}},
         },
       });
       if (!connector) throw new ApiException('CONNECTOR_NOT_FOUND','Connector not found',404);
       await lockDeviceLifecycle(tx,connector.charging_device_id);
       await tx.$queryRaw`SELECT id FROM connectors WHERE id=${connector.id}::uuid FOR UPDATE`;
+      // StatusNotification uses the same device lock. Re-read after it so an
+      // in-flight fault cannot be admitted from a pre-lock snapshot.
+      connector=await tx.connector.findUnique({where:{id:input.connectorId},
+        select:{id:true,organization_id:true,station_id:true,charging_device_id:true,
+          evse_id:true,connector_number:true,connector_standard:true,power_type:true,
+          current_status:true,last_status_at:true,
+          evse:{select:{evse_numeric_id:true,status:true}},
+        }});
+      if (!connector) throw new ApiException('CONNECTOR_NOT_FOUND','Connector not found',404);
       const previous = await tx.chargerCommand.findFirst({
         where:{charging_device_id:connector.charging_device_id,idempotency_key:scopedKey},
         select:{id:true,charging_session_id:true,requested_by_user_id:true,
@@ -75,7 +85,7 @@ export class OcppCustomerStartService {
       const device=await tx.chargingDevice.findUnique({
         where:{id:connector.charging_device_id},
         select:{protocol_version:true,commissioned_at:true,security_profile:true,
-          connection_status:true,last_heartbeat_at:true,
+          connection_status:true,last_heartbeat_at:true,last_connected_at:true,
           station:{select:{status:true,organization:{select:{status:true}}}},
         },
       });
@@ -177,9 +187,8 @@ export class OcppCustomerStartService {
           booking.vehicle_id && booking.vehicle_id!==(input.vehicleId??null)))
         throw new ApiException('RESERVATION_RESOURCE_CONFLICT',
           'Reservation does not match customer vehicle or connector',409);
-      const allowedStates=booking?['AVAILABLE','RESERVED']:['AVAILABLE'];
-      if (!allowedStates.includes(connector.current_status) ||
-          !allowedStates.includes(connector.evse.status)) {
+      if (!await connectorStartEligible(tx,connector,device.protocol_version,
+        !!booking,device.last_connected_at)) {
         throw new ApiException('CONNECTOR_UNAVAILABLE','Connector not available',409);
       }
 

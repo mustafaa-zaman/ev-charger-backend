@@ -148,6 +148,13 @@ export class ChargingEvidenceStore {
         updates.failure_reason = evidence.reason;
       }
       await tx.chargingSession.update({ where: { id: session.id }, data: updates });
+      if (evidence.type==='TRANSACTION_STARTED') {
+        await tx.evse.update({where:{id:session.evse_id},data:{status:'CHARGING'}});
+      } else if (evidence.type==='TRANSACTION_ENDED') {
+        // Ended proves the transaction stopped, not that the plug is clear.
+        // Wait for a newer physical status before making this EVSE startable.
+        await tx.evse.update({where:{id:session.evse_id},data:{status:'FINISHING'}});
+      }
       if(evidence.type==='TRANSACTION_ENDED' && session.reservation_id){
         const moved=await tx.reservation.updateMany({
           where:{id:session.reservation_id,status:'ACTIVE'},
