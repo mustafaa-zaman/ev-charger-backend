@@ -389,6 +389,7 @@ export class OcppCommandOutbox {
     if (!command) return;
     const payload = command.command_payload as PreparedCommand;
     const version = command.protocol_version as OcppVersion;
+    let gatewayInvoked=false;
     try {
       let outbound: Record<string, unknown>;
       if (command.command_type === 'REMOTE_START') {
@@ -409,6 +410,7 @@ export class OcppCommandOutbox {
       if (!await this.gateway.isLocalLeaseValid(command.charging_device_id, version)) {
         throw new UnsafeOcppCommandError('Local charger ownership lost before dispatch');
       }
+      gatewayInvoked=true;
       const result = await this.gateway.sendCommand(
         command.charging_device_id, version, payload.action, outbound, 15_000);
       const accepted = result.status === 'Accepted';
@@ -420,8 +422,9 @@ export class OcppCommandOutbox {
         }});
       });
     } catch (error) {
-      const neverSent=error instanceof OcppCommandNotSentError;
-      this.logger.warn({message:'Remote charger command requires reconciliation',
+      const neverSent=!gatewayInvoked || error instanceof OcppCommandNotSentError;
+      this.logger.warn({message:neverSent?'Remote charger command was not sent':
+        'Remote charger command outcome requires reconciliation',
         errorType:error instanceof Error?error.name:'UnknownError'});
       await this.prisma.withPlatformTransaction(async (tx) => {
         const updated = await tx.chargerCommand.updateMany({
@@ -476,21 +479,23 @@ export class OcppCommandOutbox {
       return true;
     });
     if(!claimed)return;
-    let wire:Record<string,unknown>;
-    if(row.command_type==='RESERVE'){
-      if(!payload.encryptedToken)throw new UnsafeOcppCommandError('Reservation token missing');
-      const token=decryptToken(payload.encryptedToken,
-        `${commandId}:${payload.reservationId}`);
-      wire=version==='1.6J'?
-        {connectorId:payload.connectorNumber,expiryDate:payload.expiresAt,
-          idTag:token,reservationId:payload.ocppReservationId}:
-        {id:payload.ocppReservationId,expiryDateTime:payload.expiresAt,
-          idToken:{idToken:token,type:'Central'},
-          ...(payload.evseNumericId?{evseId:payload.evseNumericId}:{})};
-    }else{
-      wire={reservationId:payload.ocppReservationId};
-    }
+    let gatewayInvoked=false;
     try{
+      let wire:Record<string,unknown>;
+      if(row.command_type==='RESERVE'){
+        if(!payload.encryptedToken)throw new UnsafeOcppCommandError('Reservation token missing');
+        const token=decryptToken(payload.encryptedToken,
+          `${commandId}:${payload.reservationId}`);
+        wire=version==='1.6J'?
+          {connectorId:payload.connectorNumber,expiryDate:payload.expiresAt,
+            idTag:token,reservationId:payload.ocppReservationId}:
+          {id:payload.ocppReservationId,expiryDateTime:payload.expiresAt,
+            idToken:{idToken:token,type:'Central'},
+            ...(payload.evseNumericId?{evseId:payload.evseNumericId}:{})};
+      }else{
+        wire={reservationId:payload.ocppReservationId};
+      }
+      gatewayInvoked=true;
       const result=await this.gateway.sendCommand(row.charging_device_id,version,
         payload.action,wire,15_000);
       const accepted=result.status==='Accepted';
@@ -611,8 +616,9 @@ export class OcppCommandOutbox {
         }});
       });
     }catch(error){
-      const neverSent=error instanceof OcppCommandNotSentError;
-      this.logger.warn({message:'Reservation command outcome uncertain',
+      const neverSent=!gatewayInvoked || error instanceof OcppCommandNotSentError;
+      this.logger.warn({message:neverSent?'Reservation command was not sent':
+        'Reservation command outcome uncertain',
         commandId,errorType:error instanceof Error?error.name:'UnknownError'});
       await this.prisma.withPlatformTransaction(async tx=>{
         const updated=await tx.chargerCommand.updateMany({

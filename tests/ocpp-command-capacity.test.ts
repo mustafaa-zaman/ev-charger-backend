@@ -4,6 +4,7 @@ import WebSocket from 'ws';
 import { OcppSchemaValidator } from '../src/modules/ocpp/schema-validator.js';
 import { OcppCommandRouter, OcppCommandNotSentError, OcppCommandUnavailableError } from
   '../src/modules/ocpp/ocpp-command-router.js';
+import { OcppGatewayService } from '../src/modules/ocpp/ocpp-gateway.service.js';
 
 function fakeSocket(): WebSocket {
   return {
@@ -101,4 +102,36 @@ test('a queued CALL can expire before any socket write and is never sent',async(
   assert.deepEqual(await first,{status:'Accepted'});
   assert.equal(sent.length,1);
   router.shutdown();
+});
+
+test('expired credentials reject new commands as proven unsent before router dispatch',async()=>{
+  const devices={connectionAuthorized:async(_deviceId:string,_credentialId:string,
+    allowRecovery=false)=>allowRecovery};
+  const gateway=new OcppGatewayService(devices as never,undefined as never,
+    undefined as never,undefined as never,undefined as never,undefined as never);
+  const internals=gateway as unknown as {
+    connectionCredentials:Map<string,string>;
+    commands:{sendCommand:()=>Promise<Record<string,unknown>>};
+  };
+  internals.connectionCredentials.set('charger','expired-credential');
+  let dispatches=0;
+  internals.commands.sendCommand=async()=>{dispatches++;return {status:'Accepted'};};
+  await assert.rejects(gateway.sendCommand('charger','1.6J',
+    'RemoteStartTransaction',{idTag:'test'},15_000),OcppCommandNotSentError);
+  await assert.rejects(gateway.sendCommand('charger','1.6J',
+    'ReserveNow',{reservationId:1},15_000),OcppCommandNotSentError);
+  assert.equal(dispatches,0);
+  assert.deepEqual(await gateway.sendCommand('charger','1.6J',
+    'RemoteStopTransaction',{transactionId:1},15_000),{status:'Accepted'});
+  assert.equal(dispatches,1);
+});
+
+test('gateway classifies a router preflight rejection as unsent',async()=>{
+  const devices={connectionAuthorized:async()=>true};
+  const gateway=new OcppGatewayService(devices as never,undefined as never,
+    undefined as never,undefined as never,undefined as never,undefined as never);
+  const internals=gateway as unknown as {connectionCredentials:Map<string,string>};
+  internals.connectionCredentials.set('charger','valid-credential');
+  await assert.rejects(gateway.sendCommand('charger','1.6J',
+    'RemoteStartTransaction',{idTag:'test'},15_000),OcppCommandNotSentError);
 });

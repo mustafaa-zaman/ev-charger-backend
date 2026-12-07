@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { OcppCommandRouter } from './ocpp-command-router.js';
+import { OcppCommandNotSentError, OcppCommandRouter } from './ocpp-command-router.js';
 import type { Server as HttpServer, IncomingMessage } from 'node:http';
 import type { Duplex } from 'node:stream';
 import type { TLSSocket } from 'node:tls';
@@ -86,8 +86,14 @@ export class OcppGatewayService implements OnModuleDestroy {
       'CancelReservation'].includes(action);
     if(!active&&(!credentialId||!recoveryAllowed||
       !await this.devices.connectionAuthorized(deviceId,credentialId,true)))
-      throw new Error('Charger credential is no longer active');
-    return this.commands.sendCommand(deviceId, version, action, payload, timeoutMs);
+      throw new OcppCommandNotSentError('Charger credential is no longer active');
+    // Router rejections before it returns a pending promise have not reached
+    // the socket. Preserve that fact for durable command reconciliation.
+    try { return this.commands.sendCommand(deviceId, version, action, payload, timeoutMs); }
+    catch(error){
+      throw new OcppCommandNotSentError(error instanceof Error?error.message:
+        'Charger command rejected before send');
+    }
   }
 
   attach(server: HttpServer): void {
