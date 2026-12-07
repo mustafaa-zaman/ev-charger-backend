@@ -1,7 +1,8 @@
 node_modules/
 dist/
+.env
+.env.*
 !.env.example
 src/generated/
 *.tsbuildinfo
 .DS_Store
-config.bat
