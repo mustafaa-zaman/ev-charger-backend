@@ -130,13 +130,49 @@ test('expired credentials reject new commands as proven unsent before router dis
 });
 
 test('gateway classifies a router preflight rejection as unsent',async()=>{
-  const devices={connectionAuthorized:async()=>true};
+  const devices={connectionAuthorized:async()=>true,
+    commandTargetHardwareReady:async()=>true};
   const gateway=new OcppGatewayService(devices as never,undefined as never,
     undefined as never,undefined as never,undefined as never,undefined as never);
   const internals=gateway as unknown as {connectionCredentials:Map<string,string>};
   internals.connectionCredentials.set('charger','valid-credential');
   await assert.rejects(gateway.sendCommand('charger','1.6J',
     'RemoteStartTransaction',{idTag:'test'},15_000),OcppCommandNotSentError);
+});
+
+test('new physical work cannot wait behind a prior CALL and send after suspension',async()=>{
+  let active=true;
+  const devices={connectionAuthorized:async()=>active,
+    commandTargetHardwareReady:async()=>true};
+  const gateway=new OcppGatewayService(devices as never,undefined as never,
+    undefined as never,undefined as never,undefined as never,undefined as never);
+  const internal=gateway as unknown as {
+    connectionCredentials:Map<string,string>;commands:OcppCommandRouter;
+  };
+  const sent:string[]=[];
+  const socket={readyState:WebSocket.OPEN,
+    send:(raw:string,done:(error?:Error)=>void)=>{sent.push(raw);done();},
+    close:()=>{}} as unknown as WebSocket;
+  internal.connectionCredentials.set('charger','credential');
+  internal.commands.connected('charger','1.6J',socket);
+  internal.commands.bootAccepted('charger',socket);
+  try{
+    const first=gateway.sendCommand('charger','1.6J','Reset',{type:'Soft'},5_000);
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(sent.length,1);
+    const second=gateway.sendCommand('charger','1.6J','RemoteStartTransaction',
+      {idTag:'safe-token',connectorId:1},5_000,
+      {commandId:'start-command',sessionId:'start-session'});
+    const rejected=assert.rejects(second,OcppCommandNotSentError);
+    await new Promise(resolve=>setImmediate(resolve));
+    active=false;
+    const firstId=JSON.parse(sent[0]!)[1] as string;
+    internal.commands.receiveResponse('charger',socket,{type:'CALLRESULT',
+      messageId:firstId,payload:{status:'Accepted'}});
+    assert.deepEqual(await first,{status:'Accepted'});
+    assert.equal(sent.length,1);
+    await rejected;
+  }finally{internal.commands.shutdown();}
 });
 
 test('diagnostic fields keep safe identifiers but never echo token-like protocol input',()=>{

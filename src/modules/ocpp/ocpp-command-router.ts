@@ -111,7 +111,7 @@ export class OcppCommandRouter {
 
   sendCommand(deviceId: string, version: OcppVersion, action: string,
     payload: Record<string, unknown>, timeoutMs = DEFAULT_TIMEOUT_MS,
-    trace?:OcppCommandTrace): Promise<Record<string, unknown>> {
+    trace?:OcppCommandTrace,requireImmediate=false): Promise<Record<string, unknown>> {
     const state = this.states.get(deviceId);
     if (!state || !state.booted || state.version !== version || state.socket.readyState !== WebSocket.OPEN) {
       throw new OcppCommandUnavailableError('Charger is not ready for commands');
@@ -127,6 +127,9 @@ export class OcppCommandRouter {
     }
     // Strict version-specific validation before anything is sent to the charger.
     this.schemas.validate(version, action, 'Request', payload);
+    if(requireImmediate && (state.pending.size>0 || state.queue.length>0)){
+      throw new OcppCommandNotSentError('New physical work cannot wait in the socket queue');
+    }
     const messageId = randomUUID();
     const frame = JSON.stringify([2, messageId, action, payload]);
     return new Promise<Record<string, unknown>>((resolve, reject) => {

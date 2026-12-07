@@ -96,9 +96,20 @@ export class OcppGatewayService implements OnModuleDestroy {
         sessionId:trace?.sessionId,errorCode:'CREDENTIAL_INACTIVE'});
       throw new OcppCommandNotSentError('Charger credential is no longer active');
     }
+    const newWork=action==='ReserveNow'||
+      version==='1.6J'&&action==='RemoteStartTransaction'||
+      version==='2.0.1'&&action==='RequestStartTransaction';
+    if(newWork && !await this.devices.commandTargetHardwareReady(
+      deviceId,version,action,trace?.commandId)){
+      this.logger.warn({message:'OCPP command rejected before dispatch',
+        chargerId:deviceId,action:diagnosticAction(action),commandId:trace?.commandId,
+        sessionId:trace?.sessionId,errorCode:'COMMAND_PRECONDITION_CHANGED'});
+      throw new OcppCommandNotSentError('Charger hardware admission changed before send');
+    }
     // Router rejections before it returns a pending promise have not reached
     // the socket. Preserve that fact for durable command reconciliation.
-    try { return this.commands.sendCommand(deviceId, version, action, payload, timeoutMs, trace); }
+    try { return this.commands.sendCommand(deviceId, version, action, payload,
+      timeoutMs, trace, newWork); }
     catch(error){
       this.logger.warn({message:'OCPP command rejected before dispatch',
         chargerId:deviceId,action:diagnosticAction(action),commandId:trace?.commandId,

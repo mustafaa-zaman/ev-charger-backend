@@ -205,6 +205,46 @@ try{
       evseId:evses[idx]!,startsAt:start.toISOString(),
       endsAt:end.toISOString(),idempotencyKey:key,
     });
+    const bookingDate=Object.fromEntries(new Intl.DateTimeFormat('en-US',{
+      timeZone:'Asia/Kolkata',year:'numeric',month:'2-digit',day:'2-digit',
+    }).formatToParts(start).map(part=>[part.type,part.value]));
+    const dateKey=bookingDate.year+'-'+bookingDate.month+'-'+bookingDate.day;
+    // A heartbeat and stored AVAILABLE state cannot revive connector evidence
+    // from the preceding WebSocket connection, for either OCPP version.
+    for(let i=0;i<2;i++){
+      await owner.query('UPDATE charging_devices SET last_connected_at=$2 WHERE id=$1',
+        [devices[i],new Date(Date.now()-1000)]);
+      const stale=await reservations.slots(stations[i]!,dateKey);
+      assert.equal(stale.reservable,false);
+      assert.equal(stale.reasonCode,'HARDWARE_RESERVATION_UNAVAILABLE');
+      await assert.rejects(create(i,user,`stale-reconnect-${i}-123`),
+        {code:'RESERVATION_SLOT_UNAVAILABLE'});
+      const identity={id:devices[i]!,organizationId:org,
+        version:i?'2.0.1' as const:'1.6J' as const,
+        protocol:i?'ocpp2.0.1' as const:'ocpp1.6' as const};
+      await statusRepository.recordStatus(identity,`fresh-reservation-${i}`,i?{
+        evseId:1,connectorId:1,connectorStatus:'Available',
+      }:{connectorId:1,status:'Available',errorCode:'NoError'},
+      {connectorNumber:1,...(i?{evseNumericId:1}:{}),
+        status:'AVAILABLE',errorCode:null,info:null,reportedAt:new Date()});
+    }
+    const controllerIdentity={id:devices[0]!,organizationId:org,
+      version:'1.6J' as const,protocol:'ocpp1.6' as const};
+    await statusRepository.recordStatus(controllerIdentity,'reservation-controller-fault',
+      {connectorId:0,status:'Faulted',errorCode:'GroundFailure'},
+      {connectorNumber:0,status:'FAULTED',errorCode:'GroundFailure',info:null,
+        reportedAt:new Date()});
+    assert.equal((await reservations.slots(stations[0]!,dateKey)).reservable,false);
+    await assert.rejects(create(0,user,'controller-fault-booking-123'),
+      {code:'RESERVATION_SLOT_UNAVAILABLE'});
+    await new Promise(resolve=>setTimeout(resolve,5));
+    await statusRepository.recordStatus(controllerIdentity,'reservation-controller-recovered',
+      {connectorId:0,status:'Available',errorCode:'NoError'},
+      {connectorNumber:0,status:'AVAILABLE',errorCode:null,info:null,
+        reportedAt:new Date()});
+    assert.equal((await reservations.slots(stations[0]!,dateKey)).reservable,true);
+    assert.equal((await reservations.slots(stations[1]!,dateKey)).reservable,true);
+    console.log('PASS reservation availability requires current-connection status and safe controller');
     // Keep an older physical session on another EVSE while the authenticated
     // socket's credential expires. Its recovery connection must admit no new
     // start or booking on this device, even though it remains CONNECTED.
@@ -251,6 +291,33 @@ try{
       localDate.year+'-'+localDate.month+'-'+localDate.day);
     assert.equal(slots.reservable,true);
     assert.equal(slots.slots.some(x=>x.evseId===evses[1]&&x.startsAt===start.toISOString()),false);
+    // The same final target check used by the real gateway must accept a
+    // valid claimed ReserveNow, then veto a controller fault before socket send.
+    for(const [index,booking] of [[0,free],[1,paid]] as const){
+      const commandId=(await owner.query(`SELECT id FROM charger_commands
+        WHERE command_type='RESERVE' AND command_payload->>'reservationId'=$1`,
+      [booking.id])).rows[0]?.id as string;
+      assert.ok(commandId);
+      await owner.query("UPDATE charger_commands SET status='SENDING',sent_at=now() WHERE id=$1",
+        [commandId]);
+      assert.equal(await statusRepository.commandTargetHardwareReady(devices[index]!,
+        index?'2.0.1':'1.6J','ReserveNow',commandId),true);
+      if(index===0){
+        await statusRepository.recordStatus(controllerIdentity,'dispatch-reservation-fault',
+          {connectorId:0,status:'Faulted',errorCode:'GroundFailure'},
+          {connectorNumber:0,status:'FAULTED',errorCode:'GroundFailure',info:null,
+            reportedAt:new Date()});
+        assert.equal(await statusRepository.commandTargetHardwareReady(devices[0]!,
+          '1.6J','ReserveNow',commandId),false);
+        await new Promise(resolve=>setTimeout(resolve,5));
+        await statusRepository.recordStatus(controllerIdentity,'dispatch-reservation-recovered',
+          {connectorId:0,status:'Available',errorCode:'NoError'},
+          {connectorNumber:0,status:'AVAILABLE',errorCode:null,info:null,
+            reportedAt:new Date()});
+      }
+      await owner.query("UPDATE charger_commands SET status='PENDING',sent_at=NULL WHERE id=$1",
+        [commandId]);
+    }
     assert.equal((await commands.drainLocalPending(16)),2);
     assert.equal(sent.length,2);
     assert.equal(sent.find(x=>x.version==='1.6J')?.action,'ReserveNow');
@@ -373,11 +440,10 @@ try{
       ends_at=now()+interval '5 minutes' WHERE id=$1`,[free.id]);
     // The matching confirmed reservation must be eligible, including when
     // the charger reports the reserved port as RESERVED rather than AVAILABLE.
-    await owner.query(`UPDATE connectors SET current_status='RESERVED',
-      last_status_at=now()-interval '5 seconds' WHERE id=$1`,
-      [connectors[0]]);
-    await owner.query(`UPDATE evses SET status='RESERVED' WHERE id=$1`,
-      [evses[0]]);
+    await statusRepository.recordStatus(controllerIdentity,'reservation-port-reserved',
+      {connectorId:1,status:'Reserved',errorCode:'NoError'},
+      {connectorNumber:1,status:'RESERVED',errorCode:null,info:null,
+        reportedAt:new Date()});
     const ownerQr=await qr.resolveQr(user,freeQr);
     assert.equal(ownerQr.canStart,true);
     assert.equal(ownerQr.reservationId,free.id);
@@ -519,10 +585,7 @@ try{
     // active/near-future reservations, never the entire future calendar.
     await owner.query(`UPDATE charging_sessions SET status='COMPLETED' WHERE id=$1`,
       [activeId]);
-    await owner.query(`UPDATE evses SET status='AVAILABLE' WHERE id=$1`,[evses[0]]);
-    await owner.query(`UPDATE connectors SET current_status='AVAILABLE',
-      last_status_at=now()-interval '5 seconds' WHERE id=$1`,
-      [connectors[0]]);
+    await reportAvailable('post-physical-reservation-available');
     const closeId=randomUUID(),closeFrom=new Date(Date.now()+5*60000),
       closeUntil=new Date(closeFrom.getTime()+5*60000);
     await owner.query(`INSERT INTO reservations(
@@ -615,8 +678,8 @@ try{
         [compatibleVehicle,incompatibleVehicle,dcVehicle]);
       await owner.query(`INSERT INTO connectors(id,organization_id,station_id,
         charging_device_id,evse_id,connector_number,connector_standard,power_type,current_status,last_status_at)
-        VALUES($1,$2,$3,$4,$5,2,'CCS2','DC','AVAILABLE',now()-interval '5 seconds')`,
-        [dcConnector,org,stations[0],devices[0],evses[0]]);
+        VALUES($1,$2,$3,$4,$5,2,'CCS2','DC','AVAILABLE',$6)`,
+        [dcConnector,org,stations[0],devices[0],evses[0],new Date()]);
       const bookingBody={evseId:evses[0]!,startsAt:new Date(startMs).toISOString(),
         endsAt:new Date(startMs+300000).toISOString(),
         vehicleId:compatibleVehicle,idempotencyKey:'http-reservation-owner-123'};

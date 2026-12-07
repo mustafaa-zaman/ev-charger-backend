@@ -9,12 +9,92 @@ import { MAX_ACTIVE_CHARGER_CREDENTIALS } from './charger-password.js';
 import { lockDeviceLifecycle } from './device-lifecycle-lock.js';
 import { diagnosticId } from './ocpp-diagnostics.js';
 import { projectedEvseStatus } from './evse-status-projection.js';
+import { connectorHardwareEvidenceSafe, connectorStartEligible } from
+  './connector-start-eligibility.js';
 
 const ACTIVE_EVIDENCE_GRACE_MS=24*60*60*1000;
 
 @Injectable()
 export class OcppDeviceRepository {
   constructor(private readonly prisma: PrismaService) {}
+
+  /** The last check before a new-work CALL enters the socket router. The
+   * outbox has already claimed the exact command; stop/cancel recovery is
+   * deliberately outside this admission gate. */
+  async commandTargetHardwareReady(deviceId:string,version:string,action:string,
+    commandId?:string):Promise<boolean>{
+    if(!commandId)return false;
+    return this.prisma.withPlatformTransaction(async tx=>{
+      const [command,device]=await Promise.all([
+        tx.chargerCommand.findUnique({where:{id:commandId},select:{
+          organization_id:true,charging_device_id:true,charging_session_id:true,
+          command_type:true,command_payload:true,status:true,
+        }}),
+        tx.chargingDevice.findUnique({where:{id:deviceId},select:{
+          organization_id:true,station_id:true,protocol_version:true,
+          commissioned_at:true,security_profile:true,last_connected_at:true,
+          last_heartbeat_at:true,
+          station:{select:{status:true,organization:{select:{status:true}}}},
+        }}),
+      ]);
+      const now=new Date();
+      if(!command||!device||command.charging_device_id!==deviceId||
+          command.organization_id!==device.organization_id||
+          command.status!=='SENDING'||device.protocol_version!==version||
+          !device.commissioned_at||device.security_profile!==2||
+          device.station.status!=='ACTIVE'||
+          device.station.organization.status!=='ACTIVE'||
+          !device.last_heartbeat_at||
+          now.getTime()-device.last_heartbeat_at.getTime()>180_000)return false;
+      if(action==='RemoteStartTransaction'||action==='RequestStartTransaction'){
+        if(command.command_type!=='REMOTE_START'||!command.charging_session_id)return false;
+        const session=await tx.chargingSession.findUnique({
+          where:{id:command.charging_session_id},select:{
+            organization_id:true,station_id:true,charging_device_id:true,
+            status:true,reservation_id:true,
+            connector:{select:{id:true,charging_device_id:true,
+              connector_number:true,current_status:true,last_status_at:true,
+              evse:{select:{evse_numeric_id:true,status:true}}}},
+          }});
+        const target=command.command_payload as {
+          connectorNumber?:unknown;evseNumericId?:unknown};
+        return !!session&&session.organization_id===command.organization_id&&
+          session.station_id===device.station_id&&
+          session.charging_device_id===deviceId&&
+          session.status==='START_REQUESTED'&&
+          target.connectorNumber===session.connector.connector_number&&
+          (version==='1.6J'||
+            target.evseNumericId===session.connector.evse.evse_numeric_id)&&
+          await connectorStartEligible(tx,session.connector,version,
+            !!session.reservation_id,device.last_connected_at);
+      }
+      if(action!=='ReserveNow'||command.command_type!=='RESERVE')return false;
+      const payload=command.command_payload as {
+        reservationId?:unknown;connectorNumber?:unknown;evseNumericId?:unknown};
+      if(typeof payload.reservationId!=='string'||
+          !/^[0-9a-f-]{36}$/i.test(payload.reservationId))return false;
+      const reservation=await tx.reservation.findUnique({
+        where:{id:payload.reservationId},select:{
+          organization_id:true,station_id:true,charging_device_id:true,
+          status:true,ends_at:true,
+          connector:{select:{id:true,charging_device_id:true,
+            connector_number:true,current_status:true,last_status_at:true,
+            evse:{select:{evse_numeric_id:true,status:true}}}},
+        }});
+      const port=reservation?.connector;
+      return !!reservation&&reservation.organization_id===command.organization_id&&
+        reservation.station_id===device.station_id&&
+        reservation.charging_device_id===deviceId&&
+        reservation.status==='PENDING'&&reservation.ends_at>now&&!!port&&
+        payload.connectorNumber===port.connector_number&&
+        (version==='1.6J'||payload.evseNumericId===port.evse.evse_numeric_id)&&
+        ['AVAILABLE','PREPARING','CHARGING','SUSPENDED_EV','SUSPENDED_EVSE','FINISHING']
+          .includes(port.current_status)&&
+        ['AVAILABLE','PREPARING','CHARGING','SUSPENDED_EV','SUSPENDED_EVSE','FINISHING']
+          .includes(port.evse.status)&&
+        await connectorHardwareEvidenceSafe(tx,port,version,device.last_connected_at);
+    });
+  }
 
   findRegistered(chargePointIdentity: string) {
     const now=new Date();

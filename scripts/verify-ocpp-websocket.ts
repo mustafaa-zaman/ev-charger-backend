@@ -593,6 +593,50 @@ try {
       'StatusNotification',status(2,'Available',stamp(6000))]))[0],3);
     assert.equal((await owner.query('SELECT status FROM evses WHERE id=$1',
       [freshEvse.id])).rows[0].status,'AVAILABLE');
+    // Suspend final hardware eligibility after the outbox claim but before
+    // gateway.sendCommand. A router write would be a real unsafe dispatch.
+    const dispatchStatus=(await owner.query('SELECT last_status_at FROM connectors WHERE id=$1',
+      [secondConnector.id])).rows[0].last_status_at as Date;
+    await new Promise(resolve=>setTimeout(resolve,
+      Math.max(0,dispatchStatus.getTime()-Date.now()+5)));
+    const racingStart=await app.get(OcppCustomerStartService).requestStart(customer,{
+      connectorId:secondConnector.id,
+      idempotencyKey:`fault-race-${version==='1.6J'?'16':'201'}-${fixture}`});
+    const actualLeaseCheck=gateway.isLocalLeaseValid.bind(gateway);
+    const observedCommands:string[]=[];
+    const capture=(data:WebSocket.RawData)=>{
+      const frame=JSON.parse(data.toString()) as unknown[];
+      if(frame[0]===2)observedCommands.push(String(frame[2]));
+    };
+    dynamic.on('message',capture);
+    gateway.isLocalLeaseValid=async(deviceId,protocolVersion)=>{
+      const valid=await actualLeaseCheck(deviceId,protocolVersion);
+      if(valid&&deviceId===registered.id){
+        const fault=version==='1.6J'
+          ? {connectorId:2,status:'Faulted',errorCode:'GroundFailure',
+            timestamp:new Date().toISOString()}
+          : {evseId:1,connectorId:2,connectorStatus:'Faulted',
+            timestamp:new Date().toISOString()};
+        assert.equal((await exchange(dynamic,[2,`dispatch-fault-${version}`,
+          'StatusNotification',fault]))[0],3);
+      }
+      return valid;
+    };
+    try{await app.get(OcppCommandOutbox).dispatch(racingStart.commandId);}
+    finally{
+      gateway.isLocalLeaseValid=actualLeaseCheck;
+      dynamic.off('message',capture);
+    }
+    assert.equal(observedCommands.some(action=>
+      action==='RemoteStartTransaction'||action==='RequestStartTransaction'),false);
+    assert.deepEqual((await owner.query(`SELECT status,error_code FROM charger_commands
+      WHERE id=$1`,[racingStart.commandId])).rows[0],
+    {status:'UNKNOWN',error_code:'EXPIRED_BEFORE_SEND'});
+    await owner.query("UPDATE charging_sessions SET status='FAILED' WHERE id=$1",
+      [racingStart.sessionId]);
+    assert.equal((await exchange(dynamic,[2,`dispatch-recover-${version}`,
+      'StatusNotification',status(2,'Available',new Date().toISOString())]))[0],3);
+    console.log(`PASS ${version} final send vetoes connector fault after command claim`);
     console.log(`PASS fresh ${version} Admin UNKNOWN -> WSS status -> QR -> start -> meter -> stop -> EVSE recovery`);
     process.env.OCPP_COMMAND_WORKER_ENABLED='false';
     const credentials=await config.credentials(adminId,registered.id);
