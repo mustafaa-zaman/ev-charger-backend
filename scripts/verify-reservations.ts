@@ -60,7 +60,7 @@ try{
       await owner.query(`INSERT INTO charging_devices(id,organization_id,station_id,
         protocol_version,charge_point_identity,connection_status,
         commissioned_at,security_profile,last_heartbeat_at,last_connected_at)
-        VALUES($1,$2,$3,$4,$5,'CONNECTED',now(),2,now(),now()-interval '1 second')`,
+        VALUES($1,$2,$3,$4,$5,'CONNECTED',now(),2,now(),now()-interval '10 seconds')`,
         [devices[i],org,stations[i],i?'2.0.1':'1.6J','reservation-charger-'+i]);
       const credentialId=randomUUID();
       credentialIds.push(credentialId);
@@ -76,7 +76,7 @@ try{
       await owner.query(`INSERT INTO connectors(id,organization_id,station_id,
         charging_device_id,evse_id,connector_number,connector_standard,
         power_type,current_status,last_status_at) VALUES(
-        $1,$2,$3,$4,$5,1,'IEC_62196_T2','AC_3_PHASE','AVAILABLE',now())`,
+        $1,$2,$3,$4,$5,1,'IEC_62196_T2','AC_3_PHASE','AVAILABLE',now()-interval '5 seconds')`,
         [connectors[i],org,stations[i],devices[i],evses[i]]);
       for(const key of ['reserveNow','cancelReservation','remoteStart']){
         await owner.query(`INSERT INTO charger_capabilities(
@@ -118,6 +118,12 @@ try{
     };
     const commands=new OcppCommandOutbox(prisma,gateway as never);
     const wallet=new WalletService(prisma);
+    const {OcppDeviceRepository}=await import('../dist/modules/ocpp/ocpp-device.repository.js');
+    const statusRepository=new OcppDeviceRepository(prisma);
+    const reportAvailable=(messageId:string)=>statusRepository.recordStatus({
+      id:devices[0]!,organizationId:org,version:'1.6J',protocol:'ocpp1.6'},
+    messageId,{connectorId:1,status:'Available',errorCode:'NoError'},
+    {connectorNumber:1,status:'AVAILABLE',errorCode:null,info:null,reportedAt:new Date()});
     const qr=new ChargingService(prisma,{} as never,
       new (await import('../dist/modules/charging/charging-tariff-snapshot.service.js')).ChargingTariffSnapshotService());
     const chargingTariff=randomUUID(),chargingElement=randomUUID();
@@ -362,7 +368,8 @@ try{
       ends_at=now()+interval '5 minutes' WHERE id=$1`,[free.id]);
     // The matching confirmed reservation must be eligible, including when
     // the charger reports the reserved port as RESERVED rather than AVAILABLE.
-    await owner.query(`UPDATE connectors SET current_status='RESERVED',last_status_at=now() WHERE id=$1`,
+    await owner.query(`UPDATE connectors SET current_status='RESERVED',
+      last_status_at=now()-interval '5 seconds' WHERE id=$1`,
       [connectors[0]]);
     await owner.query(`UPDATE evses SET status='RESERVED' WHERE id=$1`,
       [evses[0]]);
@@ -425,11 +432,8 @@ try{
     assert.equal((await wallet.balances(user,{currency:'INR'})).outstandingBills[0]!.amountDue,
       '14.000000');
     console.log('PASS linked reservation idTag, physical completion, separate charging invoice and wallet debt');
-    // Test fixture charger returns to AVAILABLE after physical disconnect.
-    await owner.query(`UPDATE connectors SET current_status='AVAILABLE',last_status_at=now() WHERE id=$1`,
-      [connectors[0]]);
-    await owner.query(`UPDATE evses SET status='AVAILABLE' WHERE id=$1`,
-      [evses[0]]);
+    // A physical end remains FINISHING until the charger reports Available.
+    await reportAvailable('reservation-physical-disconnect');
     const rejectedBooking=await create(0,user,'reserve-rejected-1234');
     rejectNextReserve=true;
     assert.ok(await commands.drainLocalPending(16)>=1);
@@ -511,7 +515,8 @@ try{
     await owner.query(`UPDATE charging_sessions SET status='COMPLETED' WHERE id=$1`,
       [activeId]);
     await owner.query(`UPDATE evses SET status='AVAILABLE' WHERE id=$1`,[evses[0]]);
-    await owner.query(`UPDATE connectors SET current_status='AVAILABLE',last_status_at=now() WHERE id=$1`,
+    await owner.query(`UPDATE connectors SET current_status='AVAILABLE',
+      last_status_at=now()-interval '5 seconds' WHERE id=$1`,
       [connectors[0]]);
     const closeId=randomUUID(),closeFrom=new Date(Date.now()+5*60000),
       closeUntil=new Date(closeFrom.getTime()+5*60000);
@@ -605,7 +610,7 @@ try{
         [compatibleVehicle,incompatibleVehicle,dcVehicle]);
       await owner.query(`INSERT INTO connectors(id,organization_id,station_id,
         charging_device_id,evse_id,connector_number,connector_standard,power_type,current_status,last_status_at)
-        VALUES($1,$2,$3,$4,$5,2,'CCS2','DC','AVAILABLE',now())`,
+        VALUES($1,$2,$3,$4,$5,2,'CCS2','DC','AVAILABLE',now()-interval '5 seconds')`,
         [dcConnector,org,stations[0],devices[0],evses[0]]);
       const bookingBody={evseId:evses[0]!,startsAt:new Date(startMs).toISOString(),
         endsAt:new Date(startMs+300000).toISOString(),
@@ -745,6 +750,7 @@ try{
       eventKey:'retry-booking-physical-end',type:'TRANSACTION_ENDED',
       occurredAt:new Date(retryStartAt.getTime()+60000),
       protocolTransactionId:'9101',meterWh:'100'});
+    await reportAvailable('reservation-retry-physical-disconnect');
     assert.equal((await bookingState(rejectedStartBooking.id)).status,'COMPLETED');
     assert.equal((await owner.query(`SELECT count(*)::int AS n FROM invoices
       WHERE reservation_id=$1`,[rejectedStartBooking.id])).rows[0].n,0);
@@ -780,6 +786,7 @@ try{
       eventKey:'unknown-delayed-physical-end',type:'TRANSACTION_ENDED',
       occurredAt:new Date(delayedAt.getTime()+60000),
       protocolTransactionId:'9102',meterWh:'0'});
+    await reportAvailable('reservation-delayed-physical-disconnect');
     assert.equal((await bookingState(neverSentBooking.id)).status,'COMPLETED');
     console.log('PASS never-sent recovery and UNKNOWN delayed physical confirmation');
 
