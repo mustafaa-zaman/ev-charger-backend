@@ -843,10 +843,12 @@ try {
     assert.equal((await owner.query(`SELECT count(*)::int AS n FROM charger_events
       WHERE charging_device_id=$1 AND action='LateStartIncident'
         AND processing_status='PENDING'`,[registered.id])).rows[0].n,1);
-    await app.get(OcppPendingStartService).operatorResolve(adminId,operatorStart.sessionId,
-      'fixture-new-start-after-cancel-no-transaction',new Date());
-    assert.equal((await exchange(dynamic,[2,`late-cancelled-available-${version}`,
+    const newStartObservedAt=new Date();
+    await new Promise(resolve=>setTimeout(resolve,5));
+    assert.equal((await exchange(dynamic,[2,`late-new-start-available-${version}`,
       'StatusNotification',status(2,'Available',new Date().toISOString())]))[0],3);
+    await app.get(OcppPendingStartService).operatorResolve(adminId,operatorStart.sessionId,
+      'fixture-new-start-after-cancel-no-transaction',newStartObservedAt);
     const unsentStart=await app.get(OcppCustomerStartService).requestStart(customer,{
       connectorId:secondConnector.id,
       idempotencyKey:`cancel-unsent-${version.replaceAll('.','')}-${fixture}`});
