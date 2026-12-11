@@ -815,6 +815,11 @@ try {
       WHERE ins_c.connector_number=42`,
       [organization,station,registered.id,queuePrefix,customer,version,timeoutEvidence.verifiedAt])).rows[0].id;
     await new Promise(resolve=>setTimeout(resolve,1100));
+    await owner.query(`UPDATE connectors SET last_status_at=now()
+      WHERE evse_id IN (SELECT id FROM evses WHERE evse_uid=$1)`,[`${queuePrefix}-evse-42`]);
+    await owner.query(`UPDATE connector_status_history SET recorded_at=now(),created_at=now()
+      WHERE connector_id IN (SELECT id FROM connectors WHERE evse_id IN
+        (SELECT id FROM evses WHERE evse_uid=$1))`,[`${queuePrefix}-evse-42`]);
     assert.equal(await app.get(OcppPendingStartService).recoverTimedOut(),1);
     assert.equal((await owner.query(`SELECT status FROM charging_sessions WHERE id=$1`,
       [queueNewest])).rows[0].status,'FAILED');
