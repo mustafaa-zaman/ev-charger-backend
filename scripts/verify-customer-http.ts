@@ -86,6 +86,11 @@ await owner.query(`INSERT INTO meter_values(id,organization_id,charging_session_
     ($8,$2,$3,$4,$5,$6,$7,now()-interval '2 minutes 29 seconds','Voltage',230,'V','OCPP_1_6J'),
     ($9,$2,$3,$4,$5,$6,$7,now()-interval '2 minutes 28 seconds','Current.Import',31.304347,'A','OCPP_1_6J')`,
   [livePower,org,liveSession,d1,near,e1,c1,liveVoltage,liveCurrent]);
+await owner.query(`INSERT INTO meter_values(id,organization_id,charging_session_id,charging_device_id,station_id,evse_id,connector_id,measured_at,measurand,value,unit,source_protocol)
+  SELECT gen_random_uuid(),$1,$2,$3,$4,$5,$6,
+    now()-interval '2 minutes 30 seconds'+(n*interval '1 second'),
+    'Power.Active.Import',7200,'W','OCPP_1_6J'
+  FROM generate_series(0,30) AS n`,[org,liveSession,d1,near,e1,c1]);
 await owner.query(`INSERT INTO charging_session_events(id,organization_id,charging_session_id,event_type,previous_status,new_status,event_data,occurred_at,source)
   VALUES ($1,$2,$3,'TRANSACTION_ENDED','CHARGING','COMPLETED','{"privateEvidence":"fixture secret"}',now()-interval '30 minutes','SIMULATOR')`,
   [sessionEvent,org,completedSession]);

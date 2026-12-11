@@ -275,27 +275,36 @@ export class ChargingService {
       const meter = await tx.meterValue.findFirst({ where: { charging_session_id: id },
         select: { id: true, measured_at: true, measurand: true, value: true, unit: true,
           source_protocol: true }, orderBy: [{ measured_at: 'desc' }, { id: 'desc' }] });
-      const electrical=await tx.meterValue.findMany({where:{charging_session_id:id,
-        measurand:{in:['Power.Active.Import','Voltage','Current.Import']},phase:null},
-        select:{measured_at:true,measurand:true,value:true,unit:true,source_protocol:true},
-        orderBy:[{measured_at:'desc'}],take:30});
-      const latest=new Map<string,typeof electrical[number]>();
-      for(const sample of electrical)if(!latest.has(sample.measurand))
-        latest.set(sample.measurand,sample);
-      return {row,meter,electrical:[...latest.values()]};
+      const energyMeter = await tx.meterValue.findFirst({ where: { charging_session_id: id,
+        measurand: 'Energy.Active.Import.Register' },
+        select: { measured_at: true, measurand: true, value: true, unit: true },
+        orderBy: [{ measured_at: 'desc' }, { id: 'desc' }] });
+      const electricalSelect={measured_at:true,measurand:true,value:true,unit:true,
+        source_protocol:true} as const;
+      const power=await tx.meterValue.findFirst({where:{charging_session_id:id,
+        measurand:'Power.Active.Import',unit:'W',phase:null,value:{gte:0}},
+        select:electricalSelect,orderBy:[{measured_at:'desc'},{id:'desc'}]});
+      const voltage=await tx.meterValue.findFirst({where:{charging_session_id:id,
+        measurand:'Voltage',unit:'V',phase:null,value:{gte:0}},
+        select:electricalSelect,orderBy:[{measured_at:'desc'},{id:'desc'}]});
+      const current=await tx.meterValue.findFirst({where:{charging_session_id:id,
+        measurand:'Current.Import',unit:'A',phase:null,value:{gte:0}},
+        select:electricalSelect,orderBy:[{measured_at:'desc'},{id:'desc'}]});
+      return {row,meter,energyMeter,electrical:[power,voltage,current].filter(
+        (sample):sample is NonNullable<typeof sample>=>sample!==null)};
     });
     const progress=await this.progress(userId,[id]);
     const tariff=await this.prisma.withPlatformTransaction(tx=>
       tx.sessionTariffSnapshot.findUnique({where:{charging_session_id:id},
         select:{tariff_id:true,currency:true,snapshot:true}}));
-    const {row,meter,electrical}=owned;
+    const {row,meter,energyMeter,electrical}=owned;
     const now=new Date();
     const duration=row.duration_seconds??(row.started_at ?
       BigInt(Math.max(0,Math.floor(((row.stopped_at??now).getTime()-
         row.started_at.getTime())/1000))):null);
-    const register=meter?.measurand.toUpperCase().replaceAll('.','_')===
+    const register=energyMeter?.measurand.toUpperCase().replaceAll('.','_')===
       'ENERGY_ACTIVE_IMPORT_REGISTER'&&
-      meter.unit.toLowerCase()==='wh' ? meter.value:null;
+      energyMeter.unit.toLowerCase()==='wh' ? energyMeter.value:null;
     const energyWh=row.energy_kwh!==null ? row.energy_kwh.mul(1000) :
       register!==null && register!==undefined && row.start_meter_wh!==null &&
         register.gte(row.start_meter_wh) ? register.minus(row.start_meter_wh):null;
