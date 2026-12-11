@@ -802,8 +802,8 @@ try {
         INSERT INTO charger_commands(id,organization_id,charging_device_id,charging_session_id,
           command_type,protocol_version,command_payload,status,idempotency_key,
           requested_at,sent_at,acknowledged_at,expires_at)
-        SELECT s.command_id,$1,$3,s.session_id,'REMOTE_START',$6,
-          jsonb_build_object('action',CASE WHEN $6='1.6J' THEN 'RemoteStartTransaction'
+        SELECT s.command_id,$1,$3,s.session_id,'REMOTE_START',$6::varchar(20),
+          jsonb_build_object('action',CASE WHEN $6::text='1.6J' THEN 'RemoteStartTransaction'
             ELSE 'RequestStartTransaction' END,'connectionTimeoutSeconds',
             CASE WHEN s.i=42 THEN 1 ELSE 2 END,
             'connectionTimeoutVerifiedAt',$7),
