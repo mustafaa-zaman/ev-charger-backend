@@ -806,7 +806,7 @@ try {
           jsonb_build_object('action',CASE WHEN $6::text='1.6J' THEN 'RemoteStartTransaction'
             ELSE 'RequestStartTransaction' END,'connectionTimeoutSeconds',
             CASE WHEN s.i=42 THEN 1 ELSE 2 END,
-            'connectionTimeoutVerifiedAt',$7),
+            'connectionTimeoutVerifiedAt',$7::text),
           'ACKNOWLEDGED',$4||'-'||s.i,now()-interval '5 minutes',
           now()-interval '5 minutes',now()-interval '5 minutes',now()+interval '1 hour'
         FROM seed s
