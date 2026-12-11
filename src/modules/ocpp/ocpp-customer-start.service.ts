@@ -267,6 +267,7 @@ export class OcppCustomerStartService {
         command_type:'REMOTE_START',protocol_version:version,
         command_payload:{...envelope,
           ...(timeout?{connectionTimeoutSeconds:timeout.seconds}:{}),
+          ...(timeout?{connectionTimeoutVerifiedAt:timeout.verifiedAt}:{}),
         },status:'PENDING',idempotency_key:scopedKey,
         requested_by_user_id:userId,requested_at:now,
         expires_at:new Date(now.getTime()+30_000),

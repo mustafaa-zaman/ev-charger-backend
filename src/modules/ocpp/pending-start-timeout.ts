@@ -30,6 +30,12 @@ export function connectionTimeoutEvidence(config: unknown,
   return {seconds:item.seconds!,verifiedAt:item.verifiedAt};
 }
 
+export function connectionTimeoutMatches(config: unknown, connectedAt: Date | null,
+  seconds: unknown, verifiedAt: unknown): boolean {
+  const evidence=connectionTimeoutEvidence(config,connectedAt);
+  return !!evidence && evidence.seconds===seconds && evidence.verifiedAt===verifiedAt;
+}
+
 export function pendingStartDeadline(sentAt: Date | null,
   timeoutSeconds: number | null): Date | null {
   return sentAt && timeoutSeconds && Number.isSafeInteger(timeoutSeconds) &&

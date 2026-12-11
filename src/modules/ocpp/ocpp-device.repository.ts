@@ -11,7 +11,7 @@ import { diagnosticId } from './ocpp-diagnostics.js';
 import { projectedEvseStatus } from './evse-status-projection.js';
 import { connectorHardwareEvidenceSafe, connectorStartEligible } from
   './connector-start-eligibility.js';
-import type { ConnectionTimeoutEvidence } from './pending-start-timeout.js';
+import { connectionTimeoutMatches, type ConnectionTimeoutEvidence } from './pending-start-timeout.js';
 
 const ACTIVE_EVIDENCE_GRACE_MS=24*60*60*1000;
 
@@ -44,7 +44,7 @@ export class OcppDeviceRepository {
       const device=await tx.chargingDevice.findUnique({where:{id:deviceId},select:{
           organization_id:true,station_id:true,protocol_version:true,
           commissioned_at:true,security_profile:true,last_connected_at:true,
-          last_heartbeat_at:true,
+          last_heartbeat_at:true,vendor_configuration:true,
           station:{select:{status:true,organization:{select:{status:true}}}},
         }});
       const now=new Date();
@@ -91,7 +91,11 @@ export class OcppDeviceRepository {
             current_status:true,last_status_at:true,
             evse:{select:{evse_numeric_id:true,status:true}}}});
         const target=command.command_payload as {
-          connectorNumber?:unknown;evseNumericId?:unknown;tokenFingerprint?:unknown};
+          connectorNumber?:unknown;evseNumericId?:unknown;tokenFingerprint?:unknown;
+          connectionTimeoutSeconds?:unknown;connectionTimeoutVerifiedAt?:unknown};
+        const timeoutValid=target.connectionTimeoutSeconds===undefined ||
+          connectionTimeoutMatches(device.vendor_configuration,device.last_connected_at,
+            target.connectionTimeoutSeconds,target.connectionTimeoutVerifiedAt);
         return finalize(!!port&&session.user_id===command.requested_by_user_id&&
           !!token&&token.status==='ACTIVE'&&
           (!token.valid_from||token.valid_from<=now)&&
@@ -114,6 +118,7 @@ export class OcppDeviceRepository {
           target.connectorNumber===port.connector_number&&
           (version==='1.6J'||
             target.evseNumericId===port.evse.evse_numeric_id)&&
+          timeoutValid&&
           await connectorStartEligible(tx,port,version,
             !!session.reservation_id,device.last_connected_at));
       }

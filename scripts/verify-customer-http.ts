@@ -1959,7 +1959,11 @@ try {
     assert.equal(metrics.currentA,'31.304347');
     assert.equal(metrics.currency,'INR');
     assert.equal(metrics.tariff.id,tariff);
-    assert.ok(Number.isFinite(Date.parse(metrics.meterTimestamp)));
+    const energyEvidence=(await owner.query(`SELECT measured_at FROM meter_values
+      WHERE charging_session_id=$1 AND measurand='ENERGY_ACTIVE_IMPORT_REGISTER'
+      ORDER BY measured_at DESC,id DESC LIMIT 1`,[liveSession])).rows[0].measured_at;
+    assert.equal(new Date(metrics.meterTimestamp).getTime(),
+      new Date(energyEvidence).getTime());
     assert.deepEqual(metrics.supportedTelemetry,['Energy.Active.Import.Register',
       'Power.Active.Import','Voltage','Current.Import']);
     const detail=await call('GET',`/charging/sessions/${liveSession}`,undefined,t1);

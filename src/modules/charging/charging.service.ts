@@ -328,7 +328,9 @@ export class ChargingService {
         estimatedCost,tariff:tariff?{id:tariff.tariff_id,
           source:typeof raw?.source==='string'?raw.source:null,
           components:components??[]}:null,currency:tariff?.currency??null,
-        meterTimestamp:meter?.measured_at??null,
+        // latestMeter remains the legacy latest-register response; this metric
+        // timestamp identifies the independent energy evidence used for cost.
+        meterTimestamp:energyMeter?.measured_at??null,
         powerKw:power?power.value.div(1000).toFixed(6):null,
         voltageV:voltage?.value.toFixed(6)??null,
         currentA:current?.value.toFixed(6)??null,

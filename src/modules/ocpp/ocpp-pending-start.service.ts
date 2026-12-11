@@ -3,7 +3,7 @@ import type { Prisma } from '../../generated/prisma/client.js';
 import { ApiException } from '../../common/api-exception.js';
 import { PrismaService } from '../../database/prisma.service.js';
 import { lockDeviceLifecycle } from './device-lifecycle-lock.js';
-import { pendingStartDeadline } from './pending-start-timeout.js';
+import { connectionTimeoutMatches, pendingStartDeadline } from './pending-start-timeout.js';
 
 type Tx=Prisma.TransactionClient;
 type StartCommand={id:string;status:string;sent_at:Date|null;
@@ -133,6 +133,8 @@ export class OcppPendingStartService {
       tx.$queryRaw<Array<{id:string;charging_device_id:string}>>`
         SELECT s.id,s.charging_device_id FROM charging_sessions s
         JOIN charger_commands c ON c.charging_session_id=s.id
+        JOIN connectors p ON p.id=s.connector_id
+        JOIN charging_devices d ON d.id=s.charging_device_id
         WHERE s.status='START_REQUESTED' AND s.protocol_transaction_id IS NULL
           AND c.command_type='REMOTE_START' AND c.status='ACKNOWLEDGED'
           AND c.acknowledged_at IS NOT NULL
@@ -144,7 +146,16 @@ export class OcppPendingStartService {
           AND (CASE WHEN (c.command_payload->>'connectionTimeoutSeconds') ~
             '^[1-9][0-9]{0,4}$' THEN (c.command_payload->>'connectionTimeoutSeconds')::integer
             ELSE 0 END) BETWEEN 1 AND 86400
-        ORDER BY s.created_at,s.id LIMIT ${limit}`);
+        ORDER BY CASE WHEN p.current_status='AVAILABLE'
+          AND d.connection_status='CONNECTED'
+          AND d.last_connected_at IS NOT NULL
+          AND d.last_heartbeat_at>now()-interval '180 seconds'
+          AND EXISTS (SELECT 1 FROM connector_status_history h
+            WHERE h.connector_id=p.id AND h.status='AVAILABLE' AND h.source='OCPP'
+              AND h.recorded_at=p.last_status_at
+              AND h.created_at>=c.acknowledged_at +
+                ((c.command_payload->>'connectionTimeoutSeconds')::integer * interval '1 second'))
+          THEN 0 ELSE 1 END,s.created_at,s.id LIMIT ${limit}`);
     let recovered=0;
     for(const candidate of candidates){
       const done=await this.prisma.withPlatformTransaction(async tx=>{
@@ -165,11 +176,17 @@ export class OcppPendingStartService {
         const deadline=this.deadline(command);
         if(!deadline || deadline>new Date())return false;
         const device=await tx.chargingDevice.findUnique({where:{id:session.charging_device_id},
-          select:{connection_status:true,last_connected_at:true,last_heartbeat_at:true}});
+          select:{connection_status:true,last_connected_at:true,last_heartbeat_at:true,
+            vendor_configuration:true}});
+        const payload=command.command_payload as {connectionTimeoutSeconds?:unknown;
+          connectionTimeoutVerifiedAt?:unknown};
         if(!device || device.connection_status!=='CONNECTED'||
             !device.last_connected_at || device.last_connected_at>command.sent_at! ||
             !device.last_heartbeat_at ||
-            Date.now()-device.last_heartbeat_at.getTime()>180_000)return false;
+            Date.now()-device.last_heartbeat_at.getTime()>180_000||
+            typeof payload.connectionTimeoutSeconds!=='number'||
+            !connectionTimeoutMatches(device.vendor_configuration,device.last_connected_at,
+              payload.connectionTimeoutSeconds,payload.connectionTimeoutVerifiedAt))return false;
         const port=await tx.connector.findUnique({where:{id:session.connector_id},
           select:{current_status:true,last_status_at:true}});
         if(port?.current_status!=='AVAILABLE'||!port.last_status_at)return false;
@@ -255,6 +272,11 @@ export class OcppPendingStartService {
         evse_id:session.evse_id,id:{not:sessionId},
         status:{in:['PENDING','START_REQUESTED','CHARGING','STOP_REQUESTED']}},
         select:{id:true}});
+      const latestIncident=await tx.chargerEvent.findFirst({where:{
+        charging_device_id:session.charging_device_id,action:'LateStartIncident',
+        processing_status:'PENDING',AND:[{payload:{path:['sessionId'],equals:sessionId}},
+          {payload:{path:['connectorId'],equals:session.connector_id}}]},
+        orderBy:{received_at:'desc'},select:{received_at:true}});
       const currentStatus=device?.last_connected_at ?
         await tx.connectorStatusHistory.findFirst({where:{
           connector_id:session.connector_id,status:'AVAILABLE',source:'OCPP',
@@ -266,6 +288,7 @@ export class OcppPendingStartService {
           !device.last_connected_at||!port ||port.current_status!=='AVAILABLE'||
           !port.last_status_at||physical||active||!currentStatus ||
           currentStatus.created_at<observedAt ||
+          (latestIncident && currentStatus.created_at<latestIncident.received_at) ||
           currentStatus.recorded_at.getTime()!==port.last_status_at.getTime())
         throw new ApiException('RECOVERY_NOT_VERIFIED',
           'Charger must confirm no active transaction on this connector',409);

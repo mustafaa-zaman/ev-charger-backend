@@ -24,6 +24,8 @@ type PreparedCommand = {
   tokenFingerprint?: string;
   remoteStartId?: number;
   deferredBilling?: boolean;
+  connectionTimeoutSeconds?: number;
+  connectionTimeoutVerifiedAt?: string;
 };
 
 function commandKey(): Buffer {

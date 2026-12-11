@@ -738,6 +738,9 @@ try {
     await owner.query(`UPDATE charger_commands SET command_payload=jsonb_set(
       command_payload,'{connectionTimeoutSeconds}','1'::jsonb)
       WHERE id=$1`,[timedStart.commandId]);
+    await owner.query(`UPDATE charging_devices SET vendor_configuration=jsonb_set(
+      vendor_configuration,'{ocppConnectionTimeout,seconds}','1'::jsonb)
+      WHERE id=$1`,[registered.id]);
     await new Promise(resolve=>setTimeout(resolve,1100));
     await owner.query(`INSERT INTO outbox_events(id,aggregate_type,aggregate_id,
       event_type,payload,occurred_at) VALUES($1,'CHARGING_SESSION',$2,
@@ -831,6 +834,26 @@ try {
     assert.equal((await owner.query(`SELECT count(*)::int AS n FROM charger_events
       WHERE charging_device_id=$1 AND action='LateStartIncident'
         AND processing_status='PENDING'`,[registered.id])).rows[0].n,0);
+    // A newer unresolved incident cannot be cleared by the Available frame
+    // that preceded it; only a fresh server-received frame may resolve it.
+    const historicalIncidentObservedAt=new Date();
+    await owner.query(`INSERT INTO charger_events(id,organization_id,charging_device_id,
+      protocol_version,action,message_id,direction,payload,received_at,processing_status,error)
+      VALUES($1,$2,$3,$4,'LateStartIncident',$5,'IN',jsonb_build_object(
+        'sessionId',$6::uuid,'connectorId',$7::uuid,'evseId',$8::uuid),now(),'PENDING',
+        'LATE_PHYSICAL_START_UNRESOLVED')`,
+      [randomUUID(),organization,registered.id,version,
+        `late-historical-${version}`,operatorStart.sessionId,secondConnector.id,secondConnector.evse_id]);
+    await owner.query(`INSERT INTO outbox_events(id,aggregate_type,aggregate_id,event_type,
+      payload,occurred_at) VALUES($1,'CHARGING_SESSION',$2,
+      'CHARGING_RECONCILIATION_REQUIRED','{}',now())`,[randomUUID(),operatorStart.sessionId]);
+    await assert.rejects(pending.operatorResolve(adminId,operatorStart.sessionId,
+      'fixture-historical-available',historicalIncidentObservedAt),
+      {code:'RECOVERY_NOT_VERIFIED'});
+    assert.equal((await exchange(dynamic,[2,`late-historical-fresh-${version}`,
+      'StatusNotification',status(2,'Available',new Date().toISOString())]))[0],3);
+    assert.equal((await pending.operatorResolve(adminId,operatorStart.sessionId,
+      'fixture-historical-available-fresh',historicalIncidentObservedAt)).status,'CANCELLED');
     const lateStart=version==='1.6J'?
       await exchange(dynamic,[2,`late-cancelled-start-${version}`,'StartTransaction',{
         ...latePayload,timestamp:new Date().toISOString()}]):

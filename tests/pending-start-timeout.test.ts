@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { connectionTimeoutEvidence, pendingStartDeadline,
+import { connectionTimeoutEvidence, connectionTimeoutMatches, pendingStartDeadline,
   reportedConnectionTimeout } from '../src/modules/ocpp/pending-start-timeout.js';
 
 test('1.6J and 2.0.1 use only charger-reported connection timeouts',()=>{
@@ -23,6 +23,8 @@ test('reconnect invalidates cached timeout and absence never invents a deadline'
   const evidence={ocppConnectionTimeout:{seconds:45,verifiedAt:first.toISOString()}};
   assert.equal(connectionTimeoutEvidence(evidence,first)?.seconds,45);
   assert.equal(connectionTimeoutEvidence(evidence,later),null);
+  assert.equal(connectionTimeoutMatches(evidence,first,45,first.toISOString()),true);
+  assert.equal(connectionTimeoutMatches(evidence,later,45,first.toISOString()),false);
   assert.equal(pendingStartDeadline(first,45)?.toISOString(),
     '2026-01-01T00:00:45.000Z');
   assert.equal(pendingStartDeadline(first,null),null);
