@@ -805,15 +805,16 @@ try {
         SELECT s.command_id,$1,$3,s.session_id,'REMOTE_START',$6::varchar(20),
           jsonb_build_object('action',CASE WHEN $6::text='1.6J' THEN 'RemoteStartTransaction'
             ELSE 'RequestStartTransaction' END,'connectionTimeoutSeconds',
-            CASE WHEN s.i=42 THEN 1 ELSE 2 END,
-            'connectionTimeoutVerifiedAt',$7::text),
-          'ACKNOWLEDGED',$4||'-'||s.i,now()-interval '5 minutes',
-          now()-interval '5 minutes',now()-interval '5 minutes',now()+interval '1 hour'
+            1,
+            'connectionTimeoutVerifiedAt',CASE WHEN s.i=42 THEN $7::text
+              ELSE '2000-01-01T00:00:00.000Z' END),
+          'ACKNOWLEDGED',$4||'-'||s.i,now(),now(),now(),now()+interval '1 hour'
         FROM seed s
       )
       SELECT ins_s.id FROM ins_s JOIN ins_c ON ins_c.id=ins_s.connector_id
       WHERE ins_c.connector_number=42`,
       [organization,station,registered.id,queuePrefix,customer,version,timeoutEvidence.verifiedAt])).rows[0].id;
+    await new Promise(resolve=>setTimeout(resolve,1100));
     assert.equal(await app.get(OcppPendingStartService).recoverTimedOut(),1);
     assert.equal((await owner.query(`SELECT status FROM charging_sessions WHERE id=$1`,
       [queueNewest])).rows[0].status,'FAILED');
