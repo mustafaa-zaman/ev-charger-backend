@@ -3,6 +3,7 @@ import { Prisma } from '../../generated/prisma/client.js';
 import { PrismaService } from '../../database/prisma.service.js';
 import { sanitizedOcppAudit } from './ocpp-audit.js';
 import type { ChargerIdentity } from './ocpp.types.js';
+import { lockDeviceLifecycle } from './device-lifecycle-lock.js';
 import { boundarySampleWithinEvent, MAX_METER_CLOCK_SKEW_MS, type PhysicalMeterSample } from './transaction-evidence.js';
 
 export class UnmatchedTransactionEvidenceError extends Error {}
@@ -19,6 +20,36 @@ export interface MeterEvidenceBatch {
 @Injectable()
 export class OcppTransactionRepository {
   constructor(private readonly prisma: PrismaService) {}
+
+  async stageLateStartIncident(identity:ChargerIdentity,messageId:string,
+    raw:unknown,sessionId:string,connectorId:string):Promise<void>{
+    await this.prisma.withPlatformTransaction(async tx=>{
+      await lockDeviceLifecycle(tx,identity.id);
+      const audit=sanitizedOcppAudit(raw) as Record<string,unknown>;
+      const prior=await tx.chargerEvent.findFirst({where:{
+        charging_device_id:identity.id,action:'LateStartIncident',
+        message_id:messageId,direction:'IN'},select:{payload:true}});
+      if(prior){
+        if((prior.payload as {fingerprint?:string}).fingerprint!==audit.fingerprint)
+          throw new UnmatchedTransactionEvidenceError('Late start message conflict');
+        return;
+      }
+      await tx.chargerEvent.create({data:{
+        organization_id:identity.organizationId,charging_device_id:identity.id,
+        protocol_version:identity.version,action:'LateStartIncident',
+        message_id:messageId,direction:'IN',
+        payload:{...audit,sessionId,connectorId} as Prisma.InputJsonValue,
+        received_at:new Date(),processing_status:'PENDING',
+        error:'LATE_PHYSICAL_START_UNRESOLVED',
+      }});
+      await tx.outboxEvent.create({data:{
+        aggregate_type:'CHARGING_SESSION',aggregate_id:sessionId,
+        event_type:'CHARGING_RECONCILIATION_REQUIRED',
+        payload:{sessionId,reason:'LATE_PHYSICAL_START_UNRESOLVED',
+          chargerId:identity.id,connectorId,messageId},occurred_at:new Date(),
+      }});
+    });
+  }
 
   /** Persist authenticated but unowned 2.0.1 evidence until Started establishes
    * the pre-authorized session. A wrong port on an existing transaction is not staged. */
@@ -272,6 +303,50 @@ export class OcppTransactionRepository {
         received_at:new Date(),processed_at:new Date(),processing_status:'PROCESSED',
       }});
     });
+  }
+
+  /** A charger may flush a final MeterValues frame after StopTransaction.
+   * Once billing has final boundaries, retain the authenticated frame as
+   * transaction-correlated telemetry without changing any invoice or meter
+   * boundary. An unknown transaction still fails closed. */
+  async recordFinalizedTelemetry16(identity:ChargerIdentity,messageId:string,
+    raw:unknown,transactionId:string,connectorNumber:number):Promise<boolean>{
+    const matches=await this.prisma.withPlatformTransaction(tx=>
+      tx.chargingSession.findMany({where:{
+        organization_id:identity.organizationId,charging_device_id:identity.id,
+        protocol_transaction_id:transactionId,
+        connector:{connector_number:connectorNumber},status:'COMPLETED',
+        start_meter_wh:{not:null},end_meter_wh:{not:null},energy_kwh:{not:null},
+      },select:{id:true},take:2}));
+    if(matches.length!==1)return false;
+    await this.prisma.withPlatformTransaction(async tx=>{
+      await tx.$queryRaw`SELECT 1 FROM (SELECT pg_advisory_xact_lock(
+        hashtextextended(${identity.id+':MeterValues:'+messageId},0))) AS locked`;
+      const session=await tx.chargingSession.findUnique({where:{id:matches[0]!.id},
+        select:{status:true,protocol_transaction_id:true,energy_kwh:true,
+          connector_id:true,connector:{select:{connector_number:true}}}});
+      if(!session || session.status!=='COMPLETED' || session.energy_kwh===null ||
+          session.protocol_transaction_id!==transactionId ||
+          session.connector.connector_number!==connectorNumber)
+        throw new UnmatchedTransactionEvidenceError('Finalized transaction changed');
+      const previous=await tx.chargerEvent.findFirst({where:{
+        charging_device_id:identity.id,action:'MeterValues',
+        message_id:messageId,direction:'IN'},select:{payload:true}});
+      const audit=sanitizedOcppAudit(raw) as Record<string,unknown>;
+      if(previous){
+        if((previous.payload as {fingerprint?:string}).fingerprint!==audit.fingerprint)
+          throw new UnmatchedTransactionEvidenceError('Late telemetry replay conflict');
+        return;
+      }
+      await tx.chargerEvent.create({data:{
+        organization_id:identity.organizationId,charging_device_id:identity.id,
+        protocol_version:identity.version,action:'MeterValues',message_id:messageId,
+        direction:'IN',payload:{...audit,classification:'POST_STOP_TELEMETRY',
+          sessionId:matches[0]!.id} as Prisma.InputJsonValue,
+        received_at:new Date(),processed_at:new Date(),processing_status:'PROCESSED',
+      }});
+    });
+    return true;
   }
 
   async recordMeterEvidence(identity: ChargerIdentity, messageId: string, action: string,

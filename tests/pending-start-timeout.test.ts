@@ -28,3 +28,21 @@ test('reconnect invalidates cached timeout and absence never invents a deadline'
   assert.equal(pendingStartDeadline(first,null),null);
   assert.equal(pendingStartDeadline(null,45),null);
 });
+
+test('December 10 incident has no justified firmware deadline without charger configuration',()=>{
+  const dispatched=new Date('2026-12-10T07:14:36Z');
+  const accepted=new Date('2026-12-10T07:14:39Z');
+  const preparing=new Date('2026-12-10T07:19:17Z');
+  const manualCancellation=new Date('2026-12-10T07:29:06Z');
+  assert.ok(dispatched<accepted && accepted<preparing &&
+    preparing<manualCancellation);
+  assert.equal(pendingStartDeadline(accepted,null),null);
+  // This is a deliberately synthetic reported value, not STOSHI-TEST firmware.
+  // An ACK-based deadline is later than a dispatch-based deadline; recovery
+  // additionally requires a subsequent server-received AVAILABLE frame.
+  const reportedSeconds=45;
+  assert.equal(pendingStartDeadline(accepted,reportedSeconds)?.toISOString(),
+    '2026-12-10T07:15:24.000Z');
+  assert.ok(pendingStartDeadline(accepted,reportedSeconds)!>
+    pendingStartDeadline(dispatched,reportedSeconds)!);
+});

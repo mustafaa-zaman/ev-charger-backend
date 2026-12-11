@@ -49,6 +49,7 @@ const dispatchedStart: Prisma.ChargerCommandWhereInput = {
 };
 
 export class OcppLifecycleRejectedError extends Error {}
+export class LateStartReconciliationError extends OcppLifecycleRejectedError {}
 
 function safeMeter(value: number): string {
   if (!Number.isSafeInteger(value) || value < 0) throw new InvalidMeterEvidenceError('Invalid meter register');
@@ -139,6 +140,17 @@ export class OcppLifecycleService {
       session.authorization.authorized_at !== null &&
       session.authorization.authorized_at <= at &&
       session.authorization.expires_at > at;
+  }
+
+  private lateAuthorized(session:SessionMatch,tokenHash:string,at:Date):boolean{
+    return ['CANCELLED','FAILED'].includes(session.status) && !!session.charging_token &&
+      session.charging_token.token_uid_hash===tokenHash &&
+      session.charging_token.status==='REVOKED' &&
+      (!session.charging_token.valid_from || session.charging_token.valid_from<=at) &&
+      (!session.charging_token.valid_until || session.charging_token.valid_until>at) &&
+      !!session.authorization && session.authorization.status==='EXPIRED' &&
+      !!session.authorization.authorized_at &&
+      session.authorization.authorized_at<=at && session.authorization.expires_at>at;
   }
 
   private authorizedDigest(session:SessionMatch,tokenHash:string,tokenType:string,at:Date):boolean{
@@ -302,13 +314,16 @@ export class OcppLifecycleService {
       await this.devices?.recordTransaction(identity,'StartTransaction',messageId,payload);
       return {transactionId,idTagInfo:{status:'Accepted'}};
     }
-    const session = this.one(await this.matches(identity, {
-      states: ['START_REQUESTED'], connectorNumber: payload.connectorId,
-    }));
+    const pending=await this.matches(identity,{
+      states:['START_REQUESTED'],connectorNumber:payload.connectorId,tokenHash});
+    const late=pending.length===0;
+    const session=this.one(late?await this.matches(identity,{
+      states:['CANCELLED','FAILED'],connectorNumber:payload.connectorId,tokenHash}):pending);
     if (!await this.startAdmissionAllowed(identity, session)) {
       throw new OcppLifecycleRejectedError('Start not eligible for recovery');
     }
-    if (!this.authorized(session, { value: payload.idTag, type: 'APP' }, startedAt)) {
+    if (!(late?this.lateAuthorized(session,tokenHash,startedAt):
+      this.authorized(session, { value: payload.idTag, type: 'APP' }, startedAt))) {
       throw new OcppLifecycleRejectedError('Start not authorized');
     }
     const sequence = await this.prisma.withPlatformTransaction((tx) =>
@@ -317,11 +332,21 @@ export class OcppLifecycleService {
     if (!transactionId || !Number.isSafeInteger(transactionId)) {
       throw new OcppLifecycleRejectedError('No usable protocol transaction ID');
     }
-    await this.evidence.ingest({
-      eventKey, sessionId: session.id, port: portOf(session), occurredAt: startedAt,
-      source: 'OCPP_1_6J', type: 'TRANSACTION_STARTED',
-      protocolTransactionId: String(transactionId), meterWh, requestFingerprint,
-    });
+    try{
+      await this.evidence.ingest({
+        eventKey, sessionId: session.id, port: portOf(session), occurredAt: startedAt,
+        source: 'OCPP_1_6J', type: 'TRANSACTION_STARTED',
+        protocolTransactionId: String(transactionId), meterWh, requestFingerprint,
+      });
+    }catch(error){
+      if(late){
+        await this.transactions.stageLateStartIncident(identity,messageId,payload,
+          session.id,session.connector_id);
+        throw new LateStartReconciliationError(
+          'Late physical start awaits connector reconciliation');
+      }
+      throw error;
+    }
     await this.devices?.recordTransaction(identity,'StartTransaction',messageId,payload);
     return { transactionId, idTagInfo: { status: 'Accepted' } };
   }
@@ -461,7 +486,7 @@ export class OcppLifecycleService {
     if(replay)return replay;
     let session: SessionMatch;
     if (normalized.eventType === 'Started') {
-      const candidates = await this.matches(identity, {
+      let candidates = await this.matches(identity, {
         states:['START_REQUESTED'],
         connectorNumber: normalized.connectorNumber,
         evseNumericId: normalized.evseNumericId,
@@ -469,28 +494,45 @@ export class OcppLifecycleService {
         ...(payload.idToken && normalized.remoteStartId===undefined ?
           {tokenHash:createHash('sha256').update(payload.idToken.idToken).digest('hex')}:{}),
       });
+      if(!candidates.length && (normalized.remoteStartId!==undefined||payload.idToken))
+        candidates=await this.matches(identity,{
+          states:['CANCELLED','FAILED'],
+          connectorNumber:normalized.connectorNumber,
+          evseNumericId:normalized.evseNumericId,
+          ...(normalized.remoteStartId!==undefined?
+            {remoteStartId:normalized.remoteStartId}:{}),
+          ...(payload.idToken?{tokenHash:createHash('sha256')
+            .update(payload.idToken.idToken).digest('hex')}:{}),
+        });
       session = this.one(candidates);
       if (!await this.startAdmissionAllowed(identity, session)) {
         throw new OcppLifecycleRejectedError('Start not eligible for recovery');
       }
       const auth=session.authorization, credential=session.charging_token;
-      const approved=!!auth && auth.status === 'AUTHORIZED' && !!auth.authorized_at &&
+      const late=['CANCELLED','FAILED'].includes(session.status);
+      const approved=!!auth && (auth.status === 'AUTHORIZED'||
+          late&&auth.status==='EXPIRED') && !!auth.authorized_at &&
           auth.authorized_at <= startedOrEndedAt && auth.expires_at > startedOrEndedAt &&
-          !!credential && credential.status === 'ACTIVE' &&
+          !!credential && (credential.status === 'ACTIVE'||
+            late&&credential.status==='REVOKED') &&
           (!credential.valid_from || credential.valid_from <= startedOrEndedAt) &&
           (!credential.valid_until || credential.valid_until > startedOrEndedAt);
-      const matchingToken=!payload.idToken || this.authorized(session,{
-        value:payload.idToken.idToken,type:payload.idToken.type,
-      },startedOrEndedAt);
+      const matchingToken=!payload.idToken || (late?
+        this.lateAuthorized(session,createHash('sha256')
+          .update(payload.idToken.idToken).digest('hex'),startedOrEndedAt):
+        this.authorized(session,{value:payload.idToken.idToken,
+          type:payload.idToken.type},startedOrEndedAt));
       if((!approved || !matchingToken) && payload.idToken){
         const response={idTokenInfo:{status:'Invalid' as const}};
         await this.devices?.recordTransaction(identity,'TransactionEvent',messageId,payload,
           fromPending,response,'REJECTED');
         return response;
       }
-      if (!auth || auth.status !== 'AUTHORIZED' || !auth.authorized_at ||
+      if (!auth || !(auth.status==='AUTHORIZED'||late&&auth.status==='EXPIRED') ||
+          !auth.authorized_at ||
           auth.authorized_at > startedOrEndedAt || auth.expires_at <= startedOrEndedAt ||
-          !credential || credential.status !== 'ACTIVE' ||
+          !credential || !(credential.status==='ACTIVE'||
+            late&&credential.status==='REVOKED') ||
           (credential.valid_from && credential.valid_from > startedOrEndedAt) ||
           (credential.valid_until && credential.valid_until <= startedOrEndedAt)) {
         throw new OcppLifecycleRejectedError('Transaction start is not authorized');
@@ -529,10 +571,15 @@ export class OcppLifecycleService {
     const suppliedToken=payload.idToken && typeof payload.idToken==='object' &&
       typeof payload.idToken.idToken==='string' ? payload.idToken : undefined;
     const tokenStatus=protectedAudit?.tokenHash && protectedAudit.tokenType ?
-      this.authorizedDigest(session,protectedAudit.tokenHash,protectedAudit.tokenType,
-        startedOrEndedAt) : suppliedToken ? this.authorized(session,{
-          value:suppliedToken.idToken,type:suppliedToken.type,
-        },startedOrEndedAt) : false;
+      ['CANCELLED','FAILED'].includes(session.status)&&normalized.eventType==='Started'?
+        this.lateAuthorized(session,protectedAudit.tokenHash,startedOrEndedAt):
+        this.authorizedDigest(session,protectedAudit.tokenHash,protectedAudit.tokenType,
+          startedOrEndedAt) : suppliedToken ?
+      ['CANCELLED','FAILED'].includes(session.status)&&normalized.eventType==='Started'?
+        this.lateAuthorized(session,createHash('sha256').update(suppliedToken.idToken)
+          .digest('hex'),startedOrEndedAt):
+        this.authorized(session,{value:suppliedToken.idToken,
+          type:suppliedToken.type},startedOrEndedAt) : false;
     const response=(suppliedToken || protectedAudit?.tokenHash) ?
       {idTokenInfo:{status:tokenStatus?'Accepted' as const:'Invalid' as const}} : {};
     const evidence: ChargerEvidence = {
@@ -550,6 +597,13 @@ export class OcppLifecycleService {
     try {
       await this.evidence.ingest(evidence);
     } catch (error) {
+      if(normalized.eventType==='Started'&&
+          ['CANCELLED','FAILED'].includes(session.status)){
+        await this.transactions.stageLateStartIncident(identity,messageId,payload,
+          session.id,session.connector_id);
+        throw new LateStartReconciliationError(
+          'Late physical start awaits connector reconciliation');
+      }
       if (error instanceof UnmatchedChargingEvidenceError) {
         throw new OcppLifecycleRejectedError(error.message);
       }

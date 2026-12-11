@@ -99,6 +99,10 @@ await owner.query(`INSERT INTO tariff_price_components(id,tariff_element_id,comp
   VALUES ($1,$2,'ENERGY',7.123456,1,'KWH')`,[id(),element]);
 await owner.query(`INSERT INTO tariff_assignments(id,organization_id,tariff_id,station_id,priority)
   VALUES ($1,$2,$3,$4,1)`,[assignment,org,tariff,near]);
+await owner.query(`INSERT INTO session_tariff_snapshots(id,organization_id,charging_session_id,
+  tariff_id,currency,snapshot,calculated_at) VALUES($4,$1,$2,$3,'INR',
+  '{"version":1,"source":"CONNECTOR_OR_EVSE_OR_STATION","legal":{"supplierName":"Fixture Supplier"},"components":[{"type":"ENERGY","unit":"KWH","stepSizeWh":1,"pricePerUnit":"7.123456","taxRateFraction":"0","taxInclusive":false}]}',now())`,
+  [org,liveSession,tariff,id()]);
 await owner.query(`INSERT INTO tariffs(id,organization_id,name,currency,tariff_type,is_public,status,valid_to)
   VALUES ($1,$2,'Expired fixture tariff','INR','STANDARD',true,'ACTIVE',now()-interval '1 day')`,[expiredTariff,org]);
 await owner.query(`INSERT INTO tariff_elements(id,tariff_id,sequence,restrictions) VALUES ($1,$2,1,'{}')`,[expiredElement,expiredTariff]);
@@ -1428,6 +1432,119 @@ try {
     'Malformed reservation UUID rejected without database changes');
   negativeProof.set('POST /api/v1/charging/sessions/{id}/stop',
     'Malformed charging session UUID rejected without commands or database changes');
+  // Exercise both new write routes through the actual HTTP guards and RLS
+  // path. These fixtures use separate EVSEs so the active-EVSE constraint is
+  // never bypassed, and every denied request checks all application tables.
+  const cancelEvse=id(),cancelPort=id(),cancelSession=id(),cancelCommand=id();
+  const reconcileEvse=id(),reconcilePort=id(),reconcileSession=id(),reconcileCommand=id();
+  for(const [evse,port] of [[cancelEvse,cancelPort],[reconcileEvse,reconcilePort]]){
+    await owner.query(`INSERT INTO evses(id,organization_id,station_id,charging_device_id,evse_uid,status)
+      VALUES($1,$2,$3,$4,$5,'AVAILABLE')`,[evse,org,near,d1,evse]);
+    await owner.query(`INSERT INTO connectors(id,organization_id,station_id,charging_device_id,
+      evse_id,connector_number,connector_standard,power_type,current_status,last_status_at)
+      VALUES($1,$2,$3,$4,$5,$6,'CCS2','DC','AVAILABLE',now())`,
+      [port,org,near,d1,evse,evse===cancelEvse?2:3]);
+  }
+  for(const [sid,evse,port] of [[cancelSession,cancelEvse,cancelPort],
+    [reconcileSession,reconcileEvse,reconcilePort]]){
+    await owner.query(`INSERT INTO charging_sessions(id,organization_id,user_id,station_id,
+      charging_device_id,evse_id,connector_id,status,start_source)
+      VALUES($1,$2,$3,$4,$5,$6,$7,'START_REQUESTED','APP')`,
+      [sid,org,u1,near,d1,evse,port]);
+  }
+  await owner.query(`INSERT INTO charger_commands(id,organization_id,charging_device_id,
+    charging_session_id,command_type,protocol_version,command_payload,status,
+    idempotency_key,requested_by_user_id,requested_at)
+    VALUES($1,$2,$3,$4,'REMOTE_START','1.6J','{}','PENDING',$6,$5,now())`,
+    [cancelCommand,org,d1,cancelSession,u1,cancelCommand]);
+  await owner.query(`INSERT INTO charger_commands(id,organization_id,charging_device_id,
+    charging_session_id,command_type,protocol_version,command_payload,status,
+    idempotency_key,requested_by_user_id,requested_at,sent_at,acknowledged_at)
+    VALUES($1,$2,$3,$4,'REMOTE_START','1.6J','{}','ACKNOWLEDGED',$6,$5,
+      now()-interval '20 seconds',now()-interval '15 seconds',now()-interval '14 seconds')`,
+    [reconcileCommand,org,d1,reconcileSession,u1,reconcileCommand]);
+  await owner.query(`INSERT INTO outbox_events(id,aggregate_type,aggregate_id,event_type,payload,occurred_at)
+    VALUES($2,'CHARGING_SESSION',$1,'CHARGING_RECONCILIATION_REQUIRED','{}',
+      now()-interval '10 seconds')`,[cancelSession,id()]);
+  await deniedWithoutEffects('POST',`/charging/sessions/${cancelSession}/cancel-pending-start`,
+    undefined,t2,404,'SELECT status FROM charging_sessions WHERE id=$1',[cancelSession],
+    '/charging/sessions/{id}/cancel-pending-start','Foreign customer cannot cancel an owned start');
+  await invalidWithoutEffects('POST','/charging/sessions/not-a-uuid/cancel-pending-start',
+    undefined,t1,400,'SELECT status FROM charging_sessions WHERE id=$1',[cancelSession],
+    '/charging/sessions/{id}/cancel-pending-start','Malformed session ID rejected');
+  const cancelled=await call('POST',`/charging/sessions/${cancelSession}/cancel-pending-start`,
+    undefined,t1);
+  assert.equal(cancelled.statusCode,201,cancelled.body);
+  assert.equal(cancelled.json().data.status,'CANCELLED');
+  assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
+    [cancelSession])).rows[0].status,'CANCELLED');
+  assert.equal((await owner.query('SELECT status FROM charger_commands WHERE id=$1',
+    [cancelCommand])).rows[0].status,'REJECTED');
+  assert.equal((await owner.query(`SELECT count(*)::int AS n FROM outbox_events
+    WHERE aggregate_id=$1 AND event_type='CHARGING_RECONCILIATION_RESOLVED'`,
+    [cancelSession])).rows[0].n,1);
+  assert.equal((await call('POST',`/charging/sessions/${cancelSession}/cancel-pending-start`,
+    undefined,t1)).json().data.status,'CANCELLED');
+  authorizedProof.set('POST /api/v1/charging/sessions/{id}/cancel-pending-start',
+    'Owner cancellation persisted once; command rejected and alert resolved');
+  routeProof.set('POST /api/v1/charging/sessions/{id}/cancel-pending-start',
+    'Foreign owner 404 with no writes; duplicate owner request idempotent');
+  negativeProof.set('POST /api/v1/charging/sessions/{id}/cancel-pending-start',
+    'Malformed UUID 400 without writes; foreign owner 404 without writes');
+
+  const observation=new Date(Date.now()-5_000);
+  await owner.query(`INSERT INTO connector_status_history(id,organization_id,connector_id,
+    status,source,recorded_at) VALUES($3,$1,$2,'AVAILABLE','OCPP',now())`,
+    [org,reconcilePort,id()]);
+  await owner.query(`UPDATE connectors SET last_status_at=(SELECT recorded_at
+    FROM connector_status_history WHERE connector_id=$1 ORDER BY created_at DESC LIMIT 1)
+    WHERE id=$1`,[reconcilePort]);
+  const reconcilePath=`/admin/charging/sessions/${reconcileSession}/reconcile-pending-start`;
+  const proof={evidenceReference:'fixture-charger-log-001',
+    observedAt:observation.toISOString()};
+  await deniedWithoutEffects('POST',reconcilePath,proof,t1,403,
+    'SELECT status FROM charging_sessions WHERE id=$1',[reconcileSession],
+    '/admin/charging/sessions/{id}/reconcile-pending-start',
+    'Customer role cannot reconcile another physical outcome');
+  await invalidWithoutEffects('POST',reconcilePath,
+    {evidenceReference:'short',observedAt:proof.observedAt},adminToken,400,
+    'SELECT status FROM charging_sessions WHERE id=$1',[reconcileSession],
+    '/admin/charging/sessions/{id}/reconcile-pending-start',
+    'Unverifiable evidence reference rejected');
+  await invalidWithoutEffects('POST','/admin/charging/sessions/not-a-uuid/reconcile-pending-start',
+    proof,adminToken,400,'SELECT status FROM charging_sessions WHERE id=$1',
+    [reconcileSession],'/admin/charging/sessions/{id}/reconcile-pending-start',
+    'Malformed session ID rejected');
+  const reconciled=await call('POST',reconcilePath,proof,adminToken);
+  assert.equal(reconciled.statusCode,201,reconciled.body);
+  assert.equal(reconciled.json().data.status,'CANCELLED');
+  assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
+    [reconcileSession])).rows[0].status,'CANCELLED');
+  await assertAdminAudit('CHARGING_START_RECONCILED',reconcileSession);
+  const beforeReplay=await databaseDigest();
+  assert.equal((await call('POST',reconcilePath,proof,adminToken)).statusCode,409);
+  assert.deepEqual(await databaseDigest(),beforeReplay);
+  // A historical cancellation can leave an older unresolved alert. Resolve
+  // it by appending an audited resolution, never by deleting the alert.
+  await owner.query(`INSERT INTO outbox_events(id,aggregate_type,aggregate_id,
+    event_type,payload,occurred_at) VALUES($1,'CHARGING_SESSION',$2,
+    'CHARGING_RECONCILIATION_REQUIRED','{}',now())`,[id(),reconcileSession]);
+  assert.equal((await call('POST',reconcilePath,proof,adminToken)).statusCode,201);
+  assert.equal((await owner.query(`SELECT count(*)::int AS n FROM outbox_events
+    WHERE aggregate_id=$1 AND event_type='CHARGING_RECONCILIATION_REQUIRED'`,
+    [reconcileSession])).rows[0].n,1);
+  assert.equal((await owner.query(`SELECT count(*)::int AS n FROM outbox_events
+    WHERE aggregate_id=$1 AND event_type='CHARGING_RECONCILIATION_RESOLVED'`,
+    [reconcileSession])).rows[0].n,1);
+  assert.equal((await owner.query(`SELECT count(*)::int AS n FROM audit_logs
+    WHERE resource_id=$1 AND action='CHARGING_START_RECONCILED'`,
+    [reconcileSession])).rows[0].n,2);
+  authorizedProof.set('POST /api/v1/admin/charging/sessions/{id}/reconcile-pending-start',
+    'Verified Super Admin resolution persisted with one attributed audit row');
+  routeProof.set('POST /api/v1/admin/charging/sessions/{id}/reconcile-pending-start',
+    'Customer 403 without writes; terminal replay 409 without writes');
+  negativeProof.set('POST /api/v1/admin/charging/sessions/{id}/reconcile-pending-start',
+    'Invalid proof and malformed UUID 400 without writes');
   const openApi=SwaggerModule.createDocument(app,new DocumentBuilder().setTitle('Test').setVersion('1').addBearerAuth().build());
   const nearbyParameters=openApi.paths['/api/v1/stations/nearby']?.get?.parameters??[];
   for(const name of ['page','limit','radiusMeters']){
@@ -1608,6 +1725,7 @@ try {
       'POST /api/v1/support/tickets/{id}/messages',
       'POST /api/v1/stations/{id}/favorite','DELETE /api/v1/stations/{id}/favorite',
       'POST /api/v1/users/me/favorites','DELETE /api/v1/users/me/favorites/{stationId}',
+      'POST /api/v1/charging/sessions/{id}/cancel-pending-start',
     ]);
     if (provenCustomerMutations.has(key)&&authorizedProof.has(key)&&!!negative&&
         (proof||key==='POST /api/v1/vehicles'))
@@ -1645,6 +1763,7 @@ try {
       'PATCH /api/v1/admin/reviews/{id}/status',
       'PATCH /api/v1/admin/support/tickets/{id}',
       'POST /api/v1/admin/support/tickets/{id}/messages',
+      'POST /api/v1/admin/charging/sessions/{id}/reconcile-pending-start',
     ]);
     if(provenAdminMutations.has(key)&&authorizedProof.has(key)&&proof&&!!negative)
       return 'PASS: Admin mutation, role denial, adversarial input and audit integrity';
@@ -1818,6 +1937,16 @@ try {
     const initial = await nextLiveEvent();
     assert.equal(initial.session.id,liveSession);
     assert.equal(initial.latestMeter?.value,'100');
+    const metrics=(initial as unknown as {metrics:{consumedEnergyKwh:string;
+      elapsedDurationSeconds:string;estimatedCost:string;currency:string;
+      tariff:{id:string};meterTimestamp:string;supportedTelemetry:string[]}}).metrics;
+    assert.equal(metrics.consumedEnergyKwh,'0.100000');
+    assert.ok(Number(metrics.elapsedDurationSeconds)>=120);
+    assert.equal(metrics.estimatedCost,'0.712346');
+    assert.equal(metrics.currency,'INR');
+    assert.equal(metrics.tariff.id,tariff);
+    assert.ok(Number.isFinite(Date.parse(metrics.meterTimestamp)));
+    assert.deepEqual(metrics.supportedTelemetry,['Energy.Active.Import.Register']);
     await owner.query(`INSERT INTO meter_values(id,organization_id,charging_session_id,charging_device_id,station_id,evse_id,connector_id,measured_at,measurand,value,unit,source_protocol)
       VALUES ($1,$2,$3,$4,$5,$6,$7,now(),'ENERGY_ACTIVE_IMPORT_REGISTER',1300,'WH','SIMULATOR')`,
       [id(),org,liveSession,d1,near,e1,c1]);

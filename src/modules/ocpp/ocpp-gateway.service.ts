@@ -19,7 +19,8 @@ import { normalizeStatus201 } from './ocpp201.adapter.js';
 import { InvalidStatusEvidenceError } from './status-evidence.js';
 import { InvalidMeterEvidenceError, normalizeMeterValues16, normalizeTransactionEvent201, normalizeMeterValues201 } from './transaction-evidence.js';
 import { OcppTransactionRepository, UnmatchedTransactionEvidenceError } from './ocpp-transaction.repository.js';
-import { OcppLifecycleService, OcppLifecycleRejectedError } from './ocpp-lifecycle.service.js';
+import { OcppLifecycleService, OcppLifecycleRejectedError,
+  LateStartReconciliationError } from './ocpp-lifecycle.service.js';
 import { OcppConnectionLeaseService } from './ocpp-connection-lease.service.js';
 import { Ocpp201SequenceService, Ocpp201SequenceRejectedError } from './ocpp201-sequence.service.js';
 import { reportedConnectionTimeout } from './pending-start-timeout.js';
@@ -448,7 +449,8 @@ export class OcppGatewayService implements OnModuleDestroy {
             } else if(evidence.samples.length===0){
               await this.transactions.recordUnmetered16(identity,frame.messageId,frame.payload,
                 evidence.transactionId,evidence.connectorNumber);
-            } else {
+            } else if(!await this.transactions.recordFinalizedTelemetry16(identity,
+              frame.messageId,frame.payload,evidence.transactionId,evidence.connectorNumber)) {
               await this.transactions.recordMeterEvidence(identity, frame.messageId, frame.action, frame.payload, {
                 protocolTransactionId: evidence.transactionId,
                 connectorNumber: evidence.connectorNumber, samples: evidence.samples,
@@ -550,7 +552,8 @@ export class OcppGatewayService implements OnModuleDestroy {
                 error instanceof UnmatchedTransactionEvidenceError ||
                 error instanceof OcppLifecycleRejectedError ||
                 error instanceof Ocpp201SequenceRejectedError ? 'PropertyConstraintViolation' : 'InternalError';
-          if((error instanceof InvalidMeterEvidenceError ||
+          if(!(error instanceof LateStartReconciliationError) &&
+              (error instanceof InvalidMeterEvidenceError ||
               error instanceof UnmatchedTransactionEvidenceError &&
                 frame.action==='MeterValues' ||
               error instanceof OcppLifecycleRejectedError) &&

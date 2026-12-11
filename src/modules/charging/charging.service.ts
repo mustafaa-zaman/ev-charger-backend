@@ -11,6 +11,8 @@ import { AuthService } from '../auth/auth.service.js';
 import { ChargingTariffSnapshotService } from './charging-tariff-snapshot.service.js';
 import { connectorStartEligible } from '../ocpp/connector-start-eligibility.js';
 import { pendingStartDeadline } from '../ocpp/pending-start-timeout.js';
+import { Prisma } from '../../generated/prisma/client.js';
+import { quoteChargingSession, type BillableComponent } from './charging-billing.js';
 
 const sessionSelect = { id: true, station_id: true, connector_id: true,
   vehicle_id: true, status: true, started_at: true, stopped_at: true,
@@ -261,18 +263,50 @@ export class ChargingService {
     });
   }
   private async liveSnapshot(userId: string, id: string) {
-    return this.prisma.withRlsContext({ userId }, async (tx) => {
-      const row = await tx.chargingSession.findFirst({ where: { id, user_id: userId }, select: sessionSelect });
+    const owned=await this.prisma.withRlsContext({ userId }, async (tx) => {
+      const row = await tx.chargingSession.findFirst({ where: { id, user_id: userId },
+        select:{...sessionSelect,start_meter_wh:true} });
       if (!row) throw new ApiException('CHARGING_SESSION_NOT_FOUND', 'Charging session not found', 404);
       const meter = await tx.meterValue.findFirst({ where: { charging_session_id: id },
         select: { id: true, measured_at: true, measurand: true, value: true, unit: true,
           source_protocol: true }, orderBy: [{ measured_at: 'desc' }, { id: 'desc' }] });
-      const progress=await this.progress(userId,[row.id]);
-      return { session: session(row,progress.get(row.id)), latestMeter: meter ? { id: meter.id,
+      return {row,meter};
+    });
+    const progress=await this.progress(userId,[id]);
+    const tariff=await this.prisma.withPlatformTransaction(tx=>
+      tx.sessionTariffSnapshot.findUnique({where:{charging_session_id:id},
+        select:{tariff_id:true,currency:true,snapshot:true}}));
+    const {row,meter}=owned;
+    const now=new Date();
+    const duration=row.duration_seconds??(row.started_at ?
+      BigInt(Math.max(0,Math.floor(((row.stopped_at??now).getTime()-
+        row.started_at.getTime())/1000))):null);
+    const register=meter?.measurand.toUpperCase().replaceAll('.','_')===
+      'ENERGY_ACTIVE_IMPORT_REGISTER'&&
+      meter.unit.toLowerCase()==='wh' ? meter.value:null;
+    const energyWh=row.energy_kwh!==null ? row.energy_kwh.mul(1000) :
+      register!==null && register!==undefined && row.start_meter_wh!==null &&
+        register.gte(row.start_meter_wh) ? register.minus(row.start_meter_wh):null;
+    const raw=tariff?.snapshot as {source?:unknown;components?:unknown}|undefined;
+    const components=Array.isArray(raw?.components)?raw.components as BillableComponent[]:null;
+    let estimatedCost:string|null=null;
+    if(energyWh!==null && duration!==null && components && tariff){
+      try{estimatedCost=quoteChargingSession({currency:tariff.currency,
+        energyWh:new Prisma.Decimal(energyWh.toString()),durationSeconds:duration,
+        components}).grandTotal;}catch{ /* Invalid snapshots never become displayed estimates. */ }
+    }
+    return { session: session(row,progress.get(row.id)), latestMeter: meter ? { id: meter.id,
         measuredAt: meter.measured_at, measurand: meter.measurand,
         value: meter.value.toString(), unit: meter.unit,
-        sourceProtocol: meter.source_protocol } : null };
-    });
+        sourceProtocol: meter.source_protocol } : null,
+      metrics:{consumedEnergyKwh:energyWh?.div(1000).toFixed(6)??null,
+        elapsedDurationSeconds:duration?.toString()??null,
+        estimatedCost,tariff:tariff?{id:tariff.tariff_id,
+          source:typeof raw?.source==='string'?raw.source:null,
+          components:components??[]}:null,currency:tariff?.currency??null,
+        meterTimestamp:meter?.measured_at??null,
+        supportedTelemetry:register!==null&&register!==undefined?
+          ['Energy.Active.Import.Register']:[]}};
   }
   async live(userId: string, id: string, accessToken: string,
     signal: AbortSignal): Promise<Observable<MessageEvent>> {

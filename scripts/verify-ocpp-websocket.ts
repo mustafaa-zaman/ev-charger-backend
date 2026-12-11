@@ -681,19 +681,28 @@ try {
       [started.sessionId])).rows[0].status,'COMPLETED');
     await app.get(AdminActionsService).organizationStatus(adminId,organization,'ACTIVE');
     if(version==='1.6J'){
+      const beforeLate=(await owner.query(`SELECT count(*)::int AS n FROM meter_values
+        WHERE charging_session_id=$1`,[started.sessionId])).rows[0].n;
       assert.equal((await exchange(dynamic,[2,'fresh-poststop-meter-16','MeterValues',{
         connectorId:2,transactionId:Number(protocolTransactionId),
         meterValue:[{timestamp:new Date().toISOString(),
           sampledValue:[{value:'1600',unit:'Wh'}]}],
-      }]))[2],'PropertyConstraintViolation');
-      const rejection=(await owner.query(`SELECT processing_status,
-        payload->'response'->>'diagnosticReason' AS reason FROM charger_events
+      }]))[0],3);
+      const late=(await owner.query(`SELECT processing_status,
+        payload->>'classification' AS classification FROM charger_events
         WHERE charging_device_id=$1 AND message_id='fresh-poststop-meter-16'`,
       [registered.id])).rows[0];
-      assert.deepEqual(rejection,{processing_status:'REJECTED',
-        reason:'TRANSACTION_EVIDENCE_UNMATCHED'});
+      assert.deepEqual(late,{processing_status:'PROCESSED',
+        classification:'POST_STOP_TELEMETRY'});
+      assert.equal((await owner.query(`SELECT count(*)::int AS n FROM meter_values
+        WHERE charging_session_id=$1`,[started.sessionId])).rows[0].n,beforeLate);
       assert.equal((await owner.query('SELECT energy_kwh::text AS energy FROM charging_sessions WHERE id=$1',
         [started.sessionId])).rows[0].energy,'1.500000');
+      assert.equal((await exchange(dynamic,[2,'fresh-unmatched-meter-16','MeterValues',{
+        connectorId:2,transactionId:999999,
+        meterValue:[{timestamp:new Date().toISOString(),
+          sampledValue:[{value:'1600',unit:'Wh'}]}],
+      }]))[2],'PropertyConstraintViolation');
     }
     assert.equal((await owner.query('SELECT status FROM evses WHERE id=$1',
       [freshEvse.id])).rows[0].status,'FINISHING');
@@ -762,6 +771,79 @@ try {
     assert.equal((await app.get(OcppPendingStartService).operatorResolve(
       adminId,operatorStart.sessionId,'fixture-charger-screen-no-transaction',
       observedAt)).status,'CANCELLED');
+    const lateCommand=operatorFrame[3] as Record<string,unknown>;
+    const lateTransactionId=`late-${version}-${fixture}`;
+    const latePayload=version==='1.6J'?{
+      connectorId:2,idTag:lateCommand.idTag,meterStart:0,
+      timestamp:new Date().toISOString()}: {
+      eventType:'Started',timestamp:new Date().toISOString(),
+      triggerReason:'RemoteStart',seqNo:0,
+      transactionInfo:{transactionId:lateTransactionId,
+        remoteStartId:lateCommand.remoteStartId},
+      evse:{id:1,connectorId:2},idToken:lateCommand.idToken,
+      meterValue:[{timestamp:new Date().toISOString(),
+        sampledValue:[{value:0,context:'Transaction.Begin'}]}],
+    };
+    const contender=await app.get(OcppCustomerStartService).requestStart(customer,{
+      connectorId:secondConnector.id,
+      idempotencyKey:`late-contender-${version.replaceAll('.','')}-${fixture}`});
+    assert.equal((await exchange(dynamic,[2,`late-conflict-${version}`,
+      version==='1.6J'?'StartTransaction':'TransactionEvent',latePayload]))[2],
+    'PropertyConstraintViolation');
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM charger_events
+      WHERE charging_device_id=$1 AND action='LateStartIncident'
+        AND processing_status='PENDING'`,[registered.id])).rows[0].n,1);
+    const incidentPayload=(await owner.query(`SELECT payload FROM charger_events
+      WHERE charging_device_id=$1 AND action='LateStartIncident'
+        AND processing_status='PENDING' ORDER BY received_at DESC LIMIT 1`,
+    [registered.id])).rows[0].payload;
+    const rawToken=version==='1.6J'?lateCommand.idTag:
+      (lateCommand.idToken as {idToken:string}).idToken;
+    assert.equal(JSON.stringify(incidentPayload).includes(String(rawToken)),false);
+    assert.equal((await pending.cancelCustomer(customer,contender.sessionId)).status,
+      'CANCELLED');
+    assert.equal((await app.get(ChargingService).resolveQr(customer,issued.code)).canStart,
+      false);
+    const incidentObservedAt=new Date();
+    await new Promise(resolve=>setTimeout(resolve,5));
+    assert.equal((await exchange(dynamic,[2,`late-incident-available-${version}`,
+      'StatusNotification',status(2,'Available',new Date().toISOString())]))[0],3);
+    assert.equal((await pending.operatorResolve(adminId,operatorStart.sessionId,
+      'fixture-late-incident-no-transaction',incidentObservedAt)).status,'CANCELLED');
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM charger_events
+      WHERE charging_device_id=$1 AND action='LateStartIncident'
+        AND processing_status='PENDING'`,[registered.id])).rows[0].n,0);
+    const lateStart=version==='1.6J'?
+      await exchange(dynamic,[2,`late-cancelled-start-${version}`,'StartTransaction',{
+        ...latePayload,timestamp:new Date().toISOString()}]):
+      await exchange(dynamic,[2,`late-cancelled-start-${version}`,'TransactionEvent',{
+        ...latePayload,timestamp:new Date().toISOString(),
+      }]);
+    assert.equal(lateStart[0],3);
+    assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
+      [operatorStart.sessionId])).rows[0].status,'CHARGING');
+    assert.equal((await owner.query(`SELECT event_data->>'lateRecovery' AS late
+      FROM charging_session_events WHERE charging_session_id=$1
+        AND event_type='TRANSACTION_STARTED' ORDER BY created_at DESC LIMIT 1`,
+    [operatorStart.sessionId])).rows[0].late,'true');
+    const lateProtocolId=version==='1.6J'?
+      (lateStart[2] as {transactionId:number}).transactionId:lateTransactionId;
+    const lateEnd=version==='1.6J'?
+      await exchange(dynamic,[2,`late-cancelled-end-${version}`,'StopTransaction',{
+        transactionId:lateProtocolId,meterStop:250,
+        timestamp:new Date().toISOString()}]):
+      await exchange(dynamic,[2,`late-cancelled-end-${version}`,'TransactionEvent',{
+        eventType:'Ended',timestamp:new Date().toISOString(),
+        triggerReason:'EVDeparted',seqNo:1,
+        transactionInfo:{transactionId:lateTransactionId},
+        evse:{id:1,connectorId:2},meterValue:[{timestamp:new Date().toISOString(),
+          sampledValue:[{value:250,context:'Transaction.End'}]}],
+      }]);
+    assert.equal(lateEnd[0],3);
+    assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
+      [operatorStart.sessionId])).rows[0].status,'COMPLETED');
+    assert.equal((await exchange(dynamic,[2,`late-cancelled-available-${version}`,
+      'StatusNotification',status(2,'Available',new Date().toISOString())]))[0],3);
     const unsentStart=await app.get(OcppCustomerStartService).requestStart(customer,{
       connectorId:secondConnector.id,
       idempotencyKey:`cancel-unsent-${version.replaceAll('.','')}-${fixture}`});

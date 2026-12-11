@@ -172,13 +172,15 @@ export class OcppPendingStartService {
             Date.now()-device.last_heartbeat_at.getTime()>180_000)return false;
         const port=await tx.connector.findUnique({where:{id:session.connector_id},
           select:{current_status:true,last_status_at:true}});
-        if(port?.current_status!=='AVAILABLE'||!port.last_status_at||
-            port.last_status_at<deadline)return false;
+        if(port?.current_status!=='AVAILABLE'||!port.last_status_at)return false;
         const closing=await tx.connectorStatusHistory.findFirst({where:{
           connector_id:session.connector_id,status:'AVAILABLE',source:'OCPP',
-          recorded_at:{gte:deadline},created_at:{gte:command.sent_at!}},
-          orderBy:{created_at:'desc'},select:{id:true}});
-        if(!closing)return false;
+          // created_at is the CSMS receive clock. Charger timestamps can be
+          // ahead or behind; they must never make a deadline elapse early.
+          created_at:{gte:deadline}},
+          orderBy:{created_at:'desc'},select:{id:true,recorded_at:true}});
+        if(!closing || closing.recorded_at.getTime()!==
+            port.last_status_at.getTime())return false;
         const physical=await tx.chargingSessionEvent.findFirst({where:{
           charging_session_id:session.id,event_type:'TRANSACTION_STARTED'},
           select:{id:true}});
@@ -214,9 +216,22 @@ export class OcppPendingStartService {
         select:{id:true,organization_id:true,charging_device_id:true,
           status:true,protocol_transaction_id:true,charging_token_id:true,
           authorization_id:true,reservation_id:true,connector_id:true,evse_id:true}});
-      if(!session || session.status!=='START_REQUESTED'||session.protocol_transaction_id)
+      if(!session || !['START_REQUESTED','CANCELLED'].includes(session.status)||
+          session.protocol_transaction_id)
         throw new ApiException('START_OUTCOME_CHANGED',
           'Physical start or terminal outcome requires separate reconciliation',409);
+      if(session.status==='CANCELLED'){
+        const alert=await tx.outboxEvent.findFirst({where:{
+          aggregate_type:'CHARGING_SESSION',aggregate_id:sessionId,
+          event_type:'CHARGING_RECONCILIATION_REQUIRED'},
+          orderBy:{occurred_at:'desc'},select:{occurred_at:true}});
+        const resolved=alert && await tx.outboxEvent.findFirst({where:{
+          aggregate_type:'CHARGING_SESSION',aggregate_id:sessionId,
+          event_type:'CHARGING_RECONCILIATION_RESOLVED',
+          occurred_at:{gte:alert.occurred_at}},select:{id:true}});
+        if(!alert || resolved)throw new ApiException('START_OUTCOME_CHANGED',
+          'No unresolved cancelled start alert',409);
+      }
       const command=await tx.chargerCommand.findFirst({where:{
         charging_session_id:sessionId,command_type:'REMOTE_START',sent_at:{not:null}},
         select:{sent_at:true},orderBy:{requested_at:'desc'}});
@@ -227,22 +242,32 @@ export class OcppPendingStartService {
       const physical=await tx.chargingSessionEvent.findFirst({where:{
         charging_session_id:sessionId,event_type:'TRANSACTION_STARTED'},select:{id:true}});
       const active=await tx.chargingSession.findFirst({where:{
-        evse_id:session.evse_id,status:{in:['CHARGING','STOP_REQUESTED']}},
+        evse_id:session.evse_id,id:{not:sessionId},
+        status:{in:['PENDING','START_REQUESTED','CHARGING','STOP_REQUESTED']}},
         select:{id:true}});
       const currentStatus=device?.last_connected_at ?
         await tx.connectorStatusHistory.findFirst({where:{
           connector_id:session.connector_id,status:'AVAILABLE',source:'OCPP',
-          recorded_at:{gte:observedAt},
           created_at:{gte:device.last_connected_at}},
-          select:{id:true}}):null;
+          orderBy:{created_at:'desc'},
+          select:{id:true,recorded_at:true,created_at:true}}):null;
       if(!command?.sent_at||observedAt<command.sent_at||!device ||
           device.connection_status!=='CONNECTED'||
           !device.last_connected_at||!port ||port.current_status!=='AVAILABLE'||
-          !port.last_status_at||port.last_status_at<observedAt ||physical||
-          active||!currentStatus)
+          !port.last_status_at||physical||active||!currentStatus ||
+          currentStatus.created_at<observedAt ||
+          currentStatus.recorded_at.getTime()!==port.last_status_at.getTime())
         throw new ApiException('RECOVERY_NOT_VERIFIED',
           'Charger must confirm no active transaction on this connector',409);
-      await this.finalize(tx,session,'CANCELLED','OPERATOR_VERIFIED_NO_TRANSACTION','SYSTEM');
+      if(session.status==='START_REQUESTED')
+        await this.finalize(tx,session,'CANCELLED','OPERATOR_VERIFIED_NO_TRANSACTION','SYSTEM');
+      else await this.resolveAlert(tx,sessionId,'OPERATOR_VERIFIED_HISTORICAL_CANCEL');
+      await tx.chargerEvent.updateMany({where:{
+        charging_device_id:session.charging_device_id,action:'LateStartIncident',
+        processing_status:'PENDING',
+        AND:[{payload:{path:['sessionId'],equals:sessionId}},
+          {payload:{path:['connectorId'],equals:session.connector_id}}],
+      },data:{processing_status:'PROCESSED',processed_at:new Date(),error:null}});
       await tx.auditLog.create({data:{actor_user_id:actorId,
         organization_id:session.organization_id,action:'CHARGING_START_RECONCILED',
         resource_type:'CHARGING_SESSION',resource_id:sessionId,

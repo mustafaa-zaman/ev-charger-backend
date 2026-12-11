@@ -61,6 +61,19 @@ export class ChargingEvidenceStore {
       }
       const transactionId = 'protocolTransactionId' in evidence ?
         evidence.protocolTransactionId : undefined;
+      const lateStart=evidence.type==='TRANSACTION_STARTED'&&
+        ['CANCELLED','FAILED'].includes(session.status);
+      if(lateStart){
+        const cancelled=await tx.chargingSessionEvent.findFirst({where:{
+          charging_session_id:session.id,event_type:{in:['START_CANCELLED','START_TIMED_OUT']},
+        },select:{id:true}});
+        const sent=await tx.chargerCommand.findFirst({where:{
+          charging_session_id:session.id,command_type:'REMOTE_START',
+          sent_at:{not:null},status:{in:['SENDING','ACKNOWLEDGED','UNKNOWN']},
+        },select:{id:true}});
+        if(!cancelled||!sent)throw new UnmatchedChargingEvidenceError(
+          'Cancelled start lacks dispatched command recovery evidence');
+      }
       if (evidence.type === 'TRANSACTION_STARTED') {
         if (!session.authorization_id) {
           throw new UnmatchedChargingEvidenceError('No approved session authorization');
@@ -69,14 +82,16 @@ export class ChargingEvidenceStore {
           where: { id: session.authorization_id },
           select: { status: true, authorized_at: true, expires_at: true },
         });
-        if (!authorization || authorization.status !== 'AUTHORIZED' ||
+        if (!authorization ||
+            !(authorization.status === 'AUTHORIZED' ||
+              lateStart && authorization.status === 'EXPIRED') ||
             !authorization.authorized_at || authorization.expires_at <= evidence.occurredAt) {
           throw new UnmatchedChargingEvidenceError('Session authorization is invalid');
         }
         if(session.charging_token_id){
           const token=await tx.chargingToken.findUnique({where:{id:session.charging_token_id},
             select:{status:true,valid_from:true,valid_until:true}});
-          if(!token||token.status!=='ACTIVE'||
+          if(!token||!(token.status==='ACTIVE'||lateStart&&token.status==='REVOKED')||
              (token.valid_from!==null&&token.valid_from>evidence.occurredAt)||
              (token.valid_until!==null&&token.valid_until<=evidence.occurredAt))
             throw new UnmatchedChargingEvidenceError('Charging credential is revoked or expired');
@@ -105,7 +120,9 @@ export class ChargingEvidenceStore {
       const input: LifecycleInput = evidence.type === 'PHYSICAL_FAILURE' ?
         { type: 'PHYSICAL_FAILURE', physicalOutcomeConfirmed: evidence.physicalOutcomeConfirmed } :
         { type: evidence.type };
-      const decision = decideChargingTransition(session.status as ChargingStatus, input);
+      const decision = lateStart ?
+        {status:'CHARGING' as ChargingStatus,changed:true,requiresReconciliation:true} :
+        decideChargingTransition(session.status as ChargingStatus, input);
       const prev = await tx.meterValue.findFirst({
         where: { charging_session_id: session.id,
           measurand: 'Energy.Active.Import.Register' },
@@ -129,6 +146,7 @@ export class ChargingEvidenceStore {
       if (evidence.type === 'TRANSACTION_STARTED') {
         updates.protocol_transaction_id = evidence.protocolTransactionId;
         updates.started_at = evidence.occurredAt;
+        if(lateStart){updates.failure_code=null;updates.failure_reason=null;}
         if (meter !== undefined) updates.start_meter_wh = meter.toString();
       } else if (evidence.type === 'TRANSACTION_ENDED') {
         updates.stopped_at = evidence.occurredAt;
@@ -207,11 +225,18 @@ export class ChargingEvidenceStore {
           sequenceNumber:evidence.sequenceNumber ?? null,
           protocolResponse:evidence.protocolResponse ?? null,
           protocolCallError:evidence.protocolCallError ?? null,
-          requiresReconciliation: decision.requiresReconciliation } as Prisma.InputJsonValue,
+          requiresReconciliation: decision.requiresReconciliation,
+          lateRecovery:lateStart} as Prisma.InputJsonValue,
         occurred_at: evidence.occurredAt, source: evidence.source,
       } });
       if (evidence.type==='TRANSACTION_STARTED' ||
           evidence.type==='TRANSACTION_ENDED') {
+        if(lateStart)await tx.outboxEvent.create({data:{
+          aggregate_type:'CHARGING_SESSION',aggregate_id:session.id,
+          event_type:'CHARGING_LATE_START_RECOVERED',
+          payload:{sessionId:session.id,protocolTransactionId:transactionId},
+          occurred_at:new Date(),
+        }});
         const alert=await tx.outboxEvent.findFirst({where:{
           aggregate_type:'CHARGING_SESSION',aggregate_id:session.id,
           event_type:'CHARGING_RECONCILIATION_REQUIRED'},
