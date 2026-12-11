@@ -761,7 +761,7 @@ try {
     await owner.query(`INSERT INTO charger_events(id,organization_id,charging_device_id,
       protocol_version,action,message_id,direction,payload,received_at,processing_status,error)
       VALUES($1,$2,$3,$4,'LateStartIncident',$5,'IN',jsonb_build_object(
-        'sessionId',$6,'connectorId',$7,'evseId',$8),now(),'PENDING',
+        'sessionId',$6::uuid,'connectorId',$7::uuid,'evseId',$8::uuid),now(),'PENDING',
         'LATE_PHYSICAL_START_UNRESOLVED')`,
       [randomUUID(),organization,registered.id,version,
         `failed-late-${version}`,timedStart.sessionId,secondConnector.id,secondConnector.evse_id]);
