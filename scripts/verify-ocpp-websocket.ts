@@ -811,7 +811,7 @@ try {
           now()-interval '5 minutes',now()-interval '5 minutes',now()+interval '1 hour'
         FROM seed s
       )
-      SELECT id FROM ins_s JOIN ins_c ON ins_c.id=ins_s.connector_id
+      SELECT ins_s.id FROM ins_s JOIN ins_c ON ins_c.id=ins_s.connector_id
       WHERE ins_c.connector_number=42`,
       [organization,station,registered.id,queuePrefix,customer,version,timeoutEvidence.verifiedAt])).rows[0].id;
     assert.equal(await app.get(OcppPendingStartService).recoverTimedOut(),1);
