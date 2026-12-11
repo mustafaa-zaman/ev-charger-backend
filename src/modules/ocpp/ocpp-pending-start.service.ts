@@ -150,6 +150,11 @@ export class OcppPendingStartService {
           AND d.connection_status='CONNECTED'
           AND d.last_connected_at IS NOT NULL
           AND d.last_heartbeat_at>now()-interval '180 seconds'
+          AND (d.vendor_configuration->'ocppConnectionTimeout'->>'seconds')=
+            (c.command_payload->>'connectionTimeoutSeconds')
+          AND (d.vendor_configuration->'ocppConnectionTimeout'->>'verifiedAt')=
+            (c.command_payload->>'connectionTimeoutVerifiedAt')
+          AND d.last_connected_at<=c.acknowledged_at
           AND EXISTS (SELECT 1 FROM connector_status_history h
             WHERE h.connector_id=p.id AND h.status='AVAILABLE' AND h.source='OCPP'
               AND h.recorded_at=p.last_status_at

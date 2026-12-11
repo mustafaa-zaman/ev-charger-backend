@@ -127,12 +127,14 @@ function instantaneousReading(sample:SampledValue,version:'1.6J'|'2.0.1'):
   const unit=sample.unitOfMeasure?.unit??sample.unit??definition.unit;
   if(!definition.accepted.includes(unit))throw new InvalidMeterEvidenceError(
     `Unsupported ${measurand} unit`);
-  const multiplier=version==='2.0.1' ?
-    sample.unitOfMeasure?.multiplier ?? (unit==='kW'||unit==='kV'||unit==='kA'?3:0) :
+  const multiplier=version==='2.0.1' ? sample.unitOfMeasure?.multiplier ?? 0 :
     unit==='kW'||unit==='kV'||unit==='kA'?3:0;
   if(!Number.isInteger(multiplier)||multiplier<-12||multiplier>12)
     throw new InvalidMeterEvidenceError('Unsupported electrical unit multiplier');
-  const value=new Prisma.Decimal(String(sample.value)).mul(new Prisma.Decimal(10).pow(multiplier));
+  const unitScale=version==='2.0.1' &&
+    (unit==='kW'||unit==='kV'||unit==='kA') ? 1000 : 1;
+  const value=new Prisma.Decimal(String(sample.value))
+    .mul(new Prisma.Decimal(unitScale)).mul(new Prisma.Decimal(10).pow(multiplier));
   if(value.decimalPlaces()>8||value.gte('100000000000000'))
     throw new InvalidMeterEvidenceError('Electrical reading exceeds storage precision');
   return {measurand,value,unit:definition.unit,
@@ -146,10 +148,17 @@ function normalizedSamples(item:{timestamp:string;sampledValue:SampledValue[]},
   {energy?:PhysicalMeterSample;telemetry:VerifiedTelemetrySample[]} {
   const measuredAt=reportedAt(item.timestamp);
   const energy=cumulativeReading(item.sampledValue,version);
-  const telemetry=item.sampledValue.flatMap(sample=>{
-    const reading=instantaneousReading(sample,version);
-    return reading?[{reportedAt:measuredAt,...reading}]:[];
-  });
+  const telemetry=[] as VerifiedTelemetrySample[];
+  for(const sample of item.sampledValue){
+    try{
+      const reading=instantaneousReading(sample,version);
+      if(reading)telemetry.push({reportedAt:measuredAt,...reading});
+    }catch(error){
+      // Electrical telemetry is optional. Preserve the authenticated frame
+      // and any strict cumulative energy evidence for lifecycle/billing.
+      if(!(error instanceof InvalidMeterEvidenceError))throw error;
+    }
+  }
   return {energy:energy?{reportedAt:measuredAt,...energy}:undefined,telemetry};
 }
 

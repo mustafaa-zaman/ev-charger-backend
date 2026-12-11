@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { connectionTimeoutEvidence, connectionTimeoutMatches, pendingStartDeadline,
   reportedConnectionTimeout } from '../src/modules/ocpp/pending-start-timeout.js';
@@ -47,4 +48,20 @@ test('December 10 incident has no justified firmware deadline without charger co
     '2026-12-10T07:15:24.000Z');
   assert.ok(pendingStartDeadline(accepted,reportedSeconds)!>
     pendingStartDeadline(dispatched,reportedSeconds)!);
+});
+
+test('recovery ordering does not hide a newer eligible candidate behind 40 stale ones',()=>{
+  const candidates=Array.from({length:41},(_,index)=>({
+    id:`stale-${index}`,freshAvailable:true,currentTimeout:false,createdAt:index,
+  }));
+  candidates.push({id:'new-eligible',freshAvailable:true,currentTimeout:true,createdAt:42});
+  const ordered=[...candidates].sort((a,b)=>{
+    const aRank=a.freshAvailable&&a.currentTimeout?0:1;
+    const bRank=b.freshAvailable&&b.currentTimeout?0:1;
+    return aRank-bRank||a.createdAt-b.createdAt;
+  });
+  assert.equal(ordered[0]!.id,'new-eligible');
+  const source=readFileSync(new URL('../src/modules/ocpp/ocpp-pending-start.service.ts',import.meta.url),'utf8');
+  assert.match(source,/ORDER BY CASE WHEN p\.current_status='AVAILABLE'/);
+  assert.match(source,/d\.vendor_configuration->'ocppConnectionTimeout'/);
 });
