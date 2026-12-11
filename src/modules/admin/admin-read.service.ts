@@ -35,10 +35,10 @@ export class AdminReadService {
       validateFilters(q,['ACTIVE','INACTIVE'],true);
       const where={...(q.organizationId?{organization_id:q.organizationId}:{}),
         ...(q.status?{status:q.status}:{})};
-      const [total,rows]=await Promise.all([tx.tariff.count({where}),
-        tx.tariff.findMany({where,orderBy:order(q),...page(q),
+      const total=await tx.tariff.count({where});
+      const rows=await tx.tariff.findMany({where,orderBy:order(q),...page(q),
           select:{id:true,organization_id:true,name:true,currency:true,status:true,
-            is_public:true,valid_from:true,valid_to:true,created_at:true}})]);
+            is_public:true,valid_from:true,valid_to:true,created_at:true}});
       return paginated(rows.map(r=>({id:r.id,organizationId:r.organization_id,
         name:r.name,currency:r.currency,status:r.status,isPublic:r.is_public,
         validFrom:r.valid_from,validTo:r.valid_to,createdAt:r.created_at})),
@@ -64,8 +64,8 @@ export class AdminReadService {
     return this.run(actor,async tx=>{
       validateFilters(q,[],true);
       const where=q.organizationId?{organization_id:q.organizationId}:{};
-      const [total,rows]=await Promise.all([tx.tariffAssignment.count({where}),
-        tx.tariffAssignment.findMany({where,orderBy:order(q),...page(q)})]);
+      const total=await tx.tariffAssignment.count({where});
+      const rows=await tx.tariffAssignment.findMany({where,orderBy:order(q),...page(q)});
       return paginated(rows.map(r=>({id:r.id,organizationId:r.organization_id,
         tariffId:r.tariff_id,stationId:r.station_id,evseId:r.evse_id,
         connectorId:r.connector_id,priority:r.priority,validFrom:r.valid_from,
@@ -99,8 +99,8 @@ export class AdminReadService {
   platformSettings(actor:string,q:AdminListQueryDto){
     return this.run(actor,async tx=>{
       validateFilters(q);
-      const [total,rows]=await Promise.all([tx.platformSetting.count(),
-        tx.platformSetting.findMany({orderBy:order(q),...page(q)})]);
+      const total=await tx.platformSetting.count();
+      const rows=await tx.platformSetting.findMany({orderBy:order(q),...page(q)});
       return paginated(rows.map(r=>({id:r.id,countryCode:r.country_code,
         currency:r.currency,chargingRatePerKwh:r.charging_rate_per_kwh?.toFixed(6)??null,
         deferredBillingEnabled:r.deferred_billing_enabled,
@@ -173,14 +173,12 @@ export class AdminReadService {
         'CANCELLED','EXPIRED','NO_SHOW'],true);
       const where={...(q.organizationId?{organization_id:q.organizationId}:{}),
         ...(q.status?{status:q.status}:{})};
-      const [total,rows]=await Promise.all([
-        tx.reservation.count({where}),
-        tx.reservation.findMany({where,orderBy:order(q),...page(q),
+      const total=await tx.reservation.count({where});
+      const rows=await tx.reservation.findMany({where,orderBy:order(q),...page(q),
           select:{id:true,organization_id:true,user_id:true,station_id:true,
             evse_id:true,status:true,starts_at:true,ends_at:true,
             reservation_fee:true,currency:true,created_at:true},
-        }),
-      ]);
+        });
       return paginated(rows.map(r=>({
         id:r.id,organizationId:r.organization_id,userId:r.user_id,
         stationId:r.station_id,evseId:r.evse_id,status:r.status,
@@ -220,16 +218,20 @@ export class AdminReadService {
                count(*) FILTER (WHERE expires_at <= now()) AS expired
         FROM ocpp_connection_leases
       `;
-      const [pendingCommands, unknownCommands, reconciliationBacklog, activeSessions] =
-        await Promise.all([
-          tx.chargerCommand.count({where:{status:'PENDING'}}),
-          tx.chargerCommand.count({where:{status:'UNKNOWN'}}),
-          tx.outboxEvent.count({where:{
-            event_type:{in:['OCPP_COMMAND_RECONCILIATION_REQUIRED',
-              'CHARGING_RECONCILIATION_REQUIRED']},published_at:null,
-          }}),
-          tx.chargingSession.count({where:{status:{in:['CHARGING','STOP_REQUESTED']}}}),
-        ]);
+      const pendingCommands=await tx.chargerCommand.count({where:{status:'PENDING'}});
+      const unknownCommands=await tx.chargerCommand.count({where:{status:'UNKNOWN'}});
+      const backlog=await tx.$queryRaw<Array<{total:bigint}>>`
+        SELECT count(*) AS total FROM outbox_events o
+        WHERE o.event_type IN ('OCPP_COMMAND_RECONCILIATION_REQUIRED',
+          'CHARGING_RECONCILIATION_REQUIRED') AND o.published_at IS NULL
+          AND NOT EXISTS (SELECT 1 FROM outbox_events resolved
+            WHERE resolved.aggregate_type=o.aggregate_type
+              AND resolved.aggregate_id=o.aggregate_id
+              AND resolved.event_type='CHARGING_RECONCILIATION_RESOLVED'
+              AND resolved.occurred_at>=o.occurred_at)`;
+      const reconciliationBacklog=Number(backlog[0]?.total??0n);
+      const activeSessions=await tx.chargingSession.count({where:{
+        status:{in:['CHARGING','STOP_REQUESTED']}}});
       return {activeGatewayLeases:Number(rows[0]?.active ?? 0n),
         expiredGatewayLeases:Number(rows[0]?.expired ?? 0n),
         pendingCommands,unknownCommands,reconciliationBacklog,activeSessions,

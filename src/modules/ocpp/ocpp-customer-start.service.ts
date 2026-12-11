@@ -12,6 +12,7 @@ import { vehicleConnectorMatches } from '../vehicles/vehicle-compatibility.js';
 import { lockDeviceLifecycle } from './device-lifecycle-lock.js';
 import { OcppAdmissionState } from './ocpp-admission-state.js';
 import { connectorStartEligible } from './connector-start-eligibility.js';
+import { connectionTimeoutEvidence } from './pending-start-timeout.js';
 
 /**
  * Deferred charging: capture an immutable tariff when creating the session,
@@ -86,6 +87,7 @@ export class OcppCustomerStartService {
         where:{id:connector.charging_device_id},
         select:{protocol_version:true,commissioned_at:true,security_profile:true,
           connection_status:true,last_heartbeat_at:true,last_connected_at:true,
+          vendor_configuration:true,
           station:{select:{status:true,organization:{select:{status:true}}}},
         },
       });
@@ -232,6 +234,8 @@ export class OcppCustomerStartService {
         evseNumericId:connector.evse.evse_numeric_id,
         remoteStartId:transactionRemoteId,
       });
+      const timeout=connectionTimeoutEvidence(device.vendor_configuration,
+        device.last_connected_at);
       if(!booking)await tx.chargingToken.create({data:{
         id:tokenId,user_id:userId,token_uid_hash:createHash('sha256').update(token).digest('hex'),
         token_type:'APP',issuer_organization_id:connector.organization_id,
@@ -261,7 +265,9 @@ export class OcppCustomerStartService {
         id:commandId,organization_id:connector.organization_id,
         charging_device_id:connector.charging_device_id,charging_session_id:sessionId,
         command_type:'REMOTE_START',protocol_version:version,
-        command_payload:envelope,status:'PENDING',idempotency_key:scopedKey,
+        command_payload:{...envelope,
+          ...(timeout?{connectionTimeoutSeconds:timeout.seconds}:{}),
+        },status:'PENDING',idempotency_key:scopedKey,
         requested_by_user_id:userId,requested_at:now,
         expires_at:new Date(now.getTime()+30_000),
       }});

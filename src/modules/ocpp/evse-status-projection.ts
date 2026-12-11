@@ -3,15 +3,13 @@ import type { Prisma } from '../../generated/prisma/client.js';
 /** Physical transaction evidence outranks a connector's last reported state. */
 export async function projectedEvseStatus(tx:Prisma.TransactionClient,
   evseId:string):Promise<string>{
-  const [ports,active,ended]=await Promise.all([
-    tx.connector.findMany({where:{evse_id:evseId},select:{
-      id:true,current_status:true,last_status_at:true}}),
-    tx.chargingSession.findFirst({where:{evse_id:evseId,
-      status:{in:['CHARGING','STOP_REQUESTED']}},select:{id:true}}),
-    tx.chargingSession.findFirst({where:{evse_id:evseId,stopped_at:{not:null}},
+  const ports=await tx.connector.findMany({where:{evse_id:evseId},select:{
+      id:true,current_status:true,last_status_at:true}});
+  const active=await tx.chargingSession.findFirst({where:{evse_id:evseId,
+      status:{in:['CHARGING','STOP_REQUESTED']}},select:{id:true}});
+  const ended=await tx.chargingSession.findFirst({where:{evse_id:evseId,stopped_at:{not:null}},
       orderBy:[{stopped_at:'desc'},{id:'desc'}],
-      select:{connector_id:true,stopped_at:true}}),
-  ]);
+      select:{connector_id:true,stopped_at:true}});
   if(active)return 'CHARGING';
   if(ended?.stopped_at){
     const physical=ports.find(port=>port.id===ended.connector_id);

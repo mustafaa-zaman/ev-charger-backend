@@ -1,6 +1,13 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
-import { IsBoolean, IsIn, IsInt, IsOptional, IsString, IsUUID, Length, Matches, Max, Min, ValidateIf } from 'class-validator';
+import { IsBoolean, IsDateString, IsIn, IsInt, IsOptional, IsString, IsUUID, Length, Matches, Max, Min, ValidateIf } from 'class-validator';
+
+export class AdminPendingStartResolutionDto {
+  @ApiProperty({description:'Nonsecret reference to charger-side proof of no active transaction'})
+  @IsString() @Length(8,200) evidenceReference!:string;
+  @ApiProperty({format:'date-time',description:'Time of the verified charger-side observation'})
+  @IsDateString() observedAt!:string;
+}
 
 export class AdminListQueryDto {
   @ApiPropertyOptional({ type: 'integer', default: 1, minimum: 1 }) @Type(() => Number) @IsInt() @Min(1) @Max(1_000_000)

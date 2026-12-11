@@ -11,6 +11,7 @@ import { diagnosticId } from './ocpp-diagnostics.js';
 import { projectedEvseStatus } from './evse-status-projection.js';
 import { connectorHardwareEvidenceSafe, connectorStartEligible } from
   './connector-start-eligibility.js';
+import type { ConnectionTimeoutEvidence } from './pending-start-timeout.js';
 
 const ACTIVE_EVIDENCE_GRACE_MS=24*60*60*1000;
 
@@ -18,25 +19,34 @@ const ACTIVE_EVIDENCE_GRACE_MS=24*60*60*1000;
 export class OcppDeviceRepository {
   constructor(private readonly prisma: PrismaService) {}
 
+  async recordConnectionTimeout(deviceId:string,
+    evidence:ConnectionTimeoutEvidence):Promise<void>{
+    await this.prisma.withPlatformTransaction(tx=>tx.$executeRaw`
+      UPDATE charging_devices SET vendor_configuration=jsonb_set(
+        vendor_configuration,'{ocppConnectionTimeout}',
+        jsonb_build_object('seconds',${evidence.seconds}::integer,
+          'verifiedAt',${evidence.verifiedAt}::text),true)
+      WHERE id=${deviceId}::uuid AND last_connected_at<=${new Date(evidence.verifiedAt)}
+    `);
+  }
+
   /** Final new-work admission at the serialized socket boundary. A queued
    * SENDING command has no sent_at marker until every check below succeeds. */
   async commandTargetHardwareReady(deviceId:string,version:string,action:string,
     commandId?:string,options?:{markDispatch?:boolean;wireTokenHash?:string}):Promise<boolean>{
     if(!commandId)return false;
     return this.prisma.withPlatformTransaction(async tx=>{
-      const [command,device]=await Promise.all([
-        tx.chargerCommand.findUnique({where:{id:commandId},select:{
+      const command=await tx.chargerCommand.findUnique({where:{id:commandId},select:{
           organization_id:true,charging_device_id:true,charging_session_id:true,
           command_type:true,command_payload:true,status:true,expires_at:true,
           requested_by_user_id:true,sent_at:true,
-        }}),
-        tx.chargingDevice.findUnique({where:{id:deviceId},select:{
+        }});
+      const device=await tx.chargingDevice.findUnique({where:{id:deviceId},select:{
           organization_id:true,station_id:true,protocol_version:true,
           commissioned_at:true,security_profile:true,last_connected_at:true,
           last_heartbeat_at:true,
           station:{select:{status:true,organization:{select:{status:true}}}},
-        }}),
-      ]);
+        }});
       const now=new Date();
       if(!command||!device||command.charging_device_id!==deviceId||
           command.organization_id!==device.organization_id||
@@ -63,19 +73,26 @@ export class OcppDeviceRepository {
           where:{id:command.charging_session_id},select:{
             user_id:true,organization_id:true,station_id:true,charging_device_id:true,
             status:true,reservation_id:true,charging_token_id:true,
-            charging_token:{select:{token_uid_hash:true,status:true,
-              valid_from:true,valid_until:true}},
-            authorization:{select:{charging_token_id:true,status:true,
-              authorized_at:true,expires_at:true}},
-            reservation:{select:{status:true,ends_at:true,connector_id:true}},
-            connector:{select:{id:true,charging_device_id:true,
-              connector_number:true,current_status:true,last_status_at:true,
-              evse:{select:{evse_numeric_id:true,status:true}}}},
+            authorization_id:true,connector_id:true,
           }});
+        if(!session)return false;
+        const token=session.charging_token_id?await tx.chargingToken.findUnique({
+          where:{id:session.charging_token_id},select:{token_uid_hash:true,
+            status:true,valid_from:true,valid_until:true}}):null;
+        const authorization=session.authorization_id?
+          await tx.chargingAuthorization.findUnique({
+            where:{id:session.authorization_id},select:{charging_token_id:true,
+              status:true,authorized_at:true,expires_at:true}}):null;
+        const reservation=session.reservation_id?await tx.reservation.findUnique({
+          where:{id:session.reservation_id},select:{status:true,ends_at:true,
+            connector_id:true}}):null;
+        const port=await tx.connector.findUnique({where:{id:session.connector_id},
+          select:{id:true,charging_device_id:true,connector_number:true,
+            current_status:true,last_status_at:true,
+            evse:{select:{evse_numeric_id:true,status:true}}}});
         const target=command.command_payload as {
           connectorNumber?:unknown;evseNumericId?:unknown;tokenFingerprint?:unknown};
-        const token=session?.charging_token,authorization=session?.authorization;
-        return finalize(!!session&&session.user_id===command.requested_by_user_id&&
+        return finalize(!!port&&session.user_id===command.requested_by_user_id&&
           !!token&&token.status==='ACTIVE'&&
           (!token.valid_from||token.valid_from<=now)&&
           (!token.valid_until||token.valid_until>now)&&
@@ -85,19 +102,19 @@ export class OcppDeviceRepository {
           authorization.charging_token_id===session.charging_token_id&&
           !!authorization.authorized_at&&authorization.authorized_at<=now&&
           authorization.expires_at>now&&
-          (!session.reservation_id||!!session.reservation&&
-            session.reservation.status==='CONFIRMED'&&
-            session.reservation.ends_at>now&&
-            (!session.reservation.connector_id||
-              session.reservation.connector_id===session.connector.id))&&
+          (!session.reservation_id||!!reservation&&
+            reservation.status==='CONFIRMED'&&
+            reservation.ends_at>now&&
+            (!reservation.connector_id||
+              reservation.connector_id===port.id))&&
           session.organization_id===command.organization_id&&
           session.station_id===device.station_id&&
           session.charging_device_id===deviceId&&
           session.status==='START_REQUESTED'&&
-          target.connectorNumber===session.connector.connector_number&&
+          target.connectorNumber===port.connector_number&&
           (version==='1.6J'||
-            target.evseNumericId===session.connector.evse.evse_numeric_id)&&
-          await connectorStartEligible(tx,session.connector,version,
+            target.evseNumericId===port.evse.evse_numeric_id)&&
+          await connectorStartEligible(tx,port,version,
             !!session.reservation_id,device.last_connected_at));
       }
       if(action!=='ReserveNow'||command.command_type!=='RESERVE')return false;
@@ -190,14 +207,12 @@ export class OcppDeviceRepository {
       if(!operational)return false;
       // An expired credential on an otherwise active site may also close
       // hardware-backed reservations created before its expiry.
-      const [sessions,reservations]=await Promise.all([
-        tx.chargingSession.count({where:{charging_device_id:deviceId,
+      const sessions=await tx.chargingSession.count({where:{charging_device_id:deviceId,
           status:{in:['PENDING','START_REQUESTED','CHARGING','STOP_REQUESTED']},
-          created_at:{lte:credential.valid_until!}}}),
-        tx.reservation.count({where:{charging_device_id:deviceId,
+          created_at:{lte:credential.valid_until!}}});
+      const reservations=await tx.reservation.count({where:{charging_device_id:deviceId,
           status:{in:['PENDING','CONFIRMED','ACTIVE']},
-          created_at:{lte:credential.valid_until!}}}),
-      ]);
+          created_at:{lte:credential.valid_until!}}});
       return sessions>0||reservations>0;
     });
   }
@@ -258,8 +273,17 @@ export class OcppDeviceRepository {
       const connector = matching[0]!;
       await tx.$queryRaw`SELECT id FROM evses WHERE id=${connector.evse_id}::uuid FOR UPDATE`;
       const current=await tx.connector.findUnique({where:{id:connector.id},
-        select:{last_status_at:true}});
-      const newer=!current?.last_status_at || evidence.reportedAt>current.last_status_at;
+        select:{last_status_at:true,current_status:true}});
+      const later=await tx.chargingSession.findFirst({where:{evse_id:connector.evse_id,
+        status:{in:['CHARGING','STOP_REQUESTED']}},select:{id:true}});
+      // Some 1.6 chargers report Finishing then Available in wire order with
+      // the same timestamp. Accept only this terminal progression, and never
+      // let an equal-time frame replace an active physical transaction.
+      const sameTimeFinish=!!current?.last_status_at &&
+        evidence.reportedAt.getTime()===current.last_status_at.getTime() &&
+        current.current_status==='FINISHING' && evidence.status==='AVAILABLE' && !later;
+      const newer=!current?.last_status_at || evidence.reportedAt>current.last_status_at ||
+        sameTimeFinish;
       const reported=raw as {status?:string;connectorStatus?:string};
       await tx.chargerEvent.create({ data: this.event(identity, 'StatusNotification', messageId,{
         connectorId:evidence.connectorNumber,

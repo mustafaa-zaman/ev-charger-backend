@@ -1,17 +1,20 @@
 import { Body, Controller, Param, ParseUUIDPipe, Post, Req } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 import type { AuthenticatedRequest } from '../auth/access.guard.js';
-import { ChargingStopDto, ChargingStartDto } from '../charging/charging.dto.js';
+import { ChargingStopDto, ChargingStartDto,
+  PendingStartCancellationResponseDto } from '../charging/charging.dto.js';
 import { OcppCustomerStartService } from './ocpp-customer-start.service.js';
 import { OcppCustomerStopService } from './ocpp-customer-stop.service.js';
 import { ApiErrorResponseDto } from '../../common/api-response.js';
+import { OcppPendingStartService } from './ocpp-pending-start.service.js';
 
 @ApiTags('charging')
 @ApiBearerAuth()
 @Controller({path:'charging',version:'1'})
 export class OcppCustomerStopController {
   constructor(private readonly stops: OcppCustomerStopService,
-    private readonly starts: OcppCustomerStartService) {}
+    private readonly starts: OcppCustomerStartService,
+    private readonly pending: OcppPendingStartService) {}
 
   @Post('sessions/start')
   @ApiOperation({summary:'Start tariff-backed deferred charging (no immediate card capture)'})
@@ -28,5 +31,14 @@ export class OcppCustomerStopController {
     @Param('id',ParseUUIDPipe) id:string,
     @Body() body:ChargingStopDto) {
     return this.stops.requestStop(request.auth!.userId,id,body.idempotencyKey);
+  }
+
+  @Post('sessions/:id/cancel-pending-start')
+  @ApiOperation({summary:'Cancel an unstarted request; an acknowledged charger command stays pending until charger-side no-transaction evidence is verified'})
+  @ApiResponse({status:201,type:PendingStartCancellationResponseDto})
+  @ApiResponse({status:409,type:ApiErrorResponseDto})
+  cancelPendingStart(@Req() request:AuthenticatedRequest,
+    @Param('id',ParseUUIDPipe) id:string){
+    return this.pending.cancelCustomer(request.auth!.userId,id);
   }
 }

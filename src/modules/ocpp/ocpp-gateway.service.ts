@@ -22,6 +22,7 @@ import { OcppTransactionRepository, UnmatchedTransactionEvidenceError } from './
 import { OcppLifecycleService, OcppLifecycleRejectedError } from './ocpp-lifecycle.service.js';
 import { OcppConnectionLeaseService } from './ocpp-connection-lease.service.js';
 import { Ocpp201SequenceService, Ocpp201SequenceRejectedError } from './ocpp201-sequence.service.js';
+import { reportedConnectionTimeout } from './pending-start-timeout.js';
 type UpgradeRequest = IncomingMessage & { ocppProtocol?: string };
 const MAX_FRAME_BYTES = 64 * 1024;
 const HEARTBEAT_INTERVAL_SECONDS = 60;
@@ -380,6 +381,9 @@ export class OcppGatewayService implements OnModuleDestroy {
             response = JSON.stringify([3, frame.messageId, payload]);
             this.logger.log({message:'OCPP BootNotification accepted',...charger,
               ocppMessageId:diagnosticId(frame.messageId),protocolVersion:identity.version});
+            // Query the charger's own connection timeout after the Boot reply.
+            // An unsupported or malformed response leaves the deadline unknown.
+            setTimeout(()=>void this.discoverConnectionTimeout(identity,ws),0).unref();
           } else if (frame.action === 'Heartbeat') {
             if (!booted) {
               this.logger.warn({message:'OCPP action before BootNotification',...charger,
@@ -547,13 +551,19 @@ export class OcppGatewayService implements OnModuleDestroy {
                 error instanceof OcppLifecycleRejectedError ||
                 error instanceof Ocpp201SequenceRejectedError ? 'PropertyConstraintViolation' : 'InternalError';
           if((error instanceof InvalidMeterEvidenceError ||
+              error instanceof UnmatchedTransactionEvidenceError &&
+                frame.action==='MeterValues' ||
               error instanceof OcppLifecycleRejectedError) &&
               ['MeterValues','TransactionEvent','StopTransaction','StartTransaction']
                 .includes(frame.action)){
             try{
               await this.devices.recordTransaction(identity,frame.action,frame.messageId,
                 frame.payload,false,{callError:{code,
-                  description:'Request could not be processed'}},'REJECTED');
+                  description:'Request could not be processed'},
+                  diagnosticReason:error instanceof UnmatchedTransactionEvidenceError?
+                    'TRANSACTION_EVIDENCE_UNMATCHED':
+                    error instanceof InvalidMeterEvidenceError?
+                      'INVALID_METER_EVIDENCE':'LIFECYCLE_REJECTED'},'REJECTED');
             }catch{
               this.logger.error({message:'Rejected transaction evidence audit failed',...charger,
                 ocppMessageId:diagnosticId(frame.messageId),
@@ -610,6 +620,30 @@ export class OcppGatewayService implements OnModuleDestroy {
       if (error instanceof RangeError) this.logger.warn(detail);
       else this.logger.error(detail);
     });
+  }
+
+  private async discoverConnectionTimeout(identity:AuthenticatedCharger,
+    ws:WebSocket):Promise<void>{
+    if(this.connections.get(identity.id)!==ws || ws.readyState!==WebSocket.OPEN)return;
+    const action=identity.version==='1.6J'?'GetConfiguration':'GetVariables';
+    const payload=identity.version==='1.6J'?
+      {key:['ConnectionTimeOut']}:
+      {getVariableData:[{component:{name:'TxCtrlr'},
+        variable:{name:'EVConnectionTimeout'},attributeType:'Actual'}]};
+    try{
+      const response=await this.commands.sendCommand(identity.id,identity.version,
+        action,payload,10_000);
+      const seconds=reportedConnectionTimeout(identity.version,response);
+      if(seconds===null || this.connections.get(identity.id)!==ws)return;
+      await this.devices.recordConnectionTimeout(identity.id,
+        {seconds,verifiedAt:new Date().toISOString()});
+      this.logger.log({message:'Charger connection timeout verified',
+        chargerId:identity.id,protocolVersion:identity.version,seconds});
+    }catch(error){
+      this.logger.warn({message:'Charger connection timeout unavailable',
+        chargerId:identity.id,protocolVersion:identity.version,
+        errorType:error instanceof Error?error.name:'UnknownError'});
+    }
   }
 
   private async recoverPending201(identity:ChargerIdentity,transactionId:string):Promise<void>{

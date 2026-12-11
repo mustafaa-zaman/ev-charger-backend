@@ -10,18 +10,32 @@ import type { ChargingListQueryDto } from './charging.dto.js';
 import { AuthService } from '../auth/auth.service.js';
 import { ChargingTariffSnapshotService } from './charging-tariff-snapshot.service.js';
 import { connectorStartEligible } from '../ocpp/connector-start-eligibility.js';
+import { pendingStartDeadline } from '../ocpp/pending-start-timeout.js';
 
 const sessionSelect = { id: true, station_id: true, connector_id: true,
   vehicle_id: true, status: true, started_at: true, stopped_at: true,
-  energy_kwh: true, duration_seconds: true, created_at: true } as const;
+  energy_kwh: true, duration_seconds: true, created_at: true,
+} as const;
+type Progress={command?:{sent_at:Date|null;acknowledged_at:Date|null;
+  command_payload:unknown};cancellationRequested:boolean};
 function session(r: { id: string; station_id: string; connector_id: string;
   vehicle_id: string | null; status: string; started_at: Date | null;
   stopped_at: Date | null; energy_kwh: { toString(): string } | null;
-  duration_seconds: bigint | null; created_at: Date }) {
+  duration_seconds: bigint | null; created_at: Date },progress?:Progress) {
+  const command=progress?.command;
+  const seconds=(command?.command_payload as {connectionTimeoutSeconds?:unknown}|undefined)
+    ?.connectionTimeoutSeconds;
   return { id: r.id, stationId: r.station_id, connectorId: r.connector_id,
     vehicleId: r.vehicle_id, status: r.status, startedAt: r.started_at,
     stoppedAt: r.stopped_at, energyKwh: r.energy_kwh?.toString() ?? null,
-    durationSeconds: r.duration_seconds?.toString() ?? null, createdAt: r.created_at };
+    durationSeconds: r.duration_seconds?.toString() ?? null, createdAt: r.created_at,
+    pendingStartDeadline:r.status==='START_REQUESTED'?
+      pendingStartDeadline(command?.acknowledged_at??command?.sent_at??null,
+        typeof seconds==='number'?seconds:null):null,
+    cancellationStatus:r.status==='CANCELLED'?'FINALIZED':
+      progress?.cancellationRequested && r.status==='START_REQUESTED'?
+        'PENDING':'NONE',
+  };
 }
 @Injectable()
 export class ChargingService {
@@ -29,6 +43,31 @@ export class ChargingService {
   constructor(@Inject(PrismaService) private readonly prisma: PrismaService,
     @Inject(AuthService) private readonly auth: AuthService,
     @Inject(ChargingTariffSnapshotService) private readonly tariffs: ChargingTariffSnapshotService) {}
+  private async progress(userId:string,ids:string[]):Promise<Map<string,Progress>>{
+    const result=new Map<string,Progress>();
+    if(!ids.length)return result;
+    await this.prisma.withPlatformTransaction(async tx=>{
+      const commands=await tx.chargerCommand.findMany({where:{
+        charging_session_id:{in:ids},requested_by_user_id:userId,
+        command_type:'REMOTE_START'},
+        select:{charging_session_id:true,sent_at:true,acknowledged_at:true,
+          command_payload:true},orderBy:[{requested_at:'desc'},{id:'desc'}]});
+      for(const command of commands){
+        if(command.charging_session_id && !result.has(command.charging_session_id))
+          result.set(command.charging_session_id,{command,
+            cancellationRequested:false});
+      }
+      const cancellations=await tx.chargingSessionEvent.findMany({where:{
+        charging_session_id:{in:ids},event_type:'START_CANCELLATION_REQUESTED'},
+        select:{charging_session_id:true}});
+      for(const event of cancellations){
+        const entry=result.get(event.charging_session_id)??{cancellationRequested:false};
+        entry.cancellationRequested=true;
+        result.set(event.charging_session_id,entry);
+      }
+    });
+    return result;
+  }
   /**
    * QR eligibility is customer-specific, not merely generic device readiness.
    * Mirror requestStart's reservation/resource rules without performing a
@@ -38,15 +77,13 @@ export class ChargingService {
     const hash = createHash('sha256').update(code).digest('hex');
     const now = new Date();
     return this.prisma.withPlatformTransaction(async (tx) => {
-      const [user, qr] = await Promise.all([
-        tx.user.findUnique({ where: { id: userId }, select: { status: true } }),
-        tx.qrCode.findFirst({
+      const user=await tx.user.findUnique({ where: { id: userId }, select: { status: true } });
+      const qr=await tx.qrCode.findFirst({
           where: { public_code_hash: hash, status: 'ACTIVE', revoked_at: null,
             station: { is_public: true, status: 'ACTIVE' } },
           select: { station_id: true, organization_id: true, evse_id: true,
             connector_id: true },
-        }),
-      ]);
+        });
       if (user?.status !== 'ACTIVE') {
         throw new ApiException('USER_INACTIVE', 'Customer is not active', 403);
       }
@@ -64,11 +101,9 @@ export class ChargingService {
       const enabled = process.env.OCPP_COMMAND_WORKER_ENABLED === 'true';
       if (!enabled) return { ...base, canStart: false, reasonCode: 'CHARGING_DISABLED' };
 
-      const [policy, closure] = await Promise.all([
-        effectiveReservationPolicy(tx,qr.organization_id,qr.station_id),
-        tx.stationClosure.findFirst({ where: { station_id: qr.station_id,
-          starts_at: { lte: now }, ends_at: { gt: now } }, select: { id: true } }),
-      ]);
+      const policy=await effectiveReservationPolicy(tx,qr.organization_id,qr.station_id);
+      const closure=await tx.stationClosure.findFirst({ where: { station_id: qr.station_id,
+          starts_at: { lte: now }, ends_at: { gt: now } }, select: { id: true } });
       if (closure) return { ...base, canStart: false, reasonCode: 'STATION_CLOSED' };
       const reservationRequired = !!(policy?.enabled && policy.reservation_required);
       const ports = await tx.connector.findMany({
@@ -84,8 +119,7 @@ export class ChargingService {
 
       let reasonCode = 'CHARGER_OR_SLOT_UNAVAILABLE';
       for (const port of ports) {
-        const [device, active, bookings] = await Promise.all([
-          tx.chargingDevice.findUnique({ where: { id: port.charging_device_id },
+        const device=await tx.chargingDevice.findUnique({ where: { id: port.charging_device_id },
             select: { commissioned_at: true, security_profile: true,
               connection_status: true, last_heartbeat_at: true, protocol_version: true,
               last_connected_at:true,
@@ -93,13 +127,12 @@ export class ChargingService {
                 capability_key: 'remoteStart', is_supported: true,
                 verified_at: { not: null } }, select: { id: true } },
             },
-          }),
-          tx.chargingSession.findFirst({ where: { evse_id: port.evse_id,
+          });
+        const active=await tx.chargingSession.findFirst({ where: { evse_id: port.evse_id,
             status: { in: ['PENDING', 'START_REQUESTED', 'CHARGING', 'STOP_REQUESTED'] } },
             select: { id: true },
-          }),
-          findRelevantChargingReservations(tx, port.evse_id, now),
-        ]);
+          });
+        const bookings=await findRelevantChargingReservations(tx, port.evse_id, now);
         if (!device?.commissioned_at || device.security_profile !== 2 ||
           device.connection_status !== 'CONNECTED' || !device.last_heartbeat_at ||
           now.getTime() - device.last_heartbeat_at.getTime() >= 180_000 ||
@@ -135,16 +168,14 @@ export class ChargingService {
 
         if (booked) {
           const snapshot = booked.policy_snapshot as { chargingTokenId?: string };
-          const [reserveCommand, token] = await Promise.all([
-            tx.chargerCommand.findFirst({ where: {
+          const reserveCommand=await tx.chargerCommand.findFirst({ where: {
               charging_device_id: port.charging_device_id,
               idempotency_key: 'RESERVE:' + booked.id, status: 'ACKNOWLEDGED',
-            }, select: { id: true } }),
-            snapshot.chargingTokenId ? tx.chargingToken.findUnique({
+            }, select: { id: true } });
+          const token=snapshot.chargingTokenId ? await tx.chargingToken.findUnique({
               where: { id: snapshot.chargingTokenId },
               select: { status: true, valid_from: true, valid_until: true },
-            }) : Promise.resolve(null),
-          ]);
+            }) : null;
           if (!reserveCommand || !token || token.status !== 'ACTIVE' ||
             (token.valid_from !== null && token.valid_from > now) ||
             !token.valid_until || token.valid_until <= now) {
@@ -186,14 +217,17 @@ export class ChargingService {
       const rows = await tx.chargingSession.findMany({ where, select: sessionSelect,
         orderBy: [{ created_at: 'desc' }, { id: 'asc' }],
         skip: (query.page-1)*query.limit, take: query.limit });
-      return paginated(rows.map(session), query.page, query.limit, total);
+      const progress=await this.progress(userId,rows.map(row=>row.id));
+      return paginated(rows.map(row=>session(row,progress.get(row.id))),
+        query.page, query.limit, total);
     });
   }
   async get(userId: string, id: string) {
     const row = await this.prisma.withRlsContext({ userId }, (tx) => tx.chargingSession.findFirst({
       where: { id, user_id: userId }, select: sessionSelect }));
     if (!row) throw new ApiException('CHARGING_SESSION_NOT_FOUND', 'Charging session not found', 404);
-    return session(row);
+    const progress=await this.progress(userId,[row.id]);
+    return session(row,progress.get(row.id));
   }
   async meterValues(userId: string, id: string, query: ChargingListQueryDto) {
     return this.prisma.withRlsContext({ userId }, async (tx) => {
@@ -233,7 +267,8 @@ export class ChargingService {
       const meter = await tx.meterValue.findFirst({ where: { charging_session_id: id },
         select: { id: true, measured_at: true, measurand: true, value: true, unit: true,
           source_protocol: true }, orderBy: [{ measured_at: 'desc' }, { id: 'desc' }] });
-      return { session: session(row), latestMeter: meter ? { id: meter.id,
+      const progress=await this.progress(userId,[row.id]);
+      return { session: session(row,progress.get(row.id)), latestMeter: meter ? { id: meter.id,
         measuredAt: meter.measured_at, measurand: meter.measurand,
         value: meter.value.toString(), unit: meter.unit,
         sourceProtocol: meter.source_protocol } : null };

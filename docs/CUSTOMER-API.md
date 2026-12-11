@@ -56,9 +56,10 @@ All paths below also use `/api/v1`. Bearer JWT is required except public station
 | --- | --- | --- |
 | POST | `/charging/qr/resolve` | `{ "code": "..." }` resolves an active QR to station, EVSE, connector and eligible customer reservation; `canStart` and `reasonCode` reflect current hardware, policy and tariff eligibility, without dispatching a command |
 | POST | `/charging/sessions/start` | `{ "connectorId": "uuid", "vehicleId"?: "uuid", "idempotencyKey": "..." }` returns `{ "sessionId", "commandId", "status": "START_REQUESTED" }`; physical charging begins only after correlated charger evidence |
+| POST | `/charging/sessions/:id/cancel-pending-start` | For an owned `START_REQUESTED` session only. Returns `CANCELLED` if all remote-start attempts are proven unsent or explicitly rejected; otherwise `CANCELLATION_PENDING` until charger-side no-transaction evidence is verified. This is distinct from Remote Stop. |
 | POST | `/charging/sessions/:id/stop` | `{ "idempotencyKey": "..." }` returns `{ "sessionId", "commandId", "status": "STOP_REQUESTED" }` for an owned active physical session; charger acknowledgement alone does not complete it |
-| GET | `/charging/sessions` | Paginated owned session history |
-| GET | `/charging/sessions/:id` | Owned persisted physical state |
+| GET | `/charging/sessions` | Paginated owned session history, including `pendingStartDeadline` and `cancellationStatus` |
+| GET | `/charging/sessions/:id` | Owned persisted physical state, including `pendingStartDeadline` and `cancellationStatus` |
 | GET | `/charging/sessions/:id/meter-values` | Paginated persisted meter evidence |
 | GET | `/charging/sessions/:id/events` | Paginated owned lifecycle events; raw event payload is withheld |
 | GET | `/charging/sessions/:id/live` | Bearer-authenticated SSE snapshots from persisted session and latest meter evidence; polls every two seconds and closes at a terminal state or after one minute |

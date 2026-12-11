@@ -116,11 +116,10 @@ export class ReservationsService {
       `;
       if(visibility[0]?.allowed!==true)throw new ApiException(
         'STATION_NOT_FOUND','Station not publicly available',404);
-      const [settings,policy]=await Promise.all([
-        tx.organizationSetting.findUnique({where:{organization_id:station.organization_id},
-          select:{reservation_enabled:true,public_station_listing:true}}),
-        effectiveReservationPolicy(tx,station.organization_id,stationId),
-      ]);
+      const settings=await tx.organizationSetting.findUnique({
+        where:{organization_id:station.organization_id},
+        select:{reservation_enabled:true,public_station_listing:true}});
+      const policy=await effectiveReservationPolicy(tx,station.organization_id,stationId);
       const business=await organizationBillingSettings(tx,station.organization_id);
       if(settings?.public_station_listing===false||!business.reservationEnabled||
         !policy?.enabled||policy.status!=='ACTIVE')
@@ -148,31 +147,32 @@ export class ReservationsService {
       if(!valid.length)return {stationId,reservable:false,
         reasonCode:'HARDWARE_RESERVATION_UNAVAILABLE',slots:[]};
       const controllerCache=new Map<string,Promise<boolean>>();
-      const safePorts=await Promise.all(valid.map(async port=>({
-        ...port,connectors:(await Promise.all(port.connectors.map(async connector=>
-          await connectorHardwareEvidenceSafe(tx,{
+      const safePorts=[] as typeof valid;
+      for(const port of valid){
+        const connectors=[] as typeof port.connectors;
+        for(const connector of port.connectors){
+          if(await connectorHardwareEvidenceSafe(tx,{
             ...connector,charging_device_id:port.charging_device_id,
             evse:{status:port.status},
           },port.charging_device.protocol_version,
-          port.charging_device.last_connected_at,controllerCache)?connector:null)))
-          .filter((connector):connector is typeof port.connectors[number]=>connector!==null),
-      })));
+          port.charging_device.last_connected_at,controllerCache))connectors.push(connector);
+        }
+        safePorts.push({...port,connectors});
+      }
       if(!safePorts.some(port=>port.connectors.length))return {stationId,reservable:false,
         reasonCode:'HARDWARE_RESERVATION_UNAVAILABLE',slots:[]};
       const anchor=Date.parse(calendarDate+'T00:00:00Z');
       const lower=new Date(anchor-36*3600000),upper=new Date(anchor+60*3600000);
-      const [hours,closures,bookings,charging]=await Promise.all([
-        tx.stationOperatingHour.findMany({where:{station_id:stationId}}),
-        tx.stationClosure.findMany({where:{station_id:stationId,starts_at:{lt:upper},
-          ends_at:{gt:lower}},select:{starts_at:true,ends_at:true}}),
-        tx.reservation.findMany({where:{station_id:stationId,
+      const hours=await tx.stationOperatingHour.findMany({where:{station_id:stationId}});
+      const closures=await tx.stationClosure.findMany({where:{station_id:stationId,
+          starts_at:{lt:upper},ends_at:{gt:lower}},select:{starts_at:true,ends_at:true}});
+      const bookings=await tx.reservation.findMany({where:{station_id:stationId,
           status:{in:['PENDING','CONFIRMED','ACTIVE']},
           starts_at:{lt:upper},ends_at:{gt:lower}},
-          select:{evse_id:true,starts_at:true,ends_at:true}}),
-        tx.chargingSession.findMany({where:{station_id:stationId,
+          select:{evse_id:true,starts_at:true,ends_at:true}});
+      const charging=await tx.chargingSession.findMany({where:{station_id:stationId,
           status:{in:[...ACTIVE_SESSION_STATES]}},
-          select:{evse_id:true,status:true,started_at:true,stopped_at:true}}),
-      ]);
+          select:{evse_id:true,status:true,started_at:true,stopped_at:true}});
       const slots:Array<{evseId:string;connectorId:string;startsAt:string;
         endsAt:string;reservationFee:string;currency:string;provisional:boolean;
         physicalEndUnverified:boolean;reasonCode:string|null}>=[];
@@ -255,10 +255,8 @@ export class ReservationsService {
         SELECT ev_public_station_visible(${evse.station_id}::uuid) AS allowed`;
       if(eligibility[0]?.allowed!==true||station.organization.status!=='ACTIVE')
         throw new ApiException('STATION_UNAVAILABLE','Station not public',403);
-      const [business,policy]=await Promise.all([
-        organizationBillingSettings(tx,evse.organization_id),
-        effectiveReservationPolicy(tx,evse.organization_id,evse.station_id),
-      ]);
+      const business=await organizationBillingSettings(tx,evse.organization_id);
+      const policy=await effectiveReservationPolicy(tx,evse.organization_id,evse.station_id);
       if(!business.reservationEnabled||!policy?.enabled||policy.status!=='ACTIVE')
         throw new ApiException('RESERVATIONS_DISABLED','Reservations disabled',409);
       const duration=(end.getTime()-start.getTime())/60000,local=slotClock(start,station.timezone);
@@ -266,22 +264,20 @@ export class ReservationsService {
         start.getTime()>now.getTime()+policy.max_advance_days*86400000||
         local.minute%policy.slot_minutes!==0)
         throw new ApiException('POLICY_SLOT_CONFLICT','Outside permitted booking window',409);
-      const [hours,closures,busy,charging,ports]=await Promise.all([
-        tx.stationOperatingHour.findMany({where:{station_id:evse.station_id}}),
-        tx.stationClosure.findFirst({where:{station_id:evse.station_id,
-          starts_at:{lt:end},ends_at:{gt:start}},select:{id:true}}),
-        tx.reservation.findFirst({where:{evse_id:evse.id,
+      const hours=await tx.stationOperatingHour.findMany({where:{station_id:evse.station_id}});
+      const closures=await tx.stationClosure.findFirst({where:{station_id:evse.station_id,
+          starts_at:{lt:end},ends_at:{gt:start}},select:{id:true}});
+      const busy=await tx.reservation.findFirst({where:{evse_id:evse.id,
           status:{in:['PENDING','CONFIRMED','ACTIVE']},
-          starts_at:{lt:end},ends_at:{gt:start}},select:{id:true}}),
-        tx.chargingSession.findFirst({where:{evse_id:evse.id,
+          starts_at:{lt:end},ends_at:{gt:start}},select:{id:true}});
+      const charging=await tx.chargingSession.findFirst({where:{evse_id:evse.id,
           status:{in:[...ACTIVE_SESSION_STATES]}},
-          select:{id:true,status:true,started_at:true,stopped_at:true}}),
-        tx.connector.findMany({where:{evse_id:evse.id,
+          select:{id:true,status:true,started_at:true,stopped_at:true}});
+      const ports=await tx.connector.findMany({where:{evse_id:evse.id,
           current_status:{in:['AVAILABLE',...PHYSICALLY_BUSY]}},
           select:{id:true,connector_number:true,connector_standard:true,power_type:true,
             current_status:true,last_status_at:true},
-          orderBy:{connector_number:'asc'}}),
-      ]);
+          orderBy:{connector_number:'asc'}});
       const device=await tx.chargingDevice.findUnique({where:{id:evse.charging_device_id},
         select:{commissioned_at:true,security_profile:true,connection_status:true,
           last_heartbeat_at:true,last_connected_at:true,protocol_version:true,
@@ -291,12 +287,13 @@ export class ReservationsService {
       const uncertainEnd=!!charging;
       const sufficientlyFuture=start.getTime()-now.getTime()>ARRIVAL_RESERVATION_HORIZON_MS;
       const controllerCache=new Map<string,Promise<boolean>>();
-      const safePorts=device ? (await Promise.all(ports.map(async port=>
-        await connectorHardwareEvidenceSafe(tx,{
+      const safePorts=[] as typeof ports;
+      if(device)for(const port of ports){
+        if(await connectorHardwareEvidenceSafe(tx,{
           ...port,charging_device_id:evse.charging_device_id,
           evse:{status:evse.status},
-        },device.protocol_version,device.last_connected_at,controllerCache)?port:null)))
-        .filter((port):port is typeof ports[number]=>port!==null) : [];
+        },device.protocol_version,device.last_connected_at,controllerCache))safePorts.push(port);
+      }
       // Never treat a current physical session as a known future occupancy
       // interval: its end is unverified. A future reservation is only PENDING
       // and is confirmed solely after a later charger ReserveNow acceptance.

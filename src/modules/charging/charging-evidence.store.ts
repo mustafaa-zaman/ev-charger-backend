@@ -210,6 +210,25 @@ export class ChargingEvidenceStore {
           requiresReconciliation: decision.requiresReconciliation } as Prisma.InputJsonValue,
         occurred_at: evidence.occurredAt, source: evidence.source,
       } });
+      if (evidence.type==='TRANSACTION_STARTED' ||
+          evidence.type==='TRANSACTION_ENDED') {
+        const alert=await tx.outboxEvent.findFirst({where:{
+          aggregate_type:'CHARGING_SESSION',aggregate_id:session.id,
+          event_type:'CHARGING_RECONCILIATION_REQUIRED'},
+          orderBy:{occurred_at:'desc'},select:{id:true,occurred_at:true}});
+        if(alert){
+          const resolution=await tx.outboxEvent.findFirst({where:{
+            aggregate_type:'CHARGING_SESSION',aggregate_id:session.id,
+            event_type:'CHARGING_RECONCILIATION_RESOLVED',
+            occurred_at:{gte:alert.occurred_at}},select:{id:true}});
+          if(!resolution)await tx.outboxEvent.create({data:{
+            aggregate_type:'CHARGING_SESSION',aggregate_id:session.id,
+            event_type:'CHARGING_RECONCILIATION_RESOLVED',
+            payload:{sessionId:session.id,alertId:alert.id,
+              reason:evidence.type},occurred_at:new Date(),
+          }});
+        }
+      }
       if (meter !== undefined) {
         await tx.meterValue.create({ data: {
           organization_id: session.organization_id, charging_session_id: session.id,

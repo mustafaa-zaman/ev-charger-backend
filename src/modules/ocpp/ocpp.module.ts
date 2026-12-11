@@ -10,9 +10,10 @@ import { Ocpp201SequenceService } from './ocpp201-sequence.service.js';
 import { OcppOperationsService } from './ocpp-operations.service.js';
 import { OcppCustomerStopService } from './ocpp-customer-stop.service.js';
 import { OcppCustomerStartService } from './ocpp-customer-start.service.js';
+import { OcppPendingStartService } from './ocpp-pending-start.service.js';
 import { OcppCustomerStopController } from './ocpp-customer-stop.controller.js';
 import { ChargingModule } from '../charging/charging.module.js';
 import { ReservationsModule } from '../reservations/reservations.module.js';
 
-@Module({ imports: [ChargingModule, ReservationsModule], controllers:[OcppCustomerStopController], providers: [OcppDeviceRepository, OcppTransactionRepository, OcppLifecycleService, OcppCommandOutbox, OcppCommandWorker, OcppConnectionLeaseService, Ocpp201SequenceService, OcppOperationsService, OcppCustomerStopService, OcppCustomerStartService, OcppGatewayService], exports: [OcppGatewayService] })
+@Module({ imports: [ChargingModule, ReservationsModule], controllers:[OcppCustomerStopController], providers: [OcppDeviceRepository, OcppTransactionRepository, OcppLifecycleService, OcppCommandOutbox, OcppCommandWorker, OcppConnectionLeaseService, Ocpp201SequenceService, OcppOperationsService, OcppCustomerStopService, OcppCustomerStartService, OcppPendingStartService, OcppGatewayService], exports: [OcppGatewayService] })
 export class OcppModule {}

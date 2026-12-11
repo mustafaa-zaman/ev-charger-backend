@@ -158,17 +158,18 @@ export class OcppLifecycleService {
    * retained as potentially dispatched unless a pre-send failure was proven. */
   private async startAdmissionAllowed(identity: ChargerIdentity,
     session: SessionMatch): Promise<boolean> {
-    const [device, credential] = await this.prisma.withPlatformTransaction(tx => Promise.all([
-      tx.chargingDevice.findUnique({ where: { id: session.charging_device_id },
+    const [device, credential] = await this.prisma.withPlatformTransaction(async tx => {
+      const device=await tx.chargingDevice.findUnique({ where: { id: session.charging_device_id },
         select: { station_id: true, organization_id: true,
           station: { select: { status: true,
             organization: { select: { status: true } } } } },
-      }),
-      identity.credentialId ? tx.chargerCredential.findUnique({
+      });
+      const credential=identity.credentialId ? await tx.chargerCredential.findUnique({
         where: { id: identity.credentialId },
         select: { charging_device_id: true, valid_until: true, revoked_at: true },
-      }) : Promise.resolve(null),
-    ]));
+      }) : null;
+      return [device,credential] as const;
+    });
     if (!device || device.organization_id !== session.organization_id ||
         device.station_id !== session.station_id) return false;
     if (device.station.status === 'ACTIVE' &&

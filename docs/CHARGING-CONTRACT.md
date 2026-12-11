@@ -36,6 +36,21 @@ full OCPP command coverage or hardware field certification.
 - Hardware acceptance is still required: a charger command ACK never proves
   transaction start, kWh or physical completion. Timeout/UNKNOWN command
   outcome requires durable device/session reconciliation, never blind re-send.
+- The gateway asks a connected charger for its OCPP 1.6 `ConnectionTimeOut`
+  or OCPP 2.0.1 `TxCtrlr/EVConnectionTimeout`. An accepted remote start exposes
+  `pendingStartDeadline` only when that value was verified on the current
+  connection. The deadline is informational; elapsed time alone cannot free
+  an EVSE. Automatic closure also needs a later OCPP Available report on the
+  same uninterrupted connection and no transaction-start evidence.
+- A customer may call `POST /api/v1/charging/sessions/:id/cancel-pending-start`.
+  Proven unsent or charger-rejected starts cancel immediately. Uncertain sent
+  starts return `CANCELLATION_PENDING` and retain the EVSE until physical
+  outcome is established. Once charging starts, use the existing Remote Stop.
+- A Super Admin may call `POST /api/v1/admin/charging/sessions/:id/reconcile-pending-start`
+  with a nonsecret charger-side evidence reference and `observedAt`. The API
+  requires a current connected charger, later Available status and no recorded
+  physical start, and writes an audit entry. Operators must inspect the actual
+  charger before asserting no active transaction.
 - Charger ownership/lease fencing, encrypted token payloads and physical
   session evidence persist across service restarts. Real TLS/WSS hosting and
   charger make/firmware interoperability require independent field testing.

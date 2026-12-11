@@ -52,7 +52,7 @@ export function encryptToken(token: string, aad: string): EncryptionEnvelope {
 export function prepareDeferredBillingStartCommand(input: {
   commandId: string; sessionId: string; version: OcppVersion; token: string;
   connectorNumber: number; evseNumericId: number | null; remoteStartId?: number;
-}): Prisma.InputJsonValue {
+}) {
   if (!/^[a-f0-9]{20}$/.test(input.token) || input.connectorNumber < 1 ||
       (input.version === '2.0.1' && (!input.evseNumericId || !input.remoteStartId))) {
     throw new UnsafeOcppCommandError('Invalid deferred-billing session command target');
@@ -105,10 +105,7 @@ export class OcppCommandOutbox {
       const session = await tx.chargingSession.findUnique({ where: { id: input.sessionId },
         select: { id: true, organization_id: true, user_id: true, charging_device_id: true,
           connector_id: true, protocol_transaction_id: true, status: true,
-          charging_token: {select:{ token_uid_hash:true, status:true,
-            valid_from:true, valid_until:true }},
-          authorization: {select:{ status:true, authorized_at:true, expires_at:true }},
-          connector: {select:{connector_number:true, evse:{select:{evse_numeric_id:true}}}},
+          charging_token_id:true,authorization_id:true,
           },
       });
       if (!session || session.user_id !== input.requestedByUserId ||
@@ -137,8 +134,13 @@ export class OcppCommandOutbox {
         is_supported: true, verified_at: { not: null },
       }, select: { id: true } });
       if (!capability) throw new UnsafeOcppCommandError('Remote command capability is not verified');
+      const token=session.charging_token_id?await tx.chargingToken.findUnique({
+        where:{id:session.charging_token_id},select:{token_uid_hash:true,status:true,
+          valid_from:true,valid_until:true}}):null;
+      const auth=session.authorization_id?await tx.chargingAuthorization.findUnique({
+        where:{id:session.authorization_id},select:{status:true,authorized_at:true,
+          expires_at:true}}):null;
       if (input.action === 'REMOTE_START') {
-        const auth = session.authorization, token = session.charging_token;
         const tokenFingerprint = input.token ?
           createHash('sha256').update(input.token).digest('hex') : '';
         if (!auth || auth.status !== 'AUTHORIZED' || !auth.authorized_at ||
@@ -200,8 +202,11 @@ export class OcppCommandOutbox {
           : (input.action === 'REMOTE_START' ? 'RequestStartTransaction' : 'RequestStopTransaction'),
       };
       if (input.action === 'REMOTE_START') {
-        payload.connectorNumber = session.connector.connector_number;
-        payload.evseNumericId = session.connector.evse.evse_numeric_id ?? undefined;
+        const port=await tx.connector.findUnique({where:{id:session.connector_id},
+          select:{connector_number:true,evse:{select:{evse_numeric_id:true}}}});
+        if(!port)throw new UnsafeOcppCommandError('Session connector missing');
+        payload.connectorNumber = port.connector_number;
+        payload.evseNumericId = port.evse.evse_numeric_id ?? undefined;
         payload.tokenFingerprint = createHash('sha256').update(input.token!).digest('hex');
         payload.encryptedToken = encryptToken(input.token!, `${commandId}:${session.id}`);
         if (version === '2.0.1') {
@@ -312,9 +317,8 @@ export class OcppCommandOutbox {
       const session = row.charging_session_id ? await tx.chargingSession.findUnique({
         where:{id:row.charging_session_id},
         select:{status:true,protocol_transaction_id:true,organization_id:true,
-          connector_id:true,reservation_id:true,
-          charging_token:{select:{token_uid_hash:true,status:true,valid_from:true,valid_until:true}},
-          authorization:{select:{status:true,authorized_at:true,expires_at:true}},
+          connector_id:true,reservation_id:true,charging_token_id:true,
+          authorization_id:true,
         },
       }) : null;
       const payload = row.command_payload as PreparedCommand;
@@ -332,15 +336,13 @@ export class OcppCommandOutbox {
         return null;
       }
       if (row.command_type === 'REMOTE_START') {
-        const [port,device]=await Promise.all([
-          session?.connector_id ? tx.connector.findUnique({where:{id:session.connector_id},
+        const port=session?.connector_id ? await tx.connector.findUnique({where:{id:session.connector_id},
             select:{id:true,charging_device_id:true,connector_number:true,
               current_status:true,last_status_at:true,
-              evse:{select:{status:true,evse_numeric_id:true}}}}) : null,
-          tx.chargingDevice.findUnique({where:{id:row.charging_device_id},
+              evse:{select:{status:true,evse_numeric_id:true}}}}) : null;
+        const device=await tx.chargingDevice.findUnique({where:{id:row.charging_device_id},
             select:{last_connected_at:true,last_heartbeat_at:true,
-              station:{select:{status:true,organization:{select:{status:true}}}}}}),
-        ]);
+              station:{select:{status:true,organization:{select:{status:true}}}}}});
         if (!port || !device || device.station.status!=='ACTIVE' ||
             device.station.organization.status!=='ACTIVE' ||
             !device.last_heartbeat_at ||
@@ -352,7 +354,12 @@ export class OcppCommandOutbox {
           }});
           return null;
         }
-        const token=session?.charging_token, auth=session?.authorization;
+        const token=session?.charging_token_id?await tx.chargingToken.findUnique({
+          where:{id:session.charging_token_id},select:{token_uid_hash:true,status:true,
+            valid_from:true,valid_until:true}}):null;
+        const auth=session?.authorization_id?await tx.chargingAuthorization.findUnique({
+          where:{id:session.authorization_id},select:{status:true,authorized_at:true,
+            expires_at:true}}):null;
         const tokenFingerprint=payload.tokenFingerprint;
         if (!token || token.status !== 'ACTIVE' ||
             token.token_uid_hash !== tokenFingerprint ||
