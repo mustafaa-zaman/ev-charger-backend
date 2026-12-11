@@ -19,9 +19,11 @@ import { normalizeStatus201 } from './ocpp201.adapter.js';
 import { InvalidStatusEvidenceError } from './status-evidence.js';
 import { InvalidMeterEvidenceError, normalizeMeterValues16, normalizeTransactionEvent201, normalizeMeterValues201 } from './transaction-evidence.js';
 import { OcppTransactionRepository, UnmatchedTransactionEvidenceError } from './ocpp-transaction.repository.js';
-import { OcppLifecycleService, OcppLifecycleRejectedError } from './ocpp-lifecycle.service.js';
+import { OcppLifecycleService, OcppLifecycleRejectedError,
+  LateStartReconciliationError } from './ocpp-lifecycle.service.js';
 import { OcppConnectionLeaseService } from './ocpp-connection-lease.service.js';
 import { Ocpp201SequenceService, Ocpp201SequenceRejectedError } from './ocpp201-sequence.service.js';
+import { reportedConnectionTimeout } from './pending-start-timeout.js';
 type UpgradeRequest = IncomingMessage & { ocppProtocol?: string };
 const MAX_FRAME_BYTES = 64 * 1024;
 const HEARTBEAT_INTERVAL_SECONDS = 60;
@@ -380,6 +382,9 @@ export class OcppGatewayService implements OnModuleDestroy {
             response = JSON.stringify([3, frame.messageId, payload]);
             this.logger.log({message:'OCPP BootNotification accepted',...charger,
               ocppMessageId:diagnosticId(frame.messageId),protocolVersion:identity.version});
+            // Query the charger's own connection timeout after the Boot reply.
+            // An unsupported or malformed response leaves the deadline unknown.
+            setTimeout(()=>void this.discoverConnectionTimeout(identity,ws),0).unref();
           } else if (frame.action === 'Heartbeat') {
             if (!booted) {
               this.logger.warn({message:'OCPP action before BootNotification',...charger,
@@ -441,13 +446,16 @@ export class OcppGatewayService implements OnModuleDestroy {
             if (!evidence.transactionId || evidence.connectorNumber === 0) {
               await this.transactions.recordUnattributed16(identity,frame.messageId,
                 frame.payload,evidence.transactionId);
-            } else if(evidence.samples.length===0){
+            } else if(evidence.samples.length===0&&evidence.telemetry.length===0){
               await this.transactions.recordUnmetered16(identity,frame.messageId,frame.payload,
                 evidence.transactionId,evidence.connectorNumber);
-            } else {
+            } else if(!await this.transactions.recordFinalizedTelemetry16(identity,
+              frame.messageId,frame.payload,evidence.transactionId,evidence.connectorNumber,
+              evidence.telemetry)) {
               await this.transactions.recordMeterEvidence(identity, frame.messageId, frame.action, frame.payload, {
                 protocolTransactionId: evidence.transactionId,
                 connectorNumber: evidence.connectorNumber, samples: evidence.samples,
+                telemetry:evidence.telemetry,
               });
             }
             const payload = {};
@@ -457,7 +465,7 @@ export class OcppGatewayService implements OnModuleDestroy {
             const meters=normalizeMeterValues201(
               frame.payload as Parameters<typeof normalizeMeterValues201>[0]);
             await this.transactions.recordStandalone201(identity,frame.messageId,frame.payload,
-              meters.evseNumericId,meters.samples);
+              meters.evseNumericId,meters.samples,meters.telemetry);
             const payload={};
             this.schemas.validate(identity.version,frame.action,'Response',payload);
             response=JSON.stringify([3,frame.messageId,payload]);
@@ -485,7 +493,7 @@ export class OcppGatewayService implements OnModuleDestroy {
                     new Date((frame.payload as {timestamp:string}).timestamp),
                     evidence.evseNumericId,evidence.connectorNumber);
                   transactionResponse=token ? {idTokenInfo:{status:approved?'Accepted':'Invalid'}}:{};
-                  if(evidence.samples.length) {
+                  if(evidence.samples.length||evidence.telemetry.length) {
                   await this.transactions.recordMeterEvidence(identity,frame.messageId,
                     frame.action,frame.payload,{
                       protocolTransactionId:evidence.transactionId,
@@ -493,7 +501,7 @@ export class OcppGatewayService implements OnModuleDestroy {
                         {connectorNumber:evidence.connectorNumber}:{}),
                       ...(evidence.evseNumericId!==undefined?
                         {evseNumericId:evidence.evseNumericId}:{}),
-                      samples:evidence.samples,
+                      samples:evidence.samples,telemetry:evidence.telemetry,
                     },false,transactionResponse);
                   }else{
                     await this.transactions.recordUnmetered201(identity,frame.messageId,
@@ -546,14 +554,21 @@ export class OcppGatewayService implements OnModuleDestroy {
                 error instanceof UnmatchedTransactionEvidenceError ||
                 error instanceof OcppLifecycleRejectedError ||
                 error instanceof Ocpp201SequenceRejectedError ? 'PropertyConstraintViolation' : 'InternalError';
-          if((error instanceof InvalidMeterEvidenceError ||
+          if(!(error instanceof LateStartReconciliationError) &&
+              (error instanceof InvalidMeterEvidenceError ||
+              error instanceof UnmatchedTransactionEvidenceError &&
+                frame.action==='MeterValues' ||
               error instanceof OcppLifecycleRejectedError) &&
               ['MeterValues','TransactionEvent','StopTransaction','StartTransaction']
                 .includes(frame.action)){
             try{
               await this.devices.recordTransaction(identity,frame.action,frame.messageId,
                 frame.payload,false,{callError:{code,
-                  description:'Request could not be processed'}},'REJECTED');
+                  description:'Request could not be processed'},
+                  diagnosticReason:error instanceof UnmatchedTransactionEvidenceError?
+                    'TRANSACTION_EVIDENCE_UNMATCHED':
+                    error instanceof InvalidMeterEvidenceError?
+                      'INVALID_METER_EVIDENCE':'LIFECYCLE_REJECTED'},'REJECTED');
             }catch{
               this.logger.error({message:'Rejected transaction evidence audit failed',...charger,
                 ocppMessageId:diagnosticId(frame.messageId),
@@ -612,6 +627,30 @@ export class OcppGatewayService implements OnModuleDestroy {
     });
   }
 
+  private async discoverConnectionTimeout(identity:AuthenticatedCharger,
+    ws:WebSocket):Promise<void>{
+    if(this.connections.get(identity.id)!==ws || ws.readyState!==WebSocket.OPEN)return;
+    const action=identity.version==='1.6J'?'GetConfiguration':'GetVariables';
+    const payload=identity.version==='1.6J'?
+      {key:['ConnectionTimeOut']}:
+      {getVariableData:[{component:{name:'TxCtrlr'},
+        variable:{name:'EVConnectionTimeout'},attributeType:'Actual'}]};
+    try{
+      const response=await this.commands.sendCommand(identity.id,identity.version,
+        action,payload,10_000);
+      const seconds=reportedConnectionTimeout(identity.version,response);
+      if(seconds===null || this.connections.get(identity.id)!==ws)return;
+      await this.devices.recordConnectionTimeout(identity.id,
+        {seconds,verifiedAt:new Date().toISOString()});
+      this.logger.log({message:'Charger connection timeout verified',
+        chargerId:identity.id,protocolVersion:identity.version,seconds});
+    }catch(error){
+      this.logger.warn({message:'Charger connection timeout unavailable',
+        chargerId:identity.id,protocolVersion:identity.version,
+        errorType:error instanceof Error?error.name:'UnknownError'});
+    }
+  }
+
   private async recoverPending201(identity:ChargerIdentity,transactionId:string):Promise<void>{
     for(const pending of await this.transactions.pending201(identity,transactionId)){
       try{
@@ -624,14 +663,14 @@ export class OcppGatewayService implements OnModuleDestroy {
               normalized.evseNumericId,normalized.connectorNumber);
           const response=pending.tokenHash ?
             {idTokenInfo:{status:approved?'Accepted':'Invalid'}}:{};
-          if(normalized.samples.length)await this.transactions.recordMeterEvidence(identity,
+          if(normalized.samples.length||normalized.telemetry.length)await this.transactions.recordMeterEvidence(identity,
             pending.messageId,'TransactionEvent',frame,{
               protocolTransactionId:normalized.transactionId,
               ...(normalized.connectorNumber!==undefined?
                 {connectorNumber:normalized.connectorNumber}:{}),
               ...(normalized.evseNumericId!==undefined?
                 {evseNumericId:normalized.evseNumericId}:{}),
-              samples:normalized.samples,
+              samples:normalized.samples,telemetry:normalized.telemetry,
             },true,response);
           else await this.transactions.recordUnmetered201(identity,pending.messageId,frame,
             normalized.transactionId,normalized.evseNumericId,normalized.connectorNumber,true,response);

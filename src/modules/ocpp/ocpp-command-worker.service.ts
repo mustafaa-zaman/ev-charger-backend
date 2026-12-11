@@ -6,6 +6,7 @@ import { ReservationsService } from '../reservations/reservations.service.js';
 import { OcppOperationsService } from './ocpp-operations.service.js';
 import { OcppConnectionLeaseService } from './ocpp-connection-lease.service.js';
 import { OcppGatewayService } from './ocpp-gateway.service.js';
+import { OcppPendingStartService } from './ocpp-pending-start.service.js';
 
 // Opt-in to avoid multiple instances sending on a shared queue before
 // production-grade per-charger ownership and worker coordination is configured.
@@ -23,7 +24,8 @@ export class OcppCommandWorker implements OnModuleInit, OnModuleDestroy {
     private readonly operations: OcppOperationsService,
     private readonly leases: OcppConnectionLeaseService,
     private readonly gateway: OcppGatewayService,
-    private readonly reservations: ReservationsService) {}
+    private readonly reservations: ReservationsService,
+    private readonly pendingStarts: OcppPendingStartService) {}
 
   async onModuleInit(): Promise<void> {
     if (process.env.OCPP_COMMAND_WORKER_ENABLED !== 'true') return;
@@ -55,6 +57,12 @@ export class OcppCommandWorker implements OnModuleInit, OnModuleDestroy {
       await this.outbox.reconcileExpired();
       await this.sessions.reconcileRejected(40);
       await this.sessions.recoverNeverSent(40);
+      try {
+        await this.pendingStarts.recoverTimedOut(40);
+      } catch (error) {
+        this.logger.error({message:'Pending start recovery failed',
+          errorType:error instanceof Error?error.name:'UnknownError'});
+      }
       await this.outbox.drainLocalPending(16);
       await this.sessions.scan(40);
       await this.sessions.recoverMissingMeters(40);

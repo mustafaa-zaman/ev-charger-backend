@@ -1,3 +1,5 @@
+import type { VerifiedTelemetrySample } from '../ocpp/transaction-evidence.js';
+
 // Protocol-neutral boundary shared by the charging service, simulator and OCPP adapters.
 export interface ChargingPort {
   organizationId: string;
@@ -48,6 +50,7 @@ interface ChargerEvidenceBase {
   sequenceNumber?: number;
   protocolResponse?: Record<string,unknown>;
   protocolCallError?: string;
+  telemetry?: VerifiedTelemetrySample[];
 }
 
 export type ChargerEvidence =

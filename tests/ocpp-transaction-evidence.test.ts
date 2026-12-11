@@ -28,12 +28,48 @@ test('1.6 MeterValues selects only cumulative energy and retains transaction ide
   });
   assert.equal(event.transactionId, '42');
   assert.deepEqual(event.samples.map((v) => v.meterWh.toString()), ['1250']);
+  assert.deepEqual(event.telemetry.map(v=>[v.measurand,v.value.toString(),v.unit]),
+    [['Power.Active.Import','20','W']]);
   assert.equal(normalizeMeterValues16({connectorId:0,meterValue:[]}).connectorNumber,0);
   assert.equal(normalizeMeterValues16({connectorId:1,meterValue:[]}).transactionId,undefined);
   assert.throws(() => normalizeMeterValues16({ connectorId: -1, meterValue: [] }),
     InvalidMeterEvidenceError);
   assert.throws(() => normalizeMeterValues16({ connectorId: 1,transactionId:0,meterValue: [] }),
     InvalidMeterEvidenceError);
+});
+
+test('electrical telemetry is unit-normalized and rejects unverified units',()=>{
+  const event=normalizeMeterValues16({connectorId:1,meterValue:[{timestamp:'2026-11-23T00:00:00Z',
+    sampledValue:[{value:'7.2',measurand:'Power.Active.Import',unit:'kW'},
+      {value:'230',measurand:'Voltage',unit:'V'},{value:'31.3',measurand:'Current.Import',unit:'A'}]}]});
+  assert.deepEqual(event.telemetry.map(v=>v.value.toString()),['7200','230','31.3']);
+  const invalidOptional=normalizeMeterValues16({connectorId:1,meterValue:[{timestamp:'2026-11-23T00:00:00Z',
+    sampledValue:[{value:'not-a-number',measurand:'Power.Active.Import',unit:'W'},
+      {value:'100',measurand:'Energy.Active.Import.Register',unit:'Wh'}]}]});
+  assert.deepEqual(invalidOptional.telemetry,[]);
+  assert.equal(invalidOptional.samples[0]!.meterWh.toString(),'100');
+  const ended=normalizeTransactionEvent201({eventType:'Ended',timestamp:'2026-11-23T00:00:00Z',
+    triggerReason:'EVDeparted',seqNo:1,transactionInfo:{transactionId:'ended-invalid-telemetry'},
+    meterValue:[{timestamp:'2026-11-23T00:00:00Z',sampledValue:[
+      {value:7,measurand:'Power.Active.Import',unitOfMeasure:{unit:'W',multiplier:99}},
+      {value:100,measurand:'Energy.Active.Import.Register',unitOfMeasure:{unit:'Wh',multiplier:0}},
+    ]}]});
+  assert.equal(ended.samples[0]!.meterWh.toString(),'100');
+  assert.deepEqual(ended.telemetry,[]);
+  const two=normalizeMeterValues201({evseId:1,meterValue:[{timestamp:'2026-11-23T00:00:00Z',
+    sampledValue:[{value:7.2,measurand:'Power.Active.Import',unitOfMeasure:{unit:'kW'}}]}]});
+  assert.equal(two.telemetry[0]!.value.toString(),'7200');
+});
+
+test('2.0.1 applies unit scale and multiplier independently for electrical telemetry',()=>{
+  const kw=normalizeMeterValues201({evseId:1,meterValue:[{timestamp:'2026-11-23T00:00:00Z',
+    sampledValue:[{value:7,measurand:'Power.Active.Import',
+      unitOfMeasure:{unit:'kW',multiplier:0}}]}]});
+  const watts=normalizeMeterValues201({evseId:1,meterValue:[{timestamp:'2026-11-23T00:00:00Z',
+    sampledValue:[{value:7,measurand:'Power.Active.Import',
+      unitOfMeasure:{unit:'W',multiplier:3}}]}]});
+  assert.equal(kw.telemetry[0]!.value.toString(),'7000');
+  assert.equal(watts.telemetry[0]!.value.toString(),'7000');
 });
 
 test('2.0.1 energy multipliers normalize to exact whole Wh within storage bounds',()=>{

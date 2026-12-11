@@ -99,6 +99,24 @@ try {
       backlog.oldestReconciliationPendingAgeSeconds>=3500,
       JSON.stringify(backlog));
     await owner.query('DELETE FROM outbox_events WHERE id=$1',[backlogFixture]);
+    const alertSession=randomUUID(), physicalAlert=randomUUID(), meterAlert=randomUUID(),
+      billingAlert=randomUUID();
+    await owner.query(`INSERT INTO outbox_events(id,aggregate_type,aggregate_id,
+      event_type,payload,occurred_at) VALUES
+      ($1,'CHARGING_SESSION',$3,'CHARGING_RECONCILIATION_REQUIRED','{}',now()),
+      ($2,'CHARGING_SESSION',$3,'CHARGING_METER_RECONCILIATION_REQUIRED','{}',now()),
+      ($4,'CHARGING_SESSION',$3,'CHARGING_RECONCILIATION_REQUIRED',
+        '{"reason":"INVOICE_UNRESOLVED"}',now())`,
+    [physicalAlert,meterAlert,alertSession,billingAlert]);
+    assert.equal((await operations.snapshot()).reconciliationBacklog,3);
+    await owner.query(`INSERT INTO outbox_events(id,aggregate_type,aggregate_id,
+      event_type,payload,occurred_at) VALUES
+      ($1,'CHARGING_SESSION',$2,'CHARGING_RECONCILIATION_RESOLVED',
+        jsonb_build_object('alertId',$3::text),now())`,
+    [randomUUID(),alertSession,physicalAlert]);
+    assert.equal((await operations.snapshot()).reconciliationBacklog,2);
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM outbox_events
+      WHERE id IN ($1,$2,$3)`,[physicalAlert,meterAlert,billingAlert])).rows[0].n,3);
     const { Ocpp201SequenceService, Ocpp201SequenceRejectedError } =
       await import('../dist/modules/ocpp/ocpp201-sequence.service.js');
     const sequences=new Ocpp201SequenceService(prisma);

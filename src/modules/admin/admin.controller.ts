@@ -5,6 +5,8 @@ import type { AuthenticatedRequest } from '../auth/access.guard.js';
 import { AdminListQueryDto, AdminOrganizationStatusDto, AdminReviewStatusDto,
   AdminStationStatusDto, AdminReservationPolicyDto, AdminSupportMessageDto, AdminTicketStatusDto,
   AdminUserStatusDto } from './admin.dto.js';
+import { AdminPendingStartResolutionDto } from './admin.dto.js';
+import { OcppPendingStartService } from '../ocpp/ocpp-pending-start.service.js';
 import { AdminReadService } from './admin-read.service.js';
 import { AdminActionsService } from './admin-actions.service.js';
 import { AdminAccessGuard } from './admin-access.guard.js';
@@ -26,7 +28,8 @@ import { AdminOrganizationCreateDto, AdminOrganizationSettingsDto,
 export class AdminController {
   constructor(private readonly reads: AdminReadService,
     private readonly actions: AdminActionsService,
-    private readonly configuration: AdminConfigurationService) {}
+    private readonly configuration: AdminConfigurationService,
+    private readonly pendingStarts: OcppPendingStartService) {}
   private actor(request: AuthenticatedRequest) { return request.auth!.userId; }
 
   @Get('dashboard') @ApiOperation({ summary: 'Actual platform dashboard counts and recent sessions' })
@@ -258,6 +261,14 @@ export class AdminController {
   @Get('charging/sessions') @ResponseMessage('Records fetched successfully')
   chargingSessions(@Req() r: AuthenticatedRequest, @Query() q: AdminListQueryDto) { return this.reads.chargingSessions(this.actor(r), q); }
   @Get('charging/sessions/:id') chargingSession(@Req() r: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) { return this.reads.chargingSession(this.actor(r), id); }
+  @Post('charging/sessions/:id/reconcile-pending-start')
+  @ApiOperation({summary:'Resolve an uncertain unstarted command after independently verifying charger-side no-transaction evidence'})
+  reconcilePendingStart(@Req() r:AuthenticatedRequest,
+    @Param('id',ParseUUIDPipe) id:string,
+    @Body() body:AdminPendingStartResolutionDto){
+    return this.pendingStarts.operatorResolve(this.actor(r),id,
+      body.evidenceReference,new Date(body.observedAt));
+  }
 
   @Get('payments') @ResponseMessage('Records fetched successfully')
   payments(@Req() r: AuthenticatedRequest, @Query() q: AdminListQueryDto) { return this.reads.payments(this.actor(r), q); }

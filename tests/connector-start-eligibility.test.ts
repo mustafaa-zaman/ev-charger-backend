@@ -3,13 +3,14 @@ import { test } from 'node:test';
 import { connectorStartEligible } from '../src/modules/ocpp/connector-start-eligibility.js';
 
 const now=new Date();
-const port={id:'port',charging_device_id:'device',connector_number:1,
+const port={id:'port',evse_id:'evse',charging_device_id:'device',connector_number:1,
   current_status:'AVAILABLE',last_status_at:now,
   evse:{evse_numeric_id:1,status:'AVAILABLE'}};
 function tx(controller='AVAILABLE',receivedAt=now,accepted=true) {
   let calls=0;
-  return {$queryRaw:async()=>++calls%2===1?
-    (accepted?[{created_at:receivedAt}]:[]):[{status:controller}]} as never;
+  return {chargerEvent:{findFirst:async()=>null},
+    $queryRaw:async()=>++calls%2===1?
+      (accepted?[{created_at:receivedAt}]:[]):[{status:controller}]} as never;
 }
 
 test('1.6J allows fresh cable-first evidence but controller faults veto starts',async()=>{
@@ -48,6 +49,21 @@ test('reservation and busy-state protections remain strict',async()=>{
     '1.6J',true,new Date(now.getTime()-1000)),false);
 });
 
+test('unresolved late physical start incident vetoes another admission',async()=>{
+  const database={...tx(),chargerEvent:{findFirst:async()=>({id:'incident'})}} as never;
+  assert.equal(await connectorStartEligible(database,port,'1.6J',false,
+    new Date(now.getTime()-1000)),false);
+});
+
+test('unresolved late physical start incident fences sibling connectors on the EVSE',async()=>{
+  const database={...tx(),chargerEvent:{findFirst:async(options:{where:{OR?:unknown[]}})=>{
+    assert.equal(options.where.OR?.length,2);
+    return {id:'incident'};
+  }}} as never;
+  assert.equal(await connectorStartEligible(database,{...port,id:'sibling-port'},'1.6J',false,
+    new Date(now.getTime()-1000)),false);
+});
+
 test('server receipt proves current connection despite charger clock lag',async()=>{
   const connected=new Date(now.getTime()-30_000);
   const skewed={...port,last_status_at:new Date(now.getTime()-4*60_000)};
@@ -62,7 +78,8 @@ test('server receipt proves current connection despite charger clock lag',async(
 
 test('one controller query serves multiple ports on the same charger',async()=>{
   let controllerQueries=0;
-  const database={$queryRaw:async(strings:TemplateStringsArray)=>{
+  const database={chargerEvent:{findFirst:async()=>null},
+    $queryRaw:async(strings:TemplateStringsArray)=>{
     if(strings.join('').includes('ControllerStatus')){
       controllerQueries++;
       return [{status:'AVAILABLE'}];

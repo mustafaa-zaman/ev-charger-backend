@@ -137,6 +137,7 @@ const { StationListQueryDto } = await import('../dist/modules/stations/stations.
 const { ReservationsService } = await import('../dist/modules/reservations/reservations.service.js');
 const { OcppCustomerStartService } = await import('../dist/modules/ocpp/ocpp-customer-start.service.js');
 const { OcppCustomerStopService } = await import('../dist/modules/ocpp/ocpp-customer-stop.service.js');
+const { OcppPendingStartService } = await import('../dist/modules/ocpp/ocpp-pending-start.service.js');
 const { OcppCommandOutbox } = await import('../dist/modules/ocpp/ocpp-command-outbox.service.js');
 const { OcppDeviceRepository } = await import('../dist/modules/ocpp/ocpp-device.repository.js');
 const module = await Test.createTestingModule({ imports: [AppModule] }).compile();
@@ -146,6 +147,7 @@ app.get(OcppGatewayService).attach(app.getHttpServer());
 await app.listen(0,'127.0.0.1');
 const url = (await app.getUrl()).replace(/^http/, 'ws');
 let appClosed = false;
+const configQueriesSeen=new WeakMap<WebSocket,number>();
 
 function connect(name: string, protocol: string, secret = fixtureSecret) {
   const authorization = 'Basic ' + Buffer.from(`${name}:${secret}`).toString('base64');
@@ -154,12 +156,43 @@ function connect(name: string, protocol: string, secret = fixtureSecret) {
 }
 async function opened(ws: WebSocket): Promise<WebSocket> {
   await once(ws,'open');
+  ws.on('message',(raw:WebSocket.RawData)=>{
+    const incoming=JSON.parse(raw.toString()) as unknown[];
+    if(incoming[0]!==2 || typeof incoming[1]!=='string')return;
+    const action=incoming[2];
+    if(action!=='GetConfiguration' && action!=='GetVariables')return;
+    configQueriesSeen.set(ws,(configQueriesSeen.get(ws)??0)+1);
+    const response=action==='GetConfiguration'?
+      {configurationKey:[{key:'ConnectionTimeOut',readonly:true,value:'45'}]}:
+      {getVariableResult:[{attributeStatus:'Accepted',attributeValue:'45',
+        component:{name:'TxCtrlr'},variable:{name:'EVConnectionTimeout'}}]};
+    ws.send(JSON.stringify([3,incoming[1],response]));
+  });
   return ws;
 }
 async function exchange(ws: WebSocket, frame: unknown): Promise<unknown[]> {
-  const reply = once(ws,'message',{signal:AbortSignal.timeout(15_000)});
+  const outgoing=frame as unknown[];
+  const reply=new Promise<unknown[]>((resolve,reject)=>{
+    const timer=setTimeout(()=>{
+      ws.off('message',receive);
+      ws.off('close',closed);
+      reject(new Error(`OCPP simulator response timeout: ${String(outgoing[1])}`));
+    },15_000);
+    const closed=(code:number)=>{
+      clearTimeout(timer);ws.off('message',receive);
+      reject(new Error(`OCPP simulator socket closed during ${String(outgoing[1])}: ${code}`));
+    };
+    const receive=(raw:WebSocket.RawData)=>{
+      const incoming=JSON.parse(raw.toString()) as unknown[];
+      if(incoming[0]===2)return;
+      if(incoming[1]!==outgoing[1])return;
+      clearTimeout(timer);ws.off('message',receive);ws.off('close',closed);resolve(incoming);
+    };
+    ws.on('message',receive);
+    ws.on('close',closed);
+  });
   ws.send(JSON.stringify(frame));
-  return JSON.parse((await reply)[0].toString());
+  return reply;
 }
 async function rejected(ws: WebSocket, status: number) {
   await assert.rejects(opened(ws), new RegExp(`Unexpected server response: ${status}`));
@@ -224,9 +257,26 @@ try {
         {chargingStation:{vendorName:'Fixture',model:'Dynamic'},reason:'PowerUp'}];
     assert.equal((await exchange(dynamic,boot))[0],3);
     assert.equal((await exchange(dynamic,[2,`fresh-heart-${version}`,'Heartbeat',{}]))[0],3);
+    for(let attempt=0;attempt<200;attempt++){
+      const verified=(await owner.query(`SELECT vendor_configuration->'ocppConnectionTimeout'
+        ->>'seconds' AS seconds FROM charging_devices WHERE id=$1`,
+      [registered.id])).rows[0].seconds;
+      if(verified==='45')break;
+      if(attempt===199)throw new Error(`Charger timeout setting was not recorded; queries=${configQueriesSeen.get(dynamic)??0}`);
+      await new Promise(resolve=>setTimeout(resolve,50));
+    }
     const status=(port:number,state:string,stamp:string)=>version==='1.6J'
       ? {connectorId:port,errorCode:'NoError',status:state,timestamp:stamp}
       : {evseId:1,connectorId:port,connectorStatus:state,timestamp:stamp};
+    const refreshAvailable=async(messageId:string)=>{
+      await new Promise(resolve=>setTimeout(resolve,5));
+      assert.equal((await exchange(dynamic,[2,`${messageId}-transition`,
+        'StatusNotification',status(2,version==='1.6J'?'Preparing':'Occupied',
+          new Date().toISOString())]))[0],3);
+      await new Promise(resolve=>setTimeout(resolve,5));
+      assert.equal((await exchange(dynamic,[2,messageId,'StatusNotification',
+        status(2,'Available',new Date().toISOString())]))[0],3);
+    };
     const stamp=(offset:number)=>new Date(Date.now()+offset).toISOString();
     assert.equal((await exchange(dynamic,[2,`fresh-available-${version}`,'StatusNotification',
       status(1,'Available',stamp(0))]))[0],3);
@@ -277,13 +327,11 @@ try {
       assert.ok(publiclyReported?.evses.every(evse=>evse.connectors.every(
         connector=>connector.status==='UNKNOWN')));
       const eligible=()=>app.get(PrismaService).withPlatformTransaction(async tx=>{
-        const [port,device]=await Promise.all([
-          tx.connector.findUniqueOrThrow({where:{id:secondConnector.id},select:{
+        const port=await tx.connector.findUniqueOrThrow({where:{id:secondConnector.id},select:{
             id:true,charging_device_id:true,connector_number:true,current_status:true,
-            last_status_at:true,evse:{select:{evse_numeric_id:true,status:true}}}}),
-          tx.chargingDevice.findUniqueOrThrow({where:{id:registered.id},
-            select:{last_connected_at:true}}),
-        ]);
+            last_status_at:true,evse:{select:{evse_numeric_id:true,status:true}}}});
+        const device=await tx.chargingDevice.findUniqueOrThrow({where:{id:registered.id},
+            select:{last_connected_at:true}});
         return connectorStartEligible(tx,port,version,false,device.last_connected_at);
       });
       assert.equal(await eligible(),false);
@@ -346,6 +394,17 @@ try {
     assert.equal(startCall[2],version==='1.6J'?'RemoteStartTransaction':'RequestStartTransaction');
     dynamic.send(JSON.stringify([3,startCall[1],{status:'Accepted'}]));
     await dispatchStart;
+    const pending=app.get(OcppPendingStartService);
+    const cancellation=await pending.cancelCustomer(customer,started.sessionId);
+    assert.equal(cancellation.status,'CANCELLATION_PENDING');
+    assert.equal((await pending.cancelCustomer(customer,started.sessionId)).status,
+      'CANCELLATION_PENDING');
+    const pendingView=await app.get(ChargingService).get(customer,started.sessionId);
+    assert.equal(pendingView.cancellationStatus,'PENDING');
+    assert.ok(pendingView.pendingStartDeadline instanceof Date);
+    assert.equal(await pending.recoverTimedOut(),0);
+    assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
+      [started.sessionId])).rows[0].status,'START_REQUESTED');
     const transactionId=`fresh-${version}-${fixture}`;
     let protocolTransactionId:string;
     if(version==='1.6J'){
@@ -379,6 +438,8 @@ try {
     }
     assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
       [started.sessionId])).rows[0].status,'CHARGING');
+    await assert.rejects(pending.cancelCustomer(customer,started.sessionId),
+      {code:'CANCEL_NOT_PENDING'});
     assert.equal((await owner.query('SELECT status FROM evses WHERE id=$1',
       [freshEvse.id])).rows[0].status,'CHARGING');
     assert.ok((await owner.query(`SELECT count(*)::int AS n FROM meter_values
@@ -627,11 +688,42 @@ try {
     assert.equal(ended[0],3);
     assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
       [started.sessionId])).rows[0].status,'COMPLETED');
+    await app.get(AdminActionsService).organizationStatus(adminId,organization,'ACTIVE');
+    if(version==='1.6J'){
+      const beforeLate=(await owner.query(`SELECT count(*)::int AS n FROM meter_values
+        WHERE charging_session_id=$1`,[started.sessionId])).rows[0].n;
+      assert.equal((await exchange(dynamic,[2,'fresh-poststop-meter-16','MeterValues',{
+        connectorId:2,transactionId:Number(protocolTransactionId),
+        meterValue:[{timestamp:new Date().toISOString(),
+          sampledValue:[{value:'1600',unit:'Wh'}]}],
+      }]))[0],3);
+      const late=(await owner.query(`SELECT processing_status,
+        payload->>'classification' AS classification FROM charger_events
+        WHERE charging_device_id=$1 AND message_id='fresh-poststop-meter-16'`,
+      [registered.id])).rows[0];
+      assert.deepEqual(late,{processing_status:'PROCESSED',
+        classification:'POST_STOP_TELEMETRY'});
+      assert.equal((await owner.query(`SELECT count(*)::int AS n FROM meter_values
+        WHERE charging_session_id=$1`,[started.sessionId])).rows[0].n,beforeLate);
+      assert.equal((await owner.query('SELECT energy_kwh::text AS energy FROM charging_sessions WHERE id=$1',
+        [started.sessionId])).rows[0].energy,'1.500000');
+      assert.equal((await exchange(dynamic,[2,'fresh-unmatched-meter-16','MeterValues',{
+        connectorId:2,transactionId:999999,
+        meterValue:[{timestamp:new Date().toISOString(),
+          sampledValue:[{value:'1600',unit:'Wh'}]}],
+      }]))[2],'PropertyConstraintViolation');
+    }
     assert.equal((await owner.query('SELECT status FROM evses WHERE id=$1',
       [freshEvse.id])).rows[0].status,'FINISHING');
-    await app.get(AdminActionsService).organizationStatus(adminId,organization,'ACTIVE');
+    const finishedAt=stamp(6000);
+    if(version==='1.6J'){
+      assert.equal((await exchange(dynamic,[2,'fresh-finishing-16',
+        'StatusNotification',status(2,'Finishing',finishedAt)]))[0],3);
+      assert.equal((await owner.query('SELECT status FROM evses WHERE id=$1',
+        [freshEvse.id])).rows[0].status,'FINISHING');
+    }
     assert.equal((await exchange(dynamic,[2,`fresh-poststop-${version}`,
-      'StatusNotification',status(2,'Available',stamp(6000))]))[0],3);
+      'StatusNotification',status(2,'Available',finishedAt)]))[0],3);
     assert.equal((await owner.query('SELECT status FROM evses WHERE id=$1',
       [freshEvse.id])).rows[0].status,'AVAILABLE');
     // Suspend final hardware eligibility after the outbox claim but before
@@ -640,6 +732,228 @@ try {
       [secondConnector.id])).rows[0].last_status_at as Date;
     await new Promise(resolve=>setTimeout(resolve,
       Math.max(0,dispatchStatus.getTime()-Date.now()+5)));
+    const timedStart=await app.get(OcppCustomerStartService).requestStart(customer,{
+      connectorId:secondConnector.id,
+      idempotencyKey:`timeout-${version.replaceAll('.','')}-${fixture}`});
+    const timedCall=once(dynamic,'message');
+    const timedDispatch=app.get(OcppCommandOutbox).dispatch(timedStart.commandId);
+    const timedFrame=JSON.parse((await timedCall)[0].toString()) as unknown[];
+    assert.equal(timedFrame[2],version==='1.6J'?
+      'RemoteStartTransaction':'RequestStartTransaction');
+    dynamic.send(JSON.stringify([3,timedFrame[1],{status:'Accepted'}]));
+    await timedDispatch;
+    // Shorten only this disposable command's snapshotted charger timeout.
+    // Preserve its real dispatch and connection timing, then wait for expiry.
+    await owner.query(`UPDATE charger_commands SET command_payload=jsonb_set(
+      command_payload,'{connectionTimeoutSeconds}','1'::jsonb)
+      WHERE id=$1`,[timedStart.commandId]);
+    await owner.query(`UPDATE charging_devices SET vendor_configuration=jsonb_set(
+      vendor_configuration,'{ocppConnectionTimeout,seconds}','1'::jsonb)
+      WHERE id=$1`,[registered.id]);
+    const timedAcknowledgedAt=(await owner.query(`SELECT acknowledged_at
+      FROM charger_commands WHERE id=$1`,
+    [timedStart.commandId])).rows[0].acknowledged_at as Date;
+    await new Promise(resolve=>setTimeout(resolve,
+      Math.max(0,timedAcknowledgedAt.getTime()+1_000-Date.now()+100)));
+    await owner.query(`INSERT INTO outbox_events(id,aggregate_type,aggregate_id,
+      event_type,payload,occurred_at) VALUES($1,'CHARGING_SESSION',$2,
+      'CHARGING_RECONCILIATION_REQUIRED','{}',$3)`,
+    [randomUUID(),timedStart.sessionId,new Date()]);
+    assert.equal((await exchange(dynamic,[2,`timeout-available-${version}`,
+      'StatusNotification',status(2,'Available',new Date().toISOString())]))[0],3);
+    assert.equal(await app.get(OcppPendingStartService).recoverTimedOut(),1);
+    assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
+      [timedStart.sessionId])).rows[0].status,'FAILED');
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM charging_session_events
+      WHERE charging_session_id=$1 AND event_type='TRANSACTION_STARTED'`,
+      [timedStart.sessionId])).rows[0].n,0);
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM outbox_events
+      WHERE aggregate_id=$1 AND event_type='CHARGING_RECONCILIATION_RESOLVED'`,
+      [timedStart.sessionId])).rows[0].n,1);
+
+    const failedObservedAt=new Date();
+    await new Promise(resolve=>setTimeout(resolve,5));
+    assert.equal((await exchange(dynamic,[2,`failed-reconcile-available-${version}`,
+      'StatusNotification',status(2,'Available',new Date().toISOString())]))[0],3);
+    await owner.query(`INSERT INTO charger_events(id,organization_id,charging_device_id,
+      protocol_version,action,message_id,direction,payload,received_at,processing_status,error)
+      VALUES($1,$2,$3,$4,'LateStartIncident',$5,'IN',jsonb_build_object(
+        'sessionId',$6::uuid,'connectorId',$7::uuid,'evseId',$8::uuid),$9,'PENDING',
+        'LATE_PHYSICAL_START_UNRESOLVED')`,
+      [randomUUID(),organization,registered.id,version,
+        `failed-late-${version}`,timedStart.sessionId,secondConnector.id,
+        freshEvse.id,new Date()]);
+    await owner.query(`INSERT INTO outbox_events(id,aggregate_type,aggregate_id,event_type,
+      payload,occurred_at) VALUES($1,'CHARGING_SESSION',$2,
+      'CHARGING_RECONCILIATION_REQUIRED','{}',$3)`,
+    [randomUUID(),timedStart.sessionId,new Date()]);
+    await assert.rejects(pending.operatorResolve(adminId,timedStart.sessionId,
+      'fixture-failed-late-start-no-transaction',failedObservedAt),
+      {code:'RECOVERY_NOT_VERIFIED'});
+    await refreshAvailable(`failed-reconcile-fresh-available-${version}`);
+    assert.equal((await pending.operatorResolve(adminId,timedStart.sessionId,
+      'fixture-failed-late-start-no-transaction-fresh',failedObservedAt)).status,'FAILED');
+    assert.equal((await owner.query(`SELECT processing_status FROM charger_events
+      WHERE message_id=$1`,[`failed-late-${version}`])).rows[0].processing_status,'PROCESSED');
+    const operatorStart=await app.get(OcppCustomerStartService).requestStart(customer,{
+      connectorId:secondConnector.id,
+      idempotencyKey:`operator-${version.replaceAll('.','')}-${fixture}`});
+    const operatorCall=once(dynamic,'message');
+    const operatorDispatch=app.get(OcppCommandOutbox).dispatch(operatorStart.commandId);
+    const operatorFrame=JSON.parse((await operatorCall)[0].toString()) as unknown[];
+    dynamic.send(JSON.stringify([3,operatorFrame[1],{status:'Accepted'}]));
+    await operatorDispatch;
+    const observedAt=new Date();
+    await assert.rejects(app.get(OcppPendingStartService).operatorResolve(
+      adminId,operatorStart.sessionId,'fixture-charger-screen-no-transaction',
+      observedAt),{code:'RECOVERY_NOT_VERIFIED'});
+    assert.equal((await exchange(dynamic,[2,`operator-available-${version}`,
+      'StatusNotification',status(2,'Available',new Date().toISOString())]))[0],3);
+    assert.equal((await app.get(OcppPendingStartService).operatorResolve(
+      adminId,operatorStart.sessionId,'fixture-charger-screen-no-transaction',
+      observedAt)).status,'CANCELLED');
+    const lateCommand=operatorFrame[3] as Record<string,unknown>;
+    const lateTransactionId=`late-${version}-${fixture}`;
+    const latePayload=version==='1.6J'?{
+      connectorId:2,idTag:lateCommand.idTag,meterStart:0,
+      timestamp:new Date().toISOString()}: {
+      eventType:'Started',timestamp:new Date().toISOString(),
+      triggerReason:'RemoteStart',seqNo:0,
+      transactionInfo:{transactionId:lateTransactionId,
+        remoteStartId:lateCommand.remoteStartId},
+      evse:{id:1,connectorId:2},idToken:lateCommand.idToken,
+      meterValue:[{timestamp:new Date().toISOString(),
+        sampledValue:[{value:0,context:'Transaction.Begin'}]}],
+    };
+    const contender=await app.get(OcppCustomerStartService).requestStart(customer,{
+      connectorId:secondConnector.id,
+      idempotencyKey:`late-contender-${version.replaceAll('.','')}-${fixture}`});
+    assert.equal((await exchange(dynamic,[2,`late-conflict-${version}`,
+      version==='1.6J'?'StartTransaction':'TransactionEvent',latePayload]))[2],
+    'PropertyConstraintViolation');
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM charger_events
+      WHERE charging_device_id=$1 AND action='LateStartIncident'
+        AND processing_status='PENDING'`,[registered.id])).rows[0].n,1);
+    const incidentPayload=(await owner.query(`SELECT payload FROM charger_events
+      WHERE charging_device_id=$1 AND action='LateStartIncident'
+        AND processing_status='PENDING' ORDER BY received_at DESC LIMIT 1`,
+    [registered.id])).rows[0].payload;
+    const rawToken=version==='1.6J'?lateCommand.idTag:
+      (lateCommand.idToken as {idToken:string}).idToken;
+    assert.equal(JSON.stringify(incidentPayload).includes(String(rawToken)),false);
+    assert.equal((await pending.cancelCustomer(customer,contender.sessionId)).status,
+      'CANCELLED');
+    assert.equal((await app.get(ChargingService).resolveQr(customer,issued.code)).canStart,
+      false);
+    const incidentObservedAt=new Date();
+    await refreshAvailable(`late-incident-available-${version}`);
+    assert.equal((await pending.operatorResolve(adminId,operatorStart.sessionId,
+      'fixture-late-incident-no-transaction',incidentObservedAt)).status,'CANCELLED');
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM charger_events
+      WHERE charging_device_id=$1 AND action='LateStartIncident'
+        AND processing_status='PENDING'`,[registered.id])).rows[0].n,0);
+    // A newer unresolved incident cannot be cleared by the Available frame
+    // that preceded it; only a fresh server-received frame may resolve it.
+    const historicalIncidentObservedAt=new Date();
+    await owner.query(`INSERT INTO charger_events(id,organization_id,charging_device_id,
+      protocol_version,action,message_id,direction,payload,received_at,processing_status,error)
+      VALUES($1,$2,$3,$4,'LateStartIncident',$5,'IN',jsonb_build_object(
+        'sessionId',$6::uuid,'connectorId',$7::uuid,'evseId',$8::uuid),$9,'PENDING',
+        'LATE_PHYSICAL_START_UNRESOLVED')`,
+      [randomUUID(),organization,registered.id,version,
+        `late-historical-${version}`,operatorStart.sessionId,secondConnector.id,
+        freshEvse.id,new Date()]);
+    await owner.query(`INSERT INTO outbox_events(id,aggregate_type,aggregate_id,event_type,
+      payload,occurred_at) VALUES($1,'CHARGING_SESSION',$2,
+      'CHARGING_RECONCILIATION_REQUIRED','{}',$3)`,
+    [randomUUID(),operatorStart.sessionId,new Date()]);
+    await assert.rejects(pending.operatorResolve(adminId,operatorStart.sessionId,
+      'fixture-historical-available',historicalIncidentObservedAt),
+      {code:'RECOVERY_NOT_VERIFIED'});
+    await refreshAvailable(`late-historical-fresh-${version}`);
+    assert.equal((await pending.operatorResolve(adminId,operatorStart.sessionId,
+      'fixture-historical-available-fresh',historicalIncidentObservedAt)).status,'CANCELLED');
+    const lateStart=version==='1.6J'?
+      await exchange(dynamic,[2,`late-cancelled-start-${version}`,'StartTransaction',{
+        ...latePayload,timestamp:new Date().toISOString()}]):
+      await exchange(dynamic,[2,`late-cancelled-start-${version}`,'TransactionEvent',{
+        ...latePayload,timestamp:new Date().toISOString(),
+      }]);
+    assert.equal(lateStart[0],4);
+    assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
+      [operatorStart.sessionId])).rows[0].status,'CANCELLED');
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM charger_events
+      WHERE charging_device_id=$1 AND action='LateStartIncident'
+        AND processing_status='PENDING'`,[registered.id])).rows[0].n,1);
+    const newStartObservedAt=new Date();
+    await refreshAvailable(`late-new-start-available-${version}`);
+    await app.get(OcppPendingStartService).operatorResolve(adminId,operatorStart.sessionId,
+      'fixture-new-start-after-cancel-no-transaction',newStartObservedAt);
+    const bookedStart=await app.get(OcppCustomerStartService).requestStart(customer,{
+      connectorId:secondConnector.id,
+      idempotencyKey:`booked-late-${version.replaceAll('.','')}-${fixture}`});
+    const bookedReservation=randomUUID();
+    await owner.query(`INSERT INTO reservations(id,organization_id,user_id,station_id,
+      charging_device_id,evse_id,connector_id,reservation_code,status,starts_at,
+      ends_at,policy_snapshot,currency)
+      VALUES($1,$2,$3,$4,$5,$6,$7,$8,'CONFIRMED',now()-interval '1 minute',
+        now()+interval '1 hour','{}'::jsonb,'INR')`,
+    [bookedReservation,organization,customer,station,registered.id,
+      freshEvse.id,secondConnector.id,`booked-${version}-${fixture}`]);
+    await owner.query(`UPDATE charging_sessions SET reservation_id=$2 WHERE id=$1`,
+      [bookedStart.sessionId,bookedReservation]);
+    const bookedCall=once(dynamic,'message');
+    const bookedDispatch=app.get(OcppCommandOutbox).dispatch(bookedStart.commandId);
+    const bookedFrame=JSON.parse((await bookedCall)[0].toString()) as unknown[];
+    dynamic.send(JSON.stringify([3,bookedFrame[1],{status:'Accepted'}]));
+    await bookedDispatch;
+    assert.equal((await pending.cancelCustomer(customer,bookedStart.sessionId)).status,
+      'CANCELLATION_PENDING');
+    const bookedObservedAt=new Date();
+    await refreshAvailable(`booked-available-${version}`);
+    assert.equal((await pending.operatorResolve(adminId,bookedStart.sessionId,
+      'fixture-booked-no-transaction',bookedObservedAt)).status,'CANCELLED');
+    assert.equal((await owner.query(`SELECT t.status FROM charging_sessions s
+      JOIN charging_tokens t ON t.id=s.charging_token_id WHERE s.id=$1`,
+    [bookedStart.sessionId])).rows[0].status,'ACTIVE');
+    const bookedCommand=bookedFrame[3] as Record<string,unknown>;
+    const bookedLate=version==='1.6J'
+      ? {connectorId:2,idTag:bookedCommand.idTag,meterStart:0,
+          timestamp:new Date().toISOString()}
+      : {eventType:'Started',timestamp:new Date().toISOString(),
+          triggerReason:'RemoteStart',seqNo:0,
+          transactionInfo:{transactionId:`booked-late-${fixture}`,
+            remoteStartId:bookedCommand.remoteStartId},
+          evse:{id:1,connectorId:2},idToken:bookedCommand.idToken,
+          meterValue:[{timestamp:new Date().toISOString(),
+            sampledValue:[{value:0,context:'Transaction.Begin'}]}]};
+    assert.equal((await exchange(dynamic,[2,`booked-late-start-${version}`,
+      version==='1.6J'?'StartTransaction':'TransactionEvent',bookedLate]))[0],4);
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM charger_events
+      WHERE charging_device_id=$1 AND message_id=$2 AND action='LateStartIncident'
+        AND processing_status='PENDING'`,
+    [registered.id,`booked-late-start-${version}`])).rows[0].n,1);
+    assert.equal((await owner.query(`SELECT status FROM charging_sessions WHERE id=$1`,
+    [bookedStart.sessionId])).rows[0].status,'CANCELLED');
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM charging_session_events
+      WHERE charging_session_id=$1 AND event_type='TRANSACTION_STARTED'`,
+    [bookedStart.sessionId])).rows[0].n,0);
+    const bookedLateObservedAt=new Date();
+    await refreshAvailable(`booked-late-clear-${version}`);
+    await pending.operatorResolve(adminId,bookedStart.sessionId,
+      'fixture-booked-late-no-transaction',bookedLateObservedAt);
+    await owner.query("UPDATE reservations SET status='CANCELLED' WHERE id=$1",
+      [bookedReservation]);
+    const unsentStart=await app.get(OcppCustomerStartService).requestStart(customer,{
+      connectorId:secondConnector.id,
+      idempotencyKey:`cancel-unsent-${version.replaceAll('.','')}-${fixture}`});
+    assert.equal((await app.get(OcppPendingStartService).cancelCustomer(
+      customer,unsentStart.sessionId)).status,'CANCELLED');
+    assert.deepEqual((await owner.query(`SELECT status,error_code,sent_at
+      FROM charger_commands WHERE id=$1`,[unsentStart.commandId])).rows[0],{
+        status:'REJECTED',error_code:'CUSTOMER_CANCELLED_BEFORE_SEND',sent_at:null});
+    assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
+      [unsentStart.sessionId])).rows[0].status,'CANCELLED');
     const racingStart=await app.get(OcppCustomerStartService).requestStart(customer,{
       connectorId:secondConnector.id,
       idempotencyKey:`fault-race-${version==='1.6J'?'16':'201'}-${fixture}`});
@@ -767,6 +1081,93 @@ try {
     ]);
     assert.equal(rotations.filter(result=>result.status==='fulfilled').length,1);
     assert.equal(rotations.filter(result=>result.status==='rejected').length,1);
+    // Exercise the real recovery query with more than one worker batch. The
+    // first 41 candidates have stale timeout snapshots; the newest candidate
+    // has current timeout evidence and fresh Available evidence.
+    const queuePrefix=`recovery-queue-${version}-${fixture}`;
+    const timeoutConfig=(await owner.query(`SELECT vendor_configuration
+      FROM charging_devices WHERE id=$1`,[registered.id])).rows[0].vendor_configuration;
+    const timeoutEvidence=timeoutConfig?.ocppConnectionTimeout;
+    assert.ok(Number.isInteger(timeoutEvidence?.seconds)&&typeof timeoutEvidence?.verifiedAt==='string');
+    // A separate disposable charger keeps the 42-candidate batch from changing
+    // connector mapping on the live WebSocket fixture. Its audit rows remain
+    // intact until the disposable database is dropped.
+    const queueDevice=randomUUID();
+    await owner.query(`INSERT INTO charging_devices(id,organization_id,station_id,
+      protocol_version,charge_point_identity,connection_status,security_profile,
+      commissioned_at,last_connected_at,last_heartbeat_at,vendor_configuration)
+      SELECT $1,organization_id,station_id,protocol_version,$2,'CONNECTED',
+        security_profile,commissioned_at,$4::timestamptz,now(),
+        jsonb_set(vendor_configuration,'{ocppConnectionTimeout,seconds}','1'::jsonb)
+      FROM charging_devices WHERE id=$3`,[queueDevice,queuePrefix,registered.id,
+        timeoutEvidence.verifiedAt]);
+    const queueNewest=(await owner.query(`WITH seed AS (
+        SELECT i,gen_random_uuid() AS evse_id,gen_random_uuid() AS connector_id,
+          gen_random_uuid() AS session_id,gen_random_uuid() AS command_id
+        FROM generate_series(1,42) AS i
+      ), ins_e AS (
+        INSERT INTO evses(id,organization_id,station_id,charging_device_id,
+          evse_uid,evse_numeric_id,status)
+        SELECT evse_id,$1,$2,$3,$4||'-evse-'||i,i,'AVAILABLE' FROM seed
+        RETURNING id,evse_uid
+      ), ins_c AS (
+        INSERT INTO connectors(id,organization_id,station_id,charging_device_id,
+          evse_id,connector_number,connector_standard,power_type,current_status,last_status_at)
+        SELECT s.connector_id,$1,$2,$3,e.id,s.i,'IEC_62196_T2','AC_3_PHASE','AVAILABLE',
+          now()
+        FROM seed s JOIN ins_e e ON e.evse_uid=$4||'-evse-'||s.i
+        RETURNING id,evse_id,connector_number,last_status_at
+      ), ins_h AS (
+        INSERT INTO connector_status_history(id,organization_id,connector_id,status,source,
+          recorded_at,created_at)
+        SELECT gen_random_uuid(),$1,c.id,'AVAILABLE','OCPP',c.last_status_at,c.last_status_at
+        FROM ins_c c
+      ), ins_s AS (
+        INSERT INTO charging_sessions(id,organization_id,user_id,station_id,
+          charging_device_id,evse_id,connector_id,status,start_source,created_at)
+        SELECT s.session_id,$1,$5,$2,$3,e.id,c.id,'START_REQUESTED','APP',
+          now()-interval '10 minutes'+(s.i*interval '1 second')
+        FROM seed s JOIN ins_e e ON e.evse_uid=$4||'-evse-'||s.i
+          JOIN ins_c c ON c.id=s.connector_id
+        RETURNING id,connector_id
+      ), ins_cmd AS (
+        INSERT INTO charger_commands(id,organization_id,charging_device_id,charging_session_id,
+          command_type,protocol_version,command_payload,status,idempotency_key,
+          requested_at,sent_at,acknowledged_at,expires_at)
+        SELECT s.command_id,$1,$3,s.session_id,'REMOTE_START',$6::varchar(20),
+          jsonb_build_object('action',CASE WHEN $6::text='1.6J' THEN 'RemoteStartTransaction'
+            ELSE 'RequestStartTransaction' END,'connectionTimeoutSeconds',
+            1,
+            'connectionTimeoutVerifiedAt',CASE WHEN s.i=42 THEN $7::text
+              ELSE '2000-01-01T00:00:00.000Z' END),
+          'ACKNOWLEDGED',$4||'-'||s.i,now(),now(),now(),now()+interval '1 hour'
+        FROM seed s
+      )
+      SELECT ins_s.id FROM ins_s JOIN ins_c ON ins_c.id=ins_s.connector_id
+      WHERE ins_c.connector_number=42`,
+      [organization,station,queueDevice,queuePrefix,customer,version,timeoutEvidence.verifiedAt])).rows[0].id;
+    // Run the expensive recovery batch after this charger's WSS cases so its
+    // socket lease and subsequent connector assertions cannot be disturbed.
+    const queueAcknowledgedAt=(await owner.query(`SELECT acknowledged_at
+      FROM charger_commands WHERE charging_session_id=$1`,
+    [queueNewest])).rows[0].acknowledged_at as Date;
+    await new Promise(resolve=>setTimeout(resolve,
+      Math.max(0,queueAcknowledgedAt.getTime()+1_000-Date.now()+100)));
+    await owner.query(`UPDATE charging_devices SET last_heartbeat_at=now()
+      WHERE id=$1`,[queueDevice]);
+    await owner.query(`UPDATE connectors SET last_status_at=now()
+      WHERE evse_id IN (SELECT id FROM evses WHERE evse_uid LIKE $1)`,[`${queuePrefix}-evse-%`]);
+    await owner.query(`UPDATE connector_status_history h SET recorded_at=c.last_status_at,
+      created_at=now() FROM connectors c
+      WHERE h.connector_id=c.id AND c.evse_id IN
+        (SELECT id FROM evses WHERE evse_uid LIKE $1)`,[`${queuePrefix}-evse-%`]);
+    assert.equal(await app.get(OcppPendingStartService).recoverTimedOut(),1);
+    assert.equal((await owner.query(`SELECT status FROM charging_sessions WHERE id=$1`,
+      [queueNewest])).rows[0].status,'FAILED');
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM charging_sessions s
+      JOIN charger_commands c ON c.charging_session_id=s.id
+      WHERE c.idempotency_key LIKE $1 AND s.status='START_REQUESTED'`,
+    [`${queuePrefix}-%`])).rows[0].n,41);
   }
   const capacityIdentity=`capacity-${fixture}`;
   const capacity=await config.provisionCharger(adminId,{stationId:station,

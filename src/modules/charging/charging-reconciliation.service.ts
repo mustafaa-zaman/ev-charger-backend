@@ -1,5 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../../database/prisma.service.js';
+import type { Prisma } from '../../generated/prisma/client.js';
 import { boundarySampleWithinEvent, boundarySamplesChronological,
   MAX_METER_CLOCK_SKEW_MS } from '../ocpp/transaction-evidence.js';
 import { persistedBoundaryMeasuredAt } from './persisted-boundary.js';
@@ -12,6 +13,24 @@ import { persistedBoundaryMeasuredAt } from './persisted-boundary.js';
 @Injectable()
 export class ChargingReconciliationService {
   constructor(private readonly prisma: PrismaService) {}
+
+  private async resolveSessionAlert(tx:Prisma.TransactionClient,
+    sessionId:string,reason:string):Promise<void>{
+    const alert=await tx.outboxEvent.findFirst({where:{
+      aggregate_type:'CHARGING_SESSION',aggregate_id:sessionId,
+      event_type:'CHARGING_RECONCILIATION_REQUIRED'},
+      orderBy:{occurred_at:'desc'},select:{id:true,occurred_at:true}});
+    if(!alert)return;
+    const resolved=await tx.outboxEvent.findFirst({where:{
+      aggregate_type:'CHARGING_SESSION',aggregate_id:sessionId,
+      event_type:'CHARGING_RECONCILIATION_RESOLVED',
+      payload:{path:['alertId'],equals:alert.id}},select:{id:true}});
+    if(!resolved)await tx.outboxEvent.create({data:{
+      aggregate_type:'CHARGING_SESSION',aggregate_id:sessionId,
+      event_type:'CHARGING_RECONCILIATION_RESOLVED',
+      payload:{sessionId,alertId:alert.id,reason},occurred_at:new Date(),
+    }});
+  }
 
   /**
    * Safely release an abandoned pilot start ONLY when DB evidence proves that
@@ -88,6 +107,7 @@ export class ChargingReconciliationService {
           event_type:'CHARGING_UNSENT_START_RECOVERED',
           payload:{sessionId:id,reason:'REMOTE_START_NEVER_SENT'},occurred_at:now,
         }});
+        await this.resolveSessionAlert(tx,id,'REMOTE_START_NEVER_SENT');
         return true;
       });
       if (changed) recovered++;
@@ -180,6 +200,7 @@ export class ChargingReconciliationService {
             newStatus:target},
           occurred_at:now,
         }});
+        await this.resolveSessionAlert(tx,id,'CHARGER_REJECTED');
         return true;
       });
       if (didChange) changed++;
@@ -354,7 +375,12 @@ export class ChargingReconciliationService {
               OR d.last_heartbeat_at<${new Date(now-180_000)})))
           AND NOT EXISTS (SELECT 1 FROM outbox_events o
             WHERE o.aggregate_type='CHARGING_SESSION' AND o.aggregate_id=s.id
-              AND o.event_type='CHARGING_RECONCILIATION_REQUIRED')
+              AND o.event_type='CHARGING_RECONCILIATION_REQUIRED'
+              AND NOT EXISTS (SELECT 1 FROM outbox_events resolved
+                WHERE resolved.aggregate_type=o.aggregate_type
+                  AND resolved.aggregate_id=o.aggregate_id
+                  AND resolved.event_type='CHARGING_RECONCILIATION_RESOLVED'
+                  AND resolved.payload->>'alertId'=o.id::text))
         ORDER BY s.updated_at,s.id LIMIT ${limit}`);
     let inserted = 0;
     for (const row of candidates) {
@@ -382,9 +408,15 @@ export class ChargingReconciliationService {
         const existing = await tx.outboxEvent.findFirst({
           where: { aggregate_type:'CHARGING_SESSION',aggregate_id:session.id,
             event_type:'CHARGING_RECONCILIATION_REQUIRED' },
-          select:{id:true},
+          orderBy:{occurred_at:'desc'},select:{id:true,occurred_at:true},
         });
-        if (existing) return false;
+        if(existing){
+          const resolved=await tx.outboxEvent.findFirst({where:{
+            aggregate_type:'CHARGING_SESSION',aggregate_id:session.id,
+            event_type:'CHARGING_RECONCILIATION_RESOLVED',
+            payload:{path:['alertId'],equals:existing.id}},select:{id:true}});
+          if(!resolved)return false;
+        }
         await tx.outboxEvent.create({ data:{
           aggregate_type:'CHARGING_SESSION',aggregate_id:session.id,
           event_type:'CHARGING_RECONCILIATION_REQUIRED',

@@ -133,7 +133,7 @@ export class ReservationsService {
           charger_capabilities:{where:{capability_key:{in:['reserveNow','cancelReservation']},
             is_supported:true,verified_at:{not:null}},select:{capability_key:true}}}},
           connectors:{where:{current_status:{in:['AVAILABLE',...PHYSICALLY_BUSY]}},
-            select:{id:true,connector_number:true,current_status:true,last_status_at:true},
+            select:{id:true,evse_id:true,connector_number:true,current_status:true,last_status_at:true},
             orderBy:{connector_number:'asc'}},
         }});
       const valid=ports.filter(p=>p.charging_device.commissioned_at&&
@@ -278,7 +278,7 @@ export class ReservationsService {
           select:{id:true,status:true,started_at:true,stopped_at:true}}),
         tx.connector.findMany({where:{evse_id:evse.id,
           current_status:{in:['AVAILABLE',...PHYSICALLY_BUSY]}},
-          select:{id:true,connector_number:true,connector_standard:true,power_type:true,
+          select:{id:true,evse_id:true,connector_number:true,connector_standard:true,power_type:true,
             current_status:true,last_status_at:true},
           orderBy:{connector_number:'asc'}}),
       ]);

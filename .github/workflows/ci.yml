@@ -75,6 +75,7 @@ jobs:
       - run: node --import tsx --test tests/reservation-weekday.test.ts
       - run: node --import tsx --test tests/ocpp-command-capacity.test.ts
       - run: node --import tsx --test tests/ocpp-transaction-evidence.test.ts
+      - run: node --import tsx --test tests/pending-start-timeout.test.ts
       - run: npm run test:coverage
       - name: Create and migrate disposable databases
         run: |

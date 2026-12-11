@@ -26,6 +26,16 @@ export interface PhysicalMeterSample {
   location?: string;
 }
 
+export interface VerifiedTelemetrySample {
+  reportedAt: Date;
+  measurand: 'Power.Active.Import' | 'Voltage' | 'Current.Import';
+  value: Prisma.Decimal;
+  unit: 'W' | 'V' | 'A';
+  context?: string;
+  phase?: string;
+  location?: string;
+}
+
 export interface TransactionEvent201Evidence {
   transactionId: string;
   sequenceNumber: number;
@@ -35,6 +45,7 @@ export interface TransactionEvent201Evidence {
   evseNumericId?: number;
   connectorNumber?: number;
   samples: PhysicalMeterSample[];
+  telemetry: VerifiedTelemetrySample[];
 }
 
 /** Only explicit cumulative transaction-boundary registers can price a session. */
@@ -96,6 +107,63 @@ interface SampledValue {
   unitOfMeasure?: { unit?: string; multiplier?: number };
 }
 
+const instantaneousUnits: Record<VerifiedTelemetrySample['measurand'],
+  {unit:VerifiedTelemetrySample['unit'];accepted:string[]}> = {
+  'Power.Active.Import':{unit:'W',accepted:['W','kW']},
+  Voltage:{unit:'V',accepted:['V','kV']},
+  'Current.Import':{unit:'A',accepted:['A','kA']},
+};
+
+function instantaneousReading(sample:SampledValue,version:'1.6J'|'2.0.1'):
+  Omit<VerifiedTelemetrySample,'reportedAt'>|undefined {
+  const measurand=sample.measurand as VerifiedTelemetrySample['measurand']|undefined;
+  if(!measurand || !(measurand in instantaneousUnits))return undefined;
+  const definition=instantaneousUnits[measurand];
+  if(version==='1.6J'&&typeof sample.value!=='string')
+    throw new InvalidMeterEvidenceError('OCPP 1.6 electrical value must be a string');
+  if(version==='2.0.1'&&(typeof sample.value!=='number'||
+      !Number.isFinite(sample.value)||sample.value<0))
+    throw new InvalidMeterEvidenceError('OCPP 2.0.1 electrical value must be finite and non-negative');
+  if(version==='1.6J' && !/^(?:0|[1-9]\d*)(?:\.\d+)?$/.test(String(sample.value)))
+    throw new InvalidMeterEvidenceError('OCPP 1.6 electrical value must be numeric');
+  const unit=sample.unitOfMeasure?.unit??sample.unit??definition.unit;
+  if(!definition.accepted.includes(unit))throw new InvalidMeterEvidenceError(
+    `Unsupported ${measurand} unit`);
+  const multiplier=version==='2.0.1' ? sample.unitOfMeasure?.multiplier ?? 0 :
+    unit==='kW'||unit==='kV'||unit==='kA'?3:0;
+  if(!Number.isInteger(multiplier)||multiplier<-12||multiplier>12)
+    throw new InvalidMeterEvidenceError('Unsupported electrical unit multiplier');
+  const unitScale=version==='2.0.1' &&
+    (unit==='kW'||unit==='kV'||unit==='kA') ? 1000 : 1;
+  const value=new Prisma.Decimal(String(sample.value))
+    .mul(new Prisma.Decimal(unitScale)).mul(new Prisma.Decimal(10).pow(multiplier));
+  if(value.decimalPlaces()>8||value.gte('100000000000000'))
+    throw new InvalidMeterEvidenceError('Electrical reading exceeds storage precision');
+  return {measurand,value,unit:definition.unit,
+    ...(sample.context!==undefined?{context:sample.context}:{}),
+    ...(sample.phase!==undefined?{phase:sample.phase}:{}),
+    ...(sample.location!==undefined?{location:sample.location}:{})};
+}
+
+function normalizedSamples(item:{timestamp:string;sampledValue:SampledValue[]},
+  version:'1.6J'|'2.0.1'):
+  {energy?:PhysicalMeterSample;telemetry:VerifiedTelemetrySample[]} {
+  const measuredAt=reportedAt(item.timestamp);
+  const energy=cumulativeReading(item.sampledValue,version);
+  const telemetry=[] as VerifiedTelemetrySample[];
+  for(const sample of item.sampledValue){
+    try{
+      const reading=instantaneousReading(sample,version);
+      if(reading)telemetry.push({reportedAt:measuredAt,...reading});
+    }catch(error){
+      // Electrical telemetry is optional. Preserve the authenticated frame
+      // and any strict cumulative energy evidence for lifecycle/billing.
+      if(!(error instanceof InvalidMeterEvidenceError))throw error;
+    }
+  }
+  return {energy:energy?{reportedAt:measuredAt,...energy}:undefined,telemetry};
+}
+
 function cumulativeReading(samples: SampledValue[], version: '1.6J' | '2.0.1'):
   {meterWh: Prisma.Decimal; context?: string; phase?: string; location?: string} | undefined {
   const candidates = samples.filter((sample) =>
@@ -126,7 +194,8 @@ export function normalizeMeterValues16(payload: {
   connectorId: number;
   transactionId?: number;
   meterValue: { timestamp: string; sampledValue: SampledValue[] }[];
-}): { connectorNumber: number; transactionId?: string; samples: PhysicalMeterSample[] } {
+}): { connectorNumber: number; transactionId?: string; samples: PhysicalMeterSample[];
+  telemetry: VerifiedTelemetrySample[] } {
   if (!Number.isInteger(payload.connectorId) || payload.connectorId < 0) {
     throw new InvalidMeterEvidenceError('Invalid connector identity');
   }
@@ -134,14 +203,15 @@ export function normalizeMeterValues16(payload: {
       (!Number.isSafeInteger(payload.transactionId) || payload.transactionId < 1)) {
     throw new InvalidMeterEvidenceError('Invalid protocol transaction ID');
   }
-  const samples: PhysicalMeterSample[] = [];
+  const samples: PhysicalMeterSample[] = [], telemetry:VerifiedTelemetrySample[]=[];
   for (const item of payload.meterValue) {
-    const reading = cumulativeReading(item.sampledValue, '1.6J');
-    if (reading !== undefined) samples.push({ reportedAt: reportedAt(item.timestamp), ...reading });
+    const normalized=normalizedSamples(item,'1.6J');
+    if(normalized.energy)samples.push(normalized.energy);
+    telemetry.push(...normalized.telemetry);
   }
   return { connectorNumber: payload.connectorId,
     ...(payload.transactionId !== undefined ? { transactionId: String(payload.transactionId) } : {}),
-    samples };
+    samples,telemetry };
 }
 
 export function normalizeTransactionEvent201(payload: {
@@ -161,10 +231,11 @@ export function normalizeTransactionEvent201(payload: {
           (!Number.isInteger(payload.evse.connectorId) || payload.evse.connectorId < 1))))) {
     throw new InvalidMeterEvidenceError('Invalid transaction identity or sequence');
   }
-  const samples: PhysicalMeterSample[] = [];
+  const samples: PhysicalMeterSample[] = [], telemetry:VerifiedTelemetrySample[]=[];
   for (const item of payload.meterValue ?? []) {
-    const reading = cumulativeReading(item.sampledValue, '2.0.1');
-    if (reading !== undefined) samples.push({ reportedAt: reportedAt(item.timestamp), ...reading });
+    const normalized=normalizedSamples(item,'2.0.1');
+    if(normalized.energy)samples.push(normalized.energy);
+    telemetry.push(...normalized.telemetry);
   }
   return {
     transactionId: payload.transactionInfo.transactionId,
@@ -175,21 +246,23 @@ export function normalizeTransactionEvent201(payload: {
       {remoteStartId:payload.transactionInfo.remoteStartId}:{}),
     ...(payload.evse ? { evseNumericId: payload.evse.id,
       ...(payload.evse.connectorId !== undefined ? { connectorNumber: payload.evse.connectorId } : {}) } : {}),
-    samples,
+    samples,telemetry,
   };
 }
 
 export function normalizeMeterValues201(payload: {
   evseId:number;
   meterValue:{timestamp:string;sampledValue:SampledValue[]}[];
-}):{evseNumericId:number;samples:PhysicalMeterSample[]}{
+}):{evseNumericId:number;samples:PhysicalMeterSample[];
+  telemetry:VerifiedTelemetrySample[]}{
   if(!Number.isInteger(payload.evseId)||payload.evseId<0) {
     throw new InvalidMeterEvidenceError('Invalid 2.0.1 EVSE telemetry target');
   }
-  const samples:PhysicalMeterSample[]=[];
+  const samples:PhysicalMeterSample[]=[],telemetry:VerifiedTelemetrySample[]=[];
   for(const item of payload.meterValue){
-    const reading=cumulativeReading(item.sampledValue,'2.0.1');
-    if(reading!==undefined)samples.push({reportedAt:reportedAt(item.timestamp),...reading});
+    const normalized=normalizedSamples(item,'2.0.1');
+    if(normalized.energy)samples.push(normalized.energy);
+    telemetry.push(...normalized.telemetry);
   }
-  return {evseNumericId:payload.evseId,samples};
+  return {evseNumericId:payload.evseId,samples,telemetry};
 }

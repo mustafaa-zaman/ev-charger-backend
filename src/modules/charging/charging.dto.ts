@@ -26,17 +26,44 @@ export class QrResolvedResponseDto {
   @ApiProperty() canStart!: boolean;
   @ApiPropertyOptional({nullable:true}) reasonCode!:string|null;
 }
+export class ChargingLiveMetricsResponseDto {
+  @ApiPropertyOptional({ nullable: true }) consumedEnergyKwh!: string | null;
+  @ApiPropertyOptional({ nullable: true }) elapsedDurationSeconds!: string | null;
+  @ApiPropertyOptional({ nullable: true }) estimatedCost!: string | null;
+  @ApiPropertyOptional({ nullable: true, type: 'object', additionalProperties: true })
+  tariff!: { id: string; source: string | null; components: unknown[] } | null;
+  @ApiPropertyOptional({ nullable: true }) currency!: string | null;
+  @ApiPropertyOptional({ nullable: true }) meterTimestamp!: Date | null;
+  @ApiPropertyOptional({ nullable: true }) powerKw!: string | null;
+  @ApiPropertyOptional({ nullable: true }) voltageV!: string | null;
+  @ApiPropertyOptional({ nullable: true }) currentA!: string | null;
+  @ApiPropertyOptional({ nullable: true }) electricalTelemetryTimestamp!: Date | null;
+  @ApiProperty({ type: [String] }) supportedTelemetry!: string[];
+}
 export class ChargingSessionResponseDto {
   @ApiProperty() id!: string;
   @ApiProperty() stationId!: string;
   @ApiProperty() connectorId!: string;
   @ApiPropertyOptional({ nullable: true }) vehicleId!: string | null;
   @ApiProperty() status!: string;
+  @ApiPropertyOptional({nullable:true,format:'date-time',description:'Charger-reported connection timeout after command dispatch; null when unsupported or unverified'})
+  pendingStartDeadline!:Date|null;
+  @ApiProperty({enum:['NONE','PENDING','FINALIZED']})
+  cancellationStatus!:'NONE'|'PENDING'|'FINALIZED';
   @ApiPropertyOptional({ nullable: true }) startedAt!: Date | null;
   @ApiPropertyOptional({ nullable: true }) stoppedAt!: Date | null;
   @ApiPropertyOptional({ nullable: true }) energyKwh!: string | null;
   @ApiPropertyOptional({ nullable: true }) durationSeconds!: string | null;
   @ApiProperty() createdAt!: Date;
+  @ApiPropertyOptional({ type: ChargingLiveMetricsResponseDto })
+  metrics?: ChargingLiveMetricsResponseDto;
+}
+export class PendingStartCancellationResponseDto {
+  @ApiProperty({format:'uuid'}) sessionId!:string;
+  @ApiProperty({enum:['CANCELLED','CANCELLATION_PENDING']})
+  status!:'CANCELLED'|'CANCELLATION_PENDING';
+  @ApiPropertyOptional({nullable:true,format:'date-time'})
+  pendingStartDeadline!:Date|null;
 }
 export class MeterValueResponseDto {
   @ApiProperty() id!: string;

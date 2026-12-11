@@ -220,16 +220,20 @@ export class AdminReadService {
                count(*) FILTER (WHERE expires_at <= now()) AS expired
         FROM ocpp_connection_leases
       `;
-      const [pendingCommands, unknownCommands, reconciliationBacklog, activeSessions] =
-        await Promise.all([
-          tx.chargerCommand.count({where:{status:'PENDING'}}),
-          tx.chargerCommand.count({where:{status:'UNKNOWN'}}),
-          tx.outboxEvent.count({where:{
-            event_type:{in:['OCPP_COMMAND_RECONCILIATION_REQUIRED',
-              'CHARGING_RECONCILIATION_REQUIRED']},published_at:null,
-          }}),
-          tx.chargingSession.count({where:{status:{in:['CHARGING','STOP_REQUESTED']}}}),
-        ]);
+      const pendingCommands=await tx.chargerCommand.count({where:{status:'PENDING'}});
+      const unknownCommands=await tx.chargerCommand.count({where:{status:'UNKNOWN'}});
+      const backlog=await tx.$queryRaw<Array<{total:bigint}>>`
+        SELECT count(*) AS total FROM outbox_events o
+        WHERE o.event_type IN ('OCPP_COMMAND_RECONCILIATION_REQUIRED',
+          'CHARGING_RECONCILIATION_REQUIRED') AND o.published_at IS NULL
+          AND NOT EXISTS (SELECT 1 FROM outbox_events resolved
+            WHERE resolved.aggregate_type=o.aggregate_type
+              AND resolved.aggregate_id=o.aggregate_id
+              AND resolved.event_type='CHARGING_RECONCILIATION_RESOLVED'
+              AND resolved.payload->>'alertId'=o.id::text)`;
+      const reconciliationBacklog=Number(backlog[0]?.total??0n);
+      const activeSessions=await tx.chargingSession.count({where:{
+        status:{in:['CHARGING','STOP_REQUESTED']}}});
       return {activeGatewayLeases:Number(rows[0]?.active ?? 0n),
         expiredGatewayLeases:Number(rows[0]?.expired ?? 0n),
         pendingCommands,unknownCommands,reconciliationBacklog,activeSessions,

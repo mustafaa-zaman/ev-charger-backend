@@ -5,6 +5,7 @@ import type { ChargerEvidence } from './contract.js';
 import { decideChargingTransition, type LifecycleInput, type ChargingStatus } from './lifecycle.js';
 import { projectedEvseStatus } from '../ocpp/evse-status-projection.js';
 import { lockDeviceLifecycle } from '../ocpp/device-lifecycle-lock.js';
+import type { VerifiedTelemetrySample } from '../ocpp/transaction-evidence.js';
 
 export class UnmatchedChargingEvidenceError extends Error {}
 
@@ -22,6 +23,12 @@ export class ChargingEvidenceStore {
     }
     const meter = 'meterWh' in evidence && evidence.meterWh !== undefined ?
       this.parseWh(evidence.meterWh) : undefined;
+    // Optional electrical samples must not reject valid transaction boundaries
+    // or cumulative energy that is used for final billing.
+    const telemetry=(evidence.telemetry??[]).filter(sample=>
+      Number.isFinite(sample.reportedAt.getTime())&&
+      sample.reportedAt.getTime()<=Date.now()+5*60_000&&
+      sample.value.isFinite()&&!sample.value.lt(0));
     await this.prisma.withPlatformTransaction(async (tx) => {
       // StatusNotification uses the same device lock before projecting this
       // EVSE. Acquire it before the session row to keep lock order consistent.
@@ -207,9 +214,40 @@ export class ChargingEvidenceStore {
           sequenceNumber:evidence.sequenceNumber ?? null,
           protocolResponse:evidence.protocolResponse ?? null,
           protocolCallError:evidence.protocolCallError ?? null,
-          requiresReconciliation: decision.requiresReconciliation } as Prisma.InputJsonValue,
+          requiresReconciliation: decision.requiresReconciliation} as Prisma.InputJsonValue,
         occurred_at: evidence.occurredAt, source: evidence.source,
       } });
+      if (evidence.type==='TRANSACTION_STARTED' ||
+          evidence.type==='TRANSACTION_ENDED') {
+        const alert=await tx.outboxEvent.findFirst({where:{
+          aggregate_type:'CHARGING_SESSION',aggregate_id:session.id,
+          event_type:'CHARGING_RECONCILIATION_REQUIRED'},
+          orderBy:{occurred_at:'desc'},select:{id:true,occurred_at:true}});
+        if(alert){
+          const resolution=await tx.outboxEvent.findFirst({where:{
+            aggregate_type:'CHARGING_SESSION',aggregate_id:session.id,
+            event_type:'CHARGING_RECONCILIATION_RESOLVED',
+            payload:{path:['alertId'],equals:alert.id}},select:{id:true}});
+          if(!resolution)await tx.outboxEvent.create({data:{
+            aggregate_type:'CHARGING_SESSION',aggregate_id:session.id,
+            event_type:'CHARGING_RECONCILIATION_RESOLVED',
+            payload:{sessionId:session.id,alertId:alert.id,
+              reason:evidence.type},occurred_at:new Date(),
+          }});
+        }
+      }
+      for(let i=0;i<telemetry.length;i++){
+        const sample:VerifiedTelemetrySample=telemetry[i]!;
+        await tx.meterValue.create({data:{
+          organization_id:session.organization_id,charging_session_id:session.id,
+          charging_device_id:session.charging_device_id,station_id:session.station_id,
+          evse_id:session.evse_id,connector_id:session.connector_id,
+          measured_at:sample.reportedAt,measurand:sample.measurand,
+          value:sample.value.toString(),unit:sample.unit,source_protocol:evidence.source,
+          context:sample.context??null,phase:sample.phase??null,
+          source_message_key:`${evidence.eventKey}:telemetry:${i}`,
+        }});
+      }
       if (meter !== undefined) {
         await tx.meterValue.create({ data: {
           organization_id: session.organization_id, charging_session_id: session.id,
