@@ -754,6 +754,24 @@ try {
     assert.equal((await owner.query(`SELECT count(*)::int AS n FROM outbox_events
       WHERE aggregate_id=$1 AND event_type='CHARGING_RECONCILIATION_RESOLVED'`,
       [timedStart.sessionId])).rows[0].n,1);
+    const failedObservedAt=new Date();
+    await new Promise(resolve=>setTimeout(resolve,5));
+    assert.equal((await exchange(dynamic,[2,`failed-reconcile-available-${version}`,
+      'StatusNotification',status(2,'Available',new Date().toISOString())]))[0],3);
+    await owner.query(`INSERT INTO charger_events(id,organization_id,charging_device_id,
+      protocol_version,action,message_id,direction,payload,received_at,processing_status,error)
+      VALUES($1,$2,$3,$4,'LateStartIncident',$5,'IN',jsonb_build_object(
+        'sessionId',$6,'connectorId',$7,'evseId',$8),now(),'PENDING',
+        'LATE_PHYSICAL_START_UNRESOLVED')`,
+      [randomUUID(),organization,registered.id,version,
+        `failed-late-${version}`,timedStart.sessionId,secondConnector.id,secondConnector.evse_id]);
+    await owner.query(`INSERT INTO outbox_events(id,aggregate_type,aggregate_id,event_type,
+      payload,occurred_at) VALUES($1,'CHARGING_SESSION',$2,
+      'CHARGING_RECONCILIATION_REQUIRED','{}',now())`,[randomUUID(),timedStart.sessionId]);
+    assert.equal((await pending.operatorResolve(adminId,timedStart.sessionId,
+      'fixture-failed-late-start-no-transaction',failedObservedAt)).status,'FAILED');
+    assert.equal((await owner.query(`SELECT processing_status FROM charger_events
+      WHERE message_id=$1`,[`failed-late-${version}`])).rows[0].processing_status,'PROCESSED');
     const operatorStart=await app.get(OcppCustomerStartService).requestStart(customer,{
       connectorId:secondConnector.id,
       idempotencyKey:`operator-${version.replaceAll('.','')}-${fixture}`});
@@ -819,29 +837,14 @@ try {
       await exchange(dynamic,[2,`late-cancelled-start-${version}`,'TransactionEvent',{
         ...latePayload,timestamp:new Date().toISOString(),
       }]);
-    assert.equal(lateStart[0],3);
+    assert.equal(lateStart[0],4);
     assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
-      [operatorStart.sessionId])).rows[0].status,'CHARGING');
-    assert.equal((await owner.query(`SELECT event_data->>'lateRecovery' AS late
-      FROM charging_session_events WHERE charging_session_id=$1
-        AND event_type='TRANSACTION_STARTED' ORDER BY created_at DESC LIMIT 1`,
-    [operatorStart.sessionId])).rows[0].late,'true');
-    const lateProtocolId=version==='1.6J'?
-      (lateStart[2] as {transactionId:number}).transactionId:lateTransactionId;
-    const lateEnd=version==='1.6J'?
-      await exchange(dynamic,[2,`late-cancelled-end-${version}`,'StopTransaction',{
-        transactionId:lateProtocolId,meterStop:250,
-        timestamp:new Date().toISOString()}]):
-      await exchange(dynamic,[2,`late-cancelled-end-${version}`,'TransactionEvent',{
-        eventType:'Ended',timestamp:new Date().toISOString(),
-        triggerReason:'EVDeparted',seqNo:1,
-        transactionInfo:{transactionId:lateTransactionId},
-        evse:{id:1,connectorId:2},meterValue:[{timestamp:new Date().toISOString(),
-          sampledValue:[{value:250,context:'Transaction.End'}]}],
-      }]);
-    assert.equal(lateEnd[0],3);
-    assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
-      [operatorStart.sessionId])).rows[0].status,'COMPLETED');
+      [operatorStart.sessionId])).rows[0].status,'CANCELLED');
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM charger_events
+      WHERE charging_device_id=$1 AND action='LateStartIncident'
+        AND processing_status='PENDING'`,[registered.id])).rows[0].n,1);
+    await app.get(OcppPendingStartService).operatorResolve(adminId,operatorStart.sessionId,
+      'fixture-new-start-after-cancel-no-transaction',new Date());
     assert.equal((await exchange(dynamic,[2,`late-cancelled-available-${version}`,
       'StatusNotification',status(2,'Available',new Date().toISOString())]))[0],3);
     const unsentStart=await app.get(OcppCustomerStartService).requestStart(customer,{

@@ -26,6 +26,18 @@ export class QrResolvedResponseDto {
   @ApiProperty() canStart!: boolean;
   @ApiPropertyOptional({nullable:true}) reasonCode!:string|null;
 }
+export class ChargingLiveMetricsResponseDto {
+  @ApiPropertyOptional({ nullable: true }) consumedEnergyKwh!: string | null;
+  @ApiPropertyOptional({ nullable: true }) elapsedDurationSeconds!: string | null;
+  @ApiPropertyOptional({ nullable: true }) estimatedCost!: string | null;
+  @ApiPropertyOptional({ nullable: true }) currency!: string | null;
+  @ApiPropertyOptional({ nullable: true }) meterTimestamp!: Date | null;
+  @ApiPropertyOptional({ nullable: true }) powerKw!: string | null;
+  @ApiPropertyOptional({ nullable: true }) voltageV!: string | null;
+  @ApiPropertyOptional({ nullable: true }) currentA!: string | null;
+  @ApiPropertyOptional({ nullable: true }) electricalTelemetryTimestamp!: Date | null;
+  @ApiProperty({ type: [String] }) supportedTelemetry!: string[];
+}
 export class ChargingSessionResponseDto {
   @ApiProperty() id!: string;
   @ApiProperty() stationId!: string;
@@ -41,6 +53,8 @@ export class ChargingSessionResponseDto {
   @ApiPropertyOptional({ nullable: true }) energyKwh!: string | null;
   @ApiPropertyOptional({ nullable: true }) durationSeconds!: string | null;
   @ApiProperty() createdAt!: Date;
+  @ApiPropertyOptional({ type: ChargingLiveMetricsResponseDto })
+  metrics?: ChargingLiveMetricsResponseDto;
 }
 export class PendingStartCancellationResponseDto {
   @ApiProperty({format:'uuid'}) sessionId!:string;

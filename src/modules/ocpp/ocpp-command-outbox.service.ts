@@ -337,7 +337,7 @@ export class OcppCommandOutbox {
       }
       if (row.command_type === 'REMOTE_START') {
         const port=session?.connector_id ? await tx.connector.findUnique({where:{id:session.connector_id},
-            select:{id:true,charging_device_id:true,connector_number:true,
+            select:{id:true,evse_id:true,charging_device_id:true,connector_number:true,
               current_status:true,last_status_at:true,
               evse:{select:{status:true,evse_numeric_id:true}}}}) : null;
         const device=await tx.chargingDevice.findUnique({where:{id:row.charging_device_id},

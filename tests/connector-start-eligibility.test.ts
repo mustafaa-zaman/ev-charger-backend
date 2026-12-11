@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { connectorStartEligible } from '../src/modules/ocpp/connector-start-eligibility.js';
 
 const now=new Date();
-const port={id:'port',charging_device_id:'device',connector_number:1,
+const port={id:'port',evse_id:'evse',charging_device_id:'device',connector_number:1,
   current_status:'AVAILABLE',last_status_at:now,
   evse:{evse_numeric_id:1,status:'AVAILABLE'}};
 function tx(controller='AVAILABLE',receivedAt=now,accepted=true) {
@@ -52,6 +52,15 @@ test('reservation and busy-state protections remain strict',async()=>{
 test('unresolved late physical start incident vetoes another admission',async()=>{
   const database={...tx(),chargerEvent:{findFirst:async()=>({id:'incident'})}} as never;
   assert.equal(await connectorStartEligible(database,port,'1.6J',false,
+    new Date(now.getTime()-1000)),false);
+});
+
+test('unresolved late physical start incident fences sibling connectors on the EVSE',async()=>{
+  const database={...tx(),chargerEvent:{findFirst:async(options:{where:{OR?:unknown[]}})=>{
+    assert.equal(options.where.OR?.length,2);
+    return {id:'incident'};
+  }}} as never;
+  assert.equal(await connectorStartEligible(database,{...port,id:'sibling-port'},'1.6J',false,
     new Date(now.getTime()-1000)),false);
 });
 

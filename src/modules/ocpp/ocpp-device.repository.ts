@@ -87,7 +87,7 @@ export class OcppDeviceRepository {
           where:{id:session.reservation_id},select:{status:true,ends_at:true,
             connector_id:true}}):null;
         const port=await tx.connector.findUnique({where:{id:session.connector_id},
-          select:{id:true,charging_device_id:true,connector_number:true,
+          select:{id:true,evse_id:true,charging_device_id:true,connector_number:true,
             current_status:true,last_status_at:true,
             evse:{select:{evse_numeric_id:true,status:true}}}});
         const target=command.command_payload as {
@@ -126,7 +126,7 @@ export class OcppDeviceRepository {
         where:{id:payload.reservationId},select:{
           user_id:true,organization_id:true,station_id:true,charging_device_id:true,
           status:true,ends_at:true,policy_snapshot:true,
-          connector:{select:{id:true,charging_device_id:true,
+          connector:{select:{id:true,evse_id:true,charging_device_id:true,
             connector_number:true,current_status:true,last_status_at:true,
             evse:{select:{evse_numeric_id:true,status:true}}}},
         }});

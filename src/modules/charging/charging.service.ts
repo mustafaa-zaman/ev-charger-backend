@@ -233,11 +233,8 @@ export class ChargingService {
     });
   }
   async get(userId: string, id: string) {
-    const row = await this.prisma.withRlsContext({ userId }, (tx) => tx.chargingSession.findFirst({
-      where: { id, user_id: userId }, select: sessionSelect }));
-    if (!row) throw new ApiException('CHARGING_SESSION_NOT_FOUND', 'Charging session not found', 404);
-    const progress=await this.progress(userId,[row.id]);
-    return session(row,progress.get(row.id));
+    const snapshot=await this.liveSnapshot(userId,id);
+    return {...snapshot.session,metrics:snapshot.metrics};
   }
   async meterValues(userId: string, id: string, query: ChargingListQueryDto) {
     return this.prisma.withRlsContext({ userId }, async (tx) => {
@@ -328,8 +325,10 @@ export class ChargingService {
         currentA:current?.value.toFixed(6)??null,
         electricalTelemetryTimestamp:[power?.measured_at,voltage?.measured_at,current?.measured_at]
           .filter((value):value is Date=>value!==undefined).sort((a,b)=>b.getTime()-a.getTime())[0]??null,
-        supportedTelemetry:register!==null&&register!==undefined?
-          ['Energy.Active.Import.Register']:[]}};
+        supportedTelemetry:[
+          register!==null&&register!==undefined?'Energy.Active.Import.Register':null,
+          power?'Power.Active.Import':null, voltage?'Voltage':null, current?'Current.Import':null,
+        ].filter((value):value is string=>value!==null)}};
   }
   async live(userId: string, id: string, accessToken: string,
     signal: AbortSignal): Promise<Observable<MessageEvent>> {

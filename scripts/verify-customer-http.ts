@@ -1955,7 +1955,13 @@ try {
     assert.equal(metrics.currency,'INR');
     assert.equal(metrics.tariff.id,tariff);
     assert.ok(Number.isFinite(Date.parse(metrics.meterTimestamp)));
-    assert.deepEqual(metrics.supportedTelemetry,['Energy.Active.Import.Register']);
+    assert.deepEqual(metrics.supportedTelemetry,['Energy.Active.Import.Register',
+      'Power.Active.Import','Voltage','Current.Import']);
+    const detail=await call('GET',`/charging/sessions/${liveSession}`,undefined,t1);
+    assert.equal(detail.statusCode,200,detail.body);
+    assert.equal(detail.json().data.metrics.powerKw,'7.200000');
+    assert.equal(detail.json().data.metrics.voltageV,'230.000000');
+    assert.equal(detail.json().data.metrics.currentA,'31.304347');
     await owner.query(`INSERT INTO meter_values(id,organization_id,charging_session_id,charging_device_id,station_id,evse_id,connector_id,measured_at,measurand,value,unit,source_protocol)
       VALUES ($1,$2,$3,$4,$5,$6,$7,now(),'ENERGY_ACTIVE_IMPORT_REGISTER',1300,'WH','SIMULATOR')`,
       [id(),org,liveSession,d1,near,e1,c1]);

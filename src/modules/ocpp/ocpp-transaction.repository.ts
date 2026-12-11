@@ -28,6 +28,8 @@ export class OcppTransactionRepository {
     await this.prisma.withPlatformTransaction(async tx=>{
       await lockDeviceLifecycle(tx,identity.id);
       const audit=sanitizedOcppAudit(raw) as Record<string,unknown>;
+      const connector=await tx.connector.findUnique({where:{id:connectorId},
+        select:{evse_id:true}});
       const prior=await tx.chargerEvent.findFirst({where:{
         charging_device_id:identity.id,action:'LateStartIncident',
         message_id:messageId,direction:'IN'},select:{payload:true}});
@@ -40,7 +42,7 @@ export class OcppTransactionRepository {
         organization_id:identity.organizationId,charging_device_id:identity.id,
         protocol_version:identity.version,action:'LateStartIncident',
         message_id:messageId,direction:'IN',
-        payload:{...audit,sessionId,connectorId} as Prisma.InputJsonValue,
+        payload:{...audit,sessionId,connectorId,evseId:connector?.evse_id} as Prisma.InputJsonValue,
         received_at:new Date(),processing_status:'PENDING',
         error:'LATE_PHYSICAL_START_UNRESOLVED',
       }});

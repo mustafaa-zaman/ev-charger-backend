@@ -1,6 +1,7 @@
 import type { Prisma } from '../../generated/prisma/client.js';
 
 type Port = { id:string; charging_device_id:string;
+  evse_id?:string;
   current_status:string; last_status_at:Date|null;
   evse:{status:string} };
 
@@ -11,7 +12,10 @@ export async function connectorHardwareEvidenceSafe(tx:Prisma.TransactionClient,
   controllerCache?:Map<string,Promise<boolean>>):Promise<boolean>{
   const incident=await tx.chargerEvent.findFirst({where:{
     charging_device_id:port.charging_device_id,action:'LateStartIncident',
-    processing_status:'PENDING',payload:{path:['connectorId'],equals:port.id},
+    processing_status:'PENDING',OR:[
+      {payload:{path:['connectorId'],equals:port.id}},
+      ...(port.evse_id ? [{payload:{path:['evseId'],equals:port.evse_id}}] : []),
+    ],
   },select:{id:true}});
   if(incident)return false;
   if (!port.last_status_at || !connectedAt ||
