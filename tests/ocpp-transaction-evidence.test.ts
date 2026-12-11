@@ -44,7 +44,7 @@ test('electrical telemetry is unit-normalized and rejects unverified units',()=>
       {value:'230',measurand:'Voltage',unit:'V'},{value:'31.3',measurand:'Current.Import',unit:'A'}]}]});
   assert.deepEqual(event.telemetry.map(v=>v.value.toString()),['7200','230','31.3']);
   const invalidOptional=normalizeMeterValues16({connectorId:1,meterValue:[{timestamp:'2026-11-23T00:00:00Z',
-    sampledValue:[{value:'7.2',measurand:'Power.Active.Import',unit:'mW'},
+    sampledValue:[{value:'not-a-number',measurand:'Power.Active.Import',unit:'W'},
       {value:'100',measurand:'Energy.Active.Import.Register',unit:'Wh'}]}]});
   assert.deepEqual(invalidOptional.telemetry,[]);
   assert.equal(invalidOptional.samples[0]!.meterWh.toString(),'100');

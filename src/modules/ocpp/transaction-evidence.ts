@@ -124,6 +124,8 @@ function instantaneousReading(sample:SampledValue,version:'1.6J'|'2.0.1'):
   if(version==='2.0.1'&&(typeof sample.value!=='number'||
       !Number.isFinite(sample.value)||sample.value<0))
     throw new InvalidMeterEvidenceError('OCPP 2.0.1 electrical value must be finite and non-negative');
+  if(version==='1.6J' && !/^(?:0|[1-9]\d*)(?:\.\d+)?$/.test(String(sample.value)))
+    throw new InvalidMeterEvidenceError('OCPP 1.6 electrical value must be numeric');
   const unit=sample.unitOfMeasure?.unit??sample.unit??definition.unit;
   if(!definition.accepted.includes(unit))throw new InvalidMeterEvidenceError(
     `Unsupported ${measurand} unit`);

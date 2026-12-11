@@ -757,6 +757,82 @@ try {
     assert.equal((await owner.query(`SELECT count(*)::int AS n FROM outbox_events
       WHERE aggregate_id=$1 AND event_type='CHARGING_RECONCILIATION_RESOLVED'`,
       [timedStart.sessionId])).rows[0].n,1);
+
+    // Exercise the real recovery query with more than one worker batch. The
+    // first 41 candidates have stale timeout snapshots; the newest candidate
+    // has current timeout evidence and fresh Available evidence.
+    const queuePrefix=`recovery-queue-${version}-${fixture}`;
+    const timeoutConfig=(await owner.query(`SELECT vendor_configuration
+      FROM charging_devices WHERE id=$1`,[registered.id])).rows[0].vendor_configuration;
+    const timeoutEvidence=timeoutConfig?.ocppConnectionTimeout;
+    assert.ok(Number.isInteger(timeoutEvidence?.seconds)&&typeof timeoutEvidence?.verifiedAt==='string');
+    await owner.query(`UPDATE charging_devices SET vendor_configuration=jsonb_set(
+      vendor_configuration,'{ocppConnectionTimeout,seconds}','1'::jsonb)
+      WHERE id=$1`,[registered.id]);
+    const queueNewest=(await owner.query(`WITH seed AS (
+        SELECT i,gen_random_uuid() AS evse_id,gen_random_uuid() AS connector_id,
+          gen_random_uuid() AS session_id,gen_random_uuid() AS command_id
+        FROM generate_series(1,42) AS i
+      ), ins_e AS (
+        INSERT INTO evses(id,organization_id,station_id,charging_device_id,
+          evse_uid,evse_numeric_id,status)
+        SELECT evse_id,$1,$2,$3,$4||'-evse-'||i,i,'AVAILABLE' FROM seed
+        RETURNING id,evse_uid
+      ), ins_c AS (
+        INSERT INTO connectors(id,organization_id,station_id,charging_device_id,
+          evse_id,connector_number,connector_standard,power_type,current_status,last_status_at)
+        SELECT s.connector_id,$1,$2,$3,e.id,s.i,'IEC_62196_T2','AC_3_PHASE','AVAILABLE',
+          CASE WHEN s.i=42 THEN now() ELSE NULL END
+        FROM seed s JOIN ins_e e ON e.evse_uid=$4||'-evse-'||s.i
+        RETURNING id,evse_id,connector_number,last_status_at
+      ), ins_h AS (
+        INSERT INTO connector_status_history(id,organization_id,connector_id,status,source,
+          recorded_at,created_at)
+        SELECT gen_random_uuid(),$1,c.id,'AVAILABLE','OCPP',c.last_status_at,c.last_status_at
+        FROM ins_c c WHERE c.connector_number=42
+      ), ins_s AS (
+        INSERT INTO charging_sessions(id,organization_id,user_id,station_id,
+          charging_device_id,evse_id,connector_id,status,start_source,created_at)
+        SELECT s.session_id,$1,$5,$2,$3,e.id,c.id,'START_REQUESTED','APP',
+          now()-interval '10 minutes'+(s.i*interval '1 second')
+        FROM seed s JOIN ins_e e ON e.evse_uid=$4||'-evse-'||s.i
+          JOIN ins_c c ON c.id=s.connector_id
+        RETURNING id,connector_id
+      ), ins_cmd AS (
+        INSERT INTO charger_commands(id,organization_id,charging_device_id,charging_session_id,
+          command_type,protocol_version,command_payload,status,idempotency_key,
+          requested_at,sent_at,acknowledged_at,expires_at)
+        SELECT s.command_id,$1,$3,s.session_id,'REMOTE_START',$6,
+          jsonb_build_object('action',CASE WHEN $6='1.6J' THEN 'RemoteStartTransaction'
+            ELSE 'RequestStartTransaction' END,'connectionTimeoutSeconds',
+            CASE WHEN s.i=42 THEN 1 ELSE 2 END,
+            'connectionTimeoutVerifiedAt',$7),
+          'ACKNOWLEDGED',$4||'-'||s.i,now()-interval '5 minutes',
+          now()-interval '5 minutes',now()-interval '5 minutes',now()+interval '1 hour'
+        FROM seed s
+      )
+      SELECT id FROM ins_s JOIN ins_c ON ins_c.id=ins_s.connector_id
+      WHERE ins_c.connector_number=42`,
+      [organization,station,registered.id,queuePrefix,customer,version,timeoutEvidence.verifiedAt])).rows[0].id;
+    assert.equal(await app.get(OcppPendingStartService).recoverTimedOut(),1);
+    assert.equal((await owner.query(`SELECT status FROM charging_sessions WHERE id=$1`,
+      [queueNewest])).rows[0].status,'FAILED');
+    await owner.query(`DELETE FROM charging_session_events WHERE charging_session_id IN
+      (SELECT id FROM charging_sessions WHERE id IN (SELECT charging_session_id FROM charger_commands
+        WHERE idempotency_key LIKE $1))`,[`${queuePrefix}-%`]);
+    await owner.query(`DELETE FROM charger_commands WHERE idempotency_key LIKE $1`,[`${queuePrefix}-%`]);
+    await owner.query(`DELETE FROM charging_sessions WHERE connector_id IN
+      (SELECT id FROM connectors WHERE evse_id IN
+        (SELECT id FROM evses WHERE evse_uid LIKE $1))`,[`${queuePrefix}-%`]);
+    await owner.query(`DELETE FROM connector_status_history WHERE connector_id IN
+      (SELECT id FROM connectors WHERE evse_id IN
+        (SELECT id FROM evses WHERE evse_uid LIKE $1))`,[`${queuePrefix}-%`]);
+    await owner.query(`DELETE FROM connectors WHERE evse_id IN
+      (SELECT id FROM evses WHERE evse_uid LIKE $1)`,[`${queuePrefix}-%`]);
+    await owner.query(`DELETE FROM evses WHERE evse_uid LIKE $1`,[`${queuePrefix}-%`]);
+    await owner.query(`UPDATE charging_devices SET vendor_configuration=jsonb_set(
+      vendor_configuration,'{ocppConnectionTimeout,seconds}',$2::jsonb)
+      WHERE id=$1`,[registered.id,JSON.stringify(timeoutEvidence.seconds)]);
     const failedObservedAt=new Date();
     await new Promise(resolve=>setTimeout(resolve,5));
     assert.equal((await exchange(dynamic,[2,`failed-reconcile-available-${version}`,
