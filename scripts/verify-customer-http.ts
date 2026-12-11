@@ -82,9 +82,9 @@ await owner.query(`INSERT INTO meter_values(id,organization_id,charging_session_
   VALUES ($1,$2,$3,$4,$5,$6,$7,now()-interval '1 minute','ENERGY_ACTIVE_IMPORT_REGISTER',100,'WH','SIMULATOR')`,
   [liveMeter,org,liveSession,d1,near,e1,c1]);
 await owner.query(`INSERT INTO meter_values(id,organization_id,charging_session_id,charging_device_id,station_id,evse_id,connector_id,measured_at,measurand,value,unit,source_protocol)
-  VALUES ($1,$2,$3,$4,$5,$6,$7,now()-interval '30 seconds','Power.Active.Import',7200,'W','OCPP_1_6J'),
-    ($8,$2,$3,$4,$5,$6,$7,now()-interval '29 seconds','Voltage',230,'V','OCPP_1_6J'),
-    ($9,$2,$3,$4,$5,$6,$7,now()-interval '28 seconds','Current.Import',31.304347,'A','OCPP_1_6J')`,
+  VALUES ($1,$2,$3,$4,$5,$6,$7,now()-interval '2 minutes 30 seconds','Power.Active.Import',7200,'W','OCPP_1_6J'),
+    ($8,$2,$3,$4,$5,$6,$7,now()-interval '2 minutes 29 seconds','Voltage',230,'V','OCPP_1_6J'),
+    ($9,$2,$3,$4,$5,$6,$7,now()-interval '2 minutes 28 seconds','Current.Import',31.304347,'A','OCPP_1_6J')`,
   [livePower,org,liveSession,d1,near,e1,c1,liveVoltage,liveCurrent]);
 await owner.query(`INSERT INTO charging_session_events(id,organization_id,charging_session_id,event_type,previous_status,new_status,event_data,occurred_at,source)
   VALUES ($1,$2,$3,'TRANSACTION_ENDED','CHARGING','COMPLETED','{"privateEvidence":"fixture secret"}',now()-interval '30 minutes','SIMULATOR')`,
