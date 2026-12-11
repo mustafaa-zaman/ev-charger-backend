@@ -20,14 +20,6 @@ const sessionSelect = { id: true, station_id: true, connector_id: true,
 } as const;
 type Progress={command?:{sent_at:Date|null;acknowledged_at:Date|null;
   command_payload:unknown};cancellationRequested:boolean};
-type ElectricalReading={measured_at:Date;measurand:string;value:Prisma.Decimal;
-  unit:string;source_protocol:string};
-function electricValue(rows:ElectricalReading[],measurand:string){
-  return rows.find(row=>row.measurand===measurand&&
-    ((measurand==='Power.Active.Import'&&row.unit==='W')||
-      (measurand==='Voltage'&&row.unit==='V')||
-      (measurand==='Current.Import'&&row.unit==='A')));
-}
 function session(r: { id: string; station_id: string; connector_id: string;
   vehicle_id: string | null; status: string; started_at: Date | null;
   stopped_at: Date | null; energy_kwh: { toString(): string } | null;
@@ -227,7 +219,8 @@ export class ChargingService {
       const rows = await tx.chargingSession.findMany({ where, select: sessionSelect,
         orderBy: [{ created_at: 'desc' }, { id: 'asc' }],
         skip: (query.page-1)*query.limit, take: query.limit });
-      const progress=await this.progress(userId,rows.map(row=>row.id));
+      const progress=await this.progress(userId,rows.filter(row=>
+        row.status==='START_REQUESTED').map(row=>row.id));
       return paginated(rows.map(row=>session(row,progress.get(row.id))),
         query.page, query.limit, total);
     });
@@ -276,12 +269,7 @@ export class ChargingService {
         measurand: {in: ['Energy.Active.Import.Register','ENERGY_ACTIVE_IMPORT_REGISTER']} },
         select: { id: true, measured_at: true, measurand: true, value: true, unit: true,
           source_protocol: true }, orderBy: [{ measured_at: 'desc' }, { id: 'desc' }] });
-      const energyMeter = await tx.meterValue.findFirst({ where: { charging_session_id: id,
-        measurand: {in: ['Energy.Active.Import.Register','ENERGY_ACTIVE_IMPORT_REGISTER']} },
-        select: { measured_at: true, measurand: true, value: true, unit: true },
-        orderBy: [{ measured_at: 'desc' }, { id: 'desc' }] });
-      const electricalSelect={measured_at:true,measurand:true,value:true,unit:true,
-        source_protocol:true} as const;
+      const electricalSelect={measured_at:true,value:true} as const;
       const power=await tx.meterValue.findFirst({where:{charging_session_id:id,
         measurand:'Power.Active.Import',unit:'W',phase:null,value:{gte:0}},
         select:electricalSelect,orderBy:[{measured_at:'desc'},{id:'desc'}]});
@@ -291,21 +279,20 @@ export class ChargingService {
       const current=await tx.meterValue.findFirst({where:{charging_session_id:id,
         measurand:'Current.Import',unit:'A',phase:null,value:{gte:0}},
         select:electricalSelect,orderBy:[{measured_at:'desc'},{id:'desc'}]});
-      return {row,meter,energyMeter,electrical:[power,voltage,current].filter(
-        (sample):sample is NonNullable<typeof sample>=>sample!==null)};
+      return {row,meter,power,voltage,current};
     });
-    const progress=await this.progress(userId,[id]);
+    const progress=await this.progress(userId,owned.row.status==='START_REQUESTED'?[id]:[]);
     const tariff=await this.prisma.withPlatformTransaction(tx=>
       tx.sessionTariffSnapshot.findUnique({where:{charging_session_id:id},
         select:{tariff_id:true,currency:true,snapshot:true}}));
-    const {row,meter,energyMeter,electrical}=owned;
+    const {row,meter,power,voltage,current}=owned;
     const now=new Date();
     const duration=row.duration_seconds??(row.started_at ?
       BigInt(Math.max(0,Math.floor(((row.stopped_at??now).getTime()-
         row.started_at.getTime())/1000))):null);
-    const register=energyMeter?.measurand.toUpperCase().replaceAll('.','_')===
+    const register=meter?.measurand.toUpperCase().replaceAll('.','_')===
       'ENERGY_ACTIVE_IMPORT_REGISTER'&&
-      energyMeter.unit.toLowerCase()==='wh' ? energyMeter.value:null;
+      meter.unit.toLowerCase()==='wh' ? meter.value:null;
     const energyWh=row.energy_kwh!==null ? row.energy_kwh.mul(1000) :
       register!==null && register!==undefined && row.start_meter_wh!==null &&
         register.gte(row.start_meter_wh) ? register.minus(row.start_meter_wh):null;
@@ -317,9 +304,6 @@ export class ChargingService {
         energyWh:new Prisma.Decimal(energyWh.toString()),durationSeconds:duration,
         components}).grandTotal;}catch{ /* Invalid snapshots never become displayed estimates. */ }
     }
-    const power=electricValue(electrical,'Power.Active.Import');
-    const voltage=electricValue(electrical,'Voltage');
-    const current=electricValue(electrical,'Current.Import');
     return { session: session(row,progress.get(row.id)), latestMeter: meter ? { id: meter.id,
         measuredAt: meter.measured_at, measurand: meter.measurand,
         value: meter.value.toString(), unit: meter.unit,
@@ -330,8 +314,8 @@ export class ChargingService {
           source:typeof raw?.source==='string'?raw.source:null,
           components:components??[]}:null,currency:tariff?.currency??null,
         // latestMeter remains the legacy latest-register response; this metric
-        // timestamp identifies the independent energy evidence used for cost.
-        meterTimestamp:energyMeter?.measured_at??null,
+        // timestamp identifies the energy evidence used for cost.
+        meterTimestamp:register!==null ? meter?.measured_at??null : null,
         powerKw:power?power.value.div(1000).toFixed(6):null,
         voltageV:voltage?.value.toFixed(6)??null,
         currentA:current?.value.toFixed(6)??null,

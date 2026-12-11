@@ -750,7 +750,11 @@ try {
     await owner.query(`UPDATE charging_devices SET vendor_configuration=jsonb_set(
       vendor_configuration,'{ocppConnectionTimeout,seconds}','1'::jsonb)
       WHERE id=$1`,[registered.id]);
-    await new Promise(resolve=>setTimeout(resolve,1100));
+    const timedAcknowledgedAt=(await owner.query(`SELECT acknowledged_at
+      FROM charger_commands WHERE id=$1`,
+    [timedStart.commandId])).rows[0].acknowledged_at as Date;
+    await new Promise(resolve=>setTimeout(resolve,
+      Math.max(0,timedAcknowledgedAt.getTime()+1_000-Date.now()+100)));
     await owner.query(`INSERT INTO outbox_events(id,aggregate_type,aggregate_id,
       event_type,payload,occurred_at) VALUES($1,'CHARGING_SESSION',$2,
       'CHARGING_RECONCILIATION_REQUIRED','{}',$3)`,
@@ -1144,7 +1148,11 @@ try {
       [organization,station,queueDevice,queuePrefix,customer,version,timeoutEvidence.verifiedAt])).rows[0].id;
     // Run the expensive recovery batch after this charger's WSS cases so its
     // socket lease and subsequent connector assertions cannot be disturbed.
-    await new Promise(resolve=>setTimeout(resolve,1100));
+    const queueAcknowledgedAt=(await owner.query(`SELECT acknowledged_at
+      FROM charger_commands WHERE charging_session_id=$1`,
+    [queueNewest])).rows[0].acknowledged_at as Date;
+    await new Promise(resolve=>setTimeout(resolve,
+      Math.max(0,queueAcknowledgedAt.getTime()+1_000-Date.now()+100)));
     await owner.query(`UPDATE charging_devices SET last_heartbeat_at=now()
       WHERE id=$1`,[queueDevice]);
     await owner.query(`UPDATE connectors SET last_status_at=now()

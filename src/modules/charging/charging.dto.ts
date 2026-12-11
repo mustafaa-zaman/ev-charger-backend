@@ -30,6 +30,8 @@ export class ChargingLiveMetricsResponseDto {
   @ApiPropertyOptional({ nullable: true }) consumedEnergyKwh!: string | null;
   @ApiPropertyOptional({ nullable: true }) elapsedDurationSeconds!: string | null;
   @ApiPropertyOptional({ nullable: true }) estimatedCost!: string | null;
+  @ApiPropertyOptional({ nullable: true, type: 'object', additionalProperties: true })
+  tariff!: { id: string; source: string | null; components: unknown[] } | null;
   @ApiPropertyOptional({ nullable: true }) currency!: string | null;
   @ApiPropertyOptional({ nullable: true }) meterTimestamp!: Date | null;
   @ApiPropertyOptional({ nullable: true }) powerKw!: string | null;

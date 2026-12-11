@@ -346,15 +346,11 @@ export class OcppLifecycleService {
     if (!transactionId || !Number.isSafeInteger(transactionId)) {
       throw new OcppLifecycleRejectedError('No usable protocol transaction ID');
     }
-    try{
-      await this.evidence.ingest({
-        eventKey, sessionId: session.id, port: portOf(session), occurredAt: startedAt,
-        source: 'OCPP_1_6J', type: 'TRANSACTION_STARTED',
-        protocolTransactionId: String(transactionId), meterWh, requestFingerprint,
-      });
-    }catch(error){
-      throw error;
-    }
+    await this.evidence.ingest({
+      eventKey, sessionId: session.id, port: portOf(session), occurredAt: startedAt,
+      source: 'OCPP_1_6J', type: 'TRANSACTION_STARTED',
+      protocolTransactionId: String(transactionId), meterWh, requestFingerprint,
+    });
     await this.devices?.recordTransaction(identity,'StartTransaction',messageId,payload);
     return { transactionId, idTagInfo: { status: 'Accepted' } };
   }

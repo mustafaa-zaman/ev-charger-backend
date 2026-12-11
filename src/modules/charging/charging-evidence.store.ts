@@ -23,13 +23,12 @@ export class ChargingEvidenceStore {
     }
     const meter = 'meterWh' in evidence && evidence.meterWh !== undefined ?
       this.parseWh(evidence.meterWh) : undefined;
-    const telemetry=evidence.telemetry??[];
-    for(const sample of telemetry){
-      if(!Number.isFinite(sample.reportedAt.getTime())||
-          sample.reportedAt.getTime()>Date.now()+5*60_000||
-          !sample.value.isFinite()||sample.value.lt(0))
-        throw new UnmatchedChargingEvidenceError('Invalid electrical telemetry');
-    }
+    // Optional electrical samples must not reject valid transaction boundaries
+    // or cumulative energy that is used for final billing.
+    const telemetry=(evidence.telemetry??[]).filter(sample=>
+      Number.isFinite(sample.reportedAt.getTime())&&
+      sample.reportedAt.getTime()<=Date.now()+5*60_000&&
+      sample.value.isFinite()&&!sample.value.lt(0));
     await this.prisma.withPlatformTransaction(async (tx) => {
       // StatusNotification uses the same device lock before projecting this
       // EVSE. Acquire it before the session row to keep lock order consistent.
