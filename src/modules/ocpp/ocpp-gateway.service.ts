@@ -446,14 +446,16 @@ export class OcppGatewayService implements OnModuleDestroy {
             if (!evidence.transactionId || evidence.connectorNumber === 0) {
               await this.transactions.recordUnattributed16(identity,frame.messageId,
                 frame.payload,evidence.transactionId);
-            } else if(evidence.samples.length===0){
+            } else if(evidence.samples.length===0&&evidence.telemetry.length===0){
               await this.transactions.recordUnmetered16(identity,frame.messageId,frame.payload,
                 evidence.transactionId,evidence.connectorNumber);
             } else if(!await this.transactions.recordFinalizedTelemetry16(identity,
-              frame.messageId,frame.payload,evidence.transactionId,evidence.connectorNumber)) {
+              frame.messageId,frame.payload,evidence.transactionId,evidence.connectorNumber,
+              evidence.telemetry)) {
               await this.transactions.recordMeterEvidence(identity, frame.messageId, frame.action, frame.payload, {
                 protocolTransactionId: evidence.transactionId,
                 connectorNumber: evidence.connectorNumber, samples: evidence.samples,
+                telemetry:evidence.telemetry,
               });
             }
             const payload = {};
@@ -463,7 +465,7 @@ export class OcppGatewayService implements OnModuleDestroy {
             const meters=normalizeMeterValues201(
               frame.payload as Parameters<typeof normalizeMeterValues201>[0]);
             await this.transactions.recordStandalone201(identity,frame.messageId,frame.payload,
-              meters.evseNumericId,meters.samples);
+              meters.evseNumericId,meters.samples,meters.telemetry);
             const payload={};
             this.schemas.validate(identity.version,frame.action,'Response',payload);
             response=JSON.stringify([3,frame.messageId,payload]);
@@ -491,7 +493,7 @@ export class OcppGatewayService implements OnModuleDestroy {
                     new Date((frame.payload as {timestamp:string}).timestamp),
                     evidence.evseNumericId,evidence.connectorNumber);
                   transactionResponse=token ? {idTokenInfo:{status:approved?'Accepted':'Invalid'}}:{};
-                  if(evidence.samples.length) {
+                  if(evidence.samples.length||evidence.telemetry.length) {
                   await this.transactions.recordMeterEvidence(identity,frame.messageId,
                     frame.action,frame.payload,{
                       protocolTransactionId:evidence.transactionId,
@@ -499,7 +501,7 @@ export class OcppGatewayService implements OnModuleDestroy {
                         {connectorNumber:evidence.connectorNumber}:{}),
                       ...(evidence.evseNumericId!==undefined?
                         {evseNumericId:evidence.evseNumericId}:{}),
-                      samples:evidence.samples,
+                      samples:evidence.samples,telemetry:evidence.telemetry,
                     },false,transactionResponse);
                   }else{
                     await this.transactions.recordUnmetered201(identity,frame.messageId,
@@ -661,14 +663,14 @@ export class OcppGatewayService implements OnModuleDestroy {
               normalized.evseNumericId,normalized.connectorNumber);
           const response=pending.tokenHash ?
             {idTokenInfo:{status:approved?'Accepted':'Invalid'}}:{};
-          if(normalized.samples.length)await this.transactions.recordMeterEvidence(identity,
+          if(normalized.samples.length||normalized.telemetry.length)await this.transactions.recordMeterEvidence(identity,
             pending.messageId,'TransactionEvent',frame,{
               protocolTransactionId:normalized.transactionId,
               ...(normalized.connectorNumber!==undefined?
                 {connectorNumber:normalized.connectorNumber}:{}),
               ...(normalized.evseNumericId!==undefined?
                 {evseNumericId:normalized.evseNumericId}:{}),
-              samples:normalized.samples,
+              samples:normalized.samples,telemetry:normalized.telemetry,
             },true,response);
           else await this.transactions.recordUnmetered201(identity,pending.messageId,frame,
             normalized.transactionId,normalized.evseNumericId,normalized.connectorNumber,true,response);

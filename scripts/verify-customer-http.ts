@@ -32,7 +32,7 @@ const wallet=id(),walletTx=id(),paymentMethod=id(),paymentIntent=id(),payment=id
 const publicCoupon=id(),privateCoupon=id(),perUserCoupon=id(),otherReservation=id();
 const qrCode='fixture-qr-code-1234567890';
 const qrId=id();
-const completedSession=id(),liveSession=id(),meterValue=id(),liveMeter=id(),sessionEvent=id(),invoice=id(),invoiceItem=id(),reservation=id();
+const completedSession=id(),liveSession=id(),meterValue=id(),liveMeter=id(),livePower=id(),liveVoltage=id(),liveCurrent=id(),sessionEvent=id(),invoice=id(),invoiceItem=id(),reservation=id();
 await owner.query(`INSERT INTO users(id,first_name,email,status) VALUES
   ($1,'Customer One','customer-one@example.test','ACTIVE'),
   ($2,'Customer Two','customer-two@example.test','ACTIVE'),
@@ -81,6 +81,11 @@ await owner.query(`INSERT INTO meter_values(id,organization_id,charging_session_
 await owner.query(`INSERT INTO meter_values(id,organization_id,charging_session_id,charging_device_id,station_id,evse_id,connector_id,measured_at,measurand,value,unit,source_protocol)
   VALUES ($1,$2,$3,$4,$5,$6,$7,now()-interval '1 minute','ENERGY_ACTIVE_IMPORT_REGISTER',100,'WH','SIMULATOR')`,
   [liveMeter,org,liveSession,d1,near,e1,c1]);
+await owner.query(`INSERT INTO meter_values(id,organization_id,charging_session_id,charging_device_id,station_id,evse_id,connector_id,measured_at,measurand,value,unit,source_protocol)
+  VALUES ($1,$2,$3,$4,$5,$6,$7,now()-interval '30 seconds','Power.Active.Import',7200,'W','OCPP_1_6J'),
+    ($8,$2,$3,$4,$5,$6,$7,now()-interval '29 seconds','Voltage',230,'V','OCPP_1_6J'),
+    ($9,$2,$3,$4,$5,$6,$7,now()-interval '28 seconds','Current.Import',31.304347,'A','OCPP_1_6J')`,
+  [livePower,org,liveSession,d1,near,e1,c1,liveVoltage,liveCurrent]);
 await owner.query(`INSERT INTO charging_session_events(id,organization_id,charging_session_id,event_type,previous_status,new_status,event_data,occurred_at,source)
   VALUES ($1,$2,$3,'TRANSACTION_ENDED','CHARGING','COMPLETED','{"privateEvidence":"fixture secret"}',now()-interval '30 minutes','SIMULATOR')`,
   [sessionEvent,org,completedSession]);
@@ -1939,10 +1944,14 @@ try {
     assert.equal(initial.latestMeter?.value,'100');
     const metrics=(initial as unknown as {metrics:{consumedEnergyKwh:string;
       elapsedDurationSeconds:string;estimatedCost:string;currency:string;
-      tariff:{id:string};meterTimestamp:string;supportedTelemetry:string[]}}).metrics;
+      tariff:{id:string};meterTimestamp:string;powerKw:string;voltageV:string;
+      currentA:string;supportedTelemetry:string[]}}).metrics;
     assert.equal(metrics.consumedEnergyKwh,'0.100000');
     assert.ok(Number(metrics.elapsedDurationSeconds)>=120);
     assert.equal(metrics.estimatedCost,'0.712346');
+    assert.equal(metrics.powerKw,'7.200000');
+    assert.equal(metrics.voltageV,'230.000000');
+    assert.equal(metrics.currentA,'31.304347');
     assert.equal(metrics.currency,'INR');
     assert.equal(metrics.tariff.id,tariff);
     assert.ok(Number.isFinite(Date.parse(metrics.meterTimestamp)));

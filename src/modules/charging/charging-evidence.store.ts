@@ -5,6 +5,7 @@ import type { ChargerEvidence } from './contract.js';
 import { decideChargingTransition, type LifecycleInput, type ChargingStatus } from './lifecycle.js';
 import { projectedEvseStatus } from '../ocpp/evse-status-projection.js';
 import { lockDeviceLifecycle } from '../ocpp/device-lifecycle-lock.js';
+import type { VerifiedTelemetrySample } from '../ocpp/transaction-evidence.js';
 
 export class UnmatchedChargingEvidenceError extends Error {}
 
@@ -22,6 +23,13 @@ export class ChargingEvidenceStore {
     }
     const meter = 'meterWh' in evidence && evidence.meterWh !== undefined ?
       this.parseWh(evidence.meterWh) : undefined;
+    const telemetry=evidence.telemetry??[];
+    for(const sample of telemetry){
+      if(!Number.isFinite(sample.reportedAt.getTime())||
+          sample.reportedAt.getTime()>Date.now()+5*60_000||
+          !sample.value.isFinite()||sample.value.lt(0))
+        throw new UnmatchedChargingEvidenceError('Invalid electrical telemetry');
+    }
     await this.prisma.withPlatformTransaction(async (tx) => {
       // StatusNotification uses the same device lock before projecting this
       // EVSE. Acquire it before the session row to keep lock order consistent.
@@ -253,6 +261,18 @@ export class ChargingEvidenceStore {
               reason:evidence.type},occurred_at:new Date(),
           }});
         }
+      }
+      for(let i=0;i<telemetry.length;i++){
+        const sample:VerifiedTelemetrySample=telemetry[i]!;
+        await tx.meterValue.create({data:{
+          organization_id:session.organization_id,charging_session_id:session.id,
+          charging_device_id:session.charging_device_id,station_id:session.station_id,
+          evse_id:session.evse_id,connector_id:session.connector_id,
+          measured_at:sample.reportedAt,measurand:sample.measurand,
+          value:sample.value.toString(),unit:sample.unit,source_protocol:evidence.source,
+          context:sample.context??null,phase:sample.phase??null,
+          source_message_key:`${evidence.eventKey}:telemetry:${i}`,
+        }});
       }
       if (meter !== undefined) {
         await tx.meterValue.create({ data: {

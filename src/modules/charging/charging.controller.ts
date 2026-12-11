@@ -41,7 +41,7 @@ export class ChargingController {
   @UseGuards(ChargingSessionOwnershipGuard)
   @SkipResponseWrap()
   @ApiOperation({ summary: 'Authenticated, bounded SSE updates from persisted session and meter evidence' })
-  @ApiResponse({ status: 200, description: 'Session snapshots as text/event-stream: existing session and latestMeter plus metrics (consumedEnergyKwh, elapsedDurationSeconds, estimatedCost, immutable tariff, currency, meterTimestamp, supportedTelemetry)',
+  @ApiResponse({ status: 200, description: 'Session snapshots as text/event-stream: existing session and latestMeter plus metrics (consumedEnergyKwh, elapsedDurationSeconds, estimatedCost, immutable tariff, currency, meterTimestamp, verified powerKw, voltageV, currentA, electricalTelemetryTimestamp, supportedTelemetry)',
     content: { 'text/event-stream': { schema: { type: 'string' } } } })
   live(@Req() request: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string,
     @SseSignal() signal: AbortSignal) {

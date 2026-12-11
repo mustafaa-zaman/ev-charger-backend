@@ -20,6 +20,14 @@ const sessionSelect = { id: true, station_id: true, connector_id: true,
 } as const;
 type Progress={command?:{sent_at:Date|null;acknowledged_at:Date|null;
   command_payload:unknown};cancellationRequested:boolean};
+type ElectricalReading={measured_at:Date;measurand:string;value:Prisma.Decimal;
+  unit:string;source_protocol:string};
+function electricValue(rows:ElectricalReading[],measurand:string){
+  return rows.find(row=>row.measurand===measurand&&
+    ((measurand==='Power.Active.Import'&&row.unit==='W')||
+      (measurand==='Voltage'&&row.unit==='V')||
+      (measurand==='Current.Import'&&row.unit==='A')));
+}
 function session(r: { id: string; station_id: string; connector_id: string;
   vehicle_id: string | null; status: string; started_at: Date | null;
   stopped_at: Date | null; energy_kwh: { toString(): string } | null;
@@ -270,13 +278,20 @@ export class ChargingService {
       const meter = await tx.meterValue.findFirst({ where: { charging_session_id: id },
         select: { id: true, measured_at: true, measurand: true, value: true, unit: true,
           source_protocol: true }, orderBy: [{ measured_at: 'desc' }, { id: 'desc' }] });
-      return {row,meter};
+      const electrical=await tx.meterValue.findMany({where:{charging_session_id:id,
+        measurand:{in:['Power.Active.Import','Voltage','Current.Import']},phase:null},
+        select:{measured_at:true,measurand:true,value:true,unit:true,source_protocol:true},
+        orderBy:[{measured_at:'desc'}],take:30});
+      const latest=new Map<string,typeof electrical[number]>();
+      for(const sample of electrical)if(!latest.has(sample.measurand))
+        latest.set(sample.measurand,sample);
+      return {row,meter,electrical:[...latest.values()]};
     });
     const progress=await this.progress(userId,[id]);
     const tariff=await this.prisma.withPlatformTransaction(tx=>
       tx.sessionTariffSnapshot.findUnique({where:{charging_session_id:id},
         select:{tariff_id:true,currency:true,snapshot:true}}));
-    const {row,meter}=owned;
+    const {row,meter,electrical}=owned;
     const now=new Date();
     const duration=row.duration_seconds??(row.started_at ?
       BigInt(Math.max(0,Math.floor(((row.stopped_at??now).getTime()-
@@ -295,6 +310,9 @@ export class ChargingService {
         energyWh:new Prisma.Decimal(energyWh.toString()),durationSeconds:duration,
         components}).grandTotal;}catch{ /* Invalid snapshots never become displayed estimates. */ }
     }
+    const power=electricValue(electrical,'Power.Active.Import');
+    const voltage=electricValue(electrical,'Voltage');
+    const current=electricValue(electrical,'Current.Import');
     return { session: session(row,progress.get(row.id)), latestMeter: meter ? { id: meter.id,
         measuredAt: meter.measured_at, measurand: meter.measurand,
         value: meter.value.toString(), unit: meter.unit,
@@ -305,6 +323,11 @@ export class ChargingService {
           source:typeof raw?.source==='string'?raw.source:null,
           components:components??[]}:null,currency:tariff?.currency??null,
         meterTimestamp:meter?.measured_at??null,
+        powerKw:power?power.value.div(1000).toFixed(6):null,
+        voltageV:voltage?.value.toFixed(6)??null,
+        currentA:current?.value.toFixed(6)??null,
+        electricalTelemetryTimestamp:[power?.measured_at,voltage?.measured_at,current?.measured_at]
+          .filter((value):value is Date=>value!==undefined).sort((a,b)=>b.getTime()-a.getTime())[0]??null,
         supportedTelemetry:register!==null&&register!==undefined?
           ['Energy.Active.Import.Register']:[]}};
   }

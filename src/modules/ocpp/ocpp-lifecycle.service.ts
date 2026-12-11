@@ -590,6 +590,7 @@ export class OcppLifecycleService {
       protocolTransactionId: normalized.transactionId,
       requestFingerprint:protectedAudit?.canonicalFingerprint ?? canonicalOcppFingerprint(payload),
       sequenceNumber:normalized.sequenceNumber,protocolResponse:response,
+      telemetry:normalized.telemetry,
       ...(boundaryError?{protocolCallError:boundaryError.message}:{}),
       ...(meterSample ? {meterWh:meterSample.meterWh.toString()} : {}),
       ...(meterSample ? {meterMeasuredAt:meterSample.reportedAt} : {}),

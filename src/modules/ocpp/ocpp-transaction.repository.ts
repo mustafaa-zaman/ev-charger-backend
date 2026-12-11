@@ -4,7 +4,8 @@ import { PrismaService } from '../../database/prisma.service.js';
 import { sanitizedOcppAudit } from './ocpp-audit.js';
 import type { ChargerIdentity } from './ocpp.types.js';
 import { lockDeviceLifecycle } from './device-lifecycle-lock.js';
-import { boundarySampleWithinEvent, MAX_METER_CLOCK_SKEW_MS, type PhysicalMeterSample } from './transaction-evidence.js';
+import { boundarySampleWithinEvent, MAX_METER_CLOCK_SKEW_MS, type PhysicalMeterSample,
+  type VerifiedTelemetrySample } from './transaction-evidence.js';
 
 export class UnmatchedTransactionEvidenceError extends Error {}
 
@@ -13,6 +14,7 @@ export interface MeterEvidenceBatch {
   connectorNumber?: number;
   evseNumericId?: number;
   samples: PhysicalMeterSample[];
+  telemetry?: VerifiedTelemetrySample[];
 }
 
 // Persist only meter evidence for an already authorized, physically started session.
@@ -230,8 +232,8 @@ export class OcppTransactionRepository {
    * session. Unattributed station telemetry is audited but never billed.
    */
   async recordStandalone201(identity:ChargerIdentity,messageId:string,raw:unknown,
-    evseNumericId:number,samples:PhysicalMeterSample[]):Promise<void>{
-    if (evseNumericId>0 && samples.length) {
+    evseNumericId:number,samples:PhysicalMeterSample[],telemetry:VerifiedTelemetrySample[]=[]):Promise<void>{
+    if (evseNumericId>0 && (samples.length||telemetry.length)) {
       const sessions=await this.prisma.withPlatformTransaction(tx=>
         tx.chargingSession.findMany({where:{
           charging_device_id:identity.id,organization_id:identity.organizationId,
@@ -242,7 +244,7 @@ export class OcppTransactionRepository {
       if(sessions.length===1 && sessions[0]!.protocol_transaction_id){
         await this.recordMeterEvidence(identity,messageId,'MeterValues',raw,{
           protocolTransactionId:sessions[0]!.protocol_transaction_id!,
-          evseNumericId,samples,
+          evseNumericId,samples,telemetry,
         });
         return;
       }
@@ -310,7 +312,8 @@ export class OcppTransactionRepository {
    * transaction-correlated telemetry without changing any invoice or meter
    * boundary. An unknown transaction still fails closed. */
   async recordFinalizedTelemetry16(identity:ChargerIdentity,messageId:string,
-    raw:unknown,transactionId:string,connectorNumber:number):Promise<boolean>{
+    raw:unknown,transactionId:string,connectorNumber:number,
+    telemetry:VerifiedTelemetrySample[]=[]):Promise<boolean>{
     const matches=await this.prisma.withPlatformTransaction(tx=>
       tx.chargingSession.findMany({where:{
         organization_id:identity.organizationId,charging_device_id:identity.id,
@@ -324,7 +327,8 @@ export class OcppTransactionRepository {
         hashtextextended(${identity.id+':MeterValues:'+messageId},0))) AS locked`;
       const session=await tx.chargingSession.findUnique({where:{id:matches[0]!.id},
         select:{status:true,protocol_transaction_id:true,energy_kwh:true,
-          connector_id:true,connector:{select:{connector_number:true}}}});
+          organization_id:true,station_id:true,evse_id:true,connector_id:true,
+          connector:{select:{connector_number:true}}}});
       if(!session || session.status!=='COMPLETED' || session.energy_kwh===null ||
           session.protocol_transaction_id!==transactionId ||
           session.connector.connector_number!==connectorNumber)
@@ -345,6 +349,18 @@ export class OcppTransactionRepository {
           sessionId:matches[0]!.id} as Prisma.InputJsonValue,
         received_at:new Date(),processed_at:new Date(),processing_status:'PROCESSED',
       }});
+      for(let i=0;i<telemetry.length;i++){
+        const sample=telemetry[i]!;
+        await tx.meterValue.create({data:{
+          organization_id:session.organization_id,charging_session_id:matches[0]!.id,
+          charging_device_id:identity.id,station_id:session.station_id,
+          evse_id:session.evse_id,connector_id:session.connector_id,
+          measured_at:sample.reportedAt,measurand:sample.measurand,
+          value:sample.value.toString(),unit:sample.unit,source_protocol:identity.version,
+          context:sample.context??null,phase:sample.phase??null,
+          source_message_key:`MeterValues:${messageId}:telemetry:${i}`,
+        }});
+      }
     });
     return true;
   }
@@ -352,7 +368,8 @@ export class OcppTransactionRepository {
   async recordMeterEvidence(identity: ChargerIdentity, messageId: string, action: string,
     raw: unknown, evidence: MeterEvidenceBatch, fromPending=false,
     response:Record<string,unknown>={}): Promise<void> {
-    if (!evidence.protocolTransactionId || evidence.samples.length === 0) {
+    if (!evidence.protocolTransactionId ||
+        (evidence.samples.length === 0 && !evidence.telemetry?.length)) {
       throw new UnmatchedTransactionEvidenceError('Transaction and cumulative meter evidence required');
     }
     await this.prisma.withPlatformTransaction(async (tx) => {
@@ -474,6 +491,18 @@ export class OcppTransactionRepository {
           phase: sample.phase ?? null,
           source_message_key: `${action}:${messageId}:${i}`, raw_event_id: event.id,
         } });
+      }
+      for (let i=0;i<(evidence.telemetry??[]).length;i++) {
+        const sample=evidence.telemetry![i]!;
+        await tx.meterValue.create({data:{
+          organization_id:current.organization_id,charging_session_id:sessionId,
+          charging_device_id:identity.id,station_id:current.station_id,
+          evse_id:current.evse_id,connector_id:connectorId,
+          measured_at:sample.reportedAt,measurand:sample.measurand,
+          value:sample.value.toString(),unit:sample.unit,source_protocol:identity.version,
+          context:sample.context??null,phase:sample.phase??null,
+          source_message_key:`${action}:${messageId}:telemetry:${i}`,raw_event_id:event.id,
+        }});
       }
     });
   }

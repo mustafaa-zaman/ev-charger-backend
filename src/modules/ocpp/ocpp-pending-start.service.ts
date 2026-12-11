@@ -201,7 +201,7 @@ export class OcppPendingStartService {
   /** A human must verify charger-side evidence when no safe automatic proof
    * exists. The guard and platform transaction verify SUPER_ADMIN separately. */
   async operatorResolve(actorId:string,sessionId:string,
-    evidenceReference:string,observedAt:Date):Promise<{sessionId:string;status:'CANCELLED'}>{
+    evidenceReference:string,observedAt:Date):Promise<{sessionId:string;status:'CANCELLED'|'FAILED'}>{
     if(!evidenceReference.trim() || !Number.isFinite(observedAt.getTime()) ||
         observedAt>new Date())throw new ApiException('INVALID_RECOVERY_EVIDENCE',
       'Verified charger evidence reference and time required',400);
@@ -216,11 +216,11 @@ export class OcppPendingStartService {
         select:{id:true,organization_id:true,charging_device_id:true,
           status:true,protocol_transaction_id:true,charging_token_id:true,
           authorization_id:true,reservation_id:true,connector_id:true,evse_id:true}});
-      if(!session || !['START_REQUESTED','CANCELLED'].includes(session.status)||
+      if(!session || !['START_REQUESTED','CANCELLED','FAILED'].includes(session.status)||
           session.protocol_transaction_id)
         throw new ApiException('START_OUTCOME_CHANGED',
           'Physical start or terminal outcome requires separate reconciliation',409);
-      if(session.status==='CANCELLED'){
+      if(session.status!=='START_REQUESTED'){
         const alert=await tx.outboxEvent.findFirst({where:{
           aggregate_type:'CHARGING_SESSION',aggregate_id:sessionId,
           event_type:'CHARGING_RECONCILIATION_REQUIRED'},
@@ -230,7 +230,17 @@ export class OcppPendingStartService {
           event_type:'CHARGING_RECONCILIATION_RESOLVED',
           occurred_at:{gte:alert.occurred_at}},select:{id:true}});
         if(!alert || resolved)throw new ApiException('START_OUTCOME_CHANGED',
-          'No unresolved cancelled start alert',409);
+          'No unresolved terminal start alert',409);
+        if(session.status==='FAILED'){
+          const incident=await tx.chargerEvent.findFirst({where:{
+            charging_device_id:session.charging_device_id,action:'LateStartIncident',
+            processing_status:'PENDING',
+            AND:[{payload:{path:['sessionId'],equals:sessionId}},
+              {payload:{path:['connectorId'],equals:session.connector_id}}],
+          },select:{id:true}});
+          if(!incident)throw new ApiException('START_OUTCOME_CHANGED',
+            'No unresolved late-start incident for failed session',409);
+        }
       }
       const command=await tx.chargerCommand.findFirst({where:{
         charging_session_id:sessionId,command_type:'REMOTE_START',sent_at:{not:null}},
@@ -261,7 +271,9 @@ export class OcppPendingStartService {
           'Charger must confirm no active transaction on this connector',409);
       if(session.status==='START_REQUESTED')
         await this.finalize(tx,session,'CANCELLED','OPERATOR_VERIFIED_NO_TRANSACTION','SYSTEM');
-      else await this.resolveAlert(tx,sessionId,'OPERATOR_VERIFIED_HISTORICAL_CANCEL');
+      else await this.resolveAlert(tx,sessionId,
+        session.status==='FAILED'?'OPERATOR_VERIFIED_HISTORICAL_FAILURE':
+          'OPERATOR_VERIFIED_HISTORICAL_CANCEL');
       await tx.chargerEvent.updateMany({where:{
         charging_device_id:session.charging_device_id,action:'LateStartIncident',
         processing_status:'PENDING',
@@ -273,7 +285,7 @@ export class OcppPendingStartService {
         resource_type:'CHARGING_SESSION',resource_id:sessionId,
         after_data:{outcome:'NO_TRANSACTION',evidenceReference,
           observedAt:observedAt.toISOString()},occurred_at:new Date()}});
-      return {sessionId,status:'CANCELLED'};
+      return {sessionId,status:session.status==='FAILED'?'FAILED':'CANCELLED'};
     });
   }
 }

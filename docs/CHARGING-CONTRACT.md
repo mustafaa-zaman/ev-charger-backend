@@ -57,9 +57,10 @@ full OCPP command coverage or hardware field certification.
   with a nonsecret charger-side evidence reference and `observedAt`. The API
   requires a current connected charger, later Available status and no recorded
   physical start, and writes an audit entry. It can append a resolution for a
-  historically cancelled session's unresolved reconciliation alert without
-  deleting the alert. Operators must inspect the actual charger before
-  asserting no active transaction.
+  historically cancelled or failed session's unresolved reconciliation alert
+  without deleting the alert; the terminal FAILED status is preserved.
+  Operators must inspect the actual charger before asserting no active
+  transaction.
 - Charger ownership/lease fencing, encrypted token payloads and physical
   session evidence persist across service restarts. Real TLS/WSS hosting and
   charger make/firmware interoperability require independent field testing.
@@ -75,6 +76,7 @@ full OCPP command coverage or hardware field certification.
 - OCPP 1.6J StartTransaction retransmission resolves the exact persisted physical transaction, even after the original token is revoked. 2.0.1 late `TransactionEvent` frames are retained by transaction ID and sequence number; an older valid meter sample cannot move the session backward. A replay repairs a missing sequence marker after a crash between the physical and sequence writes.
 - 2.0.1 billing boundaries require the explicit cumulative `Transaction.Begin` and `Transaction.End` contexts and retain their actual meter timestamps. Unit multipliers use decimal arithmetic. Fractional Wh beyond the ledger's exact kWh precision leaves the completed session unbilled for reconciliation. 1.6J connector-zero or transactionless telemetry is preserved without assigning it to a customer invoice.
 - A matched 1.6J `MeterValues` frame received after fully finalized physical billing is retained as sanitized `POST_STOP_TELEMETRY` in `charger_events`; it does not revise the finalized meter boundary, energy, invoice or wallet liability. An unknown transaction ID still fails closed with a rejection diagnostic.
+- Verified `Power.Active.Import`, `Voltage`, and `Current.Import` readings from OCPP 1.6J and 2.0.1 are retained in the existing `meter_values` storage with canonical W/V/A units and exposed in live SSE snapshots as `powerKw`, `voltageV`, and `currentA`. Unrecognized units, malformed values, future timestamps, and ambiguous energy registers remain rejected.
 - A delayed authenticated physical start after a charger-side timeout or operator cancellation can reopen only its own formerly authorized session when a dispatched command, token, port and original authorization interval all match. A competing active EVSE causes a durable `LateStartIncident` and reconciliation alert, which veto new connector eligibility until charger-side no-transaction evidence is audited. Raw charging tokens are redacted from that incident.
 - Outbound OCPP CALLs are serialized per connected charger, with bounded queues and a distinct never-sent result if a queued command expires. Other chargers can progress independently. A sent command whose result is lost remains UNKNOWN and cannot be resent automatically.
 - Timeouts, disconnects and unconfirmed physical faults keep the active state and require reconciliation. A confirmed physical failure can move it to `FAILED`. Payment failure does not change a physically completed session.
