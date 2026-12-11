@@ -14,9 +14,11 @@ export async function organizationBillingSettings(tx:Tx,organizationId:string){
   const org=await tx.organization.findUnique({where:{id:organizationId},
     select:{country_code:true,default_currency:true}});
   if(!org)throw new Error('Organization missing for business settings');
-  const own=await tx.organizationSetting.findUnique({where:{organization_id:organizationId}});
-  const platform=await tx.platformSetting.findUnique({where:{country_code_currency:{
-    country_code:org.country_code,currency:org.default_currency}}});
+  const [own,platform]=await Promise.all([
+    tx.organizationSetting.findUnique({where:{organization_id:organizationId}}),
+    tx.platformSetting.findUnique({where:{country_code_currency:{
+      country_code:org.country_code,currency:org.default_currency}}}),
+  ]);
   const rate=inherited(own?.charging_rate_per_kwh,platform?.charging_rate_per_kwh);
   const billing=inherited(own?.deferred_billing_enabled,
     platform?.deferred_billing_enabled,true);
