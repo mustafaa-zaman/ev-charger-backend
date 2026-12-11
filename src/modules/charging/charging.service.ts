@@ -276,7 +276,7 @@ export class ChargingService {
         select: { id: true, measured_at: true, measurand: true, value: true, unit: true,
           source_protocol: true }, orderBy: [{ measured_at: 'desc' }, { id: 'desc' }] });
       const energyMeter = await tx.meterValue.findFirst({ where: { charging_session_id: id,
-        measurand: 'Energy.Active.Import.Register' },
+        measurand: {in: ['Energy.Active.Import.Register','ENERGY_ACTIVE_IMPORT_REGISTER']} },
         select: { measured_at: true, measurand: true, value: true, unit: true },
         orderBy: [{ measured_at: 'desc' }, { id: 'desc' }] });
       const electricalSelect={measured_at:true,measurand:true,value:true,unit:true,
