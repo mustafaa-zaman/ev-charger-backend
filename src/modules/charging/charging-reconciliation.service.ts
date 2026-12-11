@@ -24,7 +24,7 @@ export class ChargingReconciliationService {
     const resolved=await tx.outboxEvent.findFirst({where:{
       aggregate_type:'CHARGING_SESSION',aggregate_id:sessionId,
       event_type:'CHARGING_RECONCILIATION_RESOLVED',
-      occurred_at:{gte:alert.occurred_at}},select:{id:true}});
+      payload:{path:['alertId'],equals:alert.id}},select:{id:true}});
     if(!resolved)await tx.outboxEvent.create({data:{
       aggregate_type:'CHARGING_SESSION',aggregate_id:sessionId,
       event_type:'CHARGING_RECONCILIATION_RESOLVED',
@@ -380,7 +380,7 @@ export class ChargingReconciliationService {
                 WHERE resolved.aggregate_type=o.aggregate_type
                   AND resolved.aggregate_id=o.aggregate_id
                   AND resolved.event_type='CHARGING_RECONCILIATION_RESOLVED'
-                  AND resolved.occurred_at>=o.occurred_at))
+                  AND resolved.payload->>'alertId'=o.id::text))
         ORDER BY s.updated_at,s.id LIMIT ${limit}`);
     let inserted = 0;
     for (const row of candidates) {
@@ -414,7 +414,7 @@ export class ChargingReconciliationService {
           const resolved=await tx.outboxEvent.findFirst({where:{
             aggregate_type:'CHARGING_SESSION',aggregate_id:session.id,
             event_type:'CHARGING_RECONCILIATION_RESOLVED',
-            occurred_at:{gte:existing.occurred_at}},select:{id:true}});
+            payload:{path:['alertId'],equals:existing.id}},select:{id:true}});
           if(!resolved)return false;
         }
         await tx.outboxEvent.create({ data:{

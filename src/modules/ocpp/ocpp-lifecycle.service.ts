@@ -20,6 +20,7 @@ type SessionMatch = {
   charging_device_id: string;
   evse_id: string;
   connector_id: string;
+  reservation_id: string | null;
   protocol_transaction_id: string | null;
   status: string;
   started_at: Date | null;
@@ -92,6 +93,7 @@ export class OcppLifecycleService {
     protocolTransactionId?: string;
     tokenHash?: string;
     remoteStartId?: number;
+    requireDispatchedStart?: boolean;
     states: string[];
   }): Promise<SessionMatch[]> {
     return this.prisma.withPlatformTransaction((tx) => tx.chargingSession.findMany({
@@ -99,6 +101,8 @@ export class OcppLifecycleService {
         charging_device_id: identity.id, organization_id: identity.organizationId,
         status: { in: options.states },
         ...(options.tokenHash ? { charging_token: { token_uid_hash: options.tokenHash } } : {}),
+        ...(options.requireDispatchedStart ?
+          { charger_commands: { some: dispatchedStart } } : {}),
         ...(options.remoteStartId !== undefined ? { charger_commands: { some: {
           ...dispatchedStart,
           command_payload: { path: ['remoteStartId'], equals: options.remoteStartId },
@@ -115,7 +119,8 @@ export class OcppLifecycleService {
       },
       select: {
         id: true, organization_id: true, station_id: true, charging_device_id: true,
-        evse_id: true, connector_id: true, protocol_transaction_id: true, status: true,
+        evse_id: true, connector_id: true, reservation_id:true,
+        protocol_transaction_id: true, status: true,
         started_at:true,start_meter_wh:true,
         charging_token: { select: {
           token_uid_hash: true, status: true, valid_from: true, valid_until: true,
@@ -145,7 +150,8 @@ export class OcppLifecycleService {
   private lateAuthorized(session:SessionMatch,tokenHash:string,at:Date):boolean{
     return ['CANCELLED','FAILED'].includes(session.status) && !!session.charging_token &&
       session.charging_token.token_uid_hash===tokenHash &&
-      session.charging_token.status==='REVOKED' &&
+      (session.charging_token.status==='REVOKED' ||
+        (session.reservation_id!==null && session.charging_token.status==='ACTIVE')) &&
       (!session.charging_token.valid_from || session.charging_token.valid_from<=at) &&
       (!session.charging_token.valid_until || session.charging_token.valid_until>at) &&
       !!session.authorization && session.authorization.status==='EXPIRED' &&
@@ -318,7 +324,8 @@ export class OcppLifecycleService {
       states:['START_REQUESTED'],connectorNumber:payload.connectorId,tokenHash});
     const late=pending.length===0;
     const session=this.one(late?await this.matches(identity,{
-      states:['CANCELLED','FAILED'],connectorNumber:payload.connectorId,tokenHash}):pending);
+      states:['CANCELLED','FAILED'],connectorNumber:payload.connectorId,tokenHash,
+      requireDispatchedStart:true}):pending);
     if (late) {
       if (!this.lateAuthorized(session,tokenHash,startedAt))
         throw new OcppLifecycleRejectedError('Delayed start evidence is not authorized');
@@ -504,6 +511,7 @@ export class OcppLifecycleService {
             {remoteStartId:normalized.remoteStartId}:{}),
           ...(payload.idToken?{tokenHash:createHash('sha256')
             .update(payload.idToken.idToken).digest('hex')}:{}),
+          requireDispatchedStart:true,
         });
       session = this.one(candidates);
       const late=['CANCELLED','FAILED'].includes(session.status);

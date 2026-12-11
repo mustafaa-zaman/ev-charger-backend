@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { connectionTimeoutEvidence, connectionTimeoutMatches, pendingStartDeadline,
   reportedConnectionTimeout } from '../src/modules/ocpp/pending-start-timeout.js';
+import { OcppCommandWorker } from '../src/modules/ocpp/ocpp-command-worker.service.js';
 
 test('1.6J and 2.0.1 use only charger-reported connection timeouts',()=>{
   assert.equal(reportedConnectionTimeout('1.6J',{
@@ -64,4 +65,30 @@ test('recovery ordering does not hide a newer eligible candidate behind 40 stale
   const source=readFileSync(new URL('../src/modules/ocpp/ocpp-pending-start.service.ts',import.meta.url),'utf8');
   assert.match(source,/ORDER BY CASE WHEN p\.current_status='AVAILABLE'/);
   assert.match(source,/d\.vendor_configuration->'ocppConnectionTimeout'/);
+});
+
+test('pending-start recovery failure leaves existing worker operations running',async()=>{
+  const called:string[]=[];
+  const step=(name:string)=>async()=>{called.push(name);return 0;};
+  const worker=new OcppCommandWorker(
+    {reconcileExpired:step('commands.reconcile'),
+      drainLocalPending:step('commands.dispatch')} as never,
+    {reconcileRejected:step('sessions.rejected'),
+      recoverNeverSent:step('sessions.unsent'),scan:step('sessions.scan'),
+      recoverMissingMeters:step('meters.reconcile')} as never,
+    {recoverMissing:step('invoices.recover')} as never,
+    {snapshot:async()=>({unknownCommands:0,expiredGatewayLeases:0,
+      reconciliationBacklog:0,stalledChargingSessions:0,
+      completedUnbilledMeterSessions:0,completedUninvoicedSessions:0})} as never,
+    {reapExpired:step('leases.reap')} as never,
+    {reconcilePending201:step('gateway.reconcile')} as never,
+    {reconcile:step('reservations.reconcile'),remind:step('reservations.remind')} as never,
+    {recoverTimedOut:async()=>{called.push('pending.recover');
+      throw new Error('fixture failure');}} as never);
+  await worker.tick();
+  assert.deepEqual(called,['leases.reap','commands.reconcile','sessions.rejected',
+    'sessions.unsent','pending.recover','commands.dispatch','sessions.scan',
+    'meters.reconcile','gateway.reconcile','invoices.recover',
+    'reservations.reconcile','reservations.remind']);
+  await worker.onModuleDestroy();
 });

@@ -272,7 +272,8 @@ export class ChargingService {
       const row = await tx.chargingSession.findFirst({ where: { id, user_id: userId },
         select:{...sessionSelect,start_meter_wh:true} });
       if (!row) throw new ApiException('CHARGING_SESSION_NOT_FOUND', 'Charging session not found', 404);
-      const meter = await tx.meterValue.findFirst({ where: { charging_session_id: id },
+      const meter = await tx.meterValue.findFirst({ where: { charging_session_id: id,
+        measurand: {in: ['Energy.Active.Import.Register','ENERGY_ACTIVE_IMPORT_REGISTER']} },
         select: { id: true, measured_at: true, measurand: true, value: true, unit: true,
           source_protocol: true }, orderBy: [{ measured_at: 'desc' }, { id: 'desc' }] });
       const energyMeter = await tx.meterValue.findFirst({ where: { charging_session_id: id,

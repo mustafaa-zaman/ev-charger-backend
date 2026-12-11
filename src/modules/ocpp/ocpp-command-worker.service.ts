@@ -57,7 +57,12 @@ export class OcppCommandWorker implements OnModuleInit, OnModuleDestroy {
       await this.outbox.reconcileExpired();
       await this.sessions.reconcileRejected(40);
       await this.sessions.recoverNeverSent(40);
-      await this.pendingStarts.recoverTimedOut(40);
+      try {
+        await this.pendingStarts.recoverTimedOut(40);
+      } catch (error) {
+        this.logger.error({message:'Pending start recovery failed',
+          errorType:error instanceof Error?error.name:'UnknownError'});
+      }
       await this.outbox.drainLocalPending(16);
       await this.sessions.scan(40);
       await this.sessions.recoverMissingMeters(40);

@@ -1975,6 +1975,16 @@ try {
       VALUES ($1,$2,$3,$4,$5,$6,$7,now(),'ENERGY_ACTIVE_IMPORT_REGISTER',1300,'WH','SIMULATOR')`,
       [id(),org,liveSession,d1,near,e1,c1]);
     assert.equal((await nextLiveEvent()).latestMeter?.value,'1300');
+    await owner.query(`INSERT INTO meter_values(id,organization_id,charging_session_id,
+      charging_device_id,station_id,evse_id,connector_id,measured_at,measurand,
+      value,unit,source_protocol)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,now()+interval '1 second',
+        'Power.Active.Import',8100,'W','OCPP_1_6J')`,
+    [id(),org,liveSession,d1,near,e1,c1]);
+    assert.equal((await nextLiveEvent()).latestMeter?.value,'1300');
+    const laterTelemetry=await call('GET',`/charging/sessions/${liveSession}`,undefined,t1);
+    assert.equal(laterTelemetry.statusCode,200,laterTelemetry.body);
+    assert.equal(laterTelemetry.json().data.metrics.powerKw,'8.100000');
     const currentSession = await sessions.verifyAccess(t1);
     await sessions.revoke(u1, currentSession.sessionId);
     const closeTimer = setTimeout(() => liveAbort.abort(), 8_000);

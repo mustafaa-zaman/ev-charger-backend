@@ -30,7 +30,7 @@ export class OcppPendingStartService {
     const prior=await tx.outboxEvent.findFirst({where:{
       aggregate_type:'CHARGING_SESSION',aggregate_id:sessionId,
       event_type:'CHARGING_RECONCILIATION_RESOLVED',
-      occurred_at:{gte:alert.occurred_at}},select:{id:true}});
+      payload:{path:['alertId'],equals:alert.id}},select:{id:true}});
     if(!prior)await tx.outboxEvent.create({data:{
       aggregate_type:'CHARGING_SESSION',aggregate_id:sessionId,
       event_type:'CHARGING_RECONCILIATION_RESOLVED',
@@ -246,11 +246,11 @@ export class OcppPendingStartService {
         const alert=await tx.outboxEvent.findFirst({where:{
           aggregate_type:'CHARGING_SESSION',aggregate_id:sessionId,
           event_type:'CHARGING_RECONCILIATION_REQUIRED'},
-          orderBy:{occurred_at:'desc'},select:{occurred_at:true}});
+          orderBy:{occurred_at:'desc'},select:{id:true,occurred_at:true}});
         const resolved=alert && await tx.outboxEvent.findFirst({where:{
           aggregate_type:'CHARGING_SESSION',aggregate_id:sessionId,
           event_type:'CHARGING_RECONCILIATION_RESOLVED',
-          occurred_at:{gte:alert.occurred_at}},select:{id:true}});
+          payload:{path:['alertId'],equals:alert.id}},select:{id:true}});
         if(!alert || resolved)throw new ApiException('START_OUTCOME_CHANGED',
           'No unresolved terminal start alert',409);
         if(session.status==='FAILED'){

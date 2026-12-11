@@ -230,7 +230,7 @@ export class AdminReadService {
             WHERE resolved.aggregate_type=o.aggregate_type
               AND resolved.aggregate_id=o.aggregate_id
               AND resolved.event_type='CHARGING_RECONCILIATION_RESOLVED'
-              AND resolved.occurred_at>=o.occurred_at)`;
+              AND resolved.payload->>'alertId'=o.id::text)`;
       const reconciliationBacklog=Number(backlog[0]?.total??0n);
       const activeSessions=await tx.chargingSession.count({where:{
         status:{in:['CHARGING','STOP_REQUESTED']}}});

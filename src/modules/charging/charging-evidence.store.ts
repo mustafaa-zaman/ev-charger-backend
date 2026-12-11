@@ -228,7 +228,7 @@ export class ChargingEvidenceStore {
           const resolution=await tx.outboxEvent.findFirst({where:{
             aggregate_type:'CHARGING_SESSION',aggregate_id:session.id,
             event_type:'CHARGING_RECONCILIATION_RESOLVED',
-            occurred_at:{gte:alert.occurred_at}},select:{id:true}});
+            payload:{path:['alertId'],equals:alert.id}},select:{id:true}});
           if(!resolution)await tx.outboxEvent.create({data:{
             aggregate_type:'CHARGING_SESSION',aggregate_id:session.id,
             event_type:'CHARGING_RECONCILIATION_RESOLVED',

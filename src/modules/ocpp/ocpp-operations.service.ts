@@ -40,7 +40,7 @@ export class OcppOperationsService {
             WHERE resolved.aggregate_type=o.aggregate_type
               AND resolved.aggregate_id=o.aggregate_id
               AND resolved.event_type='CHARGING_RECONCILIATION_RESOLVED'
-              AND resolved.occurred_at>=o.occurred_at)`;
+              AND resolved.payload->>'alertId'=o.id::text)`;
       const stalled=await tx.chargingSession.count({where: {
           status:{in:['START_REQUESTED','STOP_REQUESTED']},
           updated_at:{lt:new Date(Date.now()-180_000)},
