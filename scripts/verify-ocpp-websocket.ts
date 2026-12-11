@@ -771,8 +771,13 @@ try {
     await owner.query(`INSERT INTO outbox_events(id,aggregate_type,aggregate_id,event_type,
       payload,occurred_at) VALUES($1,'CHARGING_SESSION',$2,
       'CHARGING_RECONCILIATION_REQUIRED','{}',now())`,[randomUUID(),timedStart.sessionId]);
+    await assert.rejects(pending.operatorResolve(adminId,timedStart.sessionId,
+      'fixture-failed-late-start-no-transaction',failedObservedAt),
+      {code:'RECOVERY_NOT_VERIFIED'});
+    assert.equal((await exchange(dynamic,[2,`failed-reconcile-fresh-available-${version}`,
+      'StatusNotification',status(2,'Available',new Date().toISOString())]))[0],3);
     assert.equal((await pending.operatorResolve(adminId,timedStart.sessionId,
-      'fixture-failed-late-start-no-transaction',failedObservedAt)).status,'FAILED');
+      'fixture-failed-late-start-no-transaction-fresh',failedObservedAt)).status,'FAILED');
     assert.equal((await owner.query(`SELECT processing_status FROM charger_events
       WHERE message_id=$1`,[`failed-late-${version}`])).rows[0].processing_status,'PROCESSED');
     const operatorStart=await app.get(OcppCustomerStartService).requestStart(customer,{
