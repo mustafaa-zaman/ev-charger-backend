@@ -530,6 +530,25 @@ try {
   assert.deepEqual(await databaseDigest(),beforeInvalidPaymentAmounts,
     'Invalid payment amount property tests changed database state');
   negativeProof.set('POST /api/v1/payments/intents','30 seeded invalid amount strings leave finance unchanged');
+  const beforeDisabledWebhook=await databaseDigest();
+  const disabledWebhook=await call('POST','/payments/webhooks/razorpay',{});
+  assert.equal(disabledWebhook.statusCode,503,disabledWebhook.body);
+  assert.deepEqual(await databaseDigest(),beforeDisabledWebhook,
+    'Disabled public webhook changed database state');
+  authorizedProof.set('POST /api/v1/payments/webhooks/razorpay',
+    'Test mode disabled: 503 fail-closed without database writes');
+  negativeProof.set('POST /api/v1/payments/webhooks/razorpay',
+    'Unsigned public request cannot create finance records');
+  const beforeDisabledConfirmation=await databaseDigest();
+  const disabledConfirmation=await call('POST','/payments/confirm',{
+    intentId:paymentIntent,paymentId:'pay_fixture123',signature:'0'.repeat(64)},t1);
+  assert.equal(disabledConfirmation.statusCode,503,disabledConfirmation.body);
+  assert.deepEqual(await databaseDigest(),beforeDisabledConfirmation,
+    'Disabled payment confirmation changed database state');
+  authorizedProof.set('POST /api/v1/payments/confirm',
+    'Test mode disabled: 503 fail-closed without database writes');
+  negativeProof.set('POST /api/v1/payments/confirm',
+    'Disabled confirmation leaves captured payments and wallet unchanged');
   assert.equal((await call('GET','/invoices',undefined,t1)).json().meta.total,1);
   assert.equal((await call('GET',`/invoices/${invoice}`,undefined,t1)).json().data.outstandingAmount,'7.123456');
   assert.equal((await call('GET',`/invoices/${invoice}`,undefined,t2)).statusCode,404);
@@ -1617,6 +1636,7 @@ try {
     'GET /api/v1/stations/{stationId}/reviews',
     'GET /api/v1/stations/{stationId}/reservation-slots',
     'GET /api/v1/tariffs/{id}', 'GET /api/v1/chargers/{id}/status',
+    'POST /api/v1/payments/webhooks/razorpay',
   ]);
   let routeCount = 0;
   let protectedRouteCount = 0;
@@ -1672,8 +1692,18 @@ try {
     ['DELETE /api/v1/users/me/sessions/{id}',
       'scripts/verify-auth-http.ts: owner revoke 200; other user 404 and target session unchanged'],
   ]);
-  const integrationProof = new Map([...reservationHttpProof,...chargingHttpProof,...authHttpProof]);
-  const integrationScript = (key:string) => chargingHttpProof.has(key) ?
+  const paymentHttpProof = new Map<string,string>([
+    ['POST /api/v1/payments/intents',
+      'Test-mode owner checkout, idempotency and invalid amounts verified on disposable PostgreSQL'],
+    ['POST /api/v1/payments/confirm',
+      'Owner capture credited once; foreign owner 404; invalid signature and authorized-only state denied'],
+    ['POST /api/v1/payments/webhooks/razorpay',
+      'Raw-body HMAC, deduplication and sanitized event record verified'],
+  ]);
+  const integrationProof = new Map([...reservationHttpProof,...chargingHttpProof,
+    ...authHttpProof,...paymentHttpProof]);
+  const integrationScript = (key:string) => paymentHttpProof.has(key) ?
+    'scripts/verify-payment-checkout.ts' : chargingHttpProof.has(key) ?
     'scripts/verify-charging-evidence.ts' : reservationHttpProof.has(key) ?
     'scripts/verify-reservations.ts' : key.startsWith('POST /api/v1/auth/phone/link/') ?
     'scripts/verify-sms-auth-http.ts' : key.startsWith('POST /api/v1/auth/otp/') ?
@@ -1722,7 +1752,11 @@ try {
     if(chargingHttpProof.has(key)&&!!negative)
       return 'PASS: charging ownership, invalid input, idempotency and recovery';
     if(key==='POST /api/v1/payments/intents'&&authorizedProof.has(key)&&!!negative)
-      return 'PASS: unavailable provider fails closed; no financial writes';
+      return 'PASS: disabled mode fails closed; test-mode owner checkout and idempotency verified';
+    if(key==='POST /api/v1/payments/webhooks/razorpay'&&authorizedProof.has(key)&&!!negative)
+      return 'PASS: disabled mode fails closed; test-mode raw HMAC and replay verified';
+    if(paymentHttpProof.has(key)&&authorizedProof.has(key)&&!!negative)
+      return 'PASS: test-mode payment ownership, signature and database integrity';
     if ((key==='POST /api/v1/charging/qr/resolve'||
          key==='POST /api/v1/coupons/validate')&&
         authorizedProof.has(key)&&!!negative)
@@ -1872,11 +1906,11 @@ try {
       }
       const proof = routeProof.get(key);
       const negative = negativeProof.get(key);
-      routeRows.push(`| ${method.toUpperCase()} | \`${path}\` | JWT | ${path.startsWith('/api/v1/admin/') ? 'SUPER_ADMIN' : 'Authenticated'} | ${isMutation ? 'PASS: 401; no DB change' : 'PASS: 401'} | ${roleResult} | ${authorizedProof.has(key) ? `PASS: ${authorizedProof.get(key)}` : integrationProof.has(key) ? `CI: ${integrationProof.get(key)}` : proof ? 'PASS: owner 200' : '—'} | ${proof ? `PASS: ${proof}` : externalOwnership.has(key) ? `CI: ${externalOwnership.get(key)}` : integrationProof.has(key) && (chargingHttpProof.has(key) || reservationHttpProof.has(key)) ? `CI: ${integrationProof.get(key)}` : 'Not assessed here'} | ${negative ? `PASS: ${negative}` : '—'} | scripts/verify-customer-http.ts${integrationProof.has(key) ? `; ${integrationScript(key)}` : externalOwnership.has(key) ? '; scripts/verify-auth-http.ts' : ''} | ${gateStatus(key,method,path,proof,negative)} |`);
+      routeRows.push(`| ${method.toUpperCase()} | \`${path}\` | JWT | ${path.startsWith('/api/v1/admin/') ? 'SUPER_ADMIN' : 'Authenticated'} | ${isMutation ? 'PASS: 401; no DB change' : 'PASS: 401'} | ${roleResult} | ${authorizedProof.has(key) ? `PASS: ${authorizedProof.get(key)}` : integrationProof.has(key) ? `CI: ${integrationProof.get(key)}` : proof ? 'PASS: owner 200' : '—'} | ${proof ? `PASS: ${proof}` : externalOwnership.has(key) ? `CI: ${externalOwnership.get(key)}` : integrationProof.has(key) && (chargingHttpProof.has(key) || reservationHttpProof.has(key) || paymentHttpProof.has(key)) ? `CI: ${integrationProof.get(key)}` : 'Not assessed here'} | ${negative ? `PASS: ${negative}` : '—'} | scripts/verify-customer-http.ts${integrationProof.has(key) ? `; ${integrationScript(key)}` : externalOwnership.has(key) ? '; scripts/verify-auth-http.ts' : ''} | ${gateStatus(key,method,path,proof,negative)} |`);
     }
   }
   assert.deepEqual(foundPublic, publicRoutes, 'Public route inventory differs from the approved list');
-  const fullGatePassCount=routeRows.filter(row=>/\| PASS: (unavailable provider|reservation owner|charging ownership|auth journey|owner session revoke|authenticated read|owner mutation|Admin mutation|public liveness|readiness success|public visibility|Super Admin control|owner control)/.test(row)).length;
+  const fullGatePassCount=routeRows.filter(row=>/\| PASS: (unavailable provider|disabled mode|test-mode payment|reservation owner|charging ownership|auth journey|owner session revoke|authenticated read|owner mutation|Admin mutation|public liveness|readiness success|public visibility|Super Admin control|owner control)/.test(row)).length;
   if (process.env.SECURITY_MATRIX_OUTPUT) {
     writeFileSync(process.env.SECURITY_MATRIX_OUTPUT, [
       '# Route Security Test Matrix', '',

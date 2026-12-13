@@ -3,6 +3,10 @@ import { ApiException } from '../../common/api-exception.js';
 import { paginated } from '../../common/api-response.js';
 import { PrismaService } from '../../database/prisma.service.js';
 import type { PaymentHistoryQueryDto } from './payments.dto.js';
+import { env } from '../../config/env.js';
+import { RazorpayAdapter } from './razorpay.adapter.js';
+import { PaymentCheckoutService } from './payment-checkout.service.js';
+import type { CreatePaymentIntentDto, ConfirmPaymentDto } from './payments.dto.js';
 
 const paymentSelect = { id: true, payment_intent_id: true, provider: true, currency: true,
   status: true, amount_captured: true, amount_authorized: true, captured_at: true,
@@ -17,7 +21,14 @@ function payment(row: { id: string; payment_intent_id: string; provider: string;
 }
 @Injectable()
 export class PaymentsService {
-  constructor(@Inject(PrismaService) private readonly prisma: PrismaService) {}
+  private readonly checkout: PaymentCheckoutService | null;
+  constructor(@Inject(PrismaService) private readonly prisma: PrismaService) {
+    this.checkout = env.PAYMENT_TEST_MODE_ENABLED === 'true' ?
+      new PaymentCheckoutService(prisma, new RazorpayAdapter({
+        keyId: env.RAZORPAY_TEST_KEY_ID!, keySecret: env.RAZORPAY_TEST_KEY_SECRET!,
+        webhookSecret: env.RAZORPAY_TEST_WEBHOOK_SECRET!,
+      }), env.RAZORPAY_TEST_KEY_ID!) : null;
+  }
   async methods(userId: string) {
     return this.prisma.withRlsContext({ userId }, async (tx) => {
       const rows = await tx.paymentMethod.findMany({ where: { user_id: userId, status: 'ACTIVE' },
@@ -42,8 +53,24 @@ export class PaymentsService {
     if (!row) throw new ApiException('PAYMENT_NOT_FOUND', 'Payment not found', 404);
     return payment(row);
   }
-  createIntent(): never {
-    throw new ApiException('PAYMENT_PROVIDER_UNAVAILABLE',
+  createIntent(userId: string, body: CreatePaymentIntentDto) {
+    if (!this.checkout) throw new ApiException('PAYMENT_PROVIDER_UNAVAILABLE',
       'Verified payment provider is not configured', 503);
+    if (body.purpose !== 'WALLET_TOPUP') throw new ApiException('PAYMENT_MODE_UNAVAILABLE',
+      'This payment mode is not enabled', 503);
+    return this.checkout.createWalletTopup(userId, body);
+  }
+  confirm(userId: string, body: ConfirmPaymentDto) {
+    if (!this.checkout) throw new ApiException('PAYMENT_PROVIDER_UNAVAILABLE',
+      'Verified payment provider is not configured', 503);
+    return this.checkout.confirmWalletTopup(userId, body);
+  }
+  webhook(rawBody: Buffer | undefined, signature: string | undefined,
+    eventId: string | undefined) {
+    if (!this.checkout) throw new ApiException('PAYMENT_PROVIDER_UNAVAILABLE',
+      'Verified payment provider is not configured', 503);
+    if (!rawBody || !signature || !eventId) throw new ApiException(
+      'PAYMENT_WEBHOOK_INVALID', 'Payment webhook rejected', 403);
+    return this.checkout.acceptWebhook(rawBody, signature, eventId);
   }
 }

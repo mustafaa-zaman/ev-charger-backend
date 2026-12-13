@@ -1,6 +1,6 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
-import { IsIn, IsInt, IsOptional, IsString, Length, Matches, Max, Min } from 'class-validator';
+import { IsIn, IsInt, IsOptional, IsString, IsUUID, Length, Matches, Max, Min } from 'class-validator';
 
 export class PaymentHistoryQueryDto {
   @ApiPropertyOptional({ type: 'integer', default: 1 }) @Type(() => Number) @IsInt() @Min(1) @Max(1000000) page = 1;
@@ -15,6 +15,26 @@ export class CreatePaymentIntentDto {
   @Matches(/^(?:[1-9]\d{0,13})(?:\.\d{1,6})?$/) amount!: string;
   @ApiProperty({ example: 'INR' }) @Matches(/^[A-Z]{3}$/) currency!: string;
   @ApiProperty() @IsString() @Length(1, 150) idempotencyKey!: string;
+}
+export class ConfirmPaymentDto {
+  @ApiProperty() @IsUUID() intentId!: string;
+  @ApiProperty({ example: 'pay_abc123' })
+  @Matches(/^pay_[A-Za-z0-9]+$/) paymentId!: string;
+  @ApiProperty({ description: 'Razorpay checkout signature; verified only on the server' })
+  @Matches(/^[a-fA-F0-9]{64}$/) signature!: string;
+}
+export class PaymentCheckoutResponseDto {
+  @ApiProperty() intentId!: string;
+  @ApiProperty() provider!: string;
+  @ApiProperty() keyId!: string;
+  @ApiProperty() orderId!: string;
+  @ApiProperty() amountMinor!: number;
+  @ApiProperty() currency!: string;
+  @ApiProperty() status!: string;
+}
+export class PaymentConfirmationResponseDto {
+  @ApiProperty() status!: string;
+  @ApiProperty() credited!: boolean;
 }
 export class PaymentMethodResponseDto {
   @ApiProperty() id!: string;
