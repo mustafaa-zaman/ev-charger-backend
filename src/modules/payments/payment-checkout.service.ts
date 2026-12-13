@@ -98,6 +98,8 @@ export class PaymentCheckoutService {
     if (payment.orderId !== order.id || payment.amountMinor !== order.amountMinor ||
       payment.currency !== order.currency) throw new ApiException(
         'PAYMENT_PROVIDER_MISMATCH', 'Payment provider record mismatch', 409);
+    if (payment.status === 'failed') return this.recordFailedPayment(userId,
+      input.intentId, order, payment);
     if (payment.status !== 'captured') return { status: payment.status === 'authorized'
       ? 'AUTHORIZED' : 'PENDING', credited: false };
     return this.recordCapturedPayment(userId, input.intentId, order, payment);
@@ -111,7 +113,7 @@ export class PaymentCheckoutService {
     try { parsed = JSON.parse(rawBody.toString('utf8')); }
     catch { throw new ApiException('PAYMENT_WEBHOOK_INVALID', 'Payment webhook rejected', 400); }
     const event = parsed as { event?: unknown; payload?: { payment?: { entity?: { id?: unknown } } } };
-    if (!event || event.event !== 'payment.captured')
+    if (!event || !['payment.captured', 'payment.failed'].includes(String(event.event)))
       return { status: 'IGNORED', credited: false };
     if (
       typeof event.payload?.payment?.entity?.id !== 'string' ||
@@ -122,12 +124,13 @@ export class PaymentCheckoutService {
       await tx.paymentWebhookEvent.upsert({ where: {
         provider_provider_event_id: { provider: this.provider.key,
           provider_event_id: eventId } }, create: { provider: this.provider.key,
-          provider_event_id: eventId, event_type: 'payment.captured',
+          provider_event_id: eventId, event_type: String(event.event),
           payload: { paymentId }, signature_verified: true,
           processing_status: 'RECEIVED', received_at: new Date() }, update: {} });
     });
     const payment = await this.provider.fetchPayment(paymentId);
-    if (payment.status !== 'captured') return { status: 'PENDING', credited: false };
+    if (payment.status !== 'captured' && payment.status !== 'failed')
+      return { status: 'PENDING', credited: false };
     const state = await this.prisma.withPlatformTransaction(async tx => {
       const order = await tx.providerOrder.findFirst({ where: {
         provider: this.provider.key, provider_order_id: payment.orderId },
@@ -141,8 +144,11 @@ export class PaymentCheckoutService {
     if (payment.amountMinor !== state.order.amountMinor ||
       payment.currency !== state.order.currency) throw new ApiException(
       'PAYMENT_PROVIDER_MISMATCH', 'Payment provider record mismatch', 409);
-    const result = await this.recordCapturedPayment(state.userId, state.intentId,
-      state.order, payment);
+    const result = payment.status === 'captured'
+      ? await this.recordCapturedPayment(state.userId, state.intentId,
+        state.order, payment)
+      : await this.recordFailedPayment(state.userId, state.intentId,
+        state.order, payment);
     await this.prisma.withPlatformTransaction(async tx => {
       await tx.paymentWebhookEvent.update({ where: { provider_provider_event_id: {
         provider: this.provider.key, provider_event_id: eventId } },
@@ -164,18 +170,23 @@ export class PaymentCheckoutService {
       const existing = await tx.payment.findFirst({ where: { provider: this.provider.key,
         provider_payment_id: payment.id } });
       if (existing) {
-        if (existing.payment_intent_id !== intent.id || existing.status !== 'CAPTURED')
+        if (existing.payment_intent_id !== intent.id ||
+          !['FAILED', 'CAPTURED'].includes(existing.status))
           throw new ApiException('PAYMENT_PROVIDER_MISMATCH',
             'Payment provider record mismatch', 409);
-        return { status: 'CAPTURED', credited: true };
+        if (existing.status === 'CAPTURED') return { status: 'CAPTURED', credited: true };
       }
       if (intent.status === 'CAPTURED') throw new ApiException('PAYMENT_ALREADY_CAPTURED',
         'Payment intent already captured', 409);
-      const captured = await tx.payment.create({ data: { payment_intent_id: intent.id,
-        user_id: userId, provider: this.provider.key, provider_payment_id: payment.id,
-        provider_order_id: order.id, currency: 'INR', status: 'CAPTURED',
-        amount_authorized: intent.amount, amount_captured: intent.amount,
-        authorized_at: new Date(), captured_at: new Date() } });
+      const captured = existing ? await tx.payment.update({ where: { id: existing.id },
+        data: { status: 'CAPTURED', amount_authorized: intent.amount,
+          amount_captured: intent.amount, failure_code: null, failure_message: null,
+          authorized_at: new Date(), captured_at: new Date() } })
+        : await tx.payment.create({ data: { payment_intent_id: intent.id,
+          user_id: userId, provider: this.provider.key, provider_payment_id: payment.id,
+          provider_order_id: order.id, currency: 'INR', status: 'CAPTURED',
+          amount_authorized: intent.amount, amount_captured: intent.amount,
+          authorized_at: new Date(), captured_at: new Date() } });
       const movement = await tx.walletTransaction.create({ data: {
         wallet_id: intent.wallet_id, user_id: userId, currency: 'INR',
         transaction_type: 'TOPUP', direction: 'CREDIT', amount: intent.amount,
@@ -194,6 +205,34 @@ export class PaymentCheckoutService {
       await tx.providerOrder.update({ where: { id: intent.provider_orders[0]!.id },
         data: { status: 'PAID' } });
       return { status: 'CAPTURED', credited: true };
+    });
+  }
+
+  private recordFailedPayment(userId: string, intentId: string,
+    order: { id: string; amountMinor: number; currency: string }, payment: ProviderPayment) {
+    return this.prisma.withPlatformTransaction(async tx => {
+      await tx.$queryRaw`SELECT id FROM payment_intents WHERE id=${intentId}::uuid FOR UPDATE`;
+      const intent = await tx.paymentIntent.findFirst({ where: { id: intentId,
+        user_id: userId, purpose: 'WALLET_TOPUP', currency: 'INR' },
+        include: { provider_orders: { where: { provider_order_id: order.id } } } });
+      if (!intent || intent.provider_orders.length !== 1 ||
+        !intent.amount.equals(fromInrPaise(order.amountMinor)) ||
+        payment.orderId !== order.id || payment.amountMinor !== order.amountMinor ||
+        payment.currency !== order.currency) throw new ApiException(
+        'PAYMENT_PROVIDER_MISMATCH', 'Payment provider record mismatch', 409);
+      const existing = await tx.payment.findFirst({ where: { provider: this.provider.key,
+        provider_payment_id: payment.id } });
+      if (existing && existing.payment_intent_id !== intent.id) throw new ApiException(
+        'PAYMENT_PROVIDER_MISMATCH', 'Payment provider record mismatch', 409);
+      if (intent.status === 'CAPTURED' || existing?.status === 'CAPTURED')
+        return { status: 'CAPTURED', credited: true };
+      if (!existing) await tx.payment.create({ data: { payment_intent_id: intent.id,
+        user_id: userId, provider: this.provider.key, provider_payment_id: payment.id,
+        provider_order_id: order.id, currency: 'INR', status: 'FAILED',
+        amount_captured: 0, failure_code: 'PROVIDER_FAILED' } });
+      await tx.paymentIntent.update({ where: { id: intent.id },
+        data: { status: 'FAILED' } });
+      return { status: 'FAILED', credited: false };
     });
   }
 

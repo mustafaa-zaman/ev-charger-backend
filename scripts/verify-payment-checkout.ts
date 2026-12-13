@@ -82,6 +82,27 @@ try {
       (error: Error & { code?: string }) => error.code === 'PAYMENT_SIGNATURE_INVALID');
     assert.deepEqual(await workflow.confirmWalletTopup(userId, confirmation),
       { status: 'AUTHORIZED', credited: false });
+    fetchedStatus = 'failed';
+    assert.deepEqual(await workflow.confirmWalletTopup(userId, confirmation),
+      { status: 'FAILED', credited: false });
+    const failedEventId='evt_checkout_failed';
+    const failedRaw=Buffer.from(JSON.stringify({event:'payment.failed',
+      payload:{payment:{entity:{id:'pay_checkout123',
+        customer_email:'must-not-persist@example.test'}}}}));
+    const failedSignature=createHmac('sha256','disposable-webhook-key')
+      .update(failedRaw).digest('hex');
+    assert.deepEqual(await workflow.acceptWebhook(failedRaw,failedSignature,failedEventId),
+      {status:'FAILED',credited:false});
+    assert.deepEqual(await workflow.acceptWebhook(failedRaw,failedSignature,failedEventId),
+      {status:'FAILED',credited:false});
+    const failureProof=await owner.query(`SELECT p.status,p.amount_captured::text AS captured,
+      pi.status AS intent_status,
+      (SELECT count(*)::int FROM payment_webhook_events WHERE provider_event_id=$2
+        AND payload->>'customer_email' IS NOT NULL) AS sensitive_events
+      FROM payments p JOIN payment_intents pi ON pi.id=p.payment_intent_id
+      WHERE p.provider_payment_id=$1`,['pay_checkout123',failedEventId]);
+    assert.deepEqual(failureProof.rows[0],{status:'FAILED',captured:'0.000000',
+      intent_status:'FAILED',sensitive_events:0});
     const before = await owner.query('SELECT balance_cached::text AS balance FROM wallets WHERE user_id=$1',
       [userId]);
     assert.equal(before.rows[0]?.balance, '0.000000');
@@ -92,6 +113,9 @@ try {
     ]);
     assert.deepEqual(confirmed, [{ status: 'CAPTURED', credited: true },
       { status: 'CAPTURED', credited: true }]);
+    // A delayed failed event cannot regress a provider-confirmed capture.
+    assert.deepEqual(await workflow.acceptWebhook(failedRaw,failedSignature,
+      'evt_checkout_failed_late'),{status:'CAPTURED',credited:true});
     const proof = await owner.query(`SELECT w.balance_cached::text AS balance,
       (SELECT count(*)::int FROM wallet_transactions WHERE wallet_id=w.id AND status='POSTED') AS credits,
       (SELECT count(*)::int FROM payments WHERE user_id=w.user_id AND status='CAPTURED') AS captures,
@@ -329,5 +353,5 @@ try {
       assert.equal(replaySettle.json().data.idempotent,true);
     } finally { await app.close(); globalThis.fetch = originalFetch; }
   } finally { await prisma.onApplicationShutdown(); }
-  console.log('PASS: test checkout, webhook, charging/reservation wallet settlement, held funds, concurrent debit and balanced ledger');
+  console.log('PASS: test checkout, failed/captured webhook ordering, charging/reservation wallet settlement, held funds, concurrent debit and balanced ledger');
 } finally { await owner.end(); }
