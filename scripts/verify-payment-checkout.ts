@@ -192,6 +192,28 @@ try {
     [walletId,competing.map(row=>row.invoiceId)]);
     assert.deepEqual(competitionProof.rows[0],{balance:'1.216544',paid:1,
       issued:1,settlements:1});
+    const reservationId=randomUUID(), reservationInvoiceId=randomUUID();
+    await owner.query(`INSERT INTO reservations(id,organization_id,user_id,station_id,
+      charging_device_id,evse_id,connector_id,reservation_code,status,starts_at,ends_at,
+      policy_snapshot,reservation_fee,currency)
+      VALUES($1,$2,$3,$4,$5,$6,$7,'FIN-RES-1','COMPLETED',
+        now()-interval '2 hours',now()-interval '1 hour','{}',1,'INR')`,
+    [reservationId,orgId,userId,stationId,deviceId,evseId,connectorId]);
+    await owner.query(`INSERT INTO invoices(id,organization_id,user_id,reservation_id,
+      invoice_number,currency,subtotal,tax_total,grand_total,status,billing_snapshot,issued_at)
+      VALUES($1,$2,$3,$4,'FIN-RES-INV','INR',1,0,1,'ISSUED','{}',now())`,
+    [reservationInvoiceId,orgId,userId,reservationId]);
+    const reservationSettlement=await workflow.settleInvoiceFromWallet(userId,
+      reservationInvoiceId,{idempotencyKey:'reservation-settlement'});
+    assert.deepEqual(reservationSettlement,{invoiceId:reservationInvoiceId,
+      amountApplied:'1.000000',status:'PAID',idempotent:false});
+    const reservationProof=await owner.query(`SELECT t.transaction_type,
+      t.reservation_id,t.charging_session_id,w.balance_cached::text AS balance
+      FROM invoice_settlements s JOIN wallet_transactions t
+        ON t.id=s.wallet_transaction_id JOIN wallets w ON w.id=t.wallet_id
+      WHERE s.invoice_id=$1`,[reservationInvoiceId]);
+    assert.deepEqual(reservationProof.rows[0],{transaction_type:'RESERVATION',
+      reservation_id:reservationId,charging_session_id:null,balance:'0.216544'});
     const platformDb = new pg.Client({ connectionString: appUrl.toString() });
     await platformDb.connect();
     try {
@@ -307,5 +329,5 @@ try {
       assert.equal(replaySettle.json().data.idempotent,true);
     } finally { await app.close(); globalThis.fetch = originalFetch; }
   } finally { await prisma.onApplicationShutdown(); }
-  console.log('PASS: test checkout, webhook, wallet invoice partial/full settlement, held funds, concurrent debit and balanced ledger');
+  console.log('PASS: test checkout, webhook, charging/reservation wallet settlement, held funds, concurrent debit and balanced ledger');
 } finally { await owner.end(); }
