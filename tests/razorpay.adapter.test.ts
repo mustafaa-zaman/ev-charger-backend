@@ -108,6 +108,15 @@ test('provider failure never includes response body or credentials', async () =>
     error.message === 'Payment provider request failed (400)');
 });
 
+test('order payment enumeration rejects unrelated payment evidence', async () => {
+  const adapter = new RazorpayAdapter(creds, (async () => Response.json({
+    items: [{ id: 'pay_12345', order_id: 'order_other', amount: 100,
+      currency: 'INR', status: 'captured' }], count: 1,
+  })) as typeof fetch);
+  await assert.rejects(() => adapter.fetchPaymentsForOrder('order_12345'),
+    /Order payment mismatch/);
+});
+
 test('Route payment transfer is held and settlement is not inferred from transfer acceptance', async () => {
   const seen: Array<{ url: string; body: unknown }> = [];
   const transport = (async (url: string | URL | Request, options?: RequestInit) => {

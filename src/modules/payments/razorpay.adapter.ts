@@ -117,6 +117,24 @@ export class RazorpayAdapter implements PaymentProvider, PaymentTransferProvider
     return result;
   }
 
+  async fetchPaymentsForOrder(orderId: string): Promise<ProviderPayment[]> {
+    const requested = id(orderId, 'order');
+    const payments: ProviderPayment[] = [];
+    for (let page = 0; page < 10; page++) {
+      const collection = object(await this.request(
+        `orders/${requested}/payments?count=100&skip=${page * 100}`, 'GET'));
+      if (!Array.isArray(collection.items) || collection.items.length > 100)
+        throw new Error('Invalid order payment collection');
+      for (const item of collection.items) {
+        const entry = payment(item);
+        if (entry.orderId !== requested) throw new Error('Order payment mismatch');
+        payments.push(entry);
+      }
+      if (collection.items.length < 100) return payments;
+    }
+    throw new Error('Order payment search is incomplete');
+  }
+
   async findOrdersByReceipt(receipt: string): Promise<ProviderOrder[]> {
     if (!/^[A-Za-z0-9_-]{1,40}$/.test(receipt))
       throw new Error('Invalid Razorpay receipt');

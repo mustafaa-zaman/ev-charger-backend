@@ -53,6 +53,7 @@ export interface PaymentProvider {
   createOrder(input: { amountMinor: number; currency: string; receipt: string }): Promise<ProviderOrder>;
   findOrdersByReceipt(receipt: string): Promise<ProviderOrder[]>;
   fetchOrder(orderId: string): Promise<ProviderOrder>;
+  fetchPaymentsForOrder(orderId: string): Promise<ProviderPayment[]>;
   fetchPayment(paymentId: string): Promise<ProviderPayment>;
   capturePayment(input: { paymentId: string; amountMinor: number; currency: string }): Promise<ProviderPayment>;
   createRefund(input: { paymentId: string; amountMinor: number; receipt: string }): Promise<ProviderRefund>;

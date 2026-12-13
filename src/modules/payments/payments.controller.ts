@@ -56,7 +56,7 @@ export class PaymentsController {
 export class PaymentWebhooksController {
   constructor(@Inject(PaymentsService) private readonly payments: PaymentsService) {}
   @Post('razorpay') @Public()
-  @ApiOperation({ summary: 'Razorpay test-mode webhook; raw-body HMAC required' })
+  @ApiOperation({ summary: 'Razorpay test-mode webhook; signed receipt acknowledged before background settlement' })
   webhook(@Req() request: RawBodyRequest<FastifyRequest>) {
     const signature = request.headers['x-razorpay-signature'];
     const eventId = request.headers['x-razorpay-event-id'];

@@ -18,6 +18,7 @@ if (ownerUrl.hostname !== '127.0.0.1' || appUrl.hostname !== '127.0.0.1')
   throw new Error('Payment checkout verification requires local PostgreSQL');
 const owner = new pg.Client({ connectionString: ownerUrl.toString() });
 await owner.connect();
+await owner.query(`COMMENT ON DATABASE ${db} IS 'STOSHI_DISPOSABLE_PAYMENT_TEST'`);
 const userId = randomUUID(), otherUserId = randomUUID();
 const keyId = 'rzp_test_checkout_fixture';
 const keySecret = 'disposable-checkout-signature-key';
@@ -43,7 +44,9 @@ try {
   let fetchedStatus = 'authorized';
   let createCalls = 0;
   let paymentFetches = 0;
+  const extraPaymentStatuses = new Map<string,string>();
   const invoiceOrders = new Map<string, { amount: number; paymentId: string }>();
+  const invoiceExtraPayments = new Map<string,{orderId:string;amount:number}>();
   const invoicePaymentStatuses = new Map<string, string>();
   let ambiguousReceipt = '';
   let concurrentReceipt = '';
@@ -80,18 +83,39 @@ try {
       if (receipt === concurrentReceipt) return Response.json({ items: [] });
       throw new Error('Unexpected provider receipt');
     }
+    if (options?.method === 'GET' && path.includes('/orders/order_')) {
+      const url=new URL(path);
+      const orderId=url.pathname.split('/')[3]!;
+      if(url.pathname.endsWith('/payments')) return Response.json({items:
+        orderId==='order_checkout123' ? [
+          {id:'pay_checkout123'},
+          ...[...extraPaymentStatuses.keys()].map(id=>({id}))] : []});
+      const amount=orderId==='order_checkout124'?300:orderId==='order_checkout123'
+        ?1234:orderId==='order_checkout125'?400:invoiceOrders.get(orderId)?.amount;
+      if(amount!==undefined) return Response.json({id:orderId,amount,
+        currency:'INR',status:'created'});
+    }
     if (path.endsWith('/payments/pay_checkout123')) {
       paymentFetches++;
       return Response.json({
       id: 'pay_checkout123', order_id: 'order_checkout123', amount: 1234,
       currency: 'INR', status: fetchedStatus });
     }
+    const extraPaymentId=path.split('/').at(-1)!;
+    if(extraPaymentStatuses.has(extraPaymentId)) return Response.json({
+      id:extraPaymentId,order_id:'order_checkout123',amount:1234,
+      currency:'INR',status:extraPaymentStatuses.get(extraPaymentId)});
     const invoicePayment = [...invoiceOrders.entries()].find(([, value]) =>
       path.endsWith(`/payments/${value.paymentId}`));
     if (invoicePayment) return Response.json({ id: invoicePayment[1].paymentId,
       order_id: invoicePayment[0], amount: invoicePayment[1].amount,
       currency: 'INR', status: invoicePaymentStatuses.get(invoicePayment[1].paymentId)
         ?? 'captured' });
+    const invoiceExtraId=path.split('/').at(-1)!;
+    const invoiceExtra=invoiceExtraPayments.get(invoiceExtraId);
+    if(invoiceExtra) return Response.json({id:invoiceExtraId,
+      order_id:invoiceExtra.orderId,amount:invoiceExtra.amount,
+      currency:'INR',status:'captured'});
     throw new Error('Unexpected provider request');
   }) as typeof fetch;
   const prisma = new PrismaService();
@@ -117,10 +141,11 @@ try {
     const pendingOrder = await owner.query(`SELECT id FROM provider_orders
       WHERE receipt=$1 AND status='CREATING'`,[ambiguousReceipt]);
     assert.equal(pendingOrder.rowCount,1);
-    await owner.query(`UPDATE provider_orders SET created_at=now()-interval '1 minute'
+    await owner.query(`UPDATE provider_orders SET created_at=now()-interval '1 minute',
+      reconcile_after=now()-interval '1 minute'
       WHERE id=$1`,[pendingOrder.rows[0]?.id]);
     assert.deepEqual(await workflow.reconcileStaleOrders(),
-      {inspected:1,unresolved:0});
+      {inspected:1,unresolved:0,backlog:0,unallocated:0});
     assert.equal((await workflow.createWalletTopup(userId,ambiguousRequest)).orderId,
       'order_checkout124');
     assert.equal(createCalls,2,'Uncertain order must never be recreated');
@@ -156,12 +181,16 @@ try {
     const failedSignature=createHmac('sha256','disposable-webhook-key')
       .update(failedRaw).digest('hex');
     assert.deepEqual(await workflow.acceptWebhook(failedRaw,failedSignature,failedEventId),
-      {status:'FAILED',credited:false});
+      {status:'RECEIVED',credited:false});
     const fetchesAfterFailure=paymentFetches;
     assert.deepEqual(await workflow.acceptWebhook(failedRaw,failedSignature,failedEventId),
-      {status:'FAILED',credited:false});
+      {status:'RECEIVED',credited:false});
     assert.equal(paymentFetches,fetchesAfterFailure,
-      'Processed failed webhook should not fetch provider again');
+      'Accepted webhook must not fetch provider in the request path');
+    const competingWorkers=await Promise.all([
+      workflow.processPendingWebhooks(),workflow.processPendingWebhooks()]);
+    assert.equal(competingWorkers.reduce((n,result)=>n+result.inspected,0),1);
+    assert.equal(competingWorkers.reduce((n,result)=>n+result.unresolved,0),0);
     const failureProof=await owner.query(`SELECT p.status,p.amount_captured::text AS captured,
       pi.status AS intent_status,
       (SELECT count(*)::int FROM payment_webhook_events WHERE provider_event_id=$2
@@ -169,10 +198,13 @@ try {
       FROM payments p JOIN payment_intents pi ON pi.id=p.payment_intent_id
       WHERE p.provider_payment_id=$1`,['pay_checkout123',failedEventId]);
     assert.deepEqual(failureProof.rows[0],{status:'FAILED',captured:'0.000000',
-      intent_status:'FAILED',sensitive_events:0});
+      intent_status:'AUTHORIZED',sensitive_events:0});
     const before = await owner.query('SELECT balance_cached::text AS balance FROM wallets WHERE user_id=$1',
       [userId]);
     assert.equal(before.rows[0]?.balance, '0.000000');
+    fetchedStatus = 'authorized';
+    assert.deepEqual(await workflow.confirmWalletTopup(userId, confirmation),
+      { status: 'AUTHORIZED', credited: false });
     fetchedStatus = 'captured';
     const confirmed = await Promise.all([
       workflow.confirmWalletTopup(userId, confirmation),
@@ -182,7 +214,9 @@ try {
       { status: 'CAPTURED', credited: true }]);
     // A delayed failed event cannot regress a provider-confirmed capture.
     assert.deepEqual(await workflow.acceptWebhook(failedRaw,failedSignature,
-      'evt_checkout_failed_late'),{status:'CAPTURED',credited:true});
+      'evt_checkout_failed_late'),{status:'RECEIVED',credited:false});
+    assert.deepEqual(await workflow.processPendingWebhooks(),
+      {inspected:1,unresolved:0});
     const proof = await owner.query(`SELECT w.balance_cached::text AS balance,
       (SELECT count(*)::int FROM wallet_transactions WHERE wallet_id=w.id AND status='POSTED') AS credits,
       (SELECT count(*)::int FROM payments WHERE user_id=w.user_id AND status='CAPTURED') AS captures,
@@ -190,6 +224,21 @@ try {
       FROM wallets w WHERE w.user_id=$1`, [userId]);
     assert.deepEqual(proof.rows[0], { balance: '12.340000', credits: 1,
       captures: 1, ledger_entries: 2 });
+    // A second captured attempt is recorded as a liability, never a second top-up.
+    extraPaymentStatuses.set('pay_checkoutextra','captured');
+    const secondCapture=await workflow.confirmWalletTopup(userId,{
+      ...confirmation,paymentId:'pay_checkoutextra',
+      signature:createHmac('sha256',keySecret)
+        .update('order_checkout123|pay_checkoutextra').digest('hex')});
+    assert.deepEqual(secondCapture,{status:'RECONCILIATION_REQUIRED',credited:false});
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM payments
+      WHERE provider_payment_id='pay_checkoutextra' AND status='CAPTURED'`)).rows[0]?.n,1);
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM
+      financial_ledger_entries WHERE account_code='CUSTOMER_PAYMENT_UNALLOCATED'
+      AND payment_id=(SELECT id FROM payments
+      WHERE provider_payment_id='pay_checkoutextra')`)).rows[0]?.n,1);
+    assert.equal((await owner.query(`SELECT balance_cached::text AS n FROM wallets
+      WHERE user_id=$1`,[userId])).rows[0]?.n,'12.340000');
     const orgId=randomUUID(), stationId=randomUUID(), deviceId=randomUUID();
     const evseId=randomUUID(), connectorId=randomUUID(), sessionId=randomUUID();
     const invoiceId=randomUUID(), holdId=randomUUID();
@@ -241,10 +290,17 @@ try {
     (error: Error & {code?:string})=>error.code==='WALLET_INSUFFICIENT_BALANCE');
     await owner.query("UPDATE wallet_holds SET status='RELEASED',released_at=now() WHERE id=$1",
       [holdId]);
+    const longSettlementKey='f'.repeat(150);
     const final=await workflow.settleInvoiceFromWallet(userId,invoiceId,
-      {idempotencyKey:'final'});
+      {idempotencyKey:longSettlementKey});
     assert.deepEqual(final,{invoiceId,amountApplied:'4.123456',
       status:'PAID',idempotent:false});
+    assert.equal((await workflow.settleInvoiceFromWallet(userId,invoiceId,
+      {idempotencyKey:longSettlementKey})).idempotent,true);
+    const storedKey=await owner.query(`SELECT idempotency_key FROM wallet_transactions
+      WHERE wallet_id=(SELECT id FROM wallets WHERE user_id=$1)
+        AND direction='DEBIT' AND idempotency_key LIKE 'invoice:%'`,[userId]);
+    assert.ok(storedKey.rows.some(row=>row.idempotency_key.length<=150));
     const settled=await owner.query(`SELECT w.balance_cached::text AS balance,i.status,
       (SELECT count(*)::int FROM invoice_settlements WHERE invoice_id=i.id) AS settlements,
       (SELECT count(*)::int FROM financial_ledger_entries WHERE user_id=w.user_id)
@@ -252,7 +308,7 @@ try {
       FROM wallets w CROSS JOIN invoices i WHERE w.user_id=$1 AND i.id=$2`,
     [userId,invoiceId]);
     assert.deepEqual(settled.rows[0],{balance:'5.216544',status:'PAID',
-      settlements:2,ledger_entries:6});
+      settlements:2,ledger_entries:8});
     // Two distinct completed sessions contend for the same remaining wallet funds.
     // Only one invoice may settle; the other stays issued with no debit or ledger.
     const competing = [randomUUID(), randomUUID()].map((id) => ({
@@ -372,6 +428,23 @@ try {
       FROM invoices i WHERE i.id=$1`,[directInvoiceId]);
     assert.deepEqual(directProof.rows[0],{status:'PAID',settlements:2,
       applied:'4.000000',ledger_entries:4});
+    const paidRetry=await workflow.createInvoiceCheckout(userId,directInput);
+    assert.equal(paidRetry.orderId,firstDirect.orderId);
+    assert.equal(paidRetry.status,'PAID');
+    invoiceExtraPayments.set('pay_invoiceextra',{
+      orderId:firstDirect.orderId,amount:firstDirectPayment.amount});
+    assert.deepEqual(await workflow.confirmPayment(userId,{
+      intentId:firstDirect.intentId,paymentId:'pay_invoiceextra',
+      signature:createHmac('sha256',keySecret)
+        .update(`${firstDirect.orderId}|pay_invoiceextra`).digest('hex')}),
+    {status:'RECONCILIATION_REQUIRED',credited:false,settled:false});
+    const extraInvoiceProof=await owner.query(`SELECT
+      (SELECT count(*)::int FROM invoice_settlements WHERE invoice_id=$1) AS settlements,
+      (SELECT count(*)::int FROM financial_ledger_entries WHERE payment_id=
+        (SELECT id FROM payments WHERE provider_payment_id='pay_invoiceextra')
+        AND account_code='CUSTOMER_PAYMENT_UNALLOCATED') AS unallocated`,
+    [directInvoiceId]);
+    assert.deepEqual(extraInvoiceProof.rows[0],{settlements:2,unallocated:1});
     const directReservationId=randomUUID(),directReservationInvoice=randomUUID();
     await owner.query(`INSERT INTO reservations(id,organization_id,user_id,station_id,
       charging_device_id,evse_id,connector_id,reservation_code,status,starts_at,ends_at,
@@ -392,9 +465,11 @@ try {
     const reservationSignature=createHmac('sha256','disposable-webhook-key')
       .update(reservationRaw).digest('hex');
     assert.deepEqual(await workflow.acceptWebhook(reservationRaw,reservationSignature,
-      'evt_reservation_direct'),{status:'CAPTURED',credited:false,settled:true});
+      'evt_reservation_direct'),{status:'RECEIVED',credited:false});
     assert.deepEqual(await workflow.acceptWebhook(reservationRaw,reservationSignature,
-      'evt_reservation_direct'),{status:'CAPTURED',credited:false,settled:true});
+      'evt_reservation_direct'),{status:'RECEIVED',credited:false});
+    assert.deepEqual(await workflow.processPendingWebhooks(),
+      {inspected:1,unresolved:0});
     assert.equal((await owner.query(`SELECT status FROM invoices WHERE id=$1`,
       [directReservationInvoice])).rows[0]?.status,'PAID');
     const failureSessionId=randomUUID(),failureInvoiceId=randomUUID();
@@ -495,12 +570,15 @@ try {
       webhookSignature, eventId),
     (error: Error & { code?: string }) => error.code === 'PAYMENT_WEBHOOK_INVALID');
     assert.deepEqual(await workflow.acceptWebhook(raw, webhookSignature, eventId),
-      { status: 'CAPTURED', credited: true });
+      { status: 'RECEIVED', credited: false });
     const fetchesAfterCapture=paymentFetches;
     assert.deepEqual(await workflow.acceptWebhook(raw, webhookSignature, eventId),
-      { status: 'CAPTURED', credited: true });
+      { status: 'RECEIVED', credited: false });
     assert.equal(paymentFetches,fetchesAfterCapture,
-      'Processed captured webhook should not fetch provider again');
+      'Accepted captured webhook should not fetch provider in request path');
+    assert.deepEqual(await workflow.processPendingWebhooks(),
+      {inspected:1,unresolved:0});
+    const fetchesAfterProcessing=paymentFetches;
     const conflictingRaw=Buffer.from(JSON.stringify({event:'payment.captured',
       payload:{payment:{entity:{id:'pay_conflicting'}}}}));
     const conflictingSignature=createHmac('sha256','disposable-webhook-key')
@@ -508,13 +586,15 @@ try {
     await assert.rejects(workflow.acceptWebhook(conflictingRaw,
       conflictingSignature,eventId),
     (error:Error & {code?:string})=>error.code==='PAYMENT_WEBHOOK_CONFLICT');
-    assert.equal(paymentFetches,fetchesAfterCapture);
+    assert.equal(paymentFetches,fetchesAfterProcessing);
     await owner.query(`INSERT INTO payment_webhook_events(id,provider,provider_event_id,
       event_type,payload,signature_verified,processing_status,received_at)
       VALUES($1,'RAZORPAY','evt_recover_received','payment.captured',$2,true,'RECEIVED',now())`,
     [randomUUID(),JSON.stringify({paymentId:'pay_checkout123'})]);
     assert.deepEqual(await workflow.acceptWebhook(raw,webhookSignature,
-      'evt_recover_received'),{status:'CAPTURED',credited:true});
+      'evt_recover_received'),{status:'RECEIVED',credited:false});
+    assert.deepEqual(await workflow.processPendingWebhooks(),
+      {inspected:1,unresolved:0});
     const webhook = await owner.query(`SELECT processing_status,payload::text AS payload
       FROM payment_webhook_events WHERE provider_event_id=$1`, [eventId]);
     assert.equal(webhook.rowCount, 1);
@@ -609,7 +689,7 @@ try {
         headers: { 'content-type': 'application/json',
           'x-razorpay-signature': webhookSignature, 'x-razorpay-event-id': eventId } });
       assert.equal(signed.statusCode, 201, signed.body);
-      assert.equal(signed.json().data.status, 'CAPTURED');
+      assert.equal(signed.json().data.status, 'RECEIVED');
       const settleUrl=`/api/v1/payments/invoices/${invoiceId}/wallet-settle`;
       const invalidInvoiceId=await app.inject({method:'POST',
         url:'/api/v1/payments/invoices/not-a-uuid/wallet-settle',
@@ -621,15 +701,40 @@ try {
         headers:{authorization:`Bearer ${ownerToken}`}});
       assert.equal(invalidWalletAmount.statusCode,400,invalidWalletAmount.body);
       const foreignSettle=await app.inject({method:'POST',url:settleUrl,
-        payload:{idempotencyKey:'final'},
+        payload:{idempotencyKey:longSettlementKey},
         headers:{authorization:`Bearer ${otherToken}`}});
       assert.equal(foreignSettle.statusCode,404,foreignSettle.body);
       const replaySettle=await app.inject({method:'POST',url:settleUrl,
-        payload:{idempotencyKey:'final'},
+        payload:{idempotencyKey:longSettlementKey},
         headers:{authorization:`Bearer ${ownerToken}`}});
       assert.equal(replaySettle.statusCode,201,replaySettle.body);
       assert.equal(replaySettle.json().data.idempotent,true);
     } finally { await app.close(); globalThis.fetch = originalFetch; }
+    await owner.query(`COMMENT ON DATABASE ${db} IS NULL`);
+    await assert.rejects(workflow.assertDisposableDatabase(),
+      /marked disposable database/);
+    await owner.query(`COMMENT ON DATABASE ${db} IS 'STOSHI_DISPOSABLE_PAYMENT_TEST'`);
+    // Failed due orders must back off so a later healthy order is not starved
+    // by the bounded, multi-instance claim batch.
+    await owner.query(`UPDATE provider_orders SET reconcile_after=now()+interval '1 hour'`);
+    const fairIntent=checkout.intentId;
+    for(let attempt=100;attempt<113;attempt++) await owner.query(`
+      INSERT INTO provider_orders(id,payment_intent_id,user_id,provider,
+        attempt_number,receipt,amount_minor,currency,status,reconcile_after)
+      VALUES($1,$2,$3,'RAZORPAY',$4,$5,1234,'INR','CREATING',
+        now()-interval '2 minutes')`,
+    [randomUUID(),fairIntent,userId,attempt,`stfair${attempt}`]);
+    await owner.query(`UPDATE provider_orders SET reconcile_after=now()-interval '1 minute'
+      WHERE provider_order_id='order_checkout125'`);
+    const firstBatch=await workflow.reconcileStaleOrders();
+    assert.equal(firstBatch.inspected,12);
+    assert.equal(firstBatch.unresolved,12);
+    const secondBatch=await workflow.reconcileStaleOrders();
+    assert.equal(secondBatch.inspected,2);
+    assert.equal(secondBatch.unresolved,1);
+    assert.equal((await owner.query(`SELECT reconcile_attempts,reconcile_error_code
+      FROM provider_orders WHERE provider_order_id='order_checkout125'`))
+      .rows[0]?.reconcile_error_code,null);
   } finally { await prisma.onApplicationShutdown(); }
   console.log('PASS: test checkout, failed/captured webhook ordering, charging/reservation wallet settlement, held funds, concurrent debit and balanced ledger');
 } finally { await owner.end(); }

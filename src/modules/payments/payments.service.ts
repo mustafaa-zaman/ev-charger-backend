@@ -25,6 +25,7 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(PaymentsService.name);
   private recoveryTimer?: ReturnType<typeof setInterval>;
   private recoveryRunning = false;
+  private lastAlertAt = 0;
   private readonly checkout: PaymentCheckoutService | null;
   constructor(@Inject(PrismaService) private readonly prisma: PrismaService) {
     this.checkout = env.PAYMENT_TEST_MODE_ENABLED === 'true' ?
@@ -33,10 +34,12 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
         webhookSecret: env.RAZORPAY_TEST_WEBHOOK_SECRET!,
       }), env.RAZORPAY_TEST_KEY_ID!) : null;
   }
-  onModuleInit() {
+  async onModuleInit() {
     if (!this.checkout) return;
-    this.recoveryTimer = setInterval(() => void this.reconcilePendingOrders(), 60_000);
+    await this.checkout.assertDisposableDatabase();
+    this.recoveryTimer = setInterval(() => void this.reconcilePendingOrders(), 5_000);
     this.recoveryTimer.unref();
+    void this.reconcilePendingOrders();
   }
   onModuleDestroy() {
     if (this.recoveryTimer) clearInterval(this.recoveryTimer);
@@ -45,11 +48,26 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
     if (!this.checkout || this.recoveryRunning) return;
     this.recoveryRunning = true;
     try {
-      const result = await this.checkout.reconcileStaleOrders();
-      if (result.unresolved) this.logger.warn({ message: 'Payment order reconciliation pending',
-        inspected: result.inspected, unresolved: result.unresolved });
-    } catch {
-      this.logger.error({ message: 'Payment order reconciliation failed' });
+      try {
+        const events = await this.checkout.processPendingWebhooks();
+        if (events.unresolved) this.logger.warn({
+          message: 'Payment webhook processing deferred',
+          inspected: events.inspected, unresolved: events.unresolved });
+      } catch {
+        this.logger.error({ message: 'Payment webhook worker failed' });
+      }
+      try {
+        const result = await this.checkout.reconcileStaleOrders();
+        if ((result.unresolved || result.backlog || result.unallocated) &&
+          Date.now()-this.lastAlertAt>60_000) {
+          this.lastAlertAt=Date.now();
+          this.logger.warn({ message: 'Payment reconciliation requires attention',
+            inspected: result.inspected, unresolved: result.unresolved,
+            backlog: result.backlog, unallocated: result.unallocated });
+        }
+      } catch {
+        this.logger.error({ message: 'Payment order worker failed' });
+      }
     } finally { this.recoveryRunning = false; }
   }
   async methods(userId: string) {

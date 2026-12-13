@@ -90,6 +90,7 @@ jobs:
             'ev_charger_session_verify', 'ev_charger_review_verify', 'ev_charger_customer_verify', 'ev_charger_ocpp_verify', 'ev_charger_charging_verify', 'ev_charger_lease_verify', 'ev_charger_reservations_verify', 'ev_charger_sms_auth_verify', 'ev_charger_sms_budget_verify', 'ev_charger_payments_verify', 'ev_charger_payments_checkout_verify']) {
             await owner.query(`CREATE DATABASE ${name}`);
           }
+          await owner.query("COMMENT ON DATABASE ev_charger_payments_checkout_verify IS 'STOSHI_DISPOSABLE_PAYMENT_TEST'");
           await owner.end();
           for (const name of ['ev_charger_auth_http_verify', 'ev_charger_auth_verify',
             'ev_charger_session_verify', 'ev_charger_review_verify', 'ev_charger_customer_verify', 'ev_charger_ocpp_verify', 'ev_charger_charging_verify', 'ev_charger_lease_verify', 'ev_charger_reservations_verify', 'ev_charger_sms_auth_verify', 'ev_charger_sms_budget_verify', 'ev_charger_payments_verify', 'ev_charger_payments_checkout_verify']) {

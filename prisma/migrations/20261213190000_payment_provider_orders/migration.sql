@@ -12,10 +12,14 @@ CREATE TABLE provider_orders (
   status varchar(20) NOT NULL,
   created_at timestamptz(6) NOT NULL DEFAULT now(),
   updated_at timestamptz(6) NOT NULL DEFAULT now(),
+  reconcile_after timestamptz(6) NOT NULL DEFAULT now(),
+  reconcile_lease_until timestamptz(6),
+  reconcile_attempts integer NOT NULL DEFAULT 0,
+  reconcile_error_code varchar(80),
   CONSTRAINT provider_orders_intent_fk FOREIGN KEY (payment_intent_id,user_id,currency)
     REFERENCES payment_intents(id,user_id,currency) ON DELETE RESTRICT,
   CONSTRAINT provider_orders_values_ck CHECK (
-    attempt_number > 0 AND amount_minor > 0 AND
+    attempt_number > 0 AND amount_minor > 0 AND reconcile_attempts >= 0 AND
     status IN ('CREATING','CREATED','FAILED','EXPIRED','PAID')),
   CONSTRAINT provider_orders_created_id_ck CHECK (
     (status IN ('CREATED','PAID') AND provider_order_id IS NOT NULL) OR
@@ -26,7 +30,8 @@ CREATE UNIQUE INDEX provider_orders_attempt_uq
 CREATE UNIQUE INDEX provider_orders_provider_id_uq
   ON provider_orders(provider,provider_order_id);
 CREATE UNIQUE INDEX provider_orders_receipt_uq ON provider_orders(provider,receipt);
-CREATE INDEX provider_orders_reconcile_idx ON provider_orders(status,updated_at);
+CREATE INDEX provider_orders_reconcile_idx ON provider_orders(reconcile_after,id)
+  WHERE status IN ('CREATING','CREATED','PAID');
 CREATE INDEX provider_orders_user_created_idx ON provider_orders(user_id,created_at DESC);
 
 ALTER TABLE provider_orders ENABLE ROW LEVEL SECURITY;

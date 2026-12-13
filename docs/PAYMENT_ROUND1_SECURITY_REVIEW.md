@@ -1,5 +1,7 @@
 # Draft PR #17 — Round 1 defensive finance review
 
+Historical Round 1 checkpoint. Round 2 webhook acknowledgement and recovery behavior is documented in `PAYMENT_ROUND2_SECURITY_REVIEW.md`.
+
 Scope: source review and standard regressions on isolated local PostgreSQL with a mocked Razorpay transport. No production data, live payments, Route payout, or physical charging was used. The complete CI-equivalent results and final commit SHA are recorded in GitHub Issue #18 when this round is handed off.
 
 | Severity | Finding and affected files | Remediation | Verification |

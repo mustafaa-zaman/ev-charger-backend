@@ -48,10 +48,12 @@ const schema = z
         message:'Public OCPP WSS endpoint is required in production'});
     }
     if (value.PAYMENT_TEST_MODE_ENABLED === 'true' && (
-      value.NODE_ENV === 'production' || !value.RAZORPAY_TEST_KEY_ID?.startsWith('rzp_test_') ||
+      value.NODE_ENV !== 'test' || !value.RAZORPAY_TEST_KEY_ID?.startsWith('rzp_test_') ||
       !value.RAZORPAY_TEST_KEY_SECRET || !value.RAZORPAY_TEST_WEBHOOK_SECRET ||
       !value.DATABASE_URL || !['127.0.0.1', 'localhost'].includes(
-        new URL(value.DATABASE_URL).hostname))) {
+        new URL(value.DATABASE_URL).hostname) ||
+      !/^ev_charger_[a-z0-9_]+_verify(?:_[a-z0-9]+)?$/.test(
+        new URL(value.DATABASE_URL).pathname.slice(1)))) {
       context.addIssue({ code: 'custom', path: ['PAYMENT_TEST_MODE_ENABLED'],
         message: 'Payment test mode requires local disposable PostgreSQL and complete test credentials' });
     }
