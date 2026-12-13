@@ -40,6 +40,7 @@ model PaymentIntent {
   reservation         Reservation?     @relation("R_payment_intents_reservation_id_user_id_organization_id_reservations", fields: [reservation_id, user_id, organization_id], references: [id, user_id, organization_id], onDelete: Restrict, onUpdate: NoAction, map: "fk_payment_intents_reservation_id_user_id_organiz_2751c5401c")
   wallet              Wallet?          @relation("R_payment_intents_wallet_id_user_id_currency_wallets", fields: [wallet_id, user_id, currency], references: [id, user_id, currency], onDelete: Restrict, onUpdate: NoAction, map: "fk_payment_intents_wallet_id_user_id_currency_wallets")
   payments            Payment[]        @relation("R_payments_payment_intent_id_user_id_currency_payment_intents")
+  provider_orders      ProviderOrder[]
   organization        Organization?    @relation("R_payment_intents_organization_id_organizations", fields: [organization_id], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_payment_intents_organization_id_organizations")
   user                User             @relation("R_payment_intents_user_id_users", fields: [user_id], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_payment_intents_user_id_users")
 
@@ -50,6 +51,29 @@ model PaymentIntent {
   @@index([reservation_id], map: "ix_payment_intents_reservation_id")
   @@index([wallet_id], map: "ix_payment_intents_wallet_id")
   @@map("payment_intents")
+}
+
+model ProviderOrder {
+  id                String        @id @default(uuid()) @db.Uuid
+  payment_intent_id String        @db.Uuid
+  user_id           String        @db.Uuid
+  provider          String        @db.VarChar(40)
+  attempt_number    Int
+  provider_order_id String?       @db.VarChar(255)
+  receipt           String        @db.VarChar(40)
+  amount_minor      BigInt        @db.BigInt
+  currency          String        @db.Char(3)
+  status            String        @db.VarChar(20)
+  created_at        DateTime      @default(now()) @db.Timestamptz(6)
+  updated_at        DateTime      @default(now()) @updatedAt @db.Timestamptz(6)
+  payment_intent    PaymentIntent @relation(fields: [payment_intent_id, user_id, currency], references: [id, user_id, currency], onDelete: Restrict, onUpdate: NoAction)
+
+  @@unique([payment_intent_id, provider, attempt_number], map: "provider_orders_attempt_uq")
+  @@unique([provider, provider_order_id], map: "provider_orders_provider_id_uq")
+  @@unique([provider, receipt], map: "provider_orders_receipt_uq")
+  @@index([status, updated_at], map: "provider_orders_reconcile_idx")
+  @@index([user_id, created_at(sort: Desc)], map: "provider_orders_user_created_idx")
+  @@map("provider_orders")
 }
 
 model Payment {
