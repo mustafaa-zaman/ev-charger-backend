@@ -2,7 +2,7 @@
 
 Status: proposed on `feature/payment-wallet-organization-finance`. No migration in this document has been applied to production. Live provider payments, pooled wallet spending and Route transfers remain disabled until the commercial and compliance gates below are met.
 
-Implementation checkpoint: the provider-neutral Razorpay adapter now creates and fetches orders, fetches and captures payments, creates and fetches refunds, and verifies checkout and raw webhook signatures. These methods are not connected to an enabled customer payment workflow yet. Wallet holds are enforced in the proposed database migration, and the customer wallet response includes held and available balances. No Route transfer or live payout operation is active.
+Implementation checkpoint: the provider-neutral Razorpay adapter now creates and fetches orders, fetches and captures payments, creates and fetches refunds, and verifies checkout and raw webhook signatures. A test-key-only Route adapter supports payment-linked held transfers, transfer lookup and reversal, with strict source/recipient/amount checks; it is not wired to any payout workflow. These methods are not connected to an enabled customer payment workflow yet. Wallet holds are enforced in the proposed database migration, and the customer wallet response includes held and available balances. No Route transfer or live payout operation is active.
 
 ## Existing boundary
 
@@ -68,6 +68,8 @@ The proposed migration is additive: create new tables/FKs/checks/indexes/RLS wit
 ## External activation gates
 
 Razorpay test and live keys, webhook secret, enabled instruments, Route access, linked account KYC, settlement terms and approved Indian wallet/PPI model are external dependencies. The [RBI's current PPI directions](https://www.rbi.org.in/scripts/FS_Notification.aspx?Id=12156&Mode=0&fn=9) distinguish closed-system value from third-party acceptance. A [2026 proposal](https://rbi.org.in/scripts/BS_PressReleaseDisplay.aspx?prid=62602) is a draft and must not be treated as effective law. Route documentation says [transfers are INR only](https://razorpay.com/docs/api/payments/route/fetch-transfers-for-a-settlement/?preferred-country=IN). Razorpay's [security checklist](https://security.razorpay.com/security/checklist/) requires trusted order IDs and server-side signature verification. Commercial and legal review must approve the actual multi-organization fund flow before live wallet or transfer flags are enabled.
+
+Razorpay's [Route eligibility page](https://razorpay.com/docs/payments/route/) also requires provider-reviewed turnover evidence and payer-payee transparency before access. Linked account creation or test-mode API success does not establish eligibility for live organization settlement.
 
 ## Customer flow comparison
 

@@ -6,6 +6,8 @@ import { RazorpayAdapter } from '../src/modules/payments/razorpay.adapter.js';
 const creds = { keyId: 'rzp_test_example', keySecret: 'server-only-key', webhookSecret: 'different-webhook-key' };
 
 test('checkout and raw webhook signatures use separate keys and exact bytes', () => {
+  assert.throws(() => new RazorpayAdapter({ ...creds, keyId: 'rzp_live_example' }),
+    /test-mode/);
   const adapter = new RazorpayAdapter(creds);
   const orderId = 'order_12345', paymentId = 'pay_67890';
   const signature = createHmac('sha256', creds.keySecret)
@@ -70,4 +72,41 @@ test('provider failure never includes response body or credentials', async () =>
     new Response(`sensitive ${creds.keySecret}`, { status: 400 })) as typeof fetch);
   await assert.rejects(() => adapter.fetchOrder('order_12345'), (error: Error) =>
     error.message === 'Payment provider request failed (400)');
+});
+
+test('Route payment transfer is held and settlement is not inferred from transfer acceptance', async () => {
+  const seen: Array<{ url: string; body: unknown }> = [];
+  const transport = (async (url: string | URL | Request, options?: RequestInit) => {
+    seen.push({ url: String(url), body: options?.body ? JSON.parse(String(options.body)) : null });
+    const transfer = { id: 'trf_12345', source: 'pay_12345', recipient: 'acc_12345',
+      amount: 975, currency: 'INR', status: 'processed',
+      settlement_status: 'pending', recipient_settlement_id: null };
+    if (String(url).endsWith('/reversals')) return Response.json({ id: 'rvrsl_12345',
+      transfer_id: 'trf_12345', amount: 125, currency: 'INR' });
+    if (String(url).endsWith('/transfers/trf_12345')) return Response.json(transfer);
+    return Response.json({ entity: 'collection', count: 1, items: [transfer] });
+  }) as typeof fetch;
+  const adapter = new RazorpayAdapter(creds, transport);
+  const created = await adapter.createPaymentTransfer({ paymentId: 'pay_12345',
+    linkedAccountId: 'acc_12345', amountMinor: 975, currency: 'INR' });
+  assert.equal(created.settlementStatus, 'pending');
+  assert.equal(created.settlementId, null);
+  assert.deepEqual(seen[0]?.body, { transfers: [{ account: 'acc_12345',
+    amount: 975, currency: 'INR', on_hold: true }] });
+  assert.equal((await adapter.fetchTransfer('trf_12345')).status, 'processed');
+  assert.equal((await adapter.reverseTransfer({ transferId: 'trf_12345',
+    amountMinor: 125 })).id, 'rvrsl_12345');
+  await assert.rejects(() => adapter.createPaymentTransfer({ paymentId: 'pay_12345',
+    linkedAccountId: '../secret', amountMinor: 975, currency: 'INR' }));
+  await assert.rejects(() => adapter.fetchTransfer('../secret'));
+});
+
+test('Route never accepts a transfer to another linked account', async () => {
+  const adapter = new RazorpayAdapter(creds, (async () => Response.json({ entity: 'collection',
+    count: 1, items: [{ id: 'trf_12345', source: 'pay_12345', recipient: 'acc_other',
+      amount: 975, currency: 'INR', status: 'processed', settlement_status: 'pending',
+      recipient_settlement_id: null }],
+  })) as typeof fetch);
+  await assert.rejects(() => adapter.createPaymentTransfer({ paymentId: 'pay_12345',
+    linkedAccountId: 'acc_12345', amountMinor: 975, currency: 'INR' }), /transfer mismatch/);
 });

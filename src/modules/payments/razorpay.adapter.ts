@@ -1,5 +1,6 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
-import type { PaymentProvider, ProviderOrder, ProviderPayment, ProviderRefund } from './payment-provider.js';
+import type { PaymentProvider, PaymentTransferProvider, ProviderOrder, ProviderPayment,
+  ProviderRefund, ProviderTransfer, ProviderTransferReversal } from './payment-provider.js';
 
 const providerId = /^(?:order|pay|rfnd)_[A-Za-z0-9]+$/;
 const signatureHex = /^[a-f0-9]{64}$/i;
@@ -55,13 +56,33 @@ function refund(value: unknown): ProviderRefund {
     status: String(row.status ?? '') };
 }
 
+function routeId(value: unknown, prefix: 'trf' | 'acc' | 'rvrsl'): string {
+  if (typeof value !== 'string' || !new RegExp(`^${prefix}_[A-Za-z0-9]+$`).test(value))
+    throw new Error('Invalid Route identifier');
+  return value;
+}
+
+function transfer(value: unknown): ProviderTransfer {
+  const row = object(value);
+  const settlementId = row.recipient_settlement_id;
+  if (settlementId !== null && settlementId !== undefined &&
+    (typeof settlementId !== 'string' || !/^setl_[A-Za-z0-9]+$/.test(settlementId)))
+    throw new Error('Invalid Route settlement identifier');
+  return { id: routeId(row.id, 'trf'), sourcePaymentId: id(row.source, 'pay'),
+    linkedAccountId: routeId(row.recipient, 'acc'), amountMinor: amount(row.amount),
+    currency: currency(row.currency), status: String(row.status ?? ''),
+    settlementStatus: String(row.settlement_status ?? ''), settlementId: settlementId ?? null };
+}
+
 /** Only the test or live Razorpay credential determines where money goes. */
-export class RazorpayAdapter implements PaymentProvider {
+export class RazorpayAdapter implements PaymentProvider, PaymentTransferProvider {
   readonly key = 'RAZORPAY';
   constructor(private readonly credentials: { keyId: string; keySecret: string; webhookSecret: string },
     private readonly transport: typeof fetch = fetch) {
     if (!credentials.keyId || !credentials.keySecret || !credentials.webhookSecret)
       throw new Error('Razorpay credentials are incomplete');
+    if (!credentials.keyId.startsWith('rzp_test_'))
+      throw new Error('Only Razorpay test-mode credentials are permitted');
   }
 
   private async request(path: string, method: 'GET' | 'POST', body?: object): Promise<unknown> {
@@ -122,6 +143,45 @@ export class RazorpayAdapter implements PaymentProvider {
 
   async fetchRefund(refundId: string): Promise<ProviderRefund> {
     return refund(await this.request(`refunds/${id(refundId, 'rfnd')}`, 'GET'));
+  }
+
+  async createPaymentTransfer(input: { paymentId: string; linkedAccountId: string;
+    amountMinor: number; currency: string }): Promise<ProviderTransfer> {
+    const paymentId = id(input.paymentId, 'pay');
+    const linkedAccountId = routeId(input.linkedAccountId, 'acc');
+    if (!Number.isSafeInteger(input.amountMinor) || input.amountMinor <= 0 || input.currency !== 'INR')
+      throw new Error('Invalid Route transfer input');
+    const collection = object(await this.request(`payments/${paymentId}/transfers`, 'POST', {
+      transfers: [{ account: linkedAccountId, amount: input.amountMinor,
+        currency: input.currency, on_hold: true }],
+    }));
+    if (!Array.isArray(collection.items) || collection.items.length !== 1)
+      throw new Error('Invalid Route transfer response');
+    const result = transfer(collection.items[0]);
+    if (result.sourcePaymentId !== paymentId || result.linkedAccountId !== linkedAccountId ||
+      result.amountMinor !== input.amountMinor || result.currency !== input.currency)
+      throw new Error('Route transfer mismatch');
+    return result;
+  }
+
+  async fetchTransfer(transferId: string): Promise<ProviderTransfer> {
+    const verifiedId = routeId(transferId, 'trf');
+    const result = transfer(await this.request(`transfers/${verifiedId}`, 'GET'));
+    if (result.id !== verifiedId) throw new Error('Route transfer mismatch');
+    return result;
+  }
+
+  async reverseTransfer(input: { transferId: string; amountMinor: number }): Promise<ProviderTransferReversal> {
+    const transferId = routeId(input.transferId, 'trf');
+    if (!Number.isSafeInteger(input.amountMinor) || input.amountMinor <= 0)
+      throw new Error('Invalid Route reversal input');
+    const row = object(await this.request(`transfers/${transferId}/reversals`, 'POST', {
+      amount: input.amountMinor }));
+    const result = { id: routeId(row.id, 'rvrsl'), transferId: routeId(row.transfer_id, 'trf'),
+      amountMinor: amount(row.amount), currency: currency(row.currency) };
+    if (result.transferId !== transferId || result.amountMinor !== input.amountMinor ||
+      result.currency !== 'INR') throw new Error('Route reversal mismatch');
+    return result;
   }
 
   verifyCheckout(input: { orderId: string; paymentId: string; signature: string }): boolean {

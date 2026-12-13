@@ -22,6 +22,32 @@ export interface ProviderRefund {
   status: string;
 }
 
+export interface ProviderTransfer {
+  id: string;
+  sourcePaymentId: string;
+  linkedAccountId: string;
+  amountMinor: number;
+  currency: string;
+  status: string;
+  settlementStatus: string;
+  settlementId: string | null;
+}
+
+export interface ProviderTransferReversal {
+  id: string;
+  transferId: string;
+  amountMinor: number;
+  currency: string;
+}
+
+/** Payment-linked Route transfers only. Wallet-funded transfers need a separate approved funding path. */
+export interface PaymentTransferProvider {
+  createPaymentTransfer(input: { paymentId: string; linkedAccountId: string;
+    amountMinor: number; currency: string }): Promise<ProviderTransfer>;
+  fetchTransfer(transferId: string): Promise<ProviderTransfer>;
+  reverseTransfer(input: { transferId: string; amountMinor: number }): Promise<ProviderTransferReversal>;
+}
+
 export interface PaymentProvider {
   readonly key: string;
   createOrder(input: { amountMinor: number; currency: string; receipt: string }): Promise<ProviderOrder>;
