@@ -23,6 +23,13 @@ const orderA = randomUUID(), orderB = randomUUID();
 const paymentA = randomUUID(), paymentB = randomUUID();
 
 try {
+  const providerIndexes=await owner.query<{indexname:string}>(`SELECT indexname FROM pg_indexes
+    WHERE schemaname='public' AND indexname IN
+      ('payments_provider_id_uq','refunds_provider_id_uq',
+       'payments_provider_payment_id_uq','refunds_provider_refund_id_uq')
+    ORDER BY indexname`);
+  assert.deepEqual(providerIndexes.rows.map(row=>row.indexname),
+    ['payments_provider_id_uq','refunds_provider_id_uq']);
   await owner.query('GRANT USAGE ON SCHEMA public TO ev_charger_app');
   await owner.query('GRANT SELECT ON payment_intents TO ev_charger_app');
   await owner.query(`INSERT INTO users(id,first_name,email,status) VALUES

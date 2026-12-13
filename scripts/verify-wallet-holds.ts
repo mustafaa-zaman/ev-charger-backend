@@ -57,6 +57,15 @@ try {
   await client.query('BEGIN');
   await rejects(insert,[randomUUID(),row.wallet_id,row.user_id,row.currency,
     row.session_id,balance-19,randomUUID()]);
+  await client.query('SAVEPOINT linked_credit');
+  try {
+    await assert.rejects(client.query(`INSERT INTO wallet_transactions(wallet_id,user_id,
+      currency,transaction_type,direction,amount,charging_session_id,wallet_hold_id,
+      idempotency_key,status) VALUES($1,$2,$3,'TOPUP','CREDIT',5,$4,$5,$6,'POSTED')`,
+    [row.wallet_id,row.user_id,row.currency,row.session_id,holdId,randomUUID()]),
+    (error:Error & {code?:string})=>error.code==='P0001' &&
+      error.message.includes('wallet hold may only back a debit'));
+  } finally { await client.query('ROLLBACK TO SAVEPOINT linked_credit'); }
   const debit = `INSERT INTO wallet_transactions(id,wallet_id,user_id,currency,
     transaction_type,direction,amount,charging_session_id,wallet_hold_id,
     idempotency_key,status)
@@ -79,6 +88,10 @@ try {
 
   await client.query('BEGIN');
   await client.query("UPDATE wallet_holds SET status='CONSUMED' WHERE id=$1",[holdId]);
+  await rejects(`INSERT INTO wallet_transactions(id,wallet_id,user_id,currency,
+    transaction_type,direction,amount,charging_session_id,wallet_hold_id,
+    idempotency_key,status) VALUES($1,$2,$3,$4,'RESERVATION','DEBIT',5,$5,$6,$7,'POSTED')`,
+  [randomUUID(),row.wallet_id,row.user_id,row.currency,row.session_id,holdId,randomUUID()]);
   await client.query(debit,[randomUUID(),row.wallet_id,row.user_id,row.currency,
     15,row.session_id,holdId,randomUUID()]);
   await client.query('COMMIT');

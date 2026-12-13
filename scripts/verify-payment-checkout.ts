@@ -42,17 +42,56 @@ try {
   ]);
   let fetchedStatus = 'authorized';
   let createCalls = 0;
+  let paymentFetches = 0;
+  const invoiceOrders = new Map<string, { amount: number; paymentId: string }>();
+  const invoicePaymentStatuses = new Map<string, string>();
+  let ambiguousReceipt = '';
+  let concurrentReceipt = '';
+  let releaseConcurrentOrder: (() => void) | undefined;
+  let enteredConcurrentOrder: (() => void) | undefined;
+  const concurrentOrderGate = new Promise<void>(resolve => { releaseConcurrentOrder = resolve; });
+  const concurrentOrderEntered = new Promise<void>(resolve => { enteredConcurrentOrder = resolve; });
   const transport = (async (url: string | URL | Request, options?: RequestInit) => {
     const path = String(url);
     if (path.endsWith('/orders') && options?.method === 'POST') {
       createCalls++;
       const body = JSON.parse(String(options.body));
-      return Response.json({ id: 'order_checkout123', amount: body.amount,
+      if (createCalls === 2) {
+        ambiguousReceipt = body.receipt;
+        throw new Error('Synthetic provider response loss');
+      }
+      if (createCalls === 3) {
+        concurrentReceipt = body.receipt;
+        enteredConcurrentOrder?.();
+        await concurrentOrderGate;
+      }
+      const orderId = createCalls === 1 ? 'order_checkout123'
+        : createCalls === 3 ? 'order_checkout125' : `order_invoice${createCalls}`;
+      if (createCalls > 3) invoiceOrders.set(orderId,
+        { amount: body.amount, paymentId: `pay_invoice${createCalls}` });
+      return Response.json({ id: orderId, amount: body.amount,
         currency: body.currency, status: 'created' });
     }
-    if (path.endsWith('/payments/pay_checkout123')) return Response.json({
+    if (path.includes('/orders?') && options?.method === 'GET') {
+      const receipt = new URL(path).searchParams.get('receipt');
+      if (receipt === ambiguousReceipt) return Response.json({ items: [{
+        id: 'order_checkout124', receipt, amount: 300, currency: 'INR',
+        status: 'created' }] });
+      if (receipt === concurrentReceipt) return Response.json({ items: [] });
+      throw new Error('Unexpected provider receipt');
+    }
+    if (path.endsWith('/payments/pay_checkout123')) {
+      paymentFetches++;
+      return Response.json({
       id: 'pay_checkout123', order_id: 'order_checkout123', amount: 1234,
       currency: 'INR', status: fetchedStatus });
+    }
+    const invoicePayment = [...invoiceOrders.entries()].find(([, value]) =>
+      path.endsWith(`/payments/${value.paymentId}`));
+    if (invoicePayment) return Response.json({ id: invoicePayment[1].paymentId,
+      order_id: invoicePayment[0], amount: invoicePayment[1].amount,
+      currency: 'INR', status: invoicePaymentStatuses.get(invoicePayment[1].paymentId)
+        ?? 'captured' });
     throw new Error('Unexpected provider request');
   }) as typeof fetch;
   const prisma = new PrismaService();
@@ -71,6 +110,31 @@ try {
     await assert.rejects(workflow.createWalletTopup(userId, { ...request,
       idempotencyKey: randomUUID(), amount: '0.001' }),
       (error: Error & { code?: string }) => error.code === 'INVALID_TOPUP_AMOUNT');
+    const ambiguousRequest = { amount: '3.00', currency: 'INR',
+      idempotencyKey: randomUUID() };
+    await assert.rejects(workflow.createWalletTopup(userId, ambiguousRequest),
+      (error:Error & {code?:string})=>error.code==='PAYMENT_ORDER_RECONCILIATION_REQUIRED');
+    const pendingOrder = await owner.query(`SELECT id FROM provider_orders
+      WHERE receipt=$1 AND status='CREATING'`,[ambiguousReceipt]);
+    assert.equal(pendingOrder.rowCount,1);
+    await owner.query(`UPDATE provider_orders SET created_at=now()-interval '1 minute'
+      WHERE id=$1`,[pendingOrder.rows[0]?.id]);
+    assert.deepEqual(await workflow.reconcileStaleOrders(),
+      {inspected:1,unresolved:0});
+    assert.equal((await workflow.createWalletTopup(userId,ambiguousRequest)).orderId,
+      'order_checkout124');
+    assert.equal(createCalls,2,'Uncertain order must never be recreated');
+    const concurrentRequest = { amount: '4.00', currency: 'INR',
+      idempotencyKey: randomUUID() };
+    const firstConcurrent = workflow.createWalletTopup(userId,concurrentRequest);
+    await concurrentOrderEntered;
+    await assert.rejects(workflow.createWalletTopup(userId,concurrentRequest),
+      (error:Error & {code?:string})=>error.code==='PAYMENT_ORDER_RECONCILIATION_REQUIRED');
+    releaseConcurrentOrder?.();
+    assert.equal((await firstConcurrent).orderId,'order_checkout125');
+    assert.equal((await workflow.createWalletTopup(userId,concurrentRequest)).orderId,
+      'order_checkout125');
+    assert.equal(createCalls,3,'Concurrent retries must share one provider order');
     const signature = createHmac('sha256', keySecret)
       .update('order_checkout123|pay_checkout123').digest('hex');
     const confirmation = { intentId: checkout.intentId,
@@ -93,8 +157,11 @@ try {
       .update(failedRaw).digest('hex');
     assert.deepEqual(await workflow.acceptWebhook(failedRaw,failedSignature,failedEventId),
       {status:'FAILED',credited:false});
+    const fetchesAfterFailure=paymentFetches;
     assert.deepEqual(await workflow.acceptWebhook(failedRaw,failedSignature,failedEventId),
       {status:'FAILED',credited:false});
+    assert.equal(paymentFetches,fetchesAfterFailure,
+      'Processed failed webhook should not fetch provider again');
     const failureProof=await owner.query(`SELECT p.status,p.amount_captured::text AS captured,
       pi.status AS intent_status,
       (SELECT count(*)::int FROM payment_webhook_events WHERE provider_event_id=$2
@@ -238,6 +305,175 @@ try {
       WHERE s.invoice_id=$1`,[reservationInvoiceId]);
     assert.deepEqual(reservationProof.rows[0],{transaction_type:'RESERVATION',
       reservation_id:reservationId,charging_session_id:null,balance:'0.216544'});
+    const directSessionId=randomUUID(), directInvoiceId=randomUUID();
+    await owner.query(`INSERT INTO charging_sessions(id,organization_id,user_id,station_id,
+      charging_device_id,evse_id,connector_id,status,start_source)
+      VALUES($1,$2,$3,$4,$5,$6,$7,'COMPLETED','APP')`,
+    [directSessionId,orgId,userId,stationId,deviceId,evseId,connectorId]);
+    await owner.query(`INSERT INTO invoices(id,organization_id,user_id,charging_session_id,
+      invoice_number,currency,subtotal,tax_total,grand_total,status,billing_snapshot,issued_at)
+      VALUES($1,$2,$3,$4,'FIN-DIRECT','INR',4,0,4,'ISSUED','{}',now())`,
+    [directInvoiceId,orgId,userId,directSessionId]);
+    const directInput={purpose:'CHARGING',invoiceId:directInvoiceId,
+      amount:'2.00',currency:'INR',idempotencyKey:randomUUID()};
+    await assert.rejects(workflow.createInvoiceCheckout(otherUserId,directInput),
+      (error:Error & {code?:string})=>error.code==='INVOICE_NOT_FOUND');
+    await assert.rejects(workflow.createInvoiceCheckout(userId,
+      {...directInput,purpose:'RESERVATION'}),
+      (error:Error & {code?:string})=>error.code==='INVOICE_NOT_PAYABLE');
+    await assert.rejects(workflow.createInvoiceCheckout(userId,
+      {...directInput,amount:'4.01'}),
+      (error:Error & {code?:string})=>error.code==='INVALID_SETTLEMENT_AMOUNT');
+    await assert.rejects(workflow.createInvoiceCheckout(userId,
+      {...directInput,amount:'2.001'}),
+      (error:Error & {code?:string})=>error.code==='PAYMENT_ROUNDING_APPROVAL_REQUIRED');
+    const directCreateCalls=createCalls;
+    const directConcurrent=await Promise.allSettled([
+      workflow.createInvoiceCheckout(userId,directInput),
+      workflow.createInvoiceCheckout(userId,directInput)]);
+    assert.equal(createCalls,directCreateCalls+1,
+      'Concurrent invoice retries must create only one provider order');
+    for(const result of directConcurrent) if(result.status==='rejected')
+      assert.equal(result.reason.code,'PAYMENT_ORDER_RECONCILIATION_REQUIRED');
+    const firstDirect=await workflow.createInvoiceCheckout(userId,directInput);
+    for(const result of directConcurrent) if(result.status==='fulfilled')
+      assert.deepEqual(result.value,firstDirect);
+    await assert.rejects(workflow.createInvoiceCheckout(userId,
+      {...directInput,idempotencyKey:randomUUID()}),
+      (error:Error & {code?:string})=>error.code==='PAYMENT_INVOICE_PENDING');
+    const firstDirectPayment=invoiceOrders.get(firstDirect.orderId)!;
+    const firstDirectSignature=createHmac('sha256',keySecret)
+      .update(`${firstDirect.orderId}|${firstDirectPayment.paymentId}`).digest('hex');
+    const firstDirectConfirm={intentId:firstDirect.intentId,
+      paymentId:firstDirectPayment.paymentId,signature:firstDirectSignature};
+    await assert.rejects(workflow.confirmPayment(otherUserId,firstDirectConfirm),
+      (error:Error & {code?:string})=>error.code==='PAYMENT_ORDER_NOT_FOUND');
+    const directConfirm=await Promise.all([
+      workflow.confirmPayment(userId,firstDirectConfirm),
+      workflow.confirmPayment(userId,firstDirectConfirm)]);
+    assert.deepEqual(directConfirm,[{status:'CAPTURED',credited:false,settled:true},
+      {status:'CAPTURED',credited:false,settled:true}]);
+    const secondDirect=await workflow.createInvoiceCheckout(userId,
+      {...directInput,amount:undefined,idempotencyKey:randomUUID()});
+    assert.equal(secondDirect.amountMinor,200);
+    const secondDirectPayment=invoiceOrders.get(secondDirect.orderId)!;
+    assert.deepEqual(await workflow.confirmPayment(userId,{
+      intentId:secondDirect.intentId,paymentId:secondDirectPayment.paymentId,
+      signature:createHmac('sha256',keySecret).update(
+        `${secondDirect.orderId}|${secondDirectPayment.paymentId}`).digest('hex')}),
+    {status:'CAPTURED',credited:false,settled:true});
+    const directProof=await owner.query(`SELECT i.status,
+      (SELECT count(*)::int FROM invoice_settlements WHERE invoice_id=i.id) AS settlements,
+      (SELECT COALESCE(sum(amount_applied),0)::text FROM invoice_settlements
+        WHERE invoice_id=i.id) AS applied,
+      (SELECT count(*)::int FROM financial_ledger_entries e
+        JOIN payments p ON p.id=e.payment_id JOIN payment_intents pi
+        ON pi.id=p.payment_intent_id WHERE pi.invoice_id=i.id) AS ledger_entries
+      FROM invoices i WHERE i.id=$1`,[directInvoiceId]);
+    assert.deepEqual(directProof.rows[0],{status:'PAID',settlements:2,
+      applied:'4.000000',ledger_entries:4});
+    const directReservationId=randomUUID(),directReservationInvoice=randomUUID();
+    await owner.query(`INSERT INTO reservations(id,organization_id,user_id,station_id,
+      charging_device_id,evse_id,connector_id,reservation_code,status,starts_at,ends_at,
+      policy_snapshot,reservation_fee,currency)
+      VALUES($1,$2,$3,$4,$5,$6,$7,'FIN-RES-DIRECT','COMPLETED',
+        now()-interval '2 hours',now()-interval '1 hour','{}',1,'INR')`,
+    [directReservationId,orgId,userId,stationId,deviceId,evseId,connectorId]);
+    await owner.query(`INSERT INTO invoices(id,organization_id,user_id,reservation_id,
+      invoice_number,currency,subtotal,tax_total,grand_total,status,billing_snapshot,issued_at)
+      VALUES($1,$2,$3,$4,'FIN-RES-DIRECT-INV','INR',1,0,1,'ISSUED','{}',now())`,
+    [directReservationInvoice,orgId,userId,directReservationId]);
+    const reservationOrder=await workflow.createInvoiceCheckout(userId,
+      {purpose:'RESERVATION',invoiceId:directReservationInvoice,currency:'INR',
+        idempotencyKey:randomUUID()});
+    const reservationPayment=invoiceOrders.get(reservationOrder.orderId)!;
+    const reservationRaw=Buffer.from(JSON.stringify({event:'payment.captured',
+      payload:{payment:{entity:{id:reservationPayment.paymentId}}}}));
+    const reservationSignature=createHmac('sha256','disposable-webhook-key')
+      .update(reservationRaw).digest('hex');
+    assert.deepEqual(await workflow.acceptWebhook(reservationRaw,reservationSignature,
+      'evt_reservation_direct'),{status:'CAPTURED',credited:false,settled:true});
+    assert.deepEqual(await workflow.acceptWebhook(reservationRaw,reservationSignature,
+      'evt_reservation_direct'),{status:'CAPTURED',credited:false,settled:true});
+    assert.equal((await owner.query(`SELECT status FROM invoices WHERE id=$1`,
+      [directReservationInvoice])).rows[0]?.status,'PAID');
+    const failureSessionId=randomUUID(),failureInvoiceId=randomUUID();
+    await owner.query(`INSERT INTO charging_sessions(id,organization_id,user_id,station_id,
+      charging_device_id,evse_id,connector_id,status,start_source)
+      VALUES($1,$2,$3,$4,$5,$6,$7,'COMPLETED','APP')`,
+    [failureSessionId,orgId,userId,stationId,deviceId,evseId,connectorId]);
+    await owner.query(`INSERT INTO invoices(id,organization_id,user_id,charging_session_id,
+      invoice_number,currency,subtotal,tax_total,grand_total,status,billing_snapshot,issued_at)
+      VALUES($1,$2,$3,$4,'FIN-FAIL-THEN-CAPTURE','INR',1,0,1,'ISSUED','{}',now())`,
+    [failureInvoiceId,orgId,userId,failureSessionId]);
+    const failureOrder=await workflow.createInvoiceCheckout(userId,
+      {purpose:'CHARGING',invoiceId:failureInvoiceId,currency:'INR',
+        idempotencyKey:randomUUID()});
+    const failurePayment=invoiceOrders.get(failureOrder.orderId)!;
+    const failureConfirmation={intentId:failureOrder.intentId,
+      paymentId:failurePayment.paymentId,signature:createHmac('sha256',keySecret)
+        .update(`${failureOrder.orderId}|${failurePayment.paymentId}`).digest('hex')};
+    invoicePaymentStatuses.set(failurePayment.paymentId,'failed');
+    assert.deepEqual(await workflow.confirmPayment(userId,failureConfirmation),
+      {status:'FAILED',credited:false});
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM invoice_settlements
+      WHERE invoice_id=$1`,[failureInvoiceId])).rows[0]?.n,0);
+    invoicePaymentStatuses.set(failurePayment.paymentId,'captured');
+    assert.deepEqual(await workflow.confirmPayment(userId,failureConfirmation),
+      {status:'CAPTURED',credited:false,settled:true});
+    const shrinkSessionId=randomUUID(),shrinkInvoiceId=randomUUID();
+    await owner.query(`INSERT INTO charging_sessions(id,organization_id,user_id,station_id,
+      charging_device_id,evse_id,connector_id,status,start_source)
+      VALUES($1,$2,$3,$4,$5,$6,$7,'COMPLETED','APP')`,
+    [shrinkSessionId,orgId,userId,stationId,deviceId,evseId,connectorId]);
+    await owner.query(`INSERT INTO invoices(id,organization_id,user_id,charging_session_id,
+      invoice_number,currency,subtotal,tax_total,grand_total,status,billing_snapshot,issued_at)
+      VALUES($1,$2,$3,$4,'FIN-SHRINK','INR',2,0,2,'ISSUED','{}',now())`,
+    [shrinkInvoiceId,orgId,userId,shrinkSessionId]);
+    const shrinkOrder=await workflow.createInvoiceCheckout(userId,
+      {purpose:'CHARGING',invoiceId:shrinkInvoiceId,currency:'INR',
+        idempotencyKey:randomUUID()});
+    await owner.query(`INSERT INTO credit_notes(id,invoice_id,credit_note_number,amount,
+      currency,reason,issued_at) VALUES($1,$2,'FIN-SHRINK-NOTE',1,'INR',
+      'Disposable fixture',now())`,[randomUUID(),shrinkInvoiceId]);
+    const shrinkPayment=invoiceOrders.get(shrinkOrder.orderId)!;
+    const shrinkConfirm={intentId:shrinkOrder.intentId,paymentId:shrinkPayment.paymentId,
+      signature:createHmac('sha256',keySecret)
+        .update(`${shrinkOrder.orderId}|${shrinkPayment.paymentId}`).digest('hex')};
+    assert.deepEqual(await workflow.confirmPayment(userId,shrinkConfirm),
+      {status:'RECONCILIATION_REQUIRED',credited:false,settled:false});
+    assert.deepEqual(await workflow.confirmPayment(userId,shrinkConfirm),
+      {status:'RECONCILIATION_REQUIRED',credited:false,settled:false});
+    const shrinkProof=await owner.query(`SELECT i.status,
+      (SELECT count(*)::int FROM invoice_settlements WHERE invoice_id=i.id) AS settlements,
+      (SELECT count(*)::int FROM financial_ledger_entries e JOIN payments p
+        ON p.id=e.payment_id JOIN payment_intents pi ON pi.id=p.payment_intent_id
+        WHERE pi.invoice_id=i.id) AS ledger_entries
+      FROM invoices i WHERE i.id=$1`,[shrinkInvoiceId]);
+    assert.deepEqual(shrinkProof.rows[0],{status:'ISSUED',settlements:0,
+      ledger_entries:2});
+    const nonCentSession=randomUUID(),nonCentInvoice=randomUUID();
+    await owner.query(`INSERT INTO charging_sessions(id,organization_id,user_id,station_id,
+      charging_device_id,evse_id,connector_id,status,start_source)
+      VALUES($1,$2,$3,$4,$5,$6,$7,'COMPLETED','APP')`,
+    [nonCentSession,orgId,userId,stationId,deviceId,evseId,connectorId]);
+    await owner.query(`INSERT INTO invoices(id,organization_id,user_id,charging_session_id,
+      invoice_number,currency,subtotal,tax_total,grand_total,status,billing_snapshot,issued_at)
+      VALUES($1,$2,$3,$4,'FIN-NONCENT','INR',1.001,0,1.001,'ISSUED','{}',now())`,
+    [nonCentInvoice,orgId,userId,nonCentSession]);
+    await assert.rejects(workflow.createInvoiceCheckout(userId,
+      {...directInput,invoiceId:nonCentInvoice,amount:undefined,
+        idempotencyKey:randomUUID()}),
+      (error:Error & {code?:string})=>error.code==='PAYMENT_ROUNDING_APPROVAL_REQUIRED');
+    const httpSessionId=randomUUID(),httpInvoiceId=randomUUID();
+    await owner.query(`INSERT INTO charging_sessions(id,organization_id,user_id,station_id,
+      charging_device_id,evse_id,connector_id,status,start_source)
+      VALUES($1,$2,$3,$4,$5,$6,$7,'COMPLETED','APP')`,
+    [httpSessionId,orgId,userId,stationId,deviceId,evseId,connectorId]);
+    await owner.query(`INSERT INTO invoices(id,organization_id,user_id,charging_session_id,
+      invoice_number,currency,subtotal,tax_total,grand_total,status,billing_snapshot,issued_at)
+      VALUES($1,$2,$3,$4,'FIN-HTTP','INR',1,0,1,'ISSUED','{}',now())`,
+    [httpInvoiceId,orgId,userId,httpSessionId]);
     const platformDb = new pg.Client({ connectionString: appUrl.toString() });
     await platformDb.connect();
     try {
@@ -260,8 +496,25 @@ try {
     (error: Error & { code?: string }) => error.code === 'PAYMENT_WEBHOOK_INVALID');
     assert.deepEqual(await workflow.acceptWebhook(raw, webhookSignature, eventId),
       { status: 'CAPTURED', credited: true });
+    const fetchesAfterCapture=paymentFetches;
     assert.deepEqual(await workflow.acceptWebhook(raw, webhookSignature, eventId),
       { status: 'CAPTURED', credited: true });
+    assert.equal(paymentFetches,fetchesAfterCapture,
+      'Processed captured webhook should not fetch provider again');
+    const conflictingRaw=Buffer.from(JSON.stringify({event:'payment.captured',
+      payload:{payment:{entity:{id:'pay_conflicting'}}}}));
+    const conflictingSignature=createHmac('sha256','disposable-webhook-key')
+      .update(conflictingRaw).digest('hex');
+    await assert.rejects(workflow.acceptWebhook(conflictingRaw,
+      conflictingSignature,eventId),
+    (error:Error & {code?:string})=>error.code==='PAYMENT_WEBHOOK_CONFLICT');
+    assert.equal(paymentFetches,fetchesAfterCapture);
+    await owner.query(`INSERT INTO payment_webhook_events(id,provider,provider_event_id,
+      event_type,payload,signature_verified,processing_status,received_at)
+      VALUES($1,'RAZORPAY','evt_recover_received','payment.captured',$2,true,'RECEIVED',now())`,
+    [randomUUID(),JSON.stringify({paymentId:'pay_checkout123'})]);
+    assert.deepEqual(await workflow.acceptWebhook(raw,webhookSignature,
+      'evt_recover_received'),{status:'CAPTURED',credited:true});
     const webhook = await owner.query(`SELECT processing_status,payload::text AS payload
       FROM payment_webhook_events WHERE provider_event_id=$1`, [eventId]);
     assert.equal(webhook.rowCount, 1);
@@ -315,6 +568,31 @@ try {
         payload: topupBody, headers: { authorization: `Bearer ${ownerToken}` } });
       assert.equal(ownerCheckout.statusCode, 201, ownerCheckout.body);
       assert.equal(ownerCheckout.json().data.orderId, checkout.orderId);
+      const invoiceBody={purpose:'CHARGING',invoiceId:httpInvoiceId,currency:'INR',
+        idempotencyKey:randomUUID()};
+      const foreignInvoice=await app.inject({method:'POST',url:topupUrl,
+        payload:invoiceBody,headers:{authorization:`Bearer ${otherToken}`}});
+      assert.equal(foreignInvoice.statusCode,404,foreignInvoice.body);
+      const invalidInvoice=await app.inject({method:'POST',url:topupUrl,
+        payload:{...invoiceBody,invoiceId:'not-a-uuid'},
+        headers:{authorization:`Bearer ${ownerToken}`}});
+      assert.equal(invalidInvoice.statusCode,400,invalidInvoice.body);
+      const ownerInvoice=await app.inject({method:'POST',url:topupUrl,
+        payload:invoiceBody,headers:{authorization:`Bearer ${ownerToken}`}});
+      assert.equal(ownerInvoice.statusCode,201,ownerInvoice.body);
+      assert.equal(ownerInvoice.json().data.amountMinor,100);
+      const invoiceOrderId=ownerInvoice.json().data.orderId as string;
+      const invoicePaymentId=invoiceOrders.get(invoiceOrderId)!.paymentId;
+      const invoiceConfirmation={intentId:ownerInvoice.json().data.intentId as string,
+        paymentId:invoicePaymentId,signature:createHmac('sha256',keySecret)
+          .update(`${invoiceOrderId}|${invoicePaymentId}`).digest('hex')};
+      const foreignInvoiceConfirm=await app.inject({method:'POST',url:confirmUrl,
+        payload:invoiceConfirmation,headers:{authorization:`Bearer ${otherToken}`}});
+      assert.equal(foreignInvoiceConfirm.statusCode,404,foreignInvoiceConfirm.body);
+      const ownerInvoiceConfirm=await app.inject({method:'POST',url:confirmUrl,
+        payload:invoiceConfirmation,headers:{authorization:`Bearer ${ownerToken}`}});
+      assert.equal(ownerInvoiceConfirm.statusCode,201,ownerInvoiceConfirm.body);
+      assert.equal(ownerInvoiceConfirm.json().data.settled,true);
       const foreign = await app.inject({ method: 'POST', url: confirmUrl,
         payload: confirmation, headers: { authorization: `Bearer ${otherToken}` } });
       assert.equal(foreign.statusCode, 404, foreign.body);

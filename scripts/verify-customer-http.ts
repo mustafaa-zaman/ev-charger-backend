@@ -1704,11 +1704,11 @@ try {
   ]);
   const paymentHttpProof = new Map<string,string>([
     ['POST /api/v1/payments/intents',
-      'Test-mode owner checkout, idempotency and invalid amounts verified on disposable PostgreSQL'],
+      'Test-mode top-up and owned charging/reservation invoice checkout, exact-paise amounts, idempotency and concurrent retries verified on disposable PostgreSQL'],
     ['POST /api/v1/payments/confirm',
-      'Owner capture credited once; foreign owner 404; invalid signature and authorized-only state denied'],
+      'Owner capture credits or settles once; foreign owner 404; invalid signature and authorized-only state denied'],
     ['POST /api/v1/payments/webhooks/razorpay',
-      'Raw-body HMAC, deduplication and sanitized event record verified'],
+      'Raw-body HMAC, event-identity binding, replay, reservation invoice settlement and sanitized event record verified'],
     ['POST /api/v1/payments/invoices/{id}/wallet-settle',
       'Owner partial/full settlement, foreign-user denial, held balance, concurrent debit and idempotency verified'],
   ]);
@@ -1764,7 +1764,7 @@ try {
     if(chargingHttpProof.has(key)&&!!negative)
       return 'PASS: charging ownership, invalid input, idempotency and recovery';
     if(key==='POST /api/v1/payments/intents'&&authorizedProof.has(key)&&!!negative)
-      return 'PASS: disabled mode fails closed; test-mode owner checkout and idempotency verified';
+      return 'PASS: disabled mode fails closed; test-mode owned top-up and invoice checkout verified';
     if(key==='POST /api/v1/payments/webhooks/razorpay'&&authorizedProof.has(key)&&!!negative)
       return 'PASS: disabled mode fails closed; test-mode raw HMAC and replay verified';
     if(key==='POST /api/v1/payments/invoices/{id}/wallet-settle'&&

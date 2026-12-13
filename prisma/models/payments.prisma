@@ -29,6 +29,7 @@ model PaymentIntent {
   charging_session_id String?          @db.Uuid
   reservation_id      String?          @db.Uuid
   wallet_id           String?          @db.Uuid
+  invoice_id          String?          @db.Uuid
   amount              Decimal          @db.Decimal(20, 6)
   currency            String           @db.Char(3)
   status              String           @db.VarChar(25)
@@ -39,6 +40,7 @@ model PaymentIntent {
   charging_session    ChargingSession? @relation("R_payment_intents_charging_session_id_user_id_organization_id_charging_sessions", fields: [charging_session_id, user_id, organization_id], references: [id, user_id, organization_id], onDelete: Restrict, onUpdate: NoAction, map: "fk_payment_intents_charging_session_id_user_id_or_59e32cebd1")
   reservation         Reservation?     @relation("R_payment_intents_reservation_id_user_id_organization_id_reservations", fields: [reservation_id, user_id, organization_id], references: [id, user_id, organization_id], onDelete: Restrict, onUpdate: NoAction, map: "fk_payment_intents_reservation_id_user_id_organiz_2751c5401c")
   wallet              Wallet?          @relation("R_payment_intents_wallet_id_user_id_currency_wallets", fields: [wallet_id, user_id, currency], references: [id, user_id, currency], onDelete: Restrict, onUpdate: NoAction, map: "fk_payment_intents_wallet_id_user_id_currency_wallets")
+  invoice             Invoice?         @relation("R_payment_intents_invoice_id_user_id_currency_invoices", fields: [invoice_id, user_id, currency], references: [id, user_id, currency], onDelete: Restrict, onUpdate: NoAction, map: "payment_intents_invoice_owner_fk")
   payments            Payment[]        @relation("R_payments_payment_intent_id_user_id_currency_payment_intents")
   provider_orders      ProviderOrder[]
   organization        Organization?    @relation("R_payment_intents_organization_id_organizations", fields: [organization_id], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_payment_intents_organization_id_organizations")
@@ -50,6 +52,7 @@ model PaymentIntent {
   @@index([organization_id], map: "ix_payment_intents_organization_id")
   @@index([reservation_id], map: "ix_payment_intents_reservation_id")
   @@index([wallet_id], map: "ix_payment_intents_wallet_id")
+  @@index([invoice_id], map: "payment_intents_invoice_idx")
   @@map("payment_intents")
 }
 

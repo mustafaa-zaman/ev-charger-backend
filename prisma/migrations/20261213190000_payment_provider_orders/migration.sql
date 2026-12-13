@@ -29,12 +29,6 @@ CREATE UNIQUE INDEX provider_orders_receipt_uq ON provider_orders(provider,recei
 CREATE INDEX provider_orders_reconcile_idx ON provider_orders(status,updated_at);
 CREATE INDEX provider_orders_user_created_idx ON provider_orders(user_id,created_at DESC);
 
--- Existing optional provider IDs must identify at most one record.
-CREATE UNIQUE INDEX payments_provider_payment_id_uq
-  ON payments(provider,provider_payment_id) WHERE provider_payment_id IS NOT NULL;
-CREATE UNIQUE INDEX refunds_provider_refund_id_uq
-  ON refunds(provider,provider_refund_id) WHERE provider_refund_id IS NOT NULL;
-
 ALTER TABLE provider_orders ENABLE ROW LEVEL SECURITY;
 CREATE POLICY provider_orders_customer_select ON provider_orders FOR SELECT
   USING (user_id = NULLIF(current_setting('app.user_id',true),'')::uuid OR

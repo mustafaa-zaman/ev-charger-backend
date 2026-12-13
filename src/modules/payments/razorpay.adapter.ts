@@ -111,11 +111,35 @@ export class RazorpayAdapter implements PaymentProvider, PaymentTransferProvider
   }
 
   async fetchOrder(orderId: string): Promise<ProviderOrder> {
-    return order(await this.request(`orders/${id(orderId, 'order')}`, 'GET'));
+    const requested = id(orderId, 'order');
+    const result = order(await this.request(`orders/${requested}`, 'GET'));
+    if (result.id !== requested) throw new Error('Payment provider order mismatch');
+    return result;
+  }
+
+  async findOrdersByReceipt(receipt: string): Promise<ProviderOrder[]> {
+    if (!/^[A-Za-z0-9_-]{1,40}$/.test(receipt))
+      throw new Error('Invalid Razorpay receipt');
+    const exact: ProviderOrder[] = [];
+    for (let page = 0; page < 10; page++) {
+      const collection = object(await this.request(
+        `orders?receipt=${encodeURIComponent(receipt)}&count=100&skip=${page * 100}`, 'GET'));
+      if (!Array.isArray(collection.items) || collection.items.length > 100)
+        throw new Error('Invalid payment provider order collection');
+      for (const item of collection.items) {
+        const row = object(item);
+        if (row.receipt === receipt) exact.push(order(row));
+      }
+      if (collection.items.length < 100) return exact;
+    }
+    throw new Error('Payment provider order search is incomplete');
   }
 
   async fetchPayment(paymentId: string): Promise<ProviderPayment> {
-    return payment(await this.request(`payments/${id(paymentId, 'pay')}`, 'GET'));
+    const requested = id(paymentId, 'pay');
+    const result = payment(await this.request(`payments/${requested}`, 'GET'));
+    if (result.id !== requested) throw new Error('Payment provider payment mismatch');
+    return result;
   }
 
   async capturePayment(input: { paymentId: string; amountMinor: number; currency: string }): Promise<ProviderPayment> {
@@ -142,7 +166,10 @@ export class RazorpayAdapter implements PaymentProvider, PaymentTransferProvider
   }
 
   async fetchRefund(refundId: string): Promise<ProviderRefund> {
-    return refund(await this.request(`refunds/${id(refundId, 'rfnd')}`, 'GET'));
+    const requested = id(refundId, 'rfnd');
+    const result = refund(await this.request(`refunds/${requested}`, 'GET'));
+    if (result.id !== requested) throw new Error('Payment provider refund mismatch');
+    return result;
   }
 
   async createPaymentTransfer(input: { paymentId: string; linkedAccountId: string;

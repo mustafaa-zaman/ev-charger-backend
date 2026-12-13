@@ -1,6 +1,7 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
-import { IsIn, IsInt, IsOptional, IsString, IsUUID, Length, Matches, Max, Min } from 'class-validator';
+import { IsIn, IsInt, IsOptional, IsString, IsUUID, Length, Matches, Max, Min,
+  ValidateIf } from 'class-validator';
 
 export class PaymentHistoryQueryDto {
   @ApiPropertyOptional({ type: 'integer', default: 1 }) @Type(() => Number) @IsInt() @Min(1) @Max(1000000) page = 1;
@@ -11,8 +12,13 @@ export class PaymentHistoryQueryDto {
 export class CreatePaymentIntentDto {
   @ApiProperty({ enum: ['CHARGING', 'RESERVATION', 'WALLET_TOPUP'] })
   @IsIn(['CHARGING', 'RESERVATION', 'WALLET_TOPUP']) purpose!: string;
-  @ApiProperty({ description: 'Positive decimal amount, in major currency units' })
-  @Matches(/^(?:[1-9]\d{0,13})(?:\.\d{1,6})?$/) amount!: string;
+  @ApiPropertyOptional({ description: 'Top-up amount or optional partial invoice amount in major units' })
+  @ValidateIf((body: CreatePaymentIntentDto) => body.purpose === 'WALLET_TOPUP' ||
+    body.amount !== undefined)
+  @Matches(/^(?:[1-9]\d{0,13})(?:\.\d{1,2})?$|^0\.\d{1,2}$/)
+  amount?: string;
+  @ApiPropertyOptional({ description: 'Required for a charging or reservation invoice' })
+  @IsOptional() @IsUUID() invoiceId?: string;
   @ApiProperty({ example: 'INR' }) @Matches(/^[A-Z]{3}$/) currency!: string;
   @ApiProperty() @IsString() @Length(1, 150) idempotencyKey!: string;
 }
@@ -35,6 +41,8 @@ export class PaymentCheckoutResponseDto {
 export class PaymentConfirmationResponseDto {
   @ApiProperty() status!: string;
   @ApiProperty() credited!: boolean;
+  @ApiPropertyOptional({ description: 'Whether a captured direct invoice payment was allocated' })
+  settled?: boolean;
 }
 export class WalletInvoiceSettlementDto {
   @ApiPropertyOptional({ description: 'Optional partial amount, up to six decimal places' })

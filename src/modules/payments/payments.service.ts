@@ -1,4 +1,4 @@
-import { Inject, Injectable } from '@nestjs/common';
+import { Inject, Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { ApiException } from '../../common/api-exception.js';
 import { paginated } from '../../common/api-response.js';
 import { PrismaService } from '../../database/prisma.service.js';
@@ -21,7 +21,10 @@ function payment(row: { id: string; payment_intent_id: string; provider: string;
     createdAt: row.created_at };
 }
 @Injectable()
-export class PaymentsService {
+export class PaymentsService implements OnModuleInit, OnModuleDestroy {
+  private readonly logger = new Logger(PaymentsService.name);
+  private recoveryTimer?: ReturnType<typeof setInterval>;
+  private recoveryRunning = false;
   private readonly checkout: PaymentCheckoutService | null;
   constructor(@Inject(PrismaService) private readonly prisma: PrismaService) {
     this.checkout = env.PAYMENT_TEST_MODE_ENABLED === 'true' ?
@@ -29,6 +32,25 @@ export class PaymentsService {
         keyId: env.RAZORPAY_TEST_KEY_ID!, keySecret: env.RAZORPAY_TEST_KEY_SECRET!,
         webhookSecret: env.RAZORPAY_TEST_WEBHOOK_SECRET!,
       }), env.RAZORPAY_TEST_KEY_ID!) : null;
+  }
+  onModuleInit() {
+    if (!this.checkout) return;
+    this.recoveryTimer = setInterval(() => void this.reconcilePendingOrders(), 60_000);
+    this.recoveryTimer.unref();
+  }
+  onModuleDestroy() {
+    if (this.recoveryTimer) clearInterval(this.recoveryTimer);
+  }
+  private async reconcilePendingOrders() {
+    if (!this.checkout || this.recoveryRunning) return;
+    this.recoveryRunning = true;
+    try {
+      const result = await this.checkout.reconcileStaleOrders();
+      if (result.unresolved) this.logger.warn({ message: 'Payment order reconciliation pending',
+        inspected: result.inspected, unresolved: result.unresolved });
+    } catch {
+      this.logger.error({ message: 'Payment order reconciliation failed' });
+    } finally { this.recoveryRunning = false; }
   }
   async methods(userId: string) {
     return this.prisma.withRlsContext({ userId }, async (tx) => {
@@ -57,14 +79,19 @@ export class PaymentsService {
   createIntent(userId: string, body: CreatePaymentIntentDto) {
     if (!this.checkout) throw new ApiException('PAYMENT_PROVIDER_UNAVAILABLE',
       'Verified payment provider is not configured', 503);
-    if (body.purpose !== 'WALLET_TOPUP') throw new ApiException('PAYMENT_MODE_UNAVAILABLE',
-      'This payment mode is not enabled', 503);
-    return this.checkout.createWalletTopup(userId, body);
+    if (body.purpose === 'WALLET_TOPUP') {
+      if (!body.amount || body.invoiceId) throw new ApiException('INVALID_PAYMENT_INTENT',
+        'Top-up requires an amount and no invoice', 422);
+      return this.checkout.createWalletTopup(userId, { ...body, amount: body.amount });
+    }
+    if (!body.invoiceId) throw new ApiException('INVALID_PAYMENT_INTENT',
+      'Invoice reference is required', 422);
+    return this.checkout.createInvoiceCheckout(userId, { ...body, invoiceId: body.invoiceId });
   }
   confirm(userId: string, body: ConfirmPaymentDto) {
     if (!this.checkout) throw new ApiException('PAYMENT_PROVIDER_UNAVAILABLE',
       'Verified payment provider is not configured', 503);
-    return this.checkout.confirmWalletTopup(userId, body);
+    return this.checkout.confirmPayment(userId, body);
   }
   webhook(rawBody: Buffer | undefined, signature: string | undefined,
     eventId: string | undefined) {

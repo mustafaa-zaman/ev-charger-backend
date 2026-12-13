@@ -67,6 +67,40 @@ test('capture is never accepted from a mismatched provider response', async () =
     amountMinor: 12345, currency: 'INR' }), /capture mismatch/);
 });
 
+test('fetched provider records must match the requested identifier', async () => {
+  const adapter = new RazorpayAdapter(creds, (async (url: string | URL | Request) => {
+    const path = String(url);
+    if (path.includes('/orders/')) return Response.json({ id: 'order_other',
+      amount: 100, currency: 'INR', status: 'created' });
+    if (path.includes('/refunds/')) return Response.json({ id: 'rfnd_other',
+      payment_id: 'pay_12345', amount: 100, currency: 'INR', status: 'processed' });
+    return Response.json({ id: 'pay_other', order_id: 'order_12345',
+      amount: 100, currency: 'INR', status: 'captured' });
+  }) as typeof fetch);
+  await assert.rejects(() => adapter.fetchOrder('order_12345'), /order mismatch/);
+  await assert.rejects(() => adapter.fetchPayment('pay_12345'), /payment mismatch/);
+  await assert.rejects(() => adapter.fetchRefund('rfnd_12345'), /refund mismatch/);
+});
+
+test('receipt recovery matches exact orders and rejects incomplete provider pages', async () => {
+  const adapter = new RazorpayAdapter(creds, (async (url: string | URL | Request) => {
+    assert.ok(String(url).includes('receipt=st_exact'));
+    return Response.json({ items: [
+      { id: 'order_other', receipt: 'st_exact_suffix', amount: 100,
+        currency: 'INR', status: 'created' },
+      { id: 'order_12345', receipt: 'st_exact', amount: 100,
+        currency: 'INR', status: 'created' },
+    ] });
+  }) as typeof fetch);
+  assert.deepEqual((await adapter.findOrdersByReceipt('st_exact')).map(row => row.id),
+    ['order_12345']);
+  await assert.rejects(() => adapter.findOrdersByReceipt('../other'));
+  const invalid = new RazorpayAdapter(creds,
+    (async () => Response.json({ items: null })) as typeof fetch);
+  await assert.rejects(() => invalid.findOrdersByReceipt('st_exact'),
+    /Invalid payment provider order collection/);
+});
+
 test('provider failure never includes response body or credentials', async () => {
   const adapter = new RazorpayAdapter(creds, (async () =>
     new Response(`sensitive ${creds.keySecret}`, { status: 400 })) as typeof fetch);

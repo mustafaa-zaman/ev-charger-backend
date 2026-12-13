@@ -21,13 +21,13 @@ export class PaymentMethodsController {
 @ApiTags('payments') @ApiBearerAuth() @Controller({ path: 'payments', version: '1' })
 export class PaymentsController {
   constructor(@Inject(PaymentsService) private readonly payments: PaymentsService) {}
-  @Post('intents') @ApiOperation({ summary: 'Create a test-mode wallet top-up checkout when enabled' })
+  @Post('intents') @ApiOperation({ summary: 'Create a test-mode top-up or owned invoice checkout when enabled' })
   @ApiResponse({ status: 503, description: 'Verified payment provider unavailable', type: ApiErrorResponseDto })
   @ApiDataResponse(PaymentCheckoutResponseDto)
   intent(@Req() request: AuthenticatedRequest, @Body() body: CreatePaymentIntentDto) {
     return this.payments.createIntent(request.auth!.userId, body);
   }
-  @Post('confirm') @ApiOperation({ summary: 'Verify test checkout and provider capture before wallet credit' })
+  @Post('confirm') @ApiOperation({ summary: 'Verify test checkout and provider capture before wallet credit or invoice settlement' })
   @ApiDataResponse(PaymentConfirmationResponseDto)
   confirm(@Req() request: AuthenticatedRequest, @Body() body: ConfirmPaymentDto) {
     return this.payments.confirm(request.auth!.userId, body);

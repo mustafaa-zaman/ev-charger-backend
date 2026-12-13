@@ -74,6 +74,9 @@ DECLARE balance numeric(20,6);
 DECLARE held numeric(20,6);
 DECLARE hold wallet_holds%ROWTYPE;
 BEGIN
+  IF NEW.wallet_hold_id IS NOT NULL AND NEW.direction <> 'DEBIT' THEN
+    RAISE EXCEPTION 'wallet hold may only back a debit';
+  END IF;
   IF NEW.status <> 'POSTED' OR NEW.direction <> 'DEBIT' OR
      (TG_OP='UPDATE' AND OLD.status='POSTED') THEN RETURN NEW; END IF;
   SELECT balance_cached INTO balance FROM wallets WHERE id=NEW.wallet_id FOR UPDATE;
@@ -84,6 +87,8 @@ BEGIN
     SELECT * INTO hold FROM wallet_holds WHERE id=NEW.wallet_hold_id;
     IF NOT FOUND OR hold.wallet_id<>NEW.wallet_id OR hold.status<>'CONSUMED'
       OR hold.amount<NEW.amount
+      OR (hold.charging_session_id IS NOT NULL AND NEW.transaction_type<>'CHARGING')
+      OR (hold.reservation_id IS NOT NULL AND NEW.transaction_type<>'RESERVATION')
       OR hold.charging_session_id IS DISTINCT FROM NEW.charging_session_id
       OR hold.reservation_id IS DISTINCT FROM NEW.reservation_id THEN
       RAISE EXCEPTION 'wallet debit does not match a consumed hold';
@@ -98,7 +103,14 @@ CREATE TRIGGER wallet_hold_debit_guard BEFORE INSERT OR UPDATE ON wallet_transac
 CREATE FUNCTION ev_wallet_hold_consumed_check() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
   IF NEW.status='CONSUMED' AND NOT EXISTS (
-    SELECT 1 FROM wallet_transactions wt WHERE wt.wallet_hold_id=NEW.id AND wt.status='POSTED') THEN
+    SELECT 1 FROM wallet_transactions wt WHERE wt.wallet_hold_id=NEW.id
+      AND wt.status='POSTED' AND wt.direction='DEBIT'
+      AND wt.wallet_id=NEW.wallet_id AND wt.user_id=NEW.user_id
+      AND wt.currency=NEW.currency AND wt.amount>0 AND wt.amount<=NEW.amount
+      AND wt.charging_session_id IS NOT DISTINCT FROM NEW.charging_session_id
+      AND wt.reservation_id IS NOT DISTINCT FROM NEW.reservation_id
+      AND ((NEW.charging_session_id IS NOT NULL AND wt.transaction_type='CHARGING') OR
+        (NEW.reservation_id IS NOT NULL AND wt.transaction_type='RESERVATION'))) THEN
     RAISE EXCEPTION 'consumed hold requires posted wallet debit';
   END IF;
   RETURN NULL;
