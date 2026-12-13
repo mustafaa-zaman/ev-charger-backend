@@ -6,7 +6,8 @@ import type { PaymentHistoryQueryDto } from './payments.dto.js';
 import { env } from '../../config/env.js';
 import { RazorpayAdapter } from './razorpay.adapter.js';
 import { PaymentCheckoutService } from './payment-checkout.service.js';
-import type { CreatePaymentIntentDto, ConfirmPaymentDto } from './payments.dto.js';
+import type { CreatePaymentIntentDto, ConfirmPaymentDto,
+  WalletInvoiceSettlementDto } from './payments.dto.js';
 
 const paymentSelect = { id: true, payment_intent_id: true, provider: true, currency: true,
   status: true, amount_captured: true, amount_authorized: true, captured_at: true,
@@ -72,5 +73,11 @@ export class PaymentsService {
     if (!rawBody || !signature || !eventId) throw new ApiException(
       'PAYMENT_WEBHOOK_INVALID', 'Payment webhook rejected', 403);
     return this.checkout.acceptWebhook(rawBody, signature, eventId);
+  }
+  settleInvoiceFromWallet(userId: string, invoiceId: string,
+    body: WalletInvoiceSettlementDto) {
+    if (!this.checkout) throw new ApiException('PAYMENT_PROVIDER_UNAVAILABLE',
+      'Wallet settlement is not enabled', 503);
+    return this.checkout.settleInvoiceFromWallet(userId, invoiceId, body);
   }
 }

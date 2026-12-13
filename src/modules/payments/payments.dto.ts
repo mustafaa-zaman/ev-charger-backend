@@ -36,6 +36,18 @@ export class PaymentConfirmationResponseDto {
   @ApiProperty() status!: string;
   @ApiProperty() credited!: boolean;
 }
+export class WalletInvoiceSettlementDto {
+  @ApiPropertyOptional({ description: 'Optional partial amount, up to six decimal places' })
+  @IsOptional() @Matches(/^(?:[1-9]\d{0,13})(?:\.\d{1,6})?$|^0\.\d{1,6}$/)
+  amount?: string;
+  @ApiProperty() @IsString() @Length(1, 150) idempotencyKey!: string;
+}
+export class WalletInvoiceSettlementResponseDto {
+  @ApiProperty() invoiceId!: string;
+  @ApiProperty() amountApplied!: string;
+  @ApiProperty() status!: string;
+  @ApiProperty() idempotent!: boolean;
+}
 export class PaymentMethodResponseDto {
   @ApiProperty() id!: string;
   @ApiProperty() provider!: string;

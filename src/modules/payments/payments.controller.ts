@@ -7,7 +7,8 @@ import { Public } from '../../common/public.decorator.js';
 import type { AuthenticatedRequest } from '../auth/access.guard.js';
 import { ConfirmPaymentDto, CreatePaymentIntentDto, PaymentCheckoutResponseDto,
   PaymentConfirmationResponseDto, PaymentHistoryQueryDto, PaymentMethodResponseDto,
-  PaymentResponseDto } from './payments.dto.js';
+  PaymentResponseDto, WalletInvoiceSettlementDto,
+  WalletInvoiceSettlementResponseDto } from './payments.dto.js';
 import { PaymentsService } from './payments.service.js';
 
 @ApiTags('payment-methods') @ApiBearerAuth() @Controller({ path: 'payment-methods', version: '1' })
@@ -30,6 +31,13 @@ export class PaymentsController {
   @ApiDataResponse(PaymentConfirmationResponseDto)
   confirm(@Req() request: AuthenticatedRequest, @Body() body: ConfirmPaymentDto) {
     return this.payments.confirm(request.auth!.userId, body);
+  }
+  @Post('invoices/:id/wallet-settle')
+  @ApiOperation({ summary: 'Settle an owned issued invoice from test-mode wallet balance' })
+  @ApiDataResponse(WalletInvoiceSettlementResponseDto)
+  settleInvoice(@Req() request: AuthenticatedRequest,
+    @Param('id', ParseUUIDPipe) id: string, @Body() body: WalletInvoiceSettlementDto) {
+    return this.payments.settleInvoiceFromWallet(request.auth!.userId, id, body);
   }
   @Get('history') @ApiOperation({ summary: 'My recorded payment attempts' })
   @ApiDataResponse(PaymentResponseDto, { array: true, paginated: true })

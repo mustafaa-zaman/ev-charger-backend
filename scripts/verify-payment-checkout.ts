@@ -99,6 +99,110 @@ try {
       FROM wallets w WHERE w.user_id=$1`, [userId]);
     assert.deepEqual(proof.rows[0], { balance: '12.340000', credits: 1,
       captures: 1, ledger_entries: 2 });
+    const orgId=randomUUID(), stationId=randomUUID(), deviceId=randomUUID();
+    const evseId=randomUUID(), connectorId=randomUUID(), sessionId=randomUUID();
+    const invoiceId=randomUUID(), holdId=randomUUID();
+    await owner.query(`INSERT INTO organizations(id,name,slug,country_code,default_currency,
+      default_timezone,status) VALUES($1,'Finance fixture','finance-fixture','IN','INR',
+      'Asia/Kolkata','ACTIVE')`, [orgId]);
+    await owner.query(`INSERT INTO stations(id,organization_id,name,slug,address_line_1,city,
+      country_code,latitude,longitude,timezone,status,opening_type)
+      VALUES($1,$2,'Finance station','finance-station','Street','Delhi','IN',28.6,77.2,
+      'Asia/Kolkata','ACTIVE','24_HOURS')`, [stationId,orgId]);
+    await owner.query(`INSERT INTO charging_devices(id,organization_id,station_id,
+      protocol_version,charge_point_identity,connection_status)
+      VALUES($1,$2,$3,'1.6J','finance-fixture-cp','DISCONNECTED')`, [deviceId,orgId,stationId]);
+    await owner.query(`INSERT INTO evses(id,organization_id,station_id,charging_device_id,
+      evse_uid,status) VALUES($1,$2,$3,$4,'1','AVAILABLE')`, [evseId,orgId,stationId,deviceId]);
+    await owner.query(`INSERT INTO connectors(id,organization_id,station_id,charging_device_id,
+      evse_id,connector_number,connector_standard,power_type,current_status)
+      VALUES($1,$2,$3,$4,$5,1,'CCS2','DC','AVAILABLE')`,
+    [connectorId,orgId,stationId,deviceId,evseId]);
+    await owner.query(`INSERT INTO charging_sessions(id,organization_id,user_id,station_id,
+      charging_device_id,evse_id,connector_id,status,start_source)
+      VALUES($1,$2,$3,$4,$5,$6,$7,'COMPLETED','APP')`,
+    [sessionId,orgId,userId,stationId,deviceId,evseId,connectorId]);
+    await owner.query(`INSERT INTO invoices(id,organization_id,user_id,charging_session_id,
+      invoice_number,currency,subtotal,tax_total,grand_total,status,billing_snapshot,issued_at)
+      VALUES($1,$2,$3,$4,'FIN-1','INR',7.123456,0,7.123456,'ISSUED','{}',now())`,
+    [invoiceId,orgId,userId,sessionId]);
+    const foreignWalletSettle=workflow.settleInvoiceFromWallet(otherUserId,invoiceId,
+      {idempotencyKey:'foreign'});
+    await assert.rejects(foreignWalletSettle,
+      (error: Error & {code?:string})=>error.code==='INVOICE_NOT_FOUND');
+    const partial=await workflow.settleInvoiceFromWallet(userId,invoiceId,
+      {amount:'3.000000',idempotencyKey:'partial'});
+    assert.deepEqual(partial,{invoiceId,amountApplied:'3.000000',
+      status:'PARTIALLY_PAID',idempotent:false});
+    const replay=await workflow.settleInvoiceFromWallet(userId,invoiceId,
+      {amount:'3.000000',idempotencyKey:'partial'});
+    assert.equal(replay.idempotent,true);
+    await assert.rejects(workflow.settleInvoiceFromWallet(userId,invoiceId,
+      {amount:'2.000000',idempotencyKey:'partial'}),
+    (error: Error & {code?:string})=>error.code==='IDEMPOTENCY_CONFLICT');
+    const walletId=(await owner.query('SELECT id FROM wallets WHERE user_id=$1',[userId])).rows[0]?.id;
+    await owner.query(`INSERT INTO wallet_holds(id,wallet_id,user_id,currency,
+      charging_session_id,amount,status,idempotency_key)
+      VALUES($1,$2,$3,'INR',$4,8,'ACTIVE','held-fixture')`,
+    [holdId,walletId,userId,sessionId]);
+    await assert.rejects(workflow.settleInvoiceFromWallet(userId,invoiceId,
+      {idempotencyKey:'final'}),
+    (error: Error & {code?:string})=>error.code==='WALLET_INSUFFICIENT_BALANCE');
+    await owner.query("UPDATE wallet_holds SET status='RELEASED',released_at=now() WHERE id=$1",
+      [holdId]);
+    const final=await workflow.settleInvoiceFromWallet(userId,invoiceId,
+      {idempotencyKey:'final'});
+    assert.deepEqual(final,{invoiceId,amountApplied:'4.123456',
+      status:'PAID',idempotent:false});
+    const settled=await owner.query(`SELECT w.balance_cached::text AS balance,i.status,
+      (SELECT count(*)::int FROM invoice_settlements WHERE invoice_id=i.id) AS settlements,
+      (SELECT count(*)::int FROM financial_ledger_entries WHERE user_id=w.user_id)
+        AS ledger_entries
+      FROM wallets w CROSS JOIN invoices i WHERE w.user_id=$1 AND i.id=$2`,
+    [userId,invoiceId]);
+    assert.deepEqual(settled.rows[0],{balance:'5.216544',status:'PAID',
+      settlements:2,ledger_entries:6});
+    // Two distinct completed sessions contend for the same remaining wallet funds.
+    // Only one invoice may settle; the other stays issued with no debit or ledger.
+    const competing = [randomUUID(), randomUUID()].map((id) => ({
+      sessionId: randomUUID(), invoiceId: id }));
+    for (const [index, row] of competing.entries()) {
+      await owner.query(`INSERT INTO charging_sessions(id,organization_id,user_id,station_id,
+        charging_device_id,evse_id,connector_id,status,start_source)
+        VALUES($1,$2,$3,$4,$5,$6,$7,'COMPLETED','APP')`,
+      [row.sessionId,orgId,userId,stationId,deviceId,evseId,connectorId]);
+      await owner.query(`INSERT INTO invoices(id,organization_id,user_id,charging_session_id,
+        invoice_number,currency,subtotal,tax_total,grand_total,status,billing_snapshot,issued_at)
+        VALUES($1,$2,$3,$4,$5,'INR',4,0,4,'ISSUED','{}',now())`,
+      [row.invoiceId,orgId,userId,row.sessionId,`FIN-C${index}`]);
+    }
+    const contention=await Promise.allSettled(competing.map((row,index) =>
+      workflow.settleInvoiceFromWallet(userId,row.invoiceId,
+        {idempotencyKey:`competing-${index}`})));
+    assert.equal(contention.filter(result=>result.status==='fulfilled').length,1);
+    const denied=contention.find(result=>result.status==='rejected');
+    assert.equal(denied?.status,'rejected');
+    if (denied?.status==='rejected') assert.equal(denied.reason.code,
+      'WALLET_INSUFFICIENT_BALANCE');
+    const competitionProof=await owner.query(`SELECT
+      (SELECT balance_cached::text FROM wallets WHERE id=$1) AS balance,
+      (SELECT count(*)::int FROM invoices WHERE id=ANY($2::uuid[]) AND status='PAID') AS paid,
+      (SELECT count(*)::int FROM invoices WHERE id=ANY($2::uuid[]) AND status='ISSUED') AS issued,
+      (SELECT count(*)::int FROM invoice_settlements WHERE invoice_id=ANY($2::uuid[])) AS settlements`,
+    [walletId,competing.map(row=>row.invoiceId)]);
+    assert.deepEqual(competitionProof.rows[0],{balance:'1.216544',paid:1,
+      issued:1,settlements:1});
+    const platformDb = new pg.Client({ connectionString: appUrl.toString() });
+    await platformDb.connect();
+    try {
+      await platformDb.query('BEGIN');
+      await platformDb.query('SELECT set_config($1,$2,true)',
+        ['app.is_platform_admin','true']);
+      await assert.rejects(platformDb.query(`UPDATE wallet_transactions SET amount=1
+        WHERE wallet_id=$1 AND status='POSTED' AND direction='DEBIT'`,[walletId]),
+      (error:Error & {code?:string})=>error.code==='P0001');
+      await platformDb.query('ROLLBACK');
+    } finally { await platformDb.end(); }
     const eventId = 'evt_checkout123';
     const raw = Buffer.from(JSON.stringify({ event: 'payment.captured',
       payload: { payment: { entity: { id: 'pay_checkout123',
@@ -132,9 +236,9 @@ try {
     } finally { await customerDb.end(); }
     const [{ AppModule }, { SessionTokenService }, { HttpExceptionFilter },
       { RejectNulPipe }] = await Promise.all([
-      import('../src/app.module.js'), import('../src/modules/auth/session-tokens.js'),
-      import('../src/common/http-exception.filter.js'),
-      import('../src/common/reject-nul.pipe.js'),
+      import('../dist/app.module.js'), import('../dist/modules/auth/session-tokens.js'),
+      import('../dist/common/http-exception.filter.js'),
+      import('../dist/common/reject-nul.pipe.js'),
     ]);
     const tokenService = new SessionTokenService(prisma,
       Buffer.from(process.env.AUTH_SIGNING_KEY_BASE64!, 'base64'));
@@ -160,7 +264,7 @@ try {
       const badAmount = await app.inject({ method: 'POST', url: topupUrl,
         payload: { ...topupBody, amount: '0.001' },
         headers: { authorization: `Bearer ${ownerToken}` } });
-      assert.equal(badAmount.statusCode, 422);
+      assert.equal(badAmount.statusCode, 400);
       const ownerCheckout = await app.inject({ method: 'POST', url: topupUrl,
         payload: topupBody, headers: { authorization: `Bearer ${ownerToken}` } });
       assert.equal(ownerCheckout.statusCode, 201, ownerCheckout.body);
@@ -182,7 +286,26 @@ try {
           'x-razorpay-signature': webhookSignature, 'x-razorpay-event-id': eventId } });
       assert.equal(signed.statusCode, 201, signed.body);
       assert.equal(signed.json().data.status, 'CAPTURED');
+      const settleUrl=`/api/v1/payments/invoices/${invoiceId}/wallet-settle`;
+      const invalidInvoiceId=await app.inject({method:'POST',
+        url:'/api/v1/payments/invoices/not-a-uuid/wallet-settle',
+        payload:{idempotencyKey:'bad-id'},
+        headers:{authorization:`Bearer ${ownerToken}`}});
+      assert.equal(invalidInvoiceId.statusCode,400,invalidInvoiceId.body);
+      const invalidWalletAmount=await app.inject({method:'POST',url:settleUrl,
+        payload:{idempotencyKey:'bad-amount',amount:'-1'},
+        headers:{authorization:`Bearer ${ownerToken}`}});
+      assert.equal(invalidWalletAmount.statusCode,400,invalidWalletAmount.body);
+      const foreignSettle=await app.inject({method:'POST',url:settleUrl,
+        payload:{idempotencyKey:'final'},
+        headers:{authorization:`Bearer ${otherToken}`}});
+      assert.equal(foreignSettle.statusCode,404,foreignSettle.body);
+      const replaySettle=await app.inject({method:'POST',url:settleUrl,
+        payload:{idempotencyKey:'final'},
+        headers:{authorization:`Bearer ${ownerToken}`}});
+      assert.equal(replaySettle.statusCode,201,replaySettle.body);
+      assert.equal(replaySettle.json().data.idempotent,true);
     } finally { await app.close(); globalThis.fetch = originalFetch; }
   } finally { await prisma.onApplicationShutdown(); }
-  console.log('PASS: test checkout idempotency, ownership, signature, capture-only credit and balanced ledger');
+  console.log('PASS: test checkout, webhook, wallet invoice partial/full settlement, held funds, concurrent debit and balanced ledger');
 } finally { await owner.end(); }

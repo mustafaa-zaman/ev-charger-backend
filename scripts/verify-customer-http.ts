@@ -549,6 +549,16 @@ try {
     'Test mode disabled: 503 fail-closed without database writes');
   negativeProof.set('POST /api/v1/payments/confirm',
     'Disabled confirmation leaves captured payments and wallet unchanged');
+  const beforeDisabledWalletSettlement=await databaseDigest();
+  const disabledWalletSettlement=await call('POST',
+    `/payments/invoices/${invoice}/wallet-settle`,{idempotencyKey:'disabled'},t1);
+  assert.equal(disabledWalletSettlement.statusCode,503,disabledWalletSettlement.body);
+  assert.deepEqual(await databaseDigest(),beforeDisabledWalletSettlement,
+    'Disabled wallet settlement changed database state');
+  authorizedProof.set('POST /api/v1/payments/invoices/{id}/wallet-settle',
+    'Test mode disabled: 503 fail-closed without database writes');
+  negativeProof.set('POST /api/v1/payments/invoices/{id}/wallet-settle',
+    'Disabled wallet settlement leaves invoice and wallet unchanged');
   assert.equal((await call('GET','/invoices',undefined,t1)).json().meta.total,1);
   assert.equal((await call('GET',`/invoices/${invoice}`,undefined,t1)).json().data.outstandingAmount,'7.123456');
   assert.equal((await call('GET',`/invoices/${invoice}`,undefined,t2)).statusCode,404);
@@ -1699,6 +1709,8 @@ try {
       'Owner capture credited once; foreign owner 404; invalid signature and authorized-only state denied'],
     ['POST /api/v1/payments/webhooks/razorpay',
       'Raw-body HMAC, deduplication and sanitized event record verified'],
+    ['POST /api/v1/payments/invoices/{id}/wallet-settle',
+      'Owner partial/full settlement, foreign-user denial, held balance, concurrent debit and idempotency verified'],
   ]);
   const integrationProof = new Map([...reservationHttpProof,...chargingHttpProof,
     ...authHttpProof,...paymentHttpProof]);
@@ -1755,6 +1767,9 @@ try {
       return 'PASS: disabled mode fails closed; test-mode owner checkout and idempotency verified';
     if(key==='POST /api/v1/payments/webhooks/razorpay'&&authorizedProof.has(key)&&!!negative)
       return 'PASS: disabled mode fails closed; test-mode raw HMAC and replay verified';
+    if(key==='POST /api/v1/payments/invoices/{id}/wallet-settle'&&
+       authorizedProof.has(key)&&!!negative)
+      return 'PASS: test-mode payment ownership, available balance and database integrity';
     if(paymentHttpProof.has(key)&&authorizedProof.has(key)&&!!negative)
       return 'PASS: test-mode payment ownership, signature and database integrity';
     if ((key==='POST /api/v1/charging/qr/resolve'||

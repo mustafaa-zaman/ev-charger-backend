@@ -10,6 +10,12 @@ CREATE POLICY wallets_internal_update ON wallets FOR UPDATE
 
 CREATE POLICY wallet_transactions_internal_insert ON wallet_transactions FOR INSERT
   WITH CHECK (current_setting('app.is_platform_admin',true)='true');
+-- The existing invoice settlement guard SELECTs the posted debit FOR UPDATE.
+-- RLS requires an UPDATE policy for that row lock; the immutable-posting trigger
+-- still rejects any actual update to a posted movement.
+CREATE POLICY wallet_transactions_internal_update ON wallet_transactions FOR UPDATE
+  USING (current_setting('app.is_platform_admin',true)='true')
+  WITH CHECK (current_setting('app.is_platform_admin',true)='true');
 CREATE POLICY payments_internal_insert ON payments FOR INSERT
   WITH CHECK (current_setting('app.is_platform_admin',true)='true');
 CREATE POLICY payments_internal_update ON payments FOR UPDATE

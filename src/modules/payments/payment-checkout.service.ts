@@ -196,4 +196,82 @@ export class PaymentCheckoutService {
       return { status: 'CAPTURED', credited: true };
     });
   }
+
+  async settleInvoiceFromWallet(userId: string, invoiceId: string,
+    input: { amount?: string; idempotencyKey: string }) {
+    return this.prisma.withPlatformTransaction(async tx => {
+      const preview = await tx.invoice.findFirst({ where: { id: invoiceId,
+        user_id: userId }, select: { currency: true } });
+      if (!preview) throw new ApiException('INVOICE_NOT_FOUND', 'Invoice not found', 404);
+      const wallet = await tx.wallet.findUnique({ where: { user_id_currency: {
+        user_id: userId, currency: preview.currency } } });
+      // Wallet posting triggers lock wallet before invoice settlement guards lock
+      // the invoice. Match that order to avoid a cross-workflow deadlock.
+      if (wallet) await tx.$queryRaw`SELECT id FROM wallets WHERE id=${wallet.id}::uuid FOR UPDATE`;
+      await tx.$queryRaw`SELECT id FROM invoices WHERE id=${invoiceId}::uuid FOR UPDATE`;
+      const invoice = await tx.invoice.findFirst({ where: { id: invoiceId, user_id: userId },
+        include: { invoice_settlements: { select: { amount_applied: true,
+          idempotency_key: true, wallet_transaction_id: true } },
+        credit_notes: { select: { amount: true } } } });
+      if (!invoice) throw new ApiException('INVOICE_NOT_FOUND', 'Invoice not found', 404);
+      if (invoice.currency !== preview.currency) throw new ApiException(
+        'INVOICE_CHANGED', 'Invoice changed during settlement', 409);
+      const existing = invoice.invoice_settlements.find(s =>
+        s.idempotency_key === input.idempotencyKey);
+      if (existing) {
+        if (!existing.wallet_transaction_id || (input.amount &&
+          !existing.amount_applied.equals(new Prisma.Decimal(input.amount))))
+          throw new ApiException('IDEMPOTENCY_CONFLICT',
+            'Idempotency key belongs to another settlement', 409);
+        return { invoiceId, amountApplied: existing.amount_applied.toFixed(6),
+          status: invoice.status, idempotent: true };
+      }
+      if (!['ISSUED', 'PARTIALLY_PAID'].includes(invoice.status)) throw new ApiException(
+        'INVOICE_NOT_PAYABLE', 'Invoice is not payable', 409);
+      let due = new Prisma.Decimal(invoice.grand_total);
+      for (const s of invoice.invoice_settlements) due = due.minus(s.amount_applied);
+      for (const note of invoice.credit_notes) due = due.minus(note.amount);
+      const amount = input.amount ? new Prisma.Decimal(input.amount) : due;
+      if (!amount.isFinite() || amount.decimalPlaces() > 6 || amount.lte(0) || amount.gt(due))
+        throw new ApiException('INVALID_SETTLEMENT_AMOUNT',
+          'Settlement must be positive and no greater than amount due', 422);
+      if (!wallet || wallet.status !== 'ACTIVE') throw new ApiException(
+        'WALLET_UNAVAILABLE', 'Wallet unavailable', 409);
+      const lockedWallet = await tx.wallet.findUniqueOrThrow({ where: { id: wallet.id },
+        select: { balance_cached: true, status: true } });
+      if (lockedWallet.status !== 'ACTIVE') throw new ApiException(
+        'WALLET_UNAVAILABLE', 'Wallet unavailable', 409);
+      const activeHolds = await tx.walletHold.aggregate({ where: { wallet_id: wallet.id,
+        status: 'ACTIVE' }, _sum: { amount: true } });
+      const available = lockedWallet.balance_cached.minus(activeHolds._sum.amount ?? 0);
+      if (amount.gt(available)) throw new ApiException('WALLET_INSUFFICIENT_BALANCE',
+        'Insufficient available wallet balance', 409);
+      const movement = await tx.walletTransaction.create({ data: {
+        wallet_id: wallet.id, user_id: userId, currency: invoice.currency,
+        transaction_type: invoice.charging_session_id ? 'CHARGING' : 'RESERVATION',
+        direction: 'DEBIT', amount,
+        charging_session_id: invoice.charging_session_id,
+        reservation_id: invoice.reservation_id,
+        idempotency_key: `invoice:${invoiceId}:${input.idempotencyKey}`,
+        status: 'POSTED' } });
+      await tx.invoiceSettlement.create({ data: { invoice_id: invoice.id,
+        user_id: userId, wallet_transaction_id: movement.id,
+        amount_applied: amount, currency: invoice.currency,
+        applied_at: new Date(), idempotency_key: input.idempotencyKey } });
+      const group = randomUUID();
+      await tx.financialLedgerEntry.createMany({ data: [
+        { transaction_group_id: group, account_code: 'CUSTOMER_WALLET_LIABILITY',
+          user_id: userId, organization_id: invoice.organization_id,
+          wallet_transaction_id: movement.id, debit_amount: amount,
+          credit_amount: 0, currency: invoice.currency, posted_at: new Date() },
+        { transaction_group_id: group, account_code: 'INVOICE_RECEIVABLE',
+          user_id: userId, organization_id: invoice.organization_id,
+          wallet_transaction_id: movement.id, debit_amount: 0,
+          credit_amount: amount, currency: invoice.currency, posted_at: new Date() },
+      ] });
+      const status = amount.equals(due) ? 'PAID' : 'PARTIALLY_PAID';
+      await tx.invoice.update({ where: { id: invoice.id }, data: { status } });
+      return { invoiceId, amountApplied: amount.toFixed(6), status, idempotent: false };
+    });
+  }
 }
