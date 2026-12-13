@@ -65,6 +65,7 @@ jobs:
       - run: npm run test:auth
       - run: npm run test:charging
       - run: node --import tsx --test tests/invoice-pdf.test.ts
+      - run: node --import tsx --test tests/payment-money.test.ts tests/razorpay.adapter.test.ts
       - run: node --import tsx --test tests/charging-billing.test.ts
       - run: npm run test:ocpp-schema
       - run: npm run test:ocpp-adapters
