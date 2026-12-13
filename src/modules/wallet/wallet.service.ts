@@ -23,7 +23,8 @@ export class WalletService {
     return this.prisma.withRlsContext({ userId }, async (tx) => {
       const rows = await tx.wallet.findMany({ where: { user_id: userId,
         ...(query.currency ? { currency: query.currency } : {}) },
-        select: { id: true, currency: true, balance_cached: true, status: true },
+        select: { id: true, currency: true, balance_cached: true, status: true,
+          wallet_holds: { where: { status: 'ACTIVE' }, select: { amount: true } } },
         orderBy: { currency: 'asc' } });
       // Amount due is a customer LIABILITY, not a wallet top-up/credit.
       // Keep spendable wallet ledger unchanged and expose unpaid invoices
@@ -44,8 +45,13 @@ export class WalletService {
         const prev=byCurrency.get(invoice.currency)??{amount:new Prisma.Decimal(0),count:0};
         byCurrency.set(invoice.currency,{amount:prev.amount.plus(due),count:prev.count+1});
       }
-      return { wallets: rows.map((r) => ({ id: r.id, currency: r.currency,
-        balance: r.balance_cached.toString(), status: r.status })),
+      return { wallets: rows.map((r) => {
+        const held = r.wallet_holds.reduce((sum, hold) => sum.plus(hold.amount),
+          new Prisma.Decimal(0));
+        return { id: r.id, currency: r.currency,
+          balance: r.balance_cached.toString(), heldBalance: held.toString(),
+          availableBalance: r.balance_cached.minus(held).toString(), status: r.status };
+      }),
         outstandingBills:[...byCurrency].map(([currency,due])=>({
           currency,amountDue:due.amount.toFixed(6),invoiceCount:due.count,
         })).sort((a,b)=>a.currency.localeCompare(b.currency)) };

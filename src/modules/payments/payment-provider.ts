@@ -27,6 +27,7 @@ export interface PaymentProvider {
   createOrder(input: { amountMinor: number; currency: string; receipt: string }): Promise<ProviderOrder>;
   fetchOrder(orderId: string): Promise<ProviderOrder>;
   fetchPayment(paymentId: string): Promise<ProviderPayment>;
+  capturePayment(input: { paymentId: string; amountMinor: number; currency: string }): Promise<ProviderPayment>;
   createRefund(input: { paymentId: string; amountMinor: number; receipt: string }): Promise<ProviderRefund>;
   fetchRefund(refundId: string): Promise<ProviderRefund>;
   verifyCheckout(input: { orderId: string; paymentId: string; signature: string }): boolean;

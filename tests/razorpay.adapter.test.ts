@@ -29,6 +29,9 @@ test('order and refund requests use integer paise and reject provider mismatches
     if (String(url).endsWith('/refund')) return Response.json({
       id: 'rfnd_12345', payment_id: 'pay_12345', amount: 500,
       currency: 'INR', status: 'pending' });
+    if (String(url).endsWith('/capture')) return Response.json({
+      id: 'pay_12345', order_id: 'order_12345', amount: 12345,
+      currency: 'INR', status: 'captured' });
     return Response.json({ id: 'pay_12345', order_id: 'order_12345',
       amount: 12345, currency: 'INR', status: 'captured' });
   }) as typeof fetch;
@@ -38,13 +41,28 @@ test('order and refund requests use integer paise and reject provider mismatches
   assert.deepEqual(JSON.parse(seen[0]!.options.body as string),
     { amount: 12345, currency: 'INR', receipt: 'test_1' });
   assert.equal((await adapter.fetchPayment('pay_12345')).status, 'captured');
+  assert.equal((await adapter.capturePayment({ paymentId: 'pay_12345', amountMinor: 12345,
+    currency: 'INR' })).status, 'captured');
+  assert.deepEqual(JSON.parse(seen[2]!.options.body as string),
+    { amount: 12345, currency: 'INR' });
   assert.equal((await adapter.createRefund({ paymentId: 'pay_12345', amountMinor: 500,
     receipt: 'refund_1' })).id, 'rfnd_12345');
-  assert.deepEqual(JSON.parse(seen[2]!.options.body as string),
+  assert.deepEqual(JSON.parse(seen[3]!.options.body as string),
     { amount: 500, receipt: 'refund_1' });
   await assert.rejects(() => adapter.fetchPayment('../secret'));
   await assert.rejects(() => adapter.createOrder({ amountMinor: 1.5, currency: 'INR', receipt: 'x' }));
   await assert.rejects(() => adapter.createOrder({ amountMinor: 100, currency: 'USD', receipt: 'x' }));
+  await assert.rejects(() => adapter.capturePayment({ paymentId: 'pay_12345',
+    amountMinor: 1.5, currency: 'INR' }));
+});
+
+test('capture is never accepted from a mismatched provider response', async () => {
+  const adapter = new RazorpayAdapter(creds, (async () => Response.json({
+    id: 'pay_other', order_id: 'order_12345', amount: 12345,
+    currency: 'INR', status: 'captured',
+  })) as typeof fetch);
+  await assert.rejects(() => adapter.capturePayment({ paymentId: 'pay_12345',
+    amountMinor: 12345, currency: 'INR' }), /capture mismatch/);
 });
 
 test('provider failure never includes response body or credentials', async () => {

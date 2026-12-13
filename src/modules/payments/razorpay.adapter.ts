@@ -97,6 +97,18 @@ export class RazorpayAdapter implements PaymentProvider {
     return payment(await this.request(`payments/${id(paymentId, 'pay')}`, 'GET'));
   }
 
+  async capturePayment(input: { paymentId: string; amountMinor: number; currency: string }): Promise<ProviderPayment> {
+    const paymentId = id(input.paymentId, 'pay');
+    if (!Number.isSafeInteger(input.amountMinor) || input.amountMinor <= 0 || input.currency !== 'INR')
+      throw new Error('Invalid Razorpay capture input');
+    const result = payment(await this.request(`payments/${paymentId}/capture`, 'POST', {
+      amount: input.amountMinor, currency: input.currency }));
+    if (result.id !== paymentId || result.amountMinor !== input.amountMinor ||
+      result.currency !== input.currency || result.status !== 'captured')
+      throw new Error('Payment provider capture mismatch');
+    return result;
+  }
+
   async createRefund(input: { paymentId: string; amountMinor: number; receipt: string }): Promise<ProviderRefund> {
     const paymentId = id(input.paymentId, 'pay');
     if (!Number.isSafeInteger(input.amountMinor) || input.amountMinor <= 0 ||

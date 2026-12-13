@@ -15,6 +15,10 @@ export class WalletBalanceDto {
   @ApiProperty() id!: string;
   @ApiProperty() currency!: string;
   @ApiProperty() balance!: string;
+  @ApiProperty({ description: 'Funds reserved for pending charging or reservations' })
+  heldBalance!: string;
+  @ApiProperty({ description: 'Balance minus active holds' })
+  availableBalance!: string;
   @ApiProperty() status!: string;
 }
 export class WalletTransactionResponseDto {

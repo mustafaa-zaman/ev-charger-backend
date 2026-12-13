@@ -101,5 +101,19 @@ try {
       "SELECT count(*)::int AS n FROM wallet_holds WHERE wallet_id=$1 AND status='ACTIVE'",
       [row.wallet_id])).rows[0]?.n,1);
   } finally { await other.end(); }
+  process.env.DATABASE_URL = appUrl.toString();
+  const [{ WalletService }, { PrismaService }] = await Promise.all([
+    import('../src/modules/wallet/wallet.service.js'),
+    import('../src/database/prisma.service.js'),
+  ]);
+  const prisma = new PrismaService();
+  try {
+    const result = await new WalletService(prisma).balances(row.user_id, { currency: row.currency });
+    const wallet = result.wallets.find(item => item.id === row.wallet_id);
+    assert.ok(wallet);
+    assert.equal(Number(wallet.balance), balance - 15);
+    assert.equal(Number(wallet.heldBalance), 10);
+    assert.equal(Number(wallet.availableBalance), balance - 25);
+  } finally { await prisma.onApplicationShutdown(); }
   console.log('PASS: wallet holds reserve value, enforce RLS, serialize races and require atomic consumption');
 } finally { await app.end(); await client.end(); }

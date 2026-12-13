@@ -2,6 +2,8 @@
 
 Status: proposed on `feature/payment-wallet-organization-finance`. No migration in this document has been applied to production. Live provider payments, pooled wallet spending and Route transfers remain disabled until the commercial and compliance gates below are met.
 
+Implementation checkpoint: the provider-neutral Razorpay adapter now creates and fetches orders, fetches and captures payments, creates and fetches refunds, and verifies checkout and raw webhook signatures. These methods are not connected to an enabled customer payment workflow yet. Wallet holds are enforced in the proposed database migration, and the customer wallet response includes held and available balances. No Route transfer or live payout operation is active.
+
 ## Existing boundary
 
 Reuse `payment_methods`, `payment_intents`, `payments`, `payment_webhook_events`, `refunds`, `wallets`, `wallet_transactions`, `financial_ledger_entries`, `invoices`, `invoice_items`, `invoice_settlements`, `credit_notes`, `organizations`, `organization_settings`, `platform_settings`, `stations`, `reservations` and `charging_sessions`. Keep the OCPP physical lifecycle and the charging invoice accrual path unchanged. The current `POST /payments/intents` deliberately returns 503; client supplied amount must be removed from any enabled business payment path. Existing SQL triggers cap captured allocations/refunds and serialize nonnegative wallet postings; new code must work with those guards.
