@@ -133,7 +133,7 @@ An unauthenticated `iad1` probe measured 12 connections to each fresh synthetic 
 ### Further source cross-checks
 
 - CitrineOS routes chargers owned by a given router instance through header bindings on its instance queue. Separate module queues and smaller stale catch-up prefetch keep stale work from competing directly with fresh calls. STOSHI retains PostgreSQL and uses local ownership, bounded work and deadline filtering. [Router receiver](https://github.com/citrineos/citrineos-core/blob/4fd7599b91c2fb6e6065e7c9b94be69880cced27/packages/ocpp/src/transport/queue/rabbit-mq/router-receiver.ts) · [Module receiver](https://github.com/citrineos/citrineos-core/blob/4fd7599b91c2fb6e6065e7c9b94be69880cced27/packages/ocpp/src/transport/queue/rabbit-mq/module-receiver.ts)
-- SteVe isolates incoming, outgoing and outgoing-call executor channels with bounded queues. Its executor threads and CitrineOS broker prefetch measure different resources from STOSHI's in-flight CALLs. Mobility House and `ocpp-rpc` serialize CALLs per connection and correlate responses at the transport layer. [SteVe messaging](https://github.com/steve-community/steve/blob/f3eeda39e05e9bc9b527adfb1a374df6c9408615/src/main/java/de/rwth/idsg/steve/config/MessagingConfiguration.java) · [Mobility House](https://github.com/mobilityhouse/ocpp/blob/b141ce5e6ab8cac949f2304238d29805ed110e87/ocpp/charge_point.py) · [ocpp-rpc client](https://github.com/mikuso/ocpp-rpc/blob/master/lib/client.js) · [ocpp-rpc upgrade](https://github.com/mikuso/ocpp-rpc/blob/master/lib/server.js)
+- SteVe isolates incoming, outgoing and outgoing-call executor channels with bounded queues. Its executor threads and CitrineOS broker prefetch measure different resources from STOSHI's in-flight CALLs. Mobility House and `ocpp-rpc` serialize CALLs per connection and correlate responses at the transport layer. [SteVe messaging](https://github.com/steve-community/steve/blob/f3eeda39e05e9bc9b527adfb1a374df6c9408615/src/main/java/de/rwth/idsg/steve/config/MessagingConfiguration.java) · [Mobility House](https://github.com/mobilityhouse/ocpp/blob/b141ce5e6ab8cac949f2304238d29805ed110e87/ocpp/charge_point.py) · [ocpp-rpc client](https://github.com/mikuso/ocpp-rpc/blob/9a8ef4a5e85e39b5def30588ab0b8c7ff04aef7f/lib/client.js) · [ocpp-rpc upgrade](https://github.com/mikuso/ocpp-rpc/blob/9a8ef4a5e85e39b5def30588ab0b8c7ff04aef7f/lib/server.js)
 - OpenCPO separates its 2.0.1 connection handler, 1.6 metering/session handler and Redis Streams event bus. Its event bus supports consumer groups for downstream work. STOSHI preserves its durable financial outbox and keeps the credential and transaction checks in PostgreSQL. [OpenCPO gateway](https://github.com/opencpo/opencpo-core/blob/main/ocpp201/server.py) · [OpenCPO transaction handler](https://github.com/opencpo/opencpo-core/blob/main/ocpp16/handler.py) · [OpenCPO event bus](https://github.com/opencpo/opencpo-core/blob/main/events/bus.py)
 - Valkey Pub/Sub messages can be lost during subscriber disconnection. BullMQ can requeue stalled jobs. Neither changes the time spent in STOSHI's own database transactions, and a potentially sent physical command needs existing reconciliation before any new authorization. Current evidence supports local admission and scheduling improvements with the durable PostgreSQL queue. [Valkey delivery semantics](https://valkey.io/topics/pubsub/) · [BullMQ stalled jobs](https://docs.bullmq.io/guide/workers/stalled-jobs)
 
@@ -185,6 +185,140 @@ In the synchronized SSE comparison the simulator waited for the initial authenti
 
 Read-only normalized catalog digests matched between production Neon and the synthetic VPS schema for 822 application columns, 296 constraints, 287 indexes, 191 RLS policies, 17 application triggers and the configuration of three security-definer routines. This excludes the extension-owned `spatial_ref_sys` table. It does not compare live records, extension internals, or production role memberships. Keep Neon authoritative until a separately approved migration verifies record totals, sequence positions, financial sums and restore from the actual source. A database cutover requires a quiesced single writer and an explicit plan to preserve any post-cutover writes before failback. An application rollback can select the previous package while retaining the same authoritative database.
 
-The synthetic base backup passed `pg_verifybackup`. A separate loopback restore replayed archived WAL to a named point and returned one record written before the marker, zero records written after it, and all 24 applied migrations. The restore service was then stopped. The off-server copy was encrypted for the local recipient with AES-256-GCM and verified by authenticated decryption and archive inspection. It contains the backup manifest and archived WAL. The 208 MiB ciphertext SHA-256 is `bb1475815f46944cadeba23fc17f94a90426c9f119de20a77ebb5bc31bf4b24f`. Production runs on its original database and release. A production backup destination, RPO/RTO and live-data restore acceptance still require a separate cutover decision.
+The synthetic base backup passed `pg_verifybackup`. A separate loopback restore replayed archived WAL to a named point and returned one record written before the marker, zero records written after it, and all 24 applied migrations. The restore service was then stopped. The off-server copy was encrypted for the local recipient with AES-256-GCM and verified by authenticated decryption and archive inspection. It contains the backup manifest and archived WAL. The 203,832,997-byte ciphertext SHA-256 is `bb1475815f46944cadeba23fc17f94a90426c9f119de20a77ebb5bc31bf4b24f`. Production runs on its original database and release. A production backup destination, RPO/RTO and live-data restore acceptance still require a separate cutover decision.
 
 **Acceptance remains NO-GO.** The VPS-local 10-request and staggered 30-lifecycle runs met the dispatch target. The 50-request tuned Start run remained above 2 s, and the 100/200 request runs missed the Start target or shed requests. Both OCPP versions passed the staged evidence and restart checks. These runs cannot demonstrate 99.9% success under an agreed production workload or new hardware interoperability.
+
+## Focused audit corrections
+
+The comparison base is the physically tested `f8941b581f568168d39b2a14938e512353e97f7d`. The audited PR head `1939b3355636e61fd579465bdebc39177a6c0020` contains 32 changed paths relative to that base. The focused runtime changes add one path, the readiness controller. This report and benchmark script were already in the audited diff.
+
+Database admission now reserves one permit each for protocol evidence, Stop and lease renewal. The remaining seven permits at pool 10, or thirteen at pool 16, are shared in arrival order. The combined dispatch scan can use the Stop lane. Each claim still runs in its existing command-specific lane, and the per-charger CALL serialization and capacity limit are independent of database permits. Readiness keeps its 200/503 contract and reports capacity pressure separately from database/PostGIS failure. The admission queue has a two-second wait and a bounded backlog.
+
+The previous four-lifecycle SSE numbers measured the time from simulator ACK receipt to the first matching stream snapshot. The corrected harness records three monotonic timestamps per submitted meter reading: immediately before sending the OCPP frame, on receipt of the matching OCPP ACK, and on parsing the matching SSE snapshot. A negative ACK-to-visible value means the snapshot was observed before the simulator saw its protocol reply. The stream stays open through later meter updates and physical end. A coalesced or absent sample counts as missed, even if the stream later emits a newer reading. The separate expiry scenario tests the existing 60-second lifetime, authenticated reconnect and termination after logout.
+
+### File-by-file disposition
+
+Keep all rows below. The disposition **Fixed** indicates an audit correction to an existing PR change. **Added** indicates a path introduced during the focused correction. OCPP protocol behavior is checked against the OCA versions and the concrete transport references; application-specific rules use the physical baseline and the listed regression. Links are below the matrix.
+
+| Changed file | Reason and change | Baseline behavior retained / operational impact | Validation and reference | Disposition |
+|---|---|---|---|---|
+| `.env.example` | Document pool size 10 and CALL limit 5 | Existing sample URL, blank secrets and opt-in worker retained | Config bounds; accepted operational configuration | Keep |
+| `.github/workflows/ci.yml` | Check the pinned formatter on two specified files | Security guard, migrations, coverage and integration checks still run | Push and PR checks | Keep |
+| `.prettierignore` | Exclude generated/vendor and other unsuitable formatter paths | Runtime source and packaging unchanged | Formatter check | Keep |
+| `.prettierrc.json` | Define explicitly invoked formatting | No automatic reformat of baseline code | Formatter check | Keep |
+| `docs/OCPP-DISPATCH-PERFORMANCE.md` | Document measured results, rollout gates and rollback semantics | No runtime effect | Issue #20 and sanitized evidence | Fixed |
+| `package-lock.json` | Pin Prettier supply-chain metadata | Existing runtime package resolution retained | Build, npm audit and runtime SBOM | Keep |
+| `package.json` | Add manual formatting scripts and pinned Prettier dev dependency | Existing deployment scripts and runtime packages retained | Build, lint and format check | Keep |
+| `scripts/benchmark-ocpp-dispatch.ts` | Exercise HTTP, PostgreSQL, serial OCPP, SSE, recovery and capacity with synthetic data | Corrected SSE timing, offered denominators and bounded focused cases; stage-only overhead | Raw traces and scenario output; Issue #20, OCA, PostgreSQL statistics | Fixed |
+| `scripts/verify-charging-evidence.ts` | Preserve the stale-send microsecond fixture and post-commit notification stub | Existing immutable evidence, replay and invoice checks retained | PostgreSQL charging-evidence suite; PostgreSQL date/time precision | Keep |
+| `scripts/verify-ocpp-websocket.ts` | Exercise final Start safety after claim, including suspension, revocation, expiry and cancellation state | Existing real WS protocol and transaction regressions retained | PostgreSQL/WS suite; OCA and lifecycle rules | Keep |
+| `scripts/verify-reservations.ts` | Wire the test stub for the post-commit notification | Existing actual concurrent start/cancel, booking, access and billing assertions retained | Reservation integrations | Keep |
+| `scripts/verify-rls-context.ts` | Exercise pooled transaction context reuse | Caller, tenant and platform settings remain transaction-scoped | RLS integration; PostgreSQL configuration functions | Keep |
+| `src/config/env.ts` | Validate pool 10–40 and CALL 2–32 with defaults 10 and 5 | Existing environment parsing and API shape retained; limit selection remains operational | Bound and capacity regression; node-postgres sizing | Keep |
+| `src/database/database-admission.ts` | Bound acquisition backlog before checkout and share unused ordinary capacity | Protocol, Stop and lease each retain isolated progress capacity; 503 when admission expires | Unit admission test plus seven real held PostgreSQL transactions; node-postgres pool | Fixed |
+| `src/database/prisma.service.ts` | Use configured pool, one parameterized RLS setting statement, and admission around checkouts | Same transaction-scoped RLS; pre-callback P2028 maps to 503 with checkout source | Pool, RLS and customer/admin regressions; node-postgres and PostgreSQL | Fixed |
+| `src/modules/auth/access.guard.ts` | Classify the existing Stop route's access-token transaction for protected capacity | Same access verification and guard result | Auth suite, real protected Stop, owner isolation | Keep |
+| `src/modules/charging/billing-settings.ts` | Resolve preset and override settings in one ordered read | Decimal arithmetic, null/zero/false inheritance, tariffs and deferred billing retained | Billing and reservation suites | Keep |
+| `src/modules/charging/charging-session-ownership.guard.ts` | Use a narrow owner lookup before stream admission | Same owner boundary and UUID parsing | Customer HTTP/SSE ownership | Keep |
+| `src/modules/charging/charging.service.ts` | Batch existing snapshot reads, classify SSE and reauthenticate during polling | Legacy energy register, units, phase evidence, two-second cadence and 60-second stream lifetime retained | Charging contract and customer HTTP, repeated-meter and reconnect tests | Keep |
+| `src/modules/health/health.controller.ts` | Distinguish a rejected capacity request from failed database/PostGIS check and log only categories | Same route, method and status envelope; capacity reason changes the 503 message | Readiness unit and mixed pressure checks | Added |
+| `src/modules/ocpp/ocpp-command-outbox.service.ts` | Batch the claim query, bound dispatch slots, reserve one slot for Stop, and recover markers at PostgreSQL precision | Selection/claim/fence, expiry, sent marker and uncertain-outcome rules retained | PostgreSQL SQL ranking and crash cases; CitrineOS and PostgreSQL | Keep |
+| `src/modules/ocpp/ocpp-command-router.ts` | Add claim-to-send correlation timing | Same one-CALL-per-socket serialization, timeout and response correlation | Router capacity, lease and crash tests; Mobility House and ocpp-rpc | Keep |
+| `src/modules/ocpp/ocpp-command-worker.service.ts` | Coalesce durable-work hints and process capacity release, keep polling, and protect SQL discovery of Stops | Independent reconciliation, persisted claims, bounded per-device dispatch and restart semantics retained | Pressure, polling and worker failure regressions; SteVe and CitrineOS | Fixed |
+| `src/modules/ocpp/ocpp-connection-lease.service.ts` | Combine per-frame credential and lease verification in one checkout | Current epoch and post-lock expiry checks remain; no authorization cache | Lease and reconnect suite; PostgreSQL row locks | Keep |
+| `src/modules/ocpp/ocpp-customer-start.service.ts` | Consolidate Start admission reads and wake dispatch after commit | Existing connector, capability, customer/tenant/vehicle, reservation, tariff, lifecycle and idempotency guards | Charging, reservation, security and physical-trace cases | Keep |
+| `src/modules/ocpp/ocpp-customer-stop.controller.ts` | Tag the existing route for Stop DB authentication capacity | Same route, method, request and response | Real HTTP Stop pressure and owner denials | Keep |
+| `src/modules/ocpp/ocpp-customer-stop.service.ts` | Protect the Stop request's DB work and notify after commit | Owned session, unresolved physical target and idempotent command retained | Stop, replay, crash and invoice scenarios | Keep |
+| `src/modules/ocpp/ocpp-device.repository.ts` | Combine credential verification and guarded current-connection dispatch queries | Current token, credential, connector, reservation and epoch still gate Start/Stop | Both-version final-fence and credential regression; PostgreSQL row locks | Keep |
+| `src/modules/ocpp/ocpp-gateway.service.ts` | Bound per-socket backlog and retain authoritative checks at final send | Basic Auth, boot/reconnect, protocol and evidence fencing retained; 1013 on frame 33 when 32 pending | Both-version inbound replay, lease and OCA tests; ocpp-rpc transport pattern | Keep |
+| `src/modules/ocpp/ocpp-operations.service.ts` | Include oldest pending physical command age | Existing owner-scoped Admin access and reconciliation counters retained; additive internal diagnostic | Existing HTTP authorization and worker logs | Keep |
+| `tests/charging-contract.test.ts` | Adapt snapshot fixtures to fewer queries | Existing response assertions cover legacy meter and telemetry | Node charging suite | Keep |
+| `tests/ocpp-command-capacity.test.ts` | Verify scheduling, protected capacity and readiness classifications | Existing router and protocol assertions retained | Node capacity suite and actual PostgreSQL corroboration | Fixed |
+| `tests/pending-start-timeout.test.ts` | Cover coalesced wakes, independent worker failures and pending-start recovery | Existing expiry and physical safety assertions retained | Node pending-start suite | Keep |
+
+The baseline uses the same API paths, request methods, DTOs and schema. The readiness 503 text change and gateway overload close are intentional. The worker uses `oldestPendingChargingCommandAgeMs` internally. The existing Admin route builds its own response and does not expose that field. No persistence changes are required. The dependency change versus that baseline is Prettier in dev dependencies. The focused correction adds no dependencies. The pre-existing low-severity minimatch advisory is separate from the latency results.
+
+Reference paths used in the review are the [CitrineOS router receiver](https://github.com/citrineos/citrineos-core/blob/4fd7599b91c2fb6e6065e7c9b94be69880cced27/packages/ocpp/src/transport/queue/rabbit-mq/router-receiver.ts), [SteVe messaging configuration](https://github.com/steve-community/steve/blob/f3eeda39e05e9bc9b527adfb1a374df6c9408615/src/main/java/de/rwth/idsg/steve/config/MessagingConfiguration.java), [Mobility House ChargePoint transport](https://github.com/mobilityhouse/ocpp/blob/b141ce5e6ab8cac949f2304238d29805ed110e87/ocpp/charge_point.py), [ocpp-rpc `lib/client.js`](https://github.com/mikuso/ocpp-rpc/blob/9a8ef4a5e85e39b5def30588ab0b8c7ff04aef7f/lib/client.js), [OCA protocols](https://openchargealliance.org/protocols/open-charge-point-protocol/), [PostgreSQL statistics](https://www.postgresql.org/docs/17/monitoring-stats.html), [explicit locking](https://www.postgresql.org/docs/17/explicit-locking.html), [configuration functions](https://www.postgresql.org/docs/17/functions-admin.html), [date/time types](https://www.postgresql.org/docs/17/datatype-datetime.html), and the [node-postgres pool](https://node-postgres.com/apis/pool).
+
+### Focused safety regressions
+
+| Scenario | OCPP 1.6J and 2.0.1 evidence |
+|---|---|
+| Admission under real SQL and HTTP contention | Seven ordinary PostgreSQL transactions held virtual transaction locks while two Start CALLs occupied the two ordinary CALL slots. Customer and authorized Admin reads worked before contention. Profile, station, session history, invoice, reservation and Admin requests returned 503 while held. The Stop scan retained capacity and returned true ownership through the same epochs. Stops reached their chargers in 175 ms and 133 ms. Meter ingestion and an independently invoked lease renewal progressed. Both SSE streams observed completion and each session had one invoice. |
+| One socket at its inbound frame limit | With a lease row held, the first frame blocked while 31 more were read. The queued set included a Stop CALLRESULT and transaction end evidence. The socket answered a control Ping at 32 frames and closed 1013 on frame 33. Each old Stop remained UNKNOWN with a send marker. Authenticated successors used newer epochs and replayed end evidence twice. Each session had one invoice and zero repeated physical CALLs. |
+| Active transactions across SIGKILL | Both protocols were tested after Stop send while response/evidence was withheld, and again when physical end was committed before the simulator read its response. Every recovered transaction finalized with one invoice and zero repeated physical CALLs. |
+| Original crash regression | Two proven-unsent Starts and two sent/uncertain Starts survived restart and authenticated reconnect. Database evidence recorded zero physical starts and zero invoices. |
+| Authenticated cancellation at final Start validation | A confirmed synthetic reservation and its committed Start paused just before final authorization. The real API returned 409 `RESERVATION_START_UNRESOLVED`; the transaction showed CONFIRMED / START_REQUESTED / SENDING with no send marker. After release, the Start sent once. Valid physical evidence completed the reservation and produced one invoice. |
+| SSE stream lifetime and authorization | Initial authenticated samples arrived on both connections. Stream expiry was 60.013 s and 60.018 s, each reconnected once, logout closed the streams within 1.98 s, and subsequent subscriptions returned 401. The separate repeated-meter trace opened two streams and received both terminal snapshots. Four of six meter observations were visible, two were coalesced or missed, and none arrived before the ACK in that run. |
+| Seed isolation | The owner scanned all 72 app relations on each fresh template clone. A deliberately reused synthetic database failed preflight on `public.charger_capabilities` before any seed work. |
+
+### Command-correlated latency sample
+
+Four synthetic commands were traced on the VPS loopback database with independent monotonic marks. Each SQL fingerprint is a truncated SHA-256 of whitespace-normalized parameterized SQL. The raw trace includes per-query timings, process-monotonic boundaries, first ranked scan, transaction claim, final fence, actual socket send, accepted response and first commit after the response. Inclusive intervals overlap. The remainder merges intervals before subtraction. The ranking scan is recorded separately, so part of its duration can appear in that remainder.
+
+| Protocol / command | Request to simulator | Guard | First ranked result from request | Claim transaction | Final fence | Longest client SQL | Max admission / checkout | Response to durable commit | Unattributed through socket send |
+|---|---:|---:|---:|---:|---:|---|---:|---:|---:|
+| 1.6J Start | 231.66 ms | 9.56 ms | 140.15 ms | 21.60 ms | 58.73 ms | `b66717a8190be2f6` 18.68 ms | 0.04 / 0.55 ms | 10.94 ms | 55.55 ms |
+| 1.6J Stop | 63.83 ms | 3.75 ms | 37.77 ms | 9.37 ms | 12.17 ms | `046babdbc6bc117d` 7.54 ms | 0.01 / 0.10 ms | 7.86 ms | 11.44 ms |
+| 2.0.1 Start | 226.23 ms | 16.41 ms | 132.58 ms | 24.15 ms | 42.28 ms | `cd1110a616444cae` 9.11 ms | 0.05 / 0.60 ms | 8.52 ms | 57.00 ms |
+| 2.0.1 Stop | 51.98 ms | 3.10 ms | 25.35 ms | 5.18 ms | 13.21 ms | `046babdbc6bc117d` 7.75 ms | 0.01 / 0.11 ms | 8.96 ms | 8.89 ms |
+
+The longest captured statement for the two Stops was their actual ranked selection SQL. The largest measured Start boundaries were reaching the first ranked result and running the final fence, with low checkout wait on this staging sample. SQL timings are client elapsed and include transport and any wait. The same-role observer samples lock waiters, so its counts can miss brief waits. Production retained queue and send markers but lacked historical per-query timings. The exact database claim, lock, network and event-loop shares of the original physical delays remain unresolved. [Issue #20](https://github.com/mustafaa-zaman/ev-charger-backend/issues/20)
+
+### Sustained authenticated SSE workload
+
+Each build used ten alternating-version fixtures for three cycles, with two Starts offered every 750 ms. Every session opened a live stream after physical start, synchronized on its first authorized snapshot, submitted three meter updates 2.3 seconds apart, and completed through Stop and invoice issuance.
+
+| Measurement | Physical baseline | Candidate |
+|---|---:|---:|
+| Start / Stop p95 | 1.002 / 1.113 s | 0.173 / 0.049 s |
+| Completed lifecycles / offered Starts | 30/30 | 30/30 |
+| Streams reaching terminal snapshot | 30/30 | 30/30 |
+| Meter-send-to-visible p95 | 2.026 s | 2.002 s |
+| Signed ACK-to-visible p95 | 1.998 s | 1.985 s |
+| Meter readings observed / sent | 60/90 | 60/90 |
+| Early stream termination, stream failure, before-ACK observation | 0, 0, 0 | 0, 0, 0 |
+
+The last measurement in each cycle is followed immediately by Stop. The endpoint exposes snapshots at its existing cadence, and samples can be coalesced. The recorded misses are included alongside stream and lifecycle success.
+
+### Matched VPS-local burst results
+
+Each row pools two fresh isolated runs of the defined burst, with protocols alternated evenly. Startup created a new process, probed the database, then booted and refreshed the synthetic chargers before offering the workload. Burst runs submitted the configured number of Start HTTP commands together. Each successful physical Start made its session eligible for an offered Stop. Start and Stop cells show offered / HTTP 201 admitted / received on the simulator wire. The completion denominator includes every offered Start. Latency percentiles use all received wire frames. Failures and unoffered Stops remain visible in the counts and raw data. Each start/finish UTC timestamp and both effective concurrency settings are recorded in the [evidence archive](evidence/pr21/README.md). Separate initial setup failures had zero offered requests. Early trials with fixture failures are retained apart from the matched measurements.
+
+| Build / configuration | Offered Starts | Protocol | Start O/A/W | Stop O/A/W | Complete / offered Starts | Start p95 s | Stop p95 s | HTTP 503 / 500 |
+|---|---:|---|---:|---:|---:|---:|---:|---:|
+| Baseline, pool 10 / CALL 4 | 10 × 2 | all | 20/20/20 | 20/20/20 | 20/20 | 2.387 | 2.760 | 0 / 0 |
+| Baseline, pool 10 / CALL 4 | 10 × 2 | 1.6J | 10/10/10 | 10/10/10 | 10/10 | 2.387 | 2.763 | 0 / 0 |
+| Baseline, pool 10 / CALL 4 | 10 × 2 | 2.0.1 | 10/10/10 | 10/10/10 | 10/10 | 2.394 | 2.749 | 0 / 0 |
+| Candidate, pool 10 / CALL 5 | 10 × 2 | all | 20/20/20 | 20/20/20 | 20/20 | 0.855 | 0.183 | 0 / 0 |
+| Candidate, pool 10 / CALL 5 | 10 × 2 | 1.6J | 10/10/10 | 10/10/10 | 10/10 | 0.855 | 0.195 | 0 / 0 |
+| Candidate, pool 10 / CALL 5 | 10 × 2 | 2.0.1 | 10/10/10 | 10/10/10 | 10/10 | 0.921 | 0.176 | 0 / 0 |
+| Baseline, pool 10 / CALL 4 | 50 × 2 | all | 100/100/100 | 100/100/100 | 100/100 | 11.918 | 12.851 | 0 / 0 |
+| Baseline, pool 10 / CALL 4 | 50 × 2 | 1.6J | 50/50/50 | 50/50/50 | 50/50 | 12.836 | 12.860 | 0 / 0 |
+| Baseline, pool 10 / CALL 4 | 50 × 2 | 2.0.1 | 50/50/50 | 50/50/50 | 50/50 | 11.916 | 12.828 | 0 / 0 |
+| Candidate, pool 10 / CALL 5 | 50 × 2 | all | 100/100/100 | 100/100/100 | 100/100 | 3.976 | 1.101 | 0 / 0 |
+| Candidate, pool 10 / CALL 5 | 50 × 2 | 1.6J | 50/50/50 | 50/50/50 | 50/50 | 3.976 | 1.139 | 0 / 0 |
+| Candidate, pool 10 / CALL 5 | 50 × 2 | 2.0.1 | 50/50/50 | 50/50/50 | 50/50 | 3.998 | 1.045 | 0 / 0 |
+| Baseline, pool 10 / CALL 4 | 100 × 2 | all | 200/200/200 | 200/200/200 | 200/200 | 24.849 | 24.858 | 0 / 0 |
+| Baseline, pool 10 / CALL 4 | 100 × 2 | 1.6J | 100/100/100 | 100/100/100 | 100/100 | 24.852 | 24.861 | 0 / 0 |
+| Baseline, pool 10 / CALL 4 | 100 × 2 | 2.0.1 | 100/100/100 | 100/100/100 | 100/100 | 24.848 | 24.845 | 0 / 0 |
+| Candidate, pool 10 / CALL 5 | 100 × 2 | all | 200/200/200 | 200/200/200 | 200/200 | 7.241 | 3.087 | 0 / 0 |
+| Candidate, pool 10 / CALL 5 | 100 × 2 | 1.6J | 100/100/100 | 100/100/100 | 100/100 | 7.241 | 3.057 | 0 / 0 |
+| Candidate, pool 10 / CALL 5 | 100 × 2 | 2.0.1 | 100/100/100 | 100/100/100 | 100/100 | 7.230 | 3.108 | 0 / 0 |
+| Baseline, pool 10 / CALL 4 | 200 × 2 | all | 400/332/224 | 224/224/224 | 224/400 | 29.263 | 28.845 | 0 / 68 |
+| Baseline, pool 10 / CALL 4 | 200 × 2 | 1.6J | 200/168/111 | 111/111/111 | 111/200 | 28.607 | 28.853 | 0 / 32 |
+| Baseline, pool 10 / CALL 4 | 200 × 2 | 2.0.1 | 200/164/113 | 113/113/113 | 113/200 | 29.271 | 28.835 | 0 / 36 |
+| Candidate, pool 10 / CALL 5 | 200 × 2 | all | 400/354/354 | 354/354/354 | 354/400 | 12.656 | 7.061 | 46 / 0 |
+| Candidate, pool 10 / CALL 5 | 200 × 2 | 1.6J | 200/177/177 | 177/177/177 | 177/200 | 12.689 | 7.045 | 23 / 0 |
+| Candidate, pool 10 / CALL 5 | 200 × 2 | 2.0.1 | 200/177/177 | 177/177/177 | 177/200 | 12.628 | 7.082 | 23 / 0 |
+| Candidate, pool 10 / CALL 16 | 50 | all | 50/50/50 | 50/50/50 | 50/50 | 2.467 | 0.591 | 0 / 0 |
+| Candidate, pool 16 / CALL 16 | 50 | all | 50/50/50 | 50/50/50 | 50/50 | 2.734 | 0.641 | 0 / 0 |
+| Baseline sustained meter/SSE | 30 | all | 30/30/30 | 30/30/30 | 30/30 | 1.002 | 1.113 | 0 / 0 |
+| Candidate sustained meter/SSE | 30 | all | 30/30/30 | 30/30/30 | 30/30 | 0.173 | 0.049 | 0 / 0 |
+
+At 50 simultaneous Starts, changing only the CALL limit from 5 to 16 moved the Start p95 from 3.976 s across the matched default runs to 2.467 s in the single tuning run. Changing only the pool from 10 to 16 with CALL held at 16 yielded 2.734 s. These samples leave the 50-request gate above 2 seconds and do not support raising the pool or CALL default for production.
+
+At 200 starts per run, the focused candidate delivered 354/400 Starts and all 354 offered Stops. It returned 46 HTTP 503s and zero HTTP 500s. All admitted candidate sessions completed and both batches ended with zero pending, sending or UNKNOWN commands. The physical comparator delivered 224/400 Starts and 224 offered Stops. It returned 68 HTTP 500s and retained 108 START_REQUESTED sessions corresponding to UNKNOWN / EXPIRED_BEFORE_SEND commands with null send markers. Offered-request success for the focused candidate at this load was 88.5%, below the 99.9% target. The raw dataset contains all per-command states, including incomplete sessions.
+
+**Production acceptance is NO-GO.** The 10-request and staggered profiles passed the latency gate in isolation. The 50, 100 and 200 request bursts still exceed the Start p95 target. The 200-request burst also missed the Stop latency and offered-success targets. The same-region application-to-Neon production path, the historical per-query RCA and changed-build physical charger compatibility remain open. The sample size and observed failures leave the 99.9% reliability claim unproven.
