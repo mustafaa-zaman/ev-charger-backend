@@ -94,7 +94,9 @@ export class OcppCommandWorker implements OnModuleInit, OnModuleDestroy {
     this.dispatchRequested=false;
     const started=performance.now();
     try {
-      await withDatabaseWorkload('dispatch', () =>
+      // The combined scan must be able to find a Stop even while customer
+      // checkouts fill shared capacity. Individual claims select their own lane.
+      await withDatabaseWorkload('stop', () =>
         this.outbox.drainLocalPending(env.OCPP_MAX_CONCURRENT_CHARGERS,false,() => this.notifyCommitted()));
     } finally {
       this.lastDispatchScanDurationMs=Math.round(performance.now()-started);

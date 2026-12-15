@@ -115,7 +115,7 @@ export class PrismaService implements OnApplicationShutdown {
         // This acquisition timeout precedes all caller work. Errors from an
         // entered transaction retain their existing failure semantics.
         if(!entered&&error instanceof Prisma.PrismaClientKnownRequestError&&error.code==='P2028')
-          throw new DatabaseCapacityError();
+          throw new DatabaseCapacityError('checkout');
         throw error;
       }
     });

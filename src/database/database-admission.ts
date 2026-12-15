@@ -9,7 +9,7 @@ export function withDatabaseWorkload<T>(workload: Workload, work: () => T): T {
 }
 
 export class DatabaseCapacityError extends ApiException {
-  constructor() {
+  constructor(readonly source: 'admission' | 'checkout' = 'admission') {
     super('SERVICE_UNAVAILABLE', 'Database busy. Retry the request shortly.', 503);
   }
 }
@@ -23,6 +23,9 @@ const workloads = [
   'lease',
   'sse',
 ] as const;
+// These paths must be able to advance even when every ordinary checkout is
+// occupied. Other workloads share FIFO capacity, including maintenance/SSE.
+const protectedWorkloads = new Set<Workload>(['protocol', 'stop', 'lease']);
 type Release = () => void;
 type Waiting = { order: number; admit: (release: Release) => void };
 type Lane = { reservedInUse: boolean; waiting: Waiting[]; rejected: number; peakWaiting: number };
@@ -44,15 +47,16 @@ export class DatabaseAdmission {
     private readonly maxWaiting = 256,
     private readonly maxWaitMs = 2_000,
   ) {
-    if (!Number.isInteger(poolSize) || poolSize < workloads.length)
+    if (!Number.isInteger(poolSize) || poolSize <= protectedWorkloads.size)
       throw new RangeError('Database pool capacity is too small');
-    this.sharedAvailable = poolSize - workloads.length;
+    this.sharedAvailable = poolSize - protectedWorkloads.size;
   }
 
   async run<T>(work: () => Promise<T>): Promise<T> {
-    const lane = this.lanes.get(workloadContext.getStore() ?? 'customer')!;
+    const workload = workloadContext.getStore() ?? 'customer';
+    const lane = this.lanes.get(workload)!;
     let release: Release;
-    if (!lane.reservedInUse) release = this.takeReserved(lane);
+    if (protectedWorkloads.has(workload) && !lane.reservedInUse) release = this.takeReserved(lane);
     else if (this.sharedAvailable > 0) release = this.takeShared();
     else {
       if (lane.waiting.length >= this.maxWaiting) {

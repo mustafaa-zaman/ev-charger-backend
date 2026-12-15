@@ -9,6 +9,7 @@ import { OcppGatewayService } from '../src/modules/ocpp/ocpp-gateway.service.js'
 import { OcppCommandOutbox } from '../src/modules/ocpp/ocpp-command-outbox.service.js';
 import { DatabaseAdmission, DatabaseCapacityError, withDatabaseWorkload } from
   '../src/database/database-admission.js';
+import { HealthController } from '../src/modules/health/health.controller.js';
 import { diagnosticAction, diagnosticCode, diagnosticId, diagnosticPort,
   diagnosticUntrustedIdentity } from
   '../src/modules/ocpp/ocpp-diagnostics.js';
@@ -20,6 +21,21 @@ function fakeSocket(): WebSocket {
     close: () => {},
   } as unknown as WebSocket;
 }
+
+test('readiness distinguishes admission and checkout pressure from database failure',async()=>{
+  let failure:Error|undefined;
+  const health=new HealthController({async checkDatabase(){
+    if(failure)throw failure;
+    return {connected:true,postgis:true};
+  }} as never);
+  assert.deepEqual(await health.ready(),{status:'ready'});
+  for(const source of ['admission','checkout'] as const){
+    failure=new DatabaseCapacityError(source);
+    await assert.rejects(health.ready(),{message:'Database capacity is temporarily unavailable',status:503});
+  }
+  failure=new Error('driver details must not be returned');
+  await assert.rejects(health.ready(),{message:'Database or PostGIS is unavailable',status:503});
+});
 
 for(const version of ['1.6J','2.0.1'] as const){
   test(`${version} valid traffic extends socket liveness without Heartbeat`,async t=>{
@@ -142,16 +158,21 @@ test('Stop can dispatch in its reserved slot while all general CALL slots await 
   }finally{for(const pending of inflight.values())pending.resolve(false);}
 });
 
-test('bounded customer admission preserves protocol, Stop and maintenance capacity',async()=>{
+test('ordinary work can use seven of ten permits while protocol, Stop and lease each retain one',async()=>{
   const admission=new DatabaseAdmission(10,1,40);
   const release=Promise.withResolvers<void>();
-  const busy=Array.from({length:4},()=>admission.run(()=>release.promise));
+  const filled=Promise.withResolvers<void>();
+  let running=0;
+  const hold=async()=>{if(++running===10)filled.resolve();await release.promise;};
+  const busy=Array.from({length:7},()=>admission.run(hold));
+  for(const lane of ['protocol','stop','lease'] as const)
+    busy.push(withDatabaseWorkload(lane,()=>admission.run(hold)));
   let expiredWorkRan=false;
   const expired=assert.rejects(admission.run(async()=>{expiredWorkRan=true;}),DatabaseCapacityError);
   try {
     await assert.rejects(admission.run(async()=>{}),DatabaseCapacityError);
-    for(const lane of ['protocol','stop','dispatch','lease','maintenance','sse'] as const)
-      assert.equal(await withDatabaseWorkload(lane,()=>admission.run(async()=>lane)),lane);
+    await filled.promise;
+    assert.equal(running,10);
     await expired;
     assert.equal(expiredWorkRan,false);
   }finally{release.resolve();await Promise.all(busy);}
