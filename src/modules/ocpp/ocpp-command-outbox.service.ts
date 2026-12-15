@@ -777,10 +777,11 @@ export class OcppCommandOutbox {
   async reconcileExpired(): Promise<number> {
     return this.prisma.withPlatformTransaction(async (tx) => {
       const now = new Date();
+      const staleSendingBefore = new Date(now.getTime()-60_000);
       const stale = await tx.chargerCommand.findMany({
         where: {OR:[
-          {status:'SENDING',sent_at:{lt:new Date(now.getTime()-60_000)}},
-          {status:'SENDING',sent_at:null,updated_at:{lt:new Date(now.getTime()-60_000)}},
+          {status:'SENDING',sent_at:{lt:staleSendingBefore}},
+          {status:'SENDING',sent_at:null,updated_at:{lt:staleSendingBefore}},
           {status:'PENDING',expires_at:{lt:now}},
         ]},
         orderBy:[{requested_at:'asc'},{id:'asc'}],
@@ -788,9 +789,17 @@ export class OcppCommandOutbox {
           charging_session_id:true,command_type:true},
       });
       for (const row of stale) {
-        const neverSent=row.status==='PENDING'||!row.sent_at;
+        const neverSent=row.sent_at===null;
+        // PostgreSQL dispatch markers have microsecond precision. Recheck
+        // the age and sent/unsent class in SQL rather than equating a marker
+        // to the millisecond Date returned by the driver.
+        const stillStale:Prisma.ChargerCommandWhereInput=row.status==='PENDING'
+          ? {expires_at:{lt:now},sent_at:neverSent?null:{not:null}}
+          : neverSent
+            ? {sent_at:null,updated_at:{lt:staleSendingBefore}}
+            : {sent_at:{lt:staleSendingBefore}};
         const updated = await tx.chargerCommand.updateMany({
-          where:{id:row.id,status:row.status,sent_at:row.sent_at},data:{status:'UNKNOWN',
+          where:{id:row.id,status:row.status,...stillStale},data:{status:'UNKNOWN',
             error_code:neverSent?'EXPIRED_BEFORE_SEND':'SENDING_STALE'},
         });
         if (updated.count) this.logger.warn({

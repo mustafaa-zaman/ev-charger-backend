@@ -364,13 +364,13 @@ export class ChargingService {
   }
   async live(userId: string, id: string, accessToken: string,
     signal: AbortSignal): Promise<Observable<MessageEvent>> {
-    const initial=await withDatabaseWorkload('sse',()=>this.liveSnapshot(userId,id));
+    // The ownership guard handles the HTTP admission. Re-read current evidence
+    // after verifying access for the first emission and every subsequent poll.
     return new Observable<MessageEvent>((subscriber) => {
       if (signal.aborted) { subscriber.complete(); return; }
       let active = true;
       let busy = false;
       let previous = '';
-      let first:typeof initial|undefined=initial;
       const poll = async () => {
         if (!active || busy) return;
         busy = true;
@@ -378,9 +378,7 @@ export class ChargingService {
           const snapshot=await withDatabaseWorkload('sse',async()=>{
             const auth=await this.auth.verifyAccess(accessToken);
             if(auth.userId!==userId)return null;
-            const current=first??await this.liveSnapshot(userId,id);
-            first=undefined;
-            return current;
+            return this.liveSnapshot(userId,id);
           });
           if(!snapshot){subscriber.complete();return;}
           if (!active) return;

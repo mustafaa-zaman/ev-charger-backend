@@ -335,6 +335,23 @@ try {
     assert.equal((await owner.query(`SELECT count(*)::int AS count FROM outbox_events
       WHERE aggregate_id=$1 AND event_type='OCPP_COMMAND_RECONCILIATION_REQUIRED'`,
       [staleCommand])).rows[0].count,1);
+    const dispatchedBeforeCrash=randomUUID();
+    await owner.query(`INSERT INTO charger_commands(
+      id,organization_id,charging_device_id,charging_session_id,command_type,
+      protocol_version,command_payload,status,idempotency_key,requested_by_user_id,
+      requested_at,sent_at,expires_at)
+      VALUES($1,$2,$3,$4,'REMOTE_START','1.6J','{}'::jsonb,'SENDING',
+        'crash-with-microsecond-marker',$5,now()-interval '80 seconds',
+        date_trunc('second',clock_timestamp())-interval '75 seconds'+interval '123456 microseconds',
+        now()-interval '1 second')`,[dispatchedBeforeCrash,ids.org,ids.device,commandSession,ids.user]);
+    assert.equal(await outbox.reconcileExpired(),1);
+    assert.deepEqual((await owner.query(`SELECT status,error_code,
+      to_char(sent_at,'US') AS micros FROM charger_commands WHERE id=$1`,
+    [dispatchedBeforeCrash])).rows[0],{status:'UNKNOWN',error_code:'SENDING_STALE',micros:'123456'});
+    assert.equal(await outbox.reconcileExpired(),0);
+    assert.equal((await owner.query(`SELECT count(*)::int AS count FROM outbox_events
+      WHERE aggregate_id=$1 AND event_type='OCPP_COMMAND_RECONCILIATION_REQUIRED'`,
+    [dispatchedBeforeCrash])).rows[0].count,1);
     assert.equal(calls.length,1);
     console.log('PASS expired pending commands become UNKNOWN without replay');
 

@@ -346,7 +346,8 @@ function status(f:Fixture,state:'available'|'charging'|'finishing'){
       errorCode:'NoError',timestamp:new Date().toISOString()}
     :{evseId:1,connectorId:1,connectorStatus:state==='available'?'Available':'Occupied',timestamp:new Date().toISOString()});
 }
-async function waitLiveEnergy(instance:NestFastifyApplication,f:Fixture,sessionId:string,signal:AbortSignal){
+async function waitLiveEnergy(instance:NestFastifyApplication,f:Fixture,sessionId:string,
+  signal:AbortSignal,onSnapshot:()=>void){
   const response=await fetch((await instance.getUrl())+'/api/v1/charging/sessions/'+sessionId+'/live',{
     headers:headers(f.bearer),signal:AbortSignal.any([signal,AbortSignal.timeout(12_000)]),
   });
@@ -365,6 +366,7 @@ async function waitLiveEnergy(instance:NestFastifyApplication,f:Fixture,sessionI
         buffer=buffer.slice(end+1);
         if(!line.startsWith('data:'))continue;
         const event=JSON.parse(line.slice(5));
+        onSnapshot();
         if(Number(event.metrics?.consumedEnergyKwh)===0.01)return performance.now();
       }
     }
@@ -397,8 +399,9 @@ async function run(instance:NestFastifyApplication,f:Fixture,trial:Trial,watchSs
   trial.physicalStart=true;
   await status(f,'charging');
   const sse=watchSse?new AbortController():undefined;
-  const live=sse?waitLiveEnergy(instance,f,started.body.sessionId,sse.signal):undefined;
-  void live?.catch(()=>{});
+  const initial=sse?Promise.withResolvers<void>():undefined;
+  const live=sse&&initial?waitLiveEnergy(instance,f,started.body.sessionId,sse.signal,initial.resolve):undefined;
+  void live?.catch(error=>initial?.reject(error));
   const reportMeter=(offset:number)=>old
     ?call(f.socket,'MeterValues',{connectorId:1,transactionId:Number(transactionId),
       meterValue:[{timestamp:new Date().toISOString(),sampledValue:[{value:String(startRegisterWh+10+offset),unit:'Wh'}]}]})
@@ -406,6 +409,9 @@ async function run(instance:NestFastifyApplication,f:Fixture,trial:Trial,watchSs
       triggerReason:'MeterValuePeriodic',seqNo:1+offset,transactionInfo:{transactionId},evse:{id:1,connectorId:1},
       meterValue:[{timestamp:new Date().toISOString(),sampledValue:[{value:startRegisterWh+10+offset}]}]});
   try {
+    // Add the sample only after the stream has emitted an initial snapshot.
+    // Compare subsequent-poll delivery without measuring subscription jitter.
+    if(initial)await initial.promise;
     await reportMeter(0);
     const meterAck=performance.now();
     if(live)trial.sseMs=Math.max(0,await live-meterAck);
