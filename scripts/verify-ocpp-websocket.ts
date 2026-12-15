@@ -270,8 +270,19 @@ try {
     const idleDisconnect=once(dynamic,'close');
     dynamic.terminate();
     await idleDisconnect;
+    await owner.query("UPDATE charging_devices SET last_heartbeat_at=now()-interval '10 minutes' WHERE id=$1",
+      [registered.id]);
     dynamic=await opened(connect(identity,protocol,registered.password));
-    assert.equal((await exchange(dynamic,[2,`resume-idle-${version}`,'Heartbeat',{}]))[0],3);
+    const resume=await exchange(dynamic,[2,`resume-idle-${version}`,'Authorize',
+      version==='1.6J'?{idTag:'unknown-token'}:{idToken:{idToken:'unknown-token',type:'Central'}}]);
+    assert.deepEqual(resume[2],version==='1.6J'?{idTagInfo:{status:'Invalid'}}:
+      {idTokenInfo:{status:'Invalid'}});
+    assert.equal((await owner.query(`SELECT last_heartbeat_at>=last_connected_at AS recent
+      FROM charging_devices WHERE id=$1`,[registered.id])).rows[0].recent,true);
+    assert.equal((await owner.query('SELECT current_status FROM connectors WHERE id=$1',
+      [freshConnector.id])).rows[0].current_status,'UNKNOWN');
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM connector_status_history
+      WHERE connector_id=$1`,[freshConnector.id])).rows[0].n,0);
     for(let attempt=0;attempt<100;attempt++){
       const fresh=(await owner.query(`SELECT
         (vendor_configuration->'ocppConnectionTimeout'->>'verifiedAt')::timestamptz
@@ -405,13 +416,39 @@ try {
     await assert.rejects(app.get(OcppCustomerStartService).requestStart(customer,{
       connectorId:secondConnector.id,idempotencyKey:`fresh-duplicate-${version.replaceAll('.','')}`}),
     {code:'EVSE_BUSY'});
-    const outboundStart=once(dynamic,'message');
-    const dispatchStart=app.get(OcppCommandOutbox).dispatch(started.commandId);
+    // All three older rows would rank ahead of the immediate start if the
+    // worker chose one row per charger before applying the candidate rules.
+    const futureBooking=randomUUID();
+    await owner.query(`INSERT INTO reservations(id,organization_id,user_id,station_id,charging_device_id,
+      evse_id,connector_id,reservation_code,status,starts_at,ends_at,policy_snapshot,reservation_fee,currency)
+      VALUES($1,$2,$3,$4,$5,$6,$7,$8,'PENDING',now()+interval '1 day',
+        now()+interval '1 day 30 minutes','{}'::jsonb,0,'INR')`,
+    [futureBooking,organization,customer,station,registered.id,freshEvse.id,
+      secondConnector.id,`future-rank-${futureBooking.slice(0,24)}`]);
+    const olderCommands=Array.from({length:3},()=>randomUUID());
+    for(const [index,type] of ['RESERVE','RESERVE','CANCEL_RESERVATION'].entries()){
+      const payload={reservationId:futureBooking,action:type==='RESERVE'?'ReserveNow':'CancelReservation',
+        ...(index===0?{sendNotBefore:new Date(Date.now()+86_400_000).toISOString()}:{}),
+      };
+      await owner.query(`INSERT INTO charger_commands(id,organization_id,charging_device_id,
+        command_type,protocol_version,command_payload,status,idempotency_key,requested_at,expires_at)
+        VALUES($1::uuid,$2,$3,$4,$5,$6,'PENDING',$1::uuid::text,now()-interval '1 minute',$7)`,
+      [olderCommands[index],organization,registered.id,type,version,payload,
+        new Date(Date.now()+(index===1?-1_000:86_400_000))]);
+    }
+    const outboundStart=once(dynamic,'message',{signal:AbortSignal.timeout(5_000)});
+    const drainStart=app.get(OcppCommandOutbox).drainLocalPending(1);
+    const dispatchStart=drainStart.then(count=>assert.equal(count,1));
     const startCall=JSON.parse((await outboundStart)[0].toString()) as
       [number,string,string,Record<string,unknown>];
     assert.equal(startCall[2],version==='1.6J'?'RemoteStartTransaction':'RequestStartTransaction');
     dynamic.send(JSON.stringify([3,startCall[1],{status:'Accepted'}]));
     await dispatchStart;
+    assert.deepEqual((await owner.query(`SELECT DISTINCT status FROM charger_commands
+      WHERE id=ANY($1::uuid[])`,[olderCommands])).rows,[{status:'PENDING'}]);
+    await owner.query("UPDATE charger_commands SET status='REJECTED' WHERE id=ANY($1::uuid[])",
+      [olderCommands]);
+    await owner.query("UPDATE reservations SET status='EXPIRED' WHERE id=$1",[futureBooking]);
     const pending=app.get(OcppPendingStartService);
     const cancellation=await pending.cancelCustomer(customer,started.sessionId);
     assert.equal(cancellation.status,'CANCELLATION_PENDING');

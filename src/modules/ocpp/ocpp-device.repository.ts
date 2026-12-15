@@ -313,11 +313,29 @@ export class OcppDeviceRepository {
     });
   }
 
-  async recordHeartbeat(identity: ChargerIdentity, messageId: string, payload: unknown): Promise<void> {
-    await this.prisma.withPlatformTransaction(async (tx) => {
+  private async writeProtocolActivity(tx:Prisma.TransactionClient,
+    deviceId:string,epoch:bigint):Promise<boolean>{
+    return await tx.$executeRaw`
+      WITH owned AS MATERIALIZED (
+        SELECT charging_device_id,expires_at FROM ocpp_connection_leases
+        WHERE charging_device_id=${deviceId}::uuid AND epoch=${epoch}
+        FOR SHARE
+      )
+      UPDATE charging_devices d SET last_heartbeat_at=clock_timestamp(),updated_at=clock_timestamp()
+      FROM owned WHERE d.id=owned.charging_device_id AND d.connection_status='CONNECTED'
+        AND owned.expires_at>clock_timestamp()`===1;
+  }
+
+  async recordProtocolActivity(deviceId:string,epoch:bigint):Promise<boolean>{
+    return this.prisma.withPlatformTransaction(tx=>this.writeProtocolActivity(tx,deviceId,epoch));
+  }
+
+  async recordHeartbeat(identity: ChargerIdentity, messageId: string, payload: unknown,
+    epoch:bigint):Promise<boolean>{
+    return this.prisma.withPlatformTransaction(async (tx) => {
+      if(!await this.writeProtocolActivity(tx,identity.id,epoch))return false;
       await tx.chargerEvent.create({ data: this.event(identity, 'Heartbeat', messageId, payload) });
-      await tx.chargingDevice.update({ where: { id: identity.id },
-        data: { last_heartbeat_at: new Date() } });
+      return true;
     });
   }
 

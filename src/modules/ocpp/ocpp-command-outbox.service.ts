@@ -263,10 +263,38 @@ export class OcppCommandOutbox {
     const rows=await this.prisma.withPlatformTransaction(tx=>tx.$queryRaw<Array<{
       id:string;charging_device_id:string;protocol_version:string;
     }>>`WITH pending AS (
-        SELECT id,charging_device_id,protocol_version,requested_at,
-          row_number() OVER (PARTITION BY charging_device_id ORDER BY requested_at,id) AS rn
-        FROM charger_commands WHERE status='PENDING'
-          AND charging_device_id IN (${devices})
+        SELECT c.id,c.charging_device_id,c.protocol_version,c.requested_at,
+          row_number() OVER (PARTITION BY c.charging_device_id ORDER BY c.requested_at,c.id) AS rn
+        FROM charger_commands c
+        JOIN charging_devices d ON d.id=c.charging_device_id
+          AND d.organization_id=c.organization_id AND d.protocol_version=c.protocol_version
+        JOIN stations st ON st.id=d.station_id AND st.organization_id=d.organization_id
+        JOIN organizations org ON org.id=d.organization_id
+        LEFT JOIN charging_sessions s ON s.id=c.charging_session_id
+          AND s.charging_device_id=c.charging_device_id AND s.organization_id=c.organization_id
+        LEFT JOIN reservations r ON r.id=CASE
+          WHEN pg_input_is_valid(c.command_payload->>'reservationId','uuid')
+            THEN (c.command_payload->>'reservationId')::uuid END
+          AND r.charging_device_id=c.charging_device_id AND r.organization_id=c.organization_id
+        WHERE c.status='PENDING' AND c.charging_device_id IN (${devices})
+          AND c.protocol_version IN ('1.6J','2.0.1')
+          AND d.commissioned_at IS NOT NULL AND d.security_profile=2 AND d.connection_status='CONNECTED'
+          AND c.requested_at<=statement_timestamp() AND c.expires_at>statement_timestamp()
+          AND CASE
+            WHEN NOT (c.command_payload ? 'sendNotBefore') THEN true
+            WHEN pg_input_is_valid(c.command_payload->>'sendNotBefore','timestamptz')
+              THEN (c.command_payload->>'sendNotBefore')::timestamptz<=statement_timestamp()
+            ELSE false END
+          AND (
+            (c.command_type='REMOTE_START' AND s.status='START_REQUESTED'
+              AND st.status='ACTIVE' AND org.status='ACTIVE'
+              AND d.last_heartbeat_at>statement_timestamp()-interval '180 seconds')
+            OR (c.command_type='REMOTE_STOP' AND s.status='STOP_REQUESTED' AND s.stopped_at IS NULL
+              AND s.protocol_transaction_id=c.command_payload->>'protocolTransactionId')
+            OR (c.command_type='RESERVE' AND r.status='PENDING' AND r.ends_at>statement_timestamp()
+              AND st.status='ACTIVE' AND org.status='ACTIVE')
+            OR (c.command_type='CANCEL_RESERVATION' AND r.status IN ('CONFIRMED','NO_SHOW'))
+          )
       ), last_work AS (
         SELECT charging_device_id,max(updated_at) AS processed_at
         FROM charger_commands WHERE status<>'PENDING'

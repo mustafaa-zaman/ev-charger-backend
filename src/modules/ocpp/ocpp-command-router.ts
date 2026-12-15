@@ -226,7 +226,8 @@ export class OcppCommandRouter {
     }
   }
 
-  receiveResponse(deviceId: string, socket: WebSocket, frame: ResponseFrame): boolean {
+  receiveResponse(deviceId: string, socket: WebSocket, frame: ResponseFrame,
+    onValidResponse?:()=>void): boolean {
     const state = this.states.get(deviceId);
     if (!state || state.socket !== socket) return false;
     const pending = state.pending.get(frame.messageId);
@@ -234,6 +235,7 @@ export class OcppCommandRouter {
     state.pending.delete(frame.messageId);
     clearTimeout(pending.timeout);
     if (frame.type === 'CALLERROR') {
+      onValidResponse?.();
       this.logger.warn({message:'OCPP charger rejected command',chargerId:deviceId,
         commandId:pending.trace?.commandId,sessionId:pending.trace?.sessionId,
         ocppMessageId:diagnosticId(frame.messageId),action:pending.action,
@@ -253,6 +255,7 @@ export class OcppCommandRouter {
       socket.close(1002, 'Invalid command response');
       return true;
     }
+    onValidResponse?.();
     pending.resolve(frame.payload as Record<string, unknown>);
     const status=(frame.payload as {status?:unknown}).status;
     this.logger.log({message:'OCPP command response received',chargerId:deviceId,

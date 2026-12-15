@@ -29,7 +29,8 @@ type UpgradeRequest = IncomingMessage & { ocppProtocol?: string };
 const MAX_FRAME_BYTES = 64 * 1024;
 const HEARTBEAT_INTERVAL_SECONDS = 60;
 const BOOT_TIMEOUT_MS = 30_000;
-const HEARTBEAT_TIMEOUT_MS = 3 * HEARTBEAT_INTERVAL_SECONDS * 1_000;
+const PROTOCOL_IDLE_TIMEOUT_MS = 3 * HEARTBEAT_INTERVAL_SECONDS * 1_000;
+const PROTOCOL_ACTIVITY_WRITE_INTERVAL_MS = 30_000;
 const RECONNECT_ACTIONS = new Set([
   'Heartbeat', 'StatusNotification', 'Authorize', 'StartTransaction',
   'StopTransaction', 'MeterValues', 'TransactionEvent',
@@ -267,8 +268,18 @@ export class OcppGatewayService implements OnModuleDestroy {
       },0).unref();
     };
     const connectedAt = Date.now();
-    let lastHeartbeatAt = connectedAt;
+    let lastProtocolActivityAt = connectedAt;
+    let lastActivityPersistedAt = -Infinity;
     const charger={chargerId:identity.id,chargePointIdentity:identity.chargePointIdentity};
+    const noteProtocolActivity=async(ownedEpoch:bigint,heartbeatRecorded=false)=>{
+      if(this.connections.get(identity.id)!==ws || ws.readyState!==WebSocket.OPEN)return;
+      lastProtocolActivityAt=Date.now();
+      if(heartbeatRecorded || (lastProtocolActivityAt-lastActivityPersistedAt>=
+        PROTOCOL_ACTIVITY_WRITE_INTERVAL_MS &&
+        await this.devices.recordProtocolActivity(identity.id,ownedEpoch))){
+        lastActivityPersistedAt=lastProtocolActivityAt;
+      }
+    };
     const idleCheck = setInterval(() => {
       if (ws.readyState !== WebSocket.OPEN) return;
       if (!booted && !canResume && Date.now() - connectedAt > BOOT_TIMEOUT_MS) {
@@ -276,11 +287,11 @@ export class OcppGatewayService implements OnModuleDestroy {
           ...charger,errorCode:'BOOT_TIMEOUT'});
         ws.close(1008, 'Boot timeout');
       }
-      else if ((booted || canResume) && Date.now() - lastHeartbeatAt > HEARTBEAT_TIMEOUT_MS) {
-        this.logger.warn({message:'OCPP heartbeat timeout',
-          ...charger,errorCode:'HEARTBEAT_TIMEOUT',
-          lastHeartbeatAt:new Date(lastHeartbeatAt).toISOString()});
-        ws.close(1008, 'Heartbeat timeout');
+      else if ((booted || canResume) && Date.now() - lastProtocolActivityAt > PROTOCOL_IDLE_TIMEOUT_MS) {
+        this.logger.warn({message:'OCPP protocol activity timeout',
+          ...charger,errorCode:'PROTOCOL_IDLE_TIMEOUT',
+          lastProtocolActivityAt:new Date(lastProtocolActivityAt).toISOString()});
+        ws.close(1008, 'Protocol idle timeout');
       }
     }, 15_000);
     idleCheck.unref();
@@ -365,6 +376,7 @@ export class OcppGatewayService implements OnModuleDestroy {
           ws.close(1012, 'Charger lease lost');
           return;
         }
+        if(this.connections.get(identity.id)!==ws || ws.readyState!==WebSocket.OPEN)return;
         if (isBinary) {
           this.logger.warn({message:'OCPP binary frame rejected',...charger,
             errorCode:'TEXT_FRAME_REQUIRED'});
@@ -382,12 +394,14 @@ export class OcppGatewayService implements OnModuleDestroy {
           throw error;
         }
         if (frame.type !== 'CALL') {
-          if (!this.commands.receiveResponse(identity.id, ws, frame)) {
+          let validResponse=false;
+          if (!this.commands.receiveResponse(identity.id, ws, frame,()=>{validResponse=true;})) {
             this.logger.warn({message:'Unsolicited OCPP command response',
               ...charger,ocppMessageId:diagnosticId(frame.messageId),
               errorCode:'UNSOLICITED_RESPONSE'});
             ws.close(1002, 'Unsolicited command response');
           }
+          if(validResponse)await noteProtocolActivity(epoch);
           return;
         }
         const fingerprint = createHash('sha256').update(raw).digest('hex');
@@ -396,6 +410,8 @@ export class OcppGatewayService implements OnModuleDestroy {
           if(prior.fingerprint!==fingerprint)this.logger.warn({
             message:'OCPP message ID reused with different payload',...charger,
             ocppMessageId:diagnosticId(frame.messageId),errorCode:'MESSAGE_ID_REUSED'});
+          if(prior.fingerprint===fingerprint && prior.response.startsWith('[3,'))
+            await noteProtocolActivity(epoch);
           this.send(ws, prior.fingerprint === fingerprint ? prior.response :
             JSON.stringify([4, frame.messageId, 'ProtocolError', 'Message ID reused', {}]));
           return;
@@ -411,7 +427,6 @@ export class OcppGatewayService implements OnModuleDestroy {
             await this.devices.recordBoot(identity, frame.messageId, frame.payload);
             booted = true;
             this.commands.bootAccepted(identity.id, ws);
-            lastHeartbeatAt = Date.now();
             const payload = { currentTime: new Date().toISOString(), interval: HEARTBEAT_INTERVAL_SECONDS,
               status: 'Accepted' };
             this.schemas.validate(identity.version, frame.action, 'Response', payload);
@@ -428,8 +443,10 @@ export class OcppGatewayService implements OnModuleDestroy {
                 errorCode:'BOOT_REQUIRED'});
               response = JSON.stringify([4, frame.messageId, 'ProtocolError', 'BootNotification required', {}]);
             } else {
-              await this.devices.recordHeartbeat(identity, frame.messageId, frame.payload);
-              lastHeartbeatAt = Date.now();
+              if(!await this.devices.recordHeartbeat(identity,frame.messageId,frame.payload,epoch)){
+                ws.close(1012,'Charger lease lost');
+                return;
+              }
               const payload = { currentTime: new Date().toISOString() };
               this.schemas.validate(identity.version, frame.action, 'Response', payload);
               response = JSON.stringify([3, frame.messageId, payload]);
@@ -628,12 +645,12 @@ export class OcppGatewayService implements OnModuleDestroy {
         }
         seen.set(frame.messageId, { fingerprint, response });
         if (seen.size > 1_000) seen.delete(seen.keys().next().value!);
+        if(response.startsWith('[3,'))await noteProtocolActivity(epoch,frame.action==='Heartbeat');
         this.send(ws, response);
         if (resuming && response.startsWith('[3,') &&
             this.connections.get(identity.id) === ws && ws.readyState === WebSocket.OPEN) {
           booted = true;
           resumed = true;
-          lastHeartbeatAt = Date.now();
           this.commands.bootAccepted(identity.id, ws);
           this.logger.log({message:'OCPP session resumed after reconnect',...charger,
             protocolVersion:identity.version,ocppMessageId:diagnosticId(frame.messageId)});

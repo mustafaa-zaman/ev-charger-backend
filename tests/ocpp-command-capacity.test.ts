@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { EventEmitter, once } from 'node:events';
 import { test } from 'node:test';
 import WebSocket from 'ws';
 import { OcppSchemaValidator } from '../src/modules/ocpp/schema-validator.js';
@@ -16,6 +17,61 @@ function fakeSocket(): WebSocket {
     send: (_message: string, done: (error?: Error) => void) => done(),
     close: () => {},
   } as unknown as WebSocket;
+}
+
+for(const version of ['1.6J','2.0.1'] as const){
+  test(`${version} valid traffic extends socket liveness without Heartbeat`,async t=>{
+    t.mock.timers.enable({apis:['setInterval','Date']});
+    let activityWrites=0;
+    const devices={connectionAuthorized:async()=>true,recordBoot:async()=>{},
+      recordStatus:async()=>{},recordProtocolActivity:async()=>{activityWrites++;return true;}};
+    const leases={acquire:async()=>1n,localEpoch:()=>1n,renew:async()=>true,release:async()=>true};
+    const gateway=new OcppGatewayService(devices as never,undefined as never,
+      undefined as never,leases as never,undefined as never,{bind(){},unbind(){}} as never);
+    const internal=gateway as unknown as {
+      connected(identity:Record<string,unknown>,socket:WebSocket):void;
+      discoverConnectionTimeout():Promise<boolean>;
+    };
+    internal.discoverConnectionTimeout=async()=>true;
+    const socket=new class extends EventEmitter {
+      readyState:number=WebSocket.OPEN;
+      closeReason?:string;
+      send(raw:string){this.emit('reply',JSON.parse(raw));}
+      close(code:number,reason:string){
+        this.readyState=WebSocket.CLOSED;
+        this.closeReason=reason;
+        this.emit('close',code);
+      }
+      terminate(){this.close(1006,'Terminated');}
+    }();
+    internal.connected({id:'charger',organizationId:'org',credentialId:'credential',
+      chargePointIdentity:'fixture',hadPriorConnection:false,version,
+      protocol:version==='1.6J'?'ocpp1.6':'ocpp2.0.1'},socket as unknown as WebSocket);
+    const exchange=async (id:string,action:string,payload:object)=>{
+      const reply=once(socket,'reply');
+      socket.emit('message',Buffer.from(JSON.stringify([2,id,action,payload])),false);
+      return (await reply)[0] as unknown[];
+    };
+    try {
+      const boot=version==='1.6J'?{chargePointVendor:'Fixture',chargePointModel:'Fixture'}:
+        {chargingStation:{vendorName:'Fixture',model:'Fixture'},reason:'PowerUp'};
+      assert.equal((await exchange('boot','BootNotification',boot))[0],3);
+      t.mock.timers.tick(120_000);
+      const status=version==='1.6J'?{connectorId:1,errorCode:'NoError',status:'Available'}:
+        {evseId:1,connectorId:1,connectorStatus:'Available',timestamp:new Date().toISOString()};
+      assert.equal((await exchange('status','StatusNotification',status))[0],3);
+      assert.equal(activityWrites,2);
+      t.mock.timers.tick(165_000);
+      assert.equal(socket.readyState,WebSocket.OPEN);
+      assert.equal((await exchange('invalid','StatusNotification',{}))[0],4);
+      assert.equal(activityWrites,2);
+      t.mock.timers.tick(30_000);
+      assert.equal(socket.closeReason,'Protocol idle timeout');
+    } finally {
+      await gateway.onModuleDestroy();
+      t.mock.timers.reset();
+    }
+  });
 }
 
 test('worker scans keep using free charger slots while one response is pending',async()=>{

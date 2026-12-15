@@ -33,7 +33,8 @@ export class OcppConnectionLeaseService {
         ON CONFLICT (charging_device_id) DO UPDATE
         SET owner_id = EXCLUDED.owner_id,
             epoch = EXCLUDED.epoch,
-            expires_at = EXCLUDED.expires_at, updated_at = now()
+            expires_at = clock_timestamp() + interval '30 seconds',
+            updated_at = clock_timestamp()
         WHERE ocpp_connection_leases.expires_at <= clock_timestamp()
            OR ocpp_connection_leases.owner_id = EXCLUDED.owner_id
         RETURNING epoch
@@ -73,7 +74,7 @@ export class OcppConnectionLeaseService {
           WHERE charging_device_id = ${deviceId}::uuid
             AND owner_id = ${this.ownerId}::uuid
             AND epoch = ${epoch}
-            AND expires_at > now()
+            AND expires_at > clock_timestamp()
         ) AS valid
       `);
     return rows[0]?.valid === true && this.held.get(deviceId) === epoch;
@@ -83,15 +84,23 @@ export class OcppConnectionLeaseService {
     if (this.held.get(deviceId) !== epoch) return false;
     const rows = await this.prisma.withPlatformTransaction((tx) =>
       tx.$queryRaw<Array<{ epoch: bigint }>>`
-        UPDATE ocpp_connection_leases
-           SET expires_at = now() + interval '30 seconds', updated_at = now()
-         WHERE charging_device_id = ${deviceId}::uuid
-           AND owner_id = ${this.ownerId}::uuid
-           AND epoch = ${epoch} AND expires_at > now()
-        RETURNING epoch
+        WITH owned AS MATERIALIZED (
+          SELECT charging_device_id, expires_at FROM ocpp_connection_leases
+          WHERE charging_device_id = ${deviceId}::uuid
+            AND owner_id = ${this.ownerId}::uuid AND epoch = ${epoch}
+          FOR UPDATE
+        )
+        UPDATE ocpp_connection_leases l
+           SET expires_at = clock_timestamp() + interval '30 seconds',
+               updated_at = clock_timestamp()
+          FROM owned
+         WHERE l.charging_device_id = owned.charging_device_id
+           AND l.owner_id = ${this.ownerId}::uuid AND l.epoch = ${epoch}
+           AND owned.expires_at > clock_timestamp()
+        RETURNING l.epoch
       `);
     if (rows.length === 0 && this.held.get(deviceId) === epoch) this.held.delete(deviceId);
-    return rows.length === 1;
+    return rows.length === 1 && this.held.get(deviceId) === epoch;
   }
 
   async release(deviceId: string, epoch: bigint): Promise<boolean> {
