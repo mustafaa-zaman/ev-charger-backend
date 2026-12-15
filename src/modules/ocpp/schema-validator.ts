@@ -66,7 +66,7 @@ export class OcppSchemaValidator {
         ? `${action}${direction === 'Request' ? '' : 'Response'}.json`
         : `${action}${direction}.json`;
       const path = join(schemaRoot, version === '1.6J' ? 'v16' : 'v201', filename);
-      let schema: object;
+      let schema: { $schema?: string };
       try { schema = JSON.parse(readFileSync(path, 'utf8')); }
       catch (error) {
         if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT') {
@@ -74,7 +74,8 @@ export class OcppSchemaValidator {
         }
         throw error;
       }
-      validator = (version === '1.6J' ? this.v16 : this.v201).compile(schema);
+      const draft04 = version === '1.6J' && schema.$schema !== 'http://json-schema.org/draft-06/schema#';
+      validator = (draft04 ? this.v16 : this.v201).compile(schema);
       this.compiled.set(key, validator);
     }
     if (!validator(payload)) throw new OcppPayloadError('Payload violates the official OCPP schema');

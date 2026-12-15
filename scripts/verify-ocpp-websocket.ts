@@ -125,6 +125,7 @@ for(let i=3;i<=8;i++){
 process.env.DATABASE_URL = appUrl.toString();
 const { AppModule } = await import('../dist/app.module.js');
 const { OcppGatewayService } = await import('../dist/modules/ocpp/ocpp-gateway.service.js');
+const { OcppDeviceRepository } = await import('../dist/modules/ocpp/ocpp-device.repository.js');
 const { ChargingReconciliationService } =
   await import('../dist/modules/charging/charging-reconciliation.service.js');
 const { OcppAdmissionState } = await import('../dist/modules/ocpp/ocpp-admission-state.js');
@@ -173,6 +174,48 @@ async function opened(ws: WebSocket): Promise<WebSocket> {
     ws.send(JSON.stringify([3,incoming[1],response]));
   });
   return ws;
+}
+const securityEventId = randomUUID();
+const securityEvent = {
+  type: 'InvalidCentralSystemCertificate', timestamp: new Date().toISOString(),
+  techInfo: 'synthetic-private-maintenance-detail',
+};
+async function verifySecurityAndVendorResponses(ws: WebSocket, deviceId: string,
+  version: '1.6J' | '2.0.1'): Promise<void> {
+  const extra = version === '2.0.1' ? { customData: {
+    vendorId: 'test-vendor', internalDetail: 'synthetic-private-vendor-detail',
+  } } : {};
+  const event = [2, securityEventId, 'SecurityEventNotification', { ...securityEvent, ...extra }];
+  const repository = app.get(OcppDeviceRepository);
+  const record = repository.recordSecurityEvent;
+  repository.recordSecurityEvent = async () => { throw new Error('Fixture storage unavailable'); };
+  try {
+    assert.equal((await exchange(ws, event))[2], 'InternalError');
+  } finally {
+    repository.recordSecurityEvent = record;
+  }
+  assert.deepEqual(await exchange(ws, event), [3, securityEventId, {}]);
+  assert.deepEqual(await exchange(ws, event), [3, securityEventId, {}]);
+  assert.equal((await exchange(ws, [2, securityEventId, 'SecurityEventNotification',
+    { ...securityEvent, type: 'FirmwareUpdated' }]))[2], 'ProtocolError');
+  assert.equal((await exchange(ws, [2, 'invalid-security-event', 'SecurityEventNotification',
+    { ...securityEvent, timestamp: 'invalid' }]))[2],
+  version === '1.6J' ? 'FormationViolation' : 'FormatViolation');
+  assert.deepEqual(await exchange(ws, [2, 'unknown-vendor', 'DataTransfer', { vendorId: 'test-vendor' }]),
+    [3, 'unknown-vendor', { status: 'UnknownVendorId' }]);
+  await verifySecurityAudit(deviceId, version);
+}
+async function verifySecurityAudit(deviceId: string, version: '1.6J' | '2.0.1'): Promise<void> {
+  const { rows } = await owner.query(`SELECT organization_id, protocol_version, processing_status, payload
+    FROM charger_events WHERE charging_device_id=$1 AND action='SecurityEventNotification'`, [deviceId]);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].organization_id, organization);
+  assert.equal(rows[0].protocol_version, version);
+  assert.equal(rows[0].processing_status, 'PROCESSED');
+  const { fingerprint, ...audit } = rows[0].payload;
+  assert.match(fingerprint, /^[0-9a-f]{64}$/);
+  assert.deepEqual(audit, { type: securityEvent.type, timestamp: securityEvent.timestamp,
+    hasTechnicalInformation: true });
 }
 async function exchange(ws: WebSocket, frame: unknown): Promise<unknown[]> {
   const outgoing=frame as unknown[];
@@ -1515,6 +1558,8 @@ try {
     /not ready|credential/i);
   assert.equal(v16.protocol,'ocpp1.6');
   assert.equal((await exchange(v16,[2,'preboot','Heartbeat',{}]))[2],'ProtocolError');
+  assert.equal((await exchange(v16, [2, 'preboot-security', 'SecurityEventNotification',
+    securityEvent]))[2], 'ProtocolError');
   const coldClose = once(v16,'close');
   v16.terminate();
   await coldClose;
@@ -1525,6 +1570,7 @@ try {
   assert.equal(boot16Reply[0],3);
   assert.equal((boot16Reply[2] as {status:string}).status,'Accepted');
   assert.deepEqual(await exchange(v16,boot16),boot16Reply);
+  await verifySecurityAndVendorResponses(v16, device16, '1.6J');
   // A second independent gateway process cannot take an unexpired charger
   // connection. It must reject rather than silently split physical ownership.
   const rivalModule = await Test.createTestingModule({ imports: [AppModule] }).compile();
@@ -1690,11 +1736,14 @@ try {
 
   let v201 = await opened(connect(identity201,'ocpp2.0.1'));
   assert.equal(v201.protocol,'ocpp2.0.1');
+  assert.equal((await exchange(v201, [2, 'preboot-security', 'SecurityEventNotification',
+    securityEvent]))[2], 'ProtocolError');
   const boot201 = await exchange(v201,[2,'boot-201','BootNotification',{
     chargingStation:{model:'Model 201',vendorName:'Fixture'},reason:'PowerUp',
   }]);
   assert.equal(boot201[0],3);
   assert.equal((boot201[2] as {status:string}).status,'Accepted');
+  await verifySecurityAndVendorResponses(v201, device201, '2.0.1');
   assert.equal((await exchange(v201,[2,'heart-201','Heartbeat',{}]))[0],3);
   assert.equal((await exchange(v201,[2,'status-201','StatusNotification',
     {evseId:1,connectorId:1,connectorStatus:'Occupied',timestamp:new Date().toISOString()}]))[0],3);
@@ -2071,7 +2120,7 @@ try {
   }]))[2],'PropertyConstraintViolation');
   assert.equal((await exchange(v201,[2,'bad-201','BootNotification',{
     chargePointVendor:'Fixture',chargePointModel:'Wrong Version',
-  }]))[2],'FormationViolation');
+  }]))[2],'FormatViolation');
 
   const outbound201 = once(v201,'message');
   const accepted201 = gateway.sendCommand(device201, '2.0.1', 'Reset', {type:'OnIdle'});
@@ -2120,10 +2169,18 @@ try {
   const replacement = await opened(connect(identity16,'ocpp1.6'));
   await pendingReplacementAssertion;
   await displaced;
+  assert.deepEqual(await exchange(replacement, [2, securityEventId, 'SecurityEventNotification',
+    securityEvent]), [3, securityEventId, {}]);
+  await verifySecurityAudit(device16, '1.6J');
+  assert.equal(gateway.isLocalChargerReady(device16, '1.6J'), false);
   assert.equal((await exchange(replacement,[2,'heartbeat-reconnected','Heartbeat',{}]))[0],3);
   const v201Displaced=once(v201,'close');
   const resumed201=await opened(connect(identity201,'ocpp2.0.1'));
   await v201Displaced;
+  assert.deepEqual(await exchange(resumed201, [2, securityEventId, 'SecurityEventNotification',
+    securityEvent]), [3, securityEventId, {}]);
+  await verifySecurityAudit(device201, '2.0.1');
+  assert.equal(gateway.isLocalChargerReady(device201, '2.0.1'), false);
   assert.equal((await exchange(resumed201,[2,'replayed-after-reconnect-201',
     'TransactionEvent',update201]))[0],3);
   assert.equal((await owner.query(`SELECT count(*)::int AS count FROM meter_values

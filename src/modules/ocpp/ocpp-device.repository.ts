@@ -4,7 +4,7 @@ import { PrismaService } from '../../database/prisma.service.js';
 import type { ChargerIdentity } from './ocpp.types.js';
 import type { StatusEvidence } from './status-evidence.js';
 import { InvalidStatusEvidenceError } from './status-evidence.js';
-import { sanitizedOcppAudit } from './ocpp-audit.js';
+import { canonicalOcppFingerprint, sanitizedOcppAudit } from './ocpp-audit.js';
 import { MAX_ACTIVE_CHARGER_CREDENTIALS } from './charger-password.js';
 import { fenceOcppEvidence, lockDeviceLifecycle } from './device-lifecycle-lock.js';
 import { diagnosticId } from './ocpp-diagnostics.js';
@@ -14,6 +14,17 @@ import { connectorHardwareEvidenceSafe, connectorStartEligible } from
 import { connectionTimeoutMatches, type ConnectionTimeoutEvidence } from './pending-start-timeout.js';
 
 const ACTIVE_EVIDENCE_GRACE_MS=24*60*60*1000;
+const SECURITY_EVENT_TYPES = new Set([
+  'FirmwareUpdated', 'FailedToAuthenticateAtCentralSystem', 'CentralSystemFailedToAuthenticate',
+  'FailedToAuthenticateAtCSMS', 'CSMSFailedToAuthenticate', 'SettingSystemTime',
+  'StartupOfTheDevice', 'ResetOrReboot', 'SecurityLogWasCleared',
+  'ReconfigurationOfSecurityParameters', 'MemoryExhaustion', 'InvalidMessages',
+  'AttemptedReplayAttacks', 'TamperDetectionActivated', 'InvalidFirmwareSignature',
+  'InvalidFirmwareSigningCertificate', 'InvalidCentralSystemCertificate',
+  'InvalidChargePointCertificate', 'InvalidCSMSCertificate', 'InvalidChargingStationCertificate',
+  'InvalidTLSVersion', 'InvalidTLSCipherSuite', 'MaintenanceLoginAccepted',
+  'MaintenanceLoginFailed', 'DiscardedRenewedClientCertificate',
+]);
 
 @Injectable()
 export class OcppDeviceRepository {
@@ -460,6 +471,30 @@ export class OcppDeviceRepository {
         const projected=await projectedEvseStatus(tx,connector.evse_id);
         await tx.evse.update({where:{id:connector.evse_id},data:{status:projected}});
       }
+    });
+  }
+
+  /** Confirms receipt only after the authenticated lease owner's event is durable. */
+  async recordSecurityEvent(identity: ChargerIdentity, messageId: string,
+    payload: { type: string; timestamp: string; techInfo?: string }): Promise<void> {
+    const fingerprint = canonicalOcppFingerprint({ type: payload.type, timestamp: payload.timestamp });
+    // Vendor fields and arbitrary technical text can carry credentials or PII.
+    const event = this.event(identity, 'SecurityEventNotification', diagnosticId(messageId)!, {
+      type: SECURITY_EVENT_TYPES.has(payload.type) ? payload.type : 'VendorSpecific',
+      timestamp: payload.timestamp,
+      hasTechnicalInformation: payload.techInfo !== undefined,
+      fingerprint,
+    });
+    await this.prisma.withPlatformTransaction(async tx => {
+      await fenceOcppEvidence(tx, identity.id, identity.connectionEpoch);
+      await tx.$queryRaw`SELECT 1 FROM (SELECT pg_advisory_xact_lock(hashtextextended(
+        ${`${identity.id}:security-event:${event.message_id}`}, 0))) AS locked`;
+      const prior = await tx.chargerEvent.findFirst({ where: {
+        organization_id: identity.organizationId, charging_device_id: identity.id,
+        protocol_version: identity.version, direction: 'IN', action: event.action,
+        message_id: event.message_id, payload: { path: ['fingerprint'], equals: fingerprint },
+      }, select: { id: true } });
+      if (!prior) await tx.chargerEvent.create({ data: event });
     });
   }
 

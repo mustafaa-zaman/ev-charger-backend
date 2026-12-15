@@ -54,6 +54,18 @@ test('official 2.0.1 draft-06 schemas keep EVSE-era message semantics separate',
   assert.throws(() => schemas.validate('1.6J', '../BootNotification', 'Request', {}), OcppUnsupportedActionError);
 });
 
+test('security event notifications use the official extension payload and response for both versions', () => {
+  for (const version of ['1.6J', '2.0.1'] as const) {
+    const payload = { type: 'InvalidCentralSystemCertificate', timestamp: '2026-12-16T00:00:00Z' };
+    schemas.validate(version, 'SecurityEventNotification', 'Request', payload);
+    schemas.validate(version, 'SecurityEventNotification', 'Response', {});
+    assert.throws(() => schemas.validate(version, 'SecurityEventNotification', 'Request',
+      { ...payload, techInfo: 'x'.repeat(256) }), OcppPayloadError);
+    assert.throws(() => schemas.validate(version, 'SecurityEventNotification', 'Response',
+      { status: 'Accepted' }), OcppPayloadError);
+  }
+});
+
 test('every vendored official schema compiles under its correct JSON Schema draft', () => {
   for (const [version, directory] of [['1.6J', 'v16'], ['2.0.1', 'v201']] as const) {
     for (const filename of readdirSync(join(process.cwd(), 'ocpp/schemas', directory))) {

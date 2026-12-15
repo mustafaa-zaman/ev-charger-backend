@@ -459,7 +459,7 @@ export class OcppGatewayService implements OnModuleDestroy {
           if(prior.fingerprint!==fingerprint)this.logger.warn({
             message:'OCPP message ID reused with different payload',...charger,
             ocppMessageId:diagnosticId(frame.messageId),errorCode:'MESSAGE_ID_REUSED'});
-          if(prior.fingerprint===fingerprint && prior.response.startsWith('[3,'))
+          if(booted && prior.fingerprint===fingerprint && prior.response.startsWith('[3,'))
             await noteProtocolActivity(epoch);
           this.send(ws, prior.fingerprint === fingerprint ? prior.response :
             JSON.stringify([4, frame.messageId, 'ProtocolError', 'Message ID reused', {}]));
@@ -520,6 +520,18 @@ export class OcppGatewayService implements OnModuleDestroy {
               }
               const payload = {};
               this.schemas.validate(identity.version, frame.action, 'Response', payload);
+              response = JSON.stringify([3, frame.messageId, payload]);
+            }
+          } else if (frame.action === 'SecurityEventNotification' || frame.action === 'DataTransfer') {
+            if (!booted && !canResume) {
+              response = JSON.stringify([4, frame.messageId, 'ProtocolError', 'BootNotification required', {}]);
+            } else {
+              const payload = frame.action === 'DataTransfer' ? { status: 'UnknownVendorId' } : {};
+              this.schemas.validate(identity.version, frame.action, 'Response', payload);
+              if (frame.action === 'SecurityEventNotification') {
+                await this.devices.recordSecurityEvent(identity, frame.messageId,
+                  frame.payload as { type: string; timestamp: string; techInfo?: string });
+              }
               response = JSON.stringify([3, frame.messageId, payload]);
             }
           } else if (protocolReady && frame.action === 'Authorize') {
@@ -659,7 +671,8 @@ export class OcppGatewayService implements OnModuleDestroy {
             ws.close(1012,'Charger lease lost');
             return;
           }
-          const code = error instanceof OcppPayloadError ? 'FormationViolation' :
+          const code = error instanceof OcppPayloadError ?
+            (identity.version === '1.6J' ? 'FormationViolation' : 'FormatViolation') :
             error instanceof OcppUnsupportedActionError ? 'NotImplemented' :
               error instanceof InvalidStatusEvidenceError || error instanceof InvalidMeterEvidenceError ||
                 error instanceof UnmatchedTransactionEvidenceError ||
@@ -704,10 +717,16 @@ export class OcppGatewayService implements OnModuleDestroy {
           if(code==='InternalError')this.logger.error(detail);
           else this.logger.warn(detail);
           response = JSON.stringify([4, frame.messageId, code, 'Request could not be processed', {}]);
+          if (code === 'InternalError' && frame.action === 'SecurityEventNotification') {
+            // The station may replay an unconfirmed event after storage recovers.
+            this.send(ws, response);
+            return;
+          }
         }
         seen.set(frame.messageId, { fingerprint, response });
         if (seen.size > 1_000) seen.delete(seen.keys().next().value!);
-        if(response.startsWith('[3,'))await noteProtocolActivity(epoch,frame.action==='Heartbeat');
+        if((booted || resuming) && response.startsWith('[3,'))
+          await noteProtocolActivity(epoch,frame.action==='Heartbeat');
         this.send(ws, response);
         if (resuming && response.startsWith('[3,') &&
             this.connections.get(identity.id) === ws && ws.readyState === WebSocket.OPEN) {

@@ -21,6 +21,7 @@ async function bootstrap(): Promise<void> {
     } }, trustProxy: false,
       ...(env.TLS_CERT_PATH && env.TLS_KEY_PATH ? { https: {
         cert: readFileSync(env.TLS_CERT_PATH), key: readFileSync(env.TLS_KEY_PATH),
+        minVersion: 'TLSv1.2' as const,
       } } : {}) }),
   );
 
