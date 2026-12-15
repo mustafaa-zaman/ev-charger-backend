@@ -16,12 +16,12 @@ import { connectionTimeoutMatches, type ConnectionTimeoutEvidence } from './pend
 const ACTIVE_EVIDENCE_GRACE_MS=24*60*60*1000;
 const SECURITY_EVENT_TYPES = new Set([
   'FirmwareUpdated', 'FailedToAuthenticateAtCentralSystem', 'CentralSystemFailedToAuthenticate',
-  'FailedToAuthenticateAtCSMS', 'CSMSFailedToAuthenticate', 'SettingSystemTime',
+  'FailedToAuthenticateAtCsms', 'CsmsFailedToAuthenticate', 'SettingSystemTime',
   'StartupOfTheDevice', 'ResetOrReboot', 'SecurityLogWasCleared',
   'ReconfigurationOfSecurityParameters', 'MemoryExhaustion', 'InvalidMessages',
   'AttemptedReplayAttacks', 'TamperDetectionActivated', 'InvalidFirmwareSignature',
   'InvalidFirmwareSigningCertificate', 'InvalidCentralSystemCertificate',
-  'InvalidChargePointCertificate', 'InvalidCSMSCertificate', 'InvalidChargingStationCertificate',
+  'InvalidChargePointCertificate', 'InvalidCsmsCertificate', 'InvalidChargingStationCertificate',
   'InvalidTLSVersion', 'InvalidTLSCipherSuite', 'MaintenanceLoginAccepted',
   'MaintenanceLoginFailed', 'DiscardedRenewedClientCertificate',
 ]);

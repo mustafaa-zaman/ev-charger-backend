@@ -125,7 +125,6 @@ for(let i=3;i<=8;i++){
 process.env.DATABASE_URL = appUrl.toString();
 const { AppModule } = await import('../dist/app.module.js');
 const { OcppGatewayService } = await import('../dist/modules/ocpp/ocpp-gateway.service.js');
-const { OcppDeviceRepository } = await import('../dist/modules/ocpp/ocpp-device.repository.js');
 const { ChargingReconciliationService } =
   await import('../dist/modules/charging/charging-reconciliation.service.js');
 const { OcppAdmissionState } = await import('../dist/modules/ocpp/ocpp-admission-state.js');
@@ -180,12 +179,14 @@ const securityEvent = {
   type: 'InvalidCentralSystemCertificate', timestamp: new Date().toISOString(),
   techInfo: 'synthetic-private-maintenance-detail',
 };
+const securityEvent201 = { ...securityEvent, type: 'InvalidCsmsCertificate' };
 async function verifySecurityAndVendorResponses(ws: WebSocket, deviceId: string,
   version: '1.6J' | '2.0.1'): Promise<void> {
   const extra = version === '2.0.1' ? { customData: {
     vendorId: 'test-vendor', internalDetail: 'synthetic-private-vendor-detail',
   } } : {};
-  const event = [2, securityEventId, 'SecurityEventNotification', { ...securityEvent, ...extra }];
+  const report = version === '1.6J' ? securityEvent : securityEvent201;
+  const event = [2, securityEventId, 'SecurityEventNotification', { ...report, ...extra }];
   const repository = app.get(OcppDeviceRepository);
   const record = repository.recordSecurityEvent;
   repository.recordSecurityEvent = async () => { throw new Error('Fixture storage unavailable'); };
@@ -197,9 +198,9 @@ async function verifySecurityAndVendorResponses(ws: WebSocket, deviceId: string,
   assert.deepEqual(await exchange(ws, event), [3, securityEventId, {}]);
   assert.deepEqual(await exchange(ws, event), [3, securityEventId, {}]);
   assert.equal((await exchange(ws, [2, securityEventId, 'SecurityEventNotification',
-    { ...securityEvent, type: 'FirmwareUpdated' }]))[2], 'ProtocolError');
+    { ...report, type: 'FirmwareUpdated' }]))[2], 'ProtocolError');
   assert.equal((await exchange(ws, [2, 'invalid-security-event', 'SecurityEventNotification',
-    { ...securityEvent, timestamp: 'invalid' }]))[2],
+    { ...report, timestamp: 'invalid' }]))[2],
   version === '1.6J' ? 'FormationViolation' : 'FormatViolation');
   assert.deepEqual(await exchange(ws, [2, 'unknown-vendor', 'DataTransfer', { vendorId: 'test-vendor' }]),
     [3, 'unknown-vendor', { status: 'UnknownVendorId' }]);
@@ -214,8 +215,8 @@ async function verifySecurityAudit(deviceId: string, version: '1.6J' | '2.0.1'):
   assert.equal(rows[0].processing_status, 'PROCESSED');
   const { fingerprint, ...audit } = rows[0].payload;
   assert.match(fingerprint, /^[0-9a-f]{64}$/);
-  assert.deepEqual(audit, { type: securityEvent.type, timestamp: securityEvent.timestamp,
-    hasTechnicalInformation: true });
+  const report = version === '1.6J' ? securityEvent : securityEvent201;
+  assert.deepEqual(audit, { type: report.type, timestamp: report.timestamp, hasTechnicalInformation: true });
 }
 async function exchange(ws: WebSocket, frame: unknown): Promise<unknown[]> {
   const outgoing=frame as unknown[];
@@ -1737,7 +1738,7 @@ try {
   let v201 = await opened(connect(identity201,'ocpp2.0.1'));
   assert.equal(v201.protocol,'ocpp2.0.1');
   assert.equal((await exchange(v201, [2, 'preboot-security', 'SecurityEventNotification',
-    securityEvent]))[2], 'ProtocolError');
+    securityEvent201]))[2], 'ProtocolError');
   const boot201 = await exchange(v201,[2,'boot-201','BootNotification',{
     chargingStation:{model:'Model 201',vendorName:'Fixture'},reason:'PowerUp',
   }]);
@@ -1745,14 +1746,17 @@ try {
   assert.equal((boot201[2] as {status:string}).status,'Accepted');
   await verifySecurityAndVendorResponses(v201, device201, '2.0.1');
   assert.equal((await exchange(v201,[2,'heart-201','Heartbeat',{}]))[0],3);
+  const customData = { vendorId: 'test-vendor', fixtureData: 'conformance-test' };
   assert.equal((await exchange(v201,[2,'status-201','StatusNotification',
-    {evseId:1,connectorId:1,connectorStatus:'Occupied',timestamp:new Date().toISOString()}]))[0],3);
+    {evseId:1,connectorId:1,connectorStatus:'Occupied',timestamp:new Date().toISOString(),
+      customData}]))[0],3);
   assert.equal((await exchange(v201,[2,'missing-201','StatusNotification',
     {evseId:99,connectorId:1,connectorStatus:'Available',timestamp:new Date().toISOString()}]))[2],
     'PropertyConstraintViolation');
   const meter201 = [2,'active-meter-201','TransactionEvent',{
     eventType:'Updated',timestamp:new Date().toISOString(),triggerReason:'MeterValuePeriodic',
-    seqNo:1,transactionInfo:{transactionId:'tx-active-201'},evse:{id:1,connectorId:1},
+    seqNo:1,transactionInfo:{transactionId:'tx-active-201',customData},evse:{id:1,connectorId:1},
+    customData,
     meterValue:[{timestamp:new Date().toISOString(),sampledValue:[{value:1.75,
       measurand:'Energy.Active.Import.Register',unitOfMeasure:{unit:'kWh'}}]}],
   }];
@@ -2178,7 +2182,7 @@ try {
   const resumed201=await opened(connect(identity201,'ocpp2.0.1'));
   await v201Displaced;
   assert.deepEqual(await exchange(resumed201, [2, securityEventId, 'SecurityEventNotification',
-    securityEvent]), [3, securityEventId, {}]);
+    securityEvent201]), [3, securityEventId, {}]);
   await verifySecurityAudit(device201, '2.0.1');
   assert.equal(gateway.isLocalChargerReady(device201, '2.0.1'), false);
   assert.equal((await exchange(resumed201,[2,'replayed-after-reconnect-201',

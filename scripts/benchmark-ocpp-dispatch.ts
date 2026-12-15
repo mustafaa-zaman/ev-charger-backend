@@ -39,8 +39,10 @@ const sseClients=Number(process.env.PERF_SSE_CLIENTS ?? 0);
 const extraMeterUpdates=Number(process.env.PERF_EXTRA_METER_UPDATES ?? 0);
 const meterIntervalMs=Number(process.env.PERF_METER_INTERVAL_MS ?? 2_000);
 const crashTest=process.env.PERF_CRASH_TEST==='1';
+const crashDuringAck=process.env.PERF_CRASH_DURING_ACK==='1';
 const activeCrash=process.env.PERF_ACTIVE_CRASH==='1';
 const safetyScenario=process.env.PERF_SAFETY_SCENARIO;
+const ackLockTimeout=safetyScenario==='ack-timeout';
 const physicalTrace=process.env.PERF_PHYSICAL_TRACE==='1';
 const startRegisterWh=physicalTrace?428:0;
 const endRegisterWh=physicalTrace?458:20;
@@ -54,8 +56,11 @@ assert(Number.isInteger(extraMeterUpdates)&&extraMeterUpdates>=0&&extraMeterUpda
 assert(Number.isInteger(meterIntervalMs)&&meterIntervalMs>=500&&meterIntervalMs<=60_000);
 if(crashTest||activeCrash)assert(!syntheticEndpoint&&count===4&&cycles===1&&delay===0&&!safetyScenario,
   'Crash experiment requires four disposable loopback fixtures, one cycle and no SQL delay');
+if(crashDuringAck)assert(crashTest&&!activeCrash,'ACK crash extends only the isolated worker crash fixture');
 if(safetyScenario)assert(!syntheticEndpoint&&count===4&&cycles===1&&delay===0&&
-  ['pressure','inbound','sse','cancel','ack'].includes(safetyScenario),'Use four isolated synthetic devices');
+  ['pressure','inbound','sse','cancel','ack','ack-timeout'].includes(safetyScenario),
+  'Use four isolated synthetic devices');
+if(ackLockTimeout)appUrl.searchParams.set('options','-c lock_timeout=1300ms');
 let sampling=false,peakQueuedCheckouts=0,peakPoolConnections=0,peakDatabaseLockWaiters=0;
 const checkoutTimesMs:number[]=[];
 const traceEnabled=process.env.PERF_TRACE==='1';
@@ -371,10 +376,10 @@ async function verifyWorkerCrash(base:string,port:number,fixtures:Fixture[]){
   const fenced=fixtures.slice(0,2);
   const transmitted=fixtures.slice(2);
   const startAction=(f:Fixture)=>f.version==='1.6J'?'RemoteStartTransaction':'RequestStartTransaction';
-  const frames=new Set<string>();
+  const frames=new Map<string,Frame>();
   for(const f of fixtures)f.socket.on('message',data=>{
     const frame=JSON.parse(data.toString()) as Frame;
-    if(frame[0]===2&&frame[2]===startAction(f))frames.add(f.device);
+    if(frame[0]===2&&frame[2]===startAction(f))frames.set(f.device,frame);
   });
   const lock=new pg.Client({connectionString:ownerUrl.toString()});
   await lock.connect();
@@ -404,6 +409,24 @@ async function verifyWorkerCrash(base:string,port:number,fixtures:Fixture[]){
       }
       if(i===99)throw Error('Could not observe both crash boundaries');
       await wait(20);
+    }
+    if(crashDuringAck){
+      const {rows:[lockOwner]}=await lock.query<{pid:number}>('SELECT pg_backend_pid() AS pid');
+      assert.ok(lockOwner);
+      await lock.query('SELECT id FROM charger_commands WHERE id=ANY($1::uuid[]) FOR UPDATE',
+        [commandIds.slice(2)]);
+      for(const f of transmitted)accepted(f,frames.get(f.device)!);
+      const observer=new pg.Client({connectionString:appUrl.toString()});
+      await observer.connect();
+      try{
+        await until(async()=>{
+          const {rows:[row]}=await observer.query<{count:number}>(`SELECT count(*)::int AS count
+            FROM pg_stat_activity WHERE datname=current_database()
+              AND $1=ANY(pg_blocking_pids(pid)) AND query ILIKE 'UPDATE%charger_commands%'`,
+          [lockOwner.pid]);
+          return row?.count===transmitted.length ? true : undefined;
+        },'Both received ACKs must reach PostgreSQL and wait for persistence before the crash',3_000);
+      }finally{await observer.end();}
     }
     const stopped=once(backend!,'exit');
     backend!.kill('SIGKILL');
@@ -436,6 +459,7 @@ async function verifyWorkerCrash(base:string,port:number,fixtures:Fixture[]){
         (SELECT count(*)::int FROM charging_sessions WHERE organization_id=$1 AND started_at IS NOT NULL) AS starts`,[org]);
       assert.deepEqual(counts,{invoices:0,starts:0});
       console.log(JSON.stringify({crashTest:'PASS',protocols:['1.6J','2.0.1'],
+        crashDuringAck,
         provenUnsent:2,uncertain:2,duplicateFrames:0,physicalStarts:0,invoices:0}));
       return;
     }
@@ -721,15 +745,24 @@ async function verifyAckPersistenceDoesNotOccupyWireSlot(instance:NestFastifyApp
       assert.equal(stillPending.rows[0]?.status,'SENDING');
       accepted(second,next.frame);
       await commandUntil(next.commandId,row=>row.status==='ACKNOWLEDGED');
+      if(ackLockTimeout)await wait(Math.max(0,1_500-(performance.now()-began)));
       timings.push({protocol:first.version,nextProtocol:second.version,elapsedMs});
     } finally {
       await lock.query('ROLLBACK');
       await lock.end();
       await offered?.catch(()=>{});
     }
-    await commandUntil(sent.commandId,row=>row.status==='ACKNOWLEDGED');
+    if(ackLockTimeout){
+      const failed=await commandUntil(sent.commandId,row=>row.status==='UNKNOWN');
+      assert.equal(failed.error_code,'COMMAND_OUTCOME_UNKNOWN');
+      assert(failed.sent_at instanceof Date);
+      const {rows:[alert]}=await owner.query(`SELECT count(*)::int AS count FROM outbox_events
+        WHERE aggregate_id=$1 AND event_type='OCPP_COMMAND_RECONCILIATION_REQUIRED'`,[sent.commandId]);
+      assert.equal(alert.count,1);
+    }else await commandUntil(sent.commandId,row=>row.status==='ACKNOWLEDGED');
   }
-  console.log(JSON.stringify({scenario:'wire slot released before durable ACK',result:'PASS',timings}));
+  console.log(JSON.stringify({scenario:'wire slot released before durable ACK',
+    ackLockTimeout,result:'PASS',timings}));
 }
 
 async function verifyInboundBoundary(instance:NestFastifyApplication,fixtures:Fixture[]){
@@ -1167,7 +1200,7 @@ try{
   if(activeCrash)await verifyActiveCrash(base,port!,fixtures);
   else if(crashTest)await verifyWorkerCrash(base,port!,fixtures);
   else if(safetyScenario==='pressure')await verifyStopPressure(app!,fixtures);
-  else if(safetyScenario==='ack')await verifyAckPersistenceDoesNotOccupyWireSlot(app!,fixtures);
+  else if(safetyScenario==='ack'||ackLockTimeout)await verifyAckPersistenceDoesNotOccupyWireSlot(app!,fixtures);
   else if(safetyScenario==='inbound')await verifyInboundBoundary(app!,fixtures);
   else if(safetyScenario==='sse')await verifyStreamLifetime(app!,fixtures);
   else if(safetyScenario==='cancel')await verifyCancellationBoundary(app!,fixtures);
