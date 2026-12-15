@@ -665,6 +665,28 @@ try {
     assert.equal(recoveredStart[0],3);
     assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
       [delayed.sessionId])).rows[0].status,'CHARGING');
+    const uncertainStop=await app.get(OcppCustomerStopService).requestStop(customer,
+      delayed.sessionId,`lost-stop-reply-${fixture}`);
+    const uncertainStopFrame=once(dynamic,'message');
+    const uncertainDispatch=app.get(OcppCommandOutbox).dispatch(uncertainStop.commandId);
+    const sentStop=JSON.parse((await uncertainStopFrame)[0].toString());
+    assert.equal(sentStop[2],version==='1.6J'?'RemoteStopTransaction':'RequestStopTransaction');
+    const lostStopSocket=once(dynamic,'close');
+    dynamic.terminate();
+    await lostStopSocket;
+    await uncertainDispatch;
+    const uncertainResult=(await owner.query(
+      'SELECT status,error_code,sent_at FROM charger_commands WHERE id=$1',
+      [uncertainStop.commandId])).rows[0];
+    assert.equal(uncertainResult.status,'UNKNOWN');
+    assert.equal(uncertainResult.error_code,'COMMAND_OUTCOME_UNKNOWN');
+    assert.ok(uncertainResult.sent_at instanceof Date);
+    await app.get(ChargingReconciliationService).reconcileRejected();
+    assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
+      [delayed.sessionId])).rows[0].status,'STOP_REQUESTED');
+    dynamic=await opened(connect(identity,protocol,registered.password));
+    assert.equal((await exchange(dynamic,[2,`resume-after-lost-stop-${version}`,'Heartbeat',{}]))[0],3);
+    assert.equal(configQueriesSeen.get(dynamic)??0,0);
     const recoveryProtocolTransaction=version==='1.6J'
       ? (recoveredStart[2] as {transactionId:number}).transactionId:undefined;
     const recoveredEnd=version==='1.6J'
