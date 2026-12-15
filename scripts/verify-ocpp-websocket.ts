@@ -1256,11 +1256,16 @@ try {
   await rejected(connect(identity16,'ocpp2.0.1'),400);
   await rejected(connect(identity16,'ocpp1.6','wrong-secret'),401);
 
-  const v16 = await opened(connect(identity16,'ocpp1.6'));
+  let v16 = await opened(connect(identity16,'ocpp1.6'));
   await assert.rejects(gateway.sendCommand(device16, '1.6J', 'Reset', { type: 'Soft' }),
     /not ready|credential/i);
   assert.equal(v16.protocol,'ocpp1.6');
   assert.equal((await exchange(v16,[2,'preboot','Heartbeat',{}]))[2],'ProtocolError');
+  const coldClose = once(v16,'close');
+  v16.terminate();
+  await coldClose;
+  v16 = await opened(connect(identity16,'ocpp1.6'));
+  assert.equal((await exchange(v16,[2,'still-preboot','Heartbeat',{}]))[2],'ProtocolError');
   const boot16 = [2,'boot-16','BootNotification',{chargePointVendor:'Fixture',chargePointModel:'Model 16'}];
   const boot16Reply = await exchange(v16,boot16);
   assert.equal(boot16Reply[0],3);
@@ -1367,7 +1372,7 @@ try {
   await assert.rejects(invalid16, /invalid command response/i);
   await invalidClose;
 
-  const resumed16 = await opened(connect(identity16,'ocpp1.6'));
+  let resumed16 = await opened(connect(identity16,'ocpp1.6'));
   assert.equal((await exchange(resumed16,[2,'boot-new-16','BootNotification',
     {chargePointVendor:'Fixture',chargePointModel:'Model 16'}]))[0],3);
 
@@ -1394,6 +1399,12 @@ try {
       {value:'7',measurand:'Power.Active.Import',unit:'kW'},
     ]}],
   };
+  const interrupted16 = once(resumed16,'close');
+  resumed16.terminate();
+  await interrupted16;
+  resumed16 = await opened(connect(identity16,'ocpp1.6'));
+  // The first CALL after transport loss is the buffered physical stop.
+  // A new BootNotification is not required for an already registered device.
   const end16 = await exchange(resumed16,[2,'stop-authorized-16','StopTransaction',stopPayload16]);
   assert.equal(end16[0],3);
   assert.deepEqual(end16[2],{idTagInfo:{status:'Accepted'}});
@@ -1423,7 +1434,7 @@ try {
     {...startPayload16,meterStart:201}]))[2],'ProtocolError');
   await owner.query("UPDATE charging_tokens SET status='ACTIVE' WHERE id=$1",[tokenId]);
 
-  const v201 = await opened(connect(identity201,'ocpp2.0.1'));
+  let v201 = await opened(connect(identity201,'ocpp2.0.1'));
   assert.equal(v201.protocol,'ocpp2.0.1');
   const boot201 = await exchange(v201,[2,'boot-201','BootNotification',{
     chargingStation:{model:'Model 201',vendorName:'Fixture'},reason:'PowerUp',
@@ -1720,20 +1731,28 @@ try {
     contradictoryStart]))[2],'PropertyConstraintViolation');
   assert.equal((await owner.query(`SELECT status FROM charging_sessions WHERE id=$1`,
     [extra201Sessions[3]])).rows[0].status,'CHARGING');
-  const ended201 = await exchange(v201,[2,'end-authorized-201','TransactionEvent',{
+  const interrupted201 = once(v201,'close');
+  v201.terminate();
+  await interrupted201;
+  v201 = await opened(connect(identity201,'ocpp2.0.1'));
+  const endPayload201 = {
     eventType:'Ended',timestamp:new Date(Date.now()+1000).toISOString(),
     triggerReason:'EVDeparted',seqNo:3,
     transactionInfo:{transactionId:'tx-authorized-201',stoppedReason:'EVDisconnected'},
     evse:{id:2,connectorId:1},
     meterValue:[{timestamp:new Date(Date.now()+1000).toISOString(),
       sampledValue:[{value:1350,context:'Transaction.End'}]}],
-  }]);
+  };
+  const ended201 = await exchange(v201,[2,'end-authorized-201','TransactionEvent',endPayload201]);
   assert.equal(ended201[0],3);
   const settled201 = (await owner.query(
     'SELECT status,energy_kwh::text AS energy FROM charging_sessions WHERE id=$1',
     [session201])).rows[0];
   assert.equal(settled201.status,'COMPLETED');
   assert.equal(Number(settled201.energy),1.25);
+  assert.equal((await exchange(v201,[2,'end-replayed-201','TransactionEvent',endPayload201]))[0],3);
+  assert.equal((await owner.query(`SELECT count(*)::int AS n FROM charging_session_events
+    WHERE charging_session_id=$1 AND event_type='TRANSACTION_ENDED'`,[session201])).rows[0].n,1);
   assert.equal((await owner.query('SELECT status FROM reservations WHERE id=$1',
     [reservation201])).rows[0].status,'COMPLETED');
   // Optional fields are legitimately absent on some 2.0.1 chargers. The
@@ -1847,14 +1866,10 @@ try {
   const replacement = await opened(connect(identity16,'ocpp1.6'));
   await pendingReplacementAssertion;
   await displaced;
-  assert.equal((await exchange(replacement,[2,'boot-reconnected','BootNotification',
-    {chargePointVendor:'Fixture',chargePointModel:'Model 16'}]))[0],3);
+  assert.equal((await exchange(replacement,[2,'heartbeat-reconnected','Heartbeat',{}]))[0],3);
   const v201Displaced=once(v201,'close');
   const resumed201=await opened(connect(identity201,'ocpp2.0.1'));
   await v201Displaced;
-  assert.equal((await exchange(resumed201,[2,'boot-reconnected-201','BootNotification',{
-    chargingStation:{model:'Model 201',vendorName:'Fixture'},reason:'PowerUp',
-  }]))[0],3);
   assert.equal((await exchange(resumed201,[2,'replayed-after-reconnect-201',
     'TransactionEvent',update201]))[0],3);
   assert.equal((await owner.query(`SELECT count(*)::int AS count FROM meter_values

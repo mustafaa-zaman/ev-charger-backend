@@ -119,6 +119,39 @@ try {
     const retry=await userStops.requestStop(ids.user,ids.session,'retry-stop-after-rejection-123');
     assert.equal(retry.status,'STOP_REQUESTED');
     assert.equal(await rejected.reconcileRejected(),0); // older rejection cannot unwind newer retry.
+    const { OcppCommandOutbox: StopOutbox } =
+      await import('../dist/modules/ocpp/ocpp-command-outbox.service.js');
+    const stopOutbox=new StopOutbox(prisma,{} as never);
+    await owner.query("UPDATE charger_commands SET expires_at=now()-interval '1 second' WHERE id=$1",
+      [retry.commandId]);
+    assert.equal(await stopOutbox.reconcileExpired(),1);
+    await owner.query("UPDATE charger_commands SET sent_at=now() WHERE id=$1",[retry.commandId]);
+    assert.equal(await rejected.reconcileRejected(),0);
+    assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
+      [ids.session])).rows[0].status,'STOP_REQUESTED');
+    await owner.query("UPDATE charger_commands SET sent_at=NULL WHERE id=$1",[retry.commandId]);
+    await owner.query("UPDATE charger_commands SET error_code='COMMAND_OUTCOME_UNKNOWN' WHERE id=$1",
+      [retry.commandId]);
+    assert.equal(await rejected.reconcileRejected(),0);
+    await owner.query("UPDATE charger_commands SET error_code='EXPIRED_BEFORE_SEND' WHERE id=$1",
+      [retry.commandId]);
+    assert.equal((await Promise.all([rejected.reconcileRejected(),
+      new RejectRecovery(prisma).reconcileRejected()])).reduce((a,b)=>a+b),1);
+    assert.deepEqual((await owner.query(
+      'SELECT status,stopped_at,protocol_transaction_id FROM charging_sessions WHERE id=$1',
+      [ids.session])).rows[0],{status:'CHARGING',stopped_at:null,protocol_transaction_id:transaction});
+    assert.equal((await owner.query('SELECT status FROM evses WHERE id=$1',[ids.evse]))
+      .rows[0].status,'CHARGING');
+    assert.deepEqual((await owner.query(
+      'SELECT status,error_code,sent_at FROM charger_commands WHERE id=$1',
+      [retry.commandId])).rows[0],{status:'UNKNOWN',error_code:'EXPIRED_BEFORE_SEND',sent_at:null});
+    assert.equal((await owner.query(`SELECT count(*)::int AS count FROM outbox_events
+      WHERE aggregate_id=$1 AND event_type='CHARGING_RECONCILIATION_RESOLVED'`,
+      [retry.commandId])).rows[0].count,1);
+    assert.equal(await rejected.reconcileRejected(),0);
+    const nextStop=await userStops.requestStop(ids.user,ids.session,'retry-after-unsent-stop-123');
+    assert.notEqual(nextStop.commandId,retry.commandId);
+    assert.equal(await rejected.reconcileRejected(),0);
     process.env.OCPP_COMMAND_WORKER_ENABLED='false';
     const stopAck = await simulator.stop({
       commandId:randomUUID(),sessionId:ids.session,protocolTransactionId:transaction,

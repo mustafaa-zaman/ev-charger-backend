@@ -244,6 +244,24 @@ export class OcppDeviceRepository {
     });
   }
 
+  async hasAcceptedBoot(identity: ChargerIdentity): Promise<boolean> {
+    return this.prisma.withPlatformTransaction(async tx => {
+      const rows = await tx.$queryRaw<Array<{ accepted: boolean }>>`
+        SELECT EXISTS (
+          SELECT 1 FROM charger_events e
+          JOIN charging_devices d ON d.id = e.charging_device_id
+            AND d.organization_id = e.organization_id
+          WHERE e.charging_device_id = ${identity.id}::uuid
+            AND e.organization_id = ${identity.organizationId}::uuid
+            AND e.protocol_version = ${identity.version}
+            AND e.action = 'BootNotification' AND e.direction = 'IN'
+            AND e.processing_status = 'PROCESSED'
+            AND e.received_at >= d.commissioned_at
+        ) AS accepted`;
+      return rows[0]?.accepted === true;
+    });
+  }
+
   async recordHeartbeat(identity: ChargerIdentity, messageId: string, payload: unknown): Promise<void> {
     await this.prisma.withPlatformTransaction(async (tx) => {
       await tx.chargerEvent.create({ data: this.event(identity, 'Heartbeat', messageId, payload) });

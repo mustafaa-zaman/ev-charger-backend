@@ -15,10 +15,11 @@ export class ChargingReconciliationService {
   constructor(private readonly prisma: PrismaService) {}
 
   private async resolveSessionAlert(tx:Prisma.TransactionClient,
-    sessionId:string,reason:string):Promise<void>{
+    sessionId:string,reason:string,alertReason?:string):Promise<void>{
     const alert=await tx.outboxEvent.findFirst({where:{
       aggregate_type:'CHARGING_SESSION',aggregate_id:sessionId,
-      event_type:'CHARGING_RECONCILIATION_REQUIRED'},
+      event_type:'CHARGING_RECONCILIATION_REQUIRED',
+      ...(alertReason?{payload:{path:['reason'],equals:alertReason}}:{})},
       orderBy:{occurred_at:'desc'},select:{id:true,occurred_at:true}});
     if(!alert)return;
     const resolved=await tx.outboxEvent.findFirst({where:{
@@ -116,10 +117,9 @@ export class ChargingReconciliationService {
   }
 
   /**
-   * Explicit charger rejection is definitive for REMOTE_START, but a
-   * remote-stop rejection is NOT a physical stop. Revert STOP_REQUESTED
-   * to CHARGING only while the same physical transaction remains active.
-   * Unknown network outcomes are excluded entirely from this transition.
+   * Restore stop retry eligibility after explicit rejection or proven
+   * pre-dispatch expiration. Uncertain wire outcomes and physical completion
+   * belong to the existing evidence path.
    */
   async reconcileRejected(limit = 40): Promise<number> {
     if (!Number.isInteger(limit) || limit < 1 || limit > 100)
@@ -128,22 +128,35 @@ export class ChargingReconciliationService {
     // rejection superseded by an unresolved retry cannot starve new work.
     const candidates = await this.prisma.withPlatformTransaction(tx =>
       tx.$queryRaw<Array<{id:string;charging_session_id:string;
-        command_type:string;requested_at:Date}>>`
-        SELECT c.id,c.charging_session_id,c.command_type,c.requested_at
+        command_type:string;requested_at:Date;error_code:string}>>`
+        SELECT c.id,c.charging_session_id,c.command_type,c.requested_at,c.error_code
         FROM charger_commands c
         JOIN charging_sessions s ON s.id=c.charging_session_id
-        WHERE c.status='REJECTED' AND c.error_code='CHARGER_REJECTED'
+        WHERE ((c.status='REJECTED' AND c.error_code='CHARGER_REJECTED')
+          OR (c.command_type='REMOTE_STOP' AND c.status='UNKNOWN'
+            AND c.error_code='EXPIRED_BEFORE_SEND' AND c.sent_at IS NULL
+            AND c.acknowledged_at IS NULL AND c.completed_at IS NULL
+            AND c.organization_id=s.organization_id
+            AND c.charging_device_id=s.charging_device_id
+            AND c.command_payload->>'protocolTransactionId'=s.protocol_transaction_id
+            AND NOT EXISTS (SELECT 1 FROM charger_commands other
+              WHERE other.charging_session_id=s.id AND other.id<>c.id
+                AND other.command_type='REMOTE_STOP'
+                AND (other.status IN ('PENDING','SENDING','ACKNOWLEDGED')
+                  OR (other.status='UNKNOWN' AND (other.sent_at IS NOT NULL
+                    OR other.acknowledged_at IS NOT NULL OR other.completed_at IS NOT NULL
+                    OR other.error_code IS DISTINCT FROM 'EXPIRED_BEFORE_SEND'))))))
           AND ((c.command_type='REMOTE_START' AND s.status='START_REQUESTED'
                 AND s.protocol_transaction_id IS NULL)
             OR (c.command_type='REMOTE_STOP' AND s.status='STOP_REQUESTED'
-                AND s.protocol_transaction_id IS NOT NULL))
+                AND s.protocol_transaction_id IS NOT NULL AND s.stopped_at IS NULL))
           AND NOT EXISTS (SELECT 1 FROM charging_session_events e
             WHERE e.charging_session_id=s.id
               AND e.event_data->>'eventKey'='rejected-command:'||c.id::text)
           AND NOT EXISTS (SELECT 1 FROM charging_session_events physical
-            WHERE c.command_type='REMOTE_START'
-              AND physical.charging_session_id=s.id
-              AND physical.event_type='TRANSACTION_STARTED')
+            WHERE physical.charging_session_id=s.id
+              AND physical.event_type=CASE WHEN c.command_type='REMOTE_START'
+                THEN 'TRANSACTION_STARTED' ELSE 'TRANSACTION_ENDED' END)
           AND NOT EXISTS (SELECT 1 FROM charger_commands later
             WHERE later.charging_session_id=s.id
               AND later.command_type=c.command_type
@@ -158,8 +171,10 @@ export class ChargingReconciliationService {
         await tx.$queryRaw`SELECT id FROM charging_sessions WHERE id=${id}::uuid FOR UPDATE`;
         const session=await tx.chargingSession.findUnique({where:{id},
           select:{id:true,status:true,organization_id:true,protocol_transaction_id:true,
+            charging_device_id:true,stopped_at:true,
             charging_token_id:true,authorization_id:true,reservation_id:true}});
         if (!session) return false;
+        const expiredBeforeSend=command.error_code==='EXPIRED_BEFORE_SEND';
         // A rejected earlier attempt must never revert a newer stop/start
         // command while the customer is already retrying.
         const newer=await tx.chargerCommand.findFirst({where:{
@@ -171,10 +186,31 @@ export class ChargingReconciliationService {
         const isStart=command.command_type==='REMOTE_START';
         if (isStart ? session.status!=='START_REQUESTED' ||
             session.protocol_transaction_id!==null :
-            session.status!=='STOP_REQUESTED' || !session.protocol_transaction_id) return false;
+            session.status!=='STOP_REQUESTED' || !session.protocol_transaction_id ||
+              session.stopped_at!==null) return false;
+        if (expiredBeforeSend) {
+          const unsent=await tx.chargerCommand.findFirst({where:{
+            id:command.id,charging_session_id:id,command_type:'REMOTE_STOP',
+            charging_device_id:session.charging_device_id,organization_id:session.organization_id,
+            status:'UNKNOWN',error_code:'EXPIRED_BEFORE_SEND',sent_at:null,
+            acknowledged_at:null,completed_at:null,
+            command_payload:{path:['protocolTransactionId'],equals:session.protocol_transaction_id!},
+          },select:{id:true}});
+          if (!unsent) return false;
+          const possibleDispatch=await tx.chargerCommand.findFirst({where:{
+            charging_session_id:id,id:{not:command.id},command_type:'REMOTE_STOP',
+            OR:[
+              {status:{in:['PENDING','SENDING','ACKNOWLEDGED']}},
+              {status:'UNKNOWN',OR:[{sent_at:{not:null}},{acknowledged_at:{not:null}},
+                {completed_at:{not:null}},{error_code:null},{error_code:{not:'EXPIRED_BEFORE_SEND'}}]},
+            ],
+          },select:{id:true}});
+          if (possibleDispatch) return false;
+        }
         const physical=await tx.chargingSessionEvent.findFirst({where:{
-          charging_session_id:id,event_type:'TRANSACTION_STARTED'},select:{id:true}});
-        if (isStart && physical) return false;
+          charging_session_id:id,event_type:isStart?'TRANSACTION_STARTED':'TRANSACTION_ENDED'},
+          select:{id:true}});
+        if (physical) return false;
         const target=isStart?'FAILED':'CHARGING',now=new Date();
         await tx.chargingSession.update({where:{id},data:{
           status:target,...(isStart?{
@@ -190,7 +226,8 @@ export class ChargingReconciliationService {
           event_type:isStart?'START_REJECTED':'STOP_REJECTED',
           previous_status:isStart?'START_REQUESTED':'STOP_REQUESTED',
           new_status:target,
-          event_data:{eventKey:`rejected-command:${command.id}`,commandId:command.id},
+          event_data:{eventKey:`rejected-command:${command.id}`,commandId:command.id,
+            ...(expiredBeforeSend?{reason:command.error_code}:{})},
           source:'SYSTEM',occurred_at:now,
         }});
         await tx.outboxEvent.create({data:{
@@ -200,7 +237,21 @@ export class ChargingReconciliationService {
             newStatus:target},
           occurred_at:now,
         }});
-        await this.resolveSessionAlert(tx,id,'CHARGER_REJECTED');
+        await this.resolveSessionAlert(tx,id,command.error_code,
+          expiredBeforeSend?'COMMAND_OUTCOME_UNCONFIRMED':undefined);
+        if (expiredBeforeSend) {
+          const alerts=await tx.outboxEvent.findMany({where:{
+            aggregate_type:'CHARGER_COMMAND',aggregate_id:command.id,
+            event_type:'OCPP_COMMAND_RECONCILIATION_REQUIRED',
+            payload:{path:['reason'],equals:'EXPIRED_BEFORE_SEND'},
+          },select:{id:true}});
+          for (const alert of alerts) await tx.outboxEvent.create({data:{
+            aggregate_type:'CHARGER_COMMAND',aggregate_id:command.id,
+            event_type:'CHARGING_RECONCILIATION_RESOLVED',
+            payload:{sessionId:id,commandId:command.id,alertId:alert.id,reason:command.error_code},
+            occurred_at:now,
+          }});
+        }
         return true;
       });
       if (didChange) changed++;
