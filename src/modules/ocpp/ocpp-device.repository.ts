@@ -11,7 +11,7 @@ import { diagnosticCode, diagnosticId } from './ocpp-diagnostics.js';
 import { projectedEvseStatus } from './evse-status-projection.js';
 import { connectorHardwareEvidenceSafe, connectorStartEligible, OCPP_STATUS_EPOCH_PREFIX } from
   './connector-start-eligibility.js';
-import { connectionTimeoutMatches, type ConnectionTimeoutEvidence } from './pending-start-timeout.js';
+import { connectionTimeoutMatches } from './pending-start-timeout.js';
 
 const ACTIVE_EVIDENCE_GRACE_MS=24*60*60*1000;
 export interface InventoryReportPart {
@@ -130,16 +130,16 @@ export class OcppDeviceRepository {
     });
   }
 
-  async recordConnectionTimeout(deviceId:string,epoch:bigint,
-    evidence:ConnectionTimeoutEvidence):Promise<void>{
-    await this.prisma.withPlatformTransaction(async tx=>{
+  async recordConnectionTimeout(deviceId:string,epoch:bigint,seconds:number):Promise<boolean>{
+    return this.prisma.withPlatformTransaction(async tx=>{
       await fenceOcppEvidence(tx,deviceId,epoch);
-      await tx.$executeRaw`
-        UPDATE charging_devices SET vendor_configuration=jsonb_set(
-          vendor_configuration,'{ocppConnectionTimeout}',
-          jsonb_build_object('seconds',${evidence.seconds}::integer,
-            'verifiedAt',${evidence.verifiedAt}::text),true)
-        WHERE id=${deviceId}::uuid AND last_connected_at<=${new Date(evidence.verifiedAt)}`;
+      return await tx.$executeRaw`
+        WITH receipt AS MATERIALIZED (SELECT clock_timestamp() AS verified_at)
+        UPDATE charging_devices d SET vendor_configuration=jsonb_set(
+          d.vendor_configuration,'{ocppConnectionTimeout}',
+          jsonb_build_object('seconds',${seconds}::integer, 'verifiedAt',
+            to_char(receipt.verified_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')),true)
+        FROM receipt WHERE d.id=${deviceId}::uuid AND d.last_connected_at<=receipt.verified_at`===1;
     });
   }
 

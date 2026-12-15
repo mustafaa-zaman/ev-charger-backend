@@ -847,10 +847,9 @@ export class OcppGatewayService implements OnModuleDestroy {
         action,payload,deferForPhysicalWork?1_000:10_000);
       const seconds=reportedConnectionTimeout(identity.version,response);
       if(seconds===null || this.connections.get(identity.id)!==ws)return true;
-      await this.devices.recordConnectionTimeout(identity.id,epoch,
-        {seconds,verifiedAt:new Date().toISOString()});
-      this.logger.log({message:'Charger connection timeout verified',
-        chargerId:identity.id,protocolVersion:identity.version,seconds});
+      if(await this.devices.recordConnectionTimeout(identity.id,epoch,seconds))
+        this.logger.log({message:'Charger connection timeout verified',
+          chargerId:identity.id,protocolVersion:identity.version,seconds});
     }catch(error){
       this.logger.warn({message:'Charger connection timeout unavailable',
         chargerId:identity.id,protocolVersion:identity.version,
