@@ -55,7 +55,7 @@ assert(Number.isInteger(meterIntervalMs)&&meterIntervalMs>=500&&meterIntervalMs<
 if(crashTest||activeCrash)assert(!syntheticEndpoint&&count===4&&cycles===1&&delay===0&&!safetyScenario,
   'Crash experiment requires four disposable loopback fixtures, one cycle and no SQL delay');
 if(safetyScenario)assert(!syntheticEndpoint&&count===4&&cycles===1&&delay===0&&
-  ['pressure','inbound','sse','cancel'].includes(safetyScenario),'Use four isolated synthetic devices');
+  ['pressure','inbound','sse','cancel','ack'].includes(safetyScenario),'Use four isolated synthetic devices');
 let sampling=false,peakQueuedCheckouts=0,peakPoolConnections=0,peakDatabaseLockWaiters=0;
 const checkoutTimesMs:number[]=[];
 const traceEnabled=process.env.PERF_TRACE==='1';
@@ -171,13 +171,13 @@ if(traceEnabled){
   };
   const dispatch=OcppCommandOutbox.prototype.dispatch;
   const claimTraces=new WeakSet<Span[]>();
-  OcppCommandOutbox.prototype.dispatch=function(commandId){
+  OcppCommandOutbox.prototype.dispatch=function(commandId,responseReceived){
     const started=performance.now();
     const trace:Span[]=[];
     claimTraces.add(trace);
     commandSpans.set(commandId,trace);
     return traceContext.run(trace,async()=>{
-      try{return await dispatch.call(this,commandId);}
+      try{return await dispatch.call(this,commandId,responseReceived);}
       finally{span('worker claim through durable outcome inclusive',started);}
     });
   };
@@ -694,6 +694,44 @@ async function verifyStopPressure(instance:NestFastifyApplication,fixtures:Fixtu
   }
 }
 
+async function verifyAckPersistenceDoesNotOccupyWireSlot(instance:NestFastifyApplication,fixtures:Fixture[]){
+  assert.equal(process.env.OCPP_MAX_CONCURRENT_CHARGERS,'2');
+  const base=await instance.getUrl();
+  const timings=[];
+  for(const [first,second] of [[fixtures[0]!,fixtures[1]!],[fixtures[3]!,fixtures[2]!]]){
+    const sent=await fetchCommand(base,first,'start',{connectorId:first.connector,
+      idempotencyKey:randomUUID()},startAction(first));
+    const readBeforeCommit=await owner.query('SELECT status FROM charger_commands WHERE id=$1',[sent.commandId]);
+    assert.equal(readBeforeCommit.rows[0]?.status,'SENDING');
+    const lock=new pg.Client({connectionString:ownerUrl.toString()});
+    await lock.connect();
+    let offered:ReturnType<typeof fetchCommand>|undefined;
+    try {
+      await lock.query('BEGIN');
+      await lock.query('SELECT id FROM charger_commands WHERE id=$1 FOR UPDATE',[sent.commandId]);
+      const began=performance.now();
+      accepted(first,sent.frame);
+      offered=fetchCommand(base,second,'start',{connectorId:second.connector,
+        idempotencyKey:randomUUID()},startAction(second));
+      const next=await Promise.race([offered,wait(1_800).then(()=>{
+        throw new Error('Second Start could not dispatch while first ACK was locked');
+      })]);
+      const elapsedMs=performance.now()-began;
+      const stillPending=await owner.query('SELECT status FROM charger_commands WHERE id=$1',[sent.commandId]);
+      assert.equal(stillPending.rows[0]?.status,'SENDING');
+      accepted(second,next.frame);
+      await commandUntil(next.commandId,row=>row.status==='ACKNOWLEDGED');
+      timings.push({protocol:first.version,nextProtocol:second.version,elapsedMs});
+    } finally {
+      await lock.query('ROLLBACK');
+      await lock.end();
+      await offered?.catch(()=>{});
+    }
+    await commandUntil(sent.commandId,row=>row.status==='ACKNOWLEDGED');
+  }
+  console.log(JSON.stringify({scenario:'wire slot released before durable ACK',result:'PASS',timings}));
+}
+
 async function verifyInboundBoundary(instance:NestFastifyApplication,fixtures:Fixture[]){
   const base=await instance.getUrl();
   const lock=new pg.Client({connectionString:ownerUrl.toString()});
@@ -1129,6 +1167,7 @@ try{
   if(activeCrash)await verifyActiveCrash(base,port!,fixtures);
   else if(crashTest)await verifyWorkerCrash(base,port!,fixtures);
   else if(safetyScenario==='pressure')await verifyStopPressure(app!,fixtures);
+  else if(safetyScenario==='ack')await verifyAckPersistenceDoesNotOccupyWireSlot(app!,fixtures);
   else if(safetyScenario==='inbound')await verifyInboundBoundary(app!,fixtures);
   else if(safetyScenario==='sse')await verifyStreamLifetime(app!,fixtures);
   else if(safetyScenario==='cancel')await verifyCancellationBoundary(app!,fixtures);

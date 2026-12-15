@@ -83,13 +83,24 @@ export function decryptToken(envelope: EncryptionEnvelope, aad: string): string 
 @Injectable()
 export class OcppCommandOutbox {
   private readonly logger = new Logger(OcppCommandOutbox.name);
-  private readonly dispatchingDevices=new Map<string, boolean>();
+  private readonly dispatchingDevices=new Map<string, {stop:boolean;persistingResponse:boolean}>();
 
-  private normalSlots(): number {
-    // Reserve a CALL slot for a Stop on another device while ordinary
-    // chargers are waiting for their acknowledgements.
-    const normal = [...this.dispatchingDevices.values()].filter(stop => !stop).length;
-    return env.OCPP_MAX_CONCURRENT_CHARGERS - 1 - normal;
+  private dispatchCapacity() {
+    const limit=env.OCPP_MAX_CONCURRENT_CHARGERS;
+    let wire=0, ordinaryWire=0, ordinaryTotal=0;
+    for(const command of this.dispatchingDevices.values()){
+      if(!command.stop)ordinaryTotal++;
+      if(command.persistingResponse)continue;
+      wire++;
+      if(!command.stop)ordinaryWire++;
+    }
+    // Free the wire slot after a matched response. Keep the device owned
+    // until persistence finishes, and bound the combined work independently.
+    // Both budgets leave room for a Stop when ordinary work saturates them.
+    return {
+      total:Math.min(limit-wire,2*limit-this.dispatchingDevices.size),
+      ordinary:Math.min(limit-1-ordinaryWire,2*limit-1-ordinaryTotal),
+    };
   }
   constructor(private readonly prisma: PrismaService,
     private readonly gateway: OcppGatewayService) {}
@@ -264,12 +275,12 @@ export class OcppCommandOutbox {
     const localDeviceIds = this.gateway.readyLocalDeviceIds()
       .filter(id=>!this.dispatchingDevices.has(id));
     if (!localDeviceIds.length) return 0;
-    const available=env.OCPP_MAX_CONCURRENT_CHARGERS-this.dispatchingDevices.size;
+    const {total:available,ordinary}=this.dispatchCapacity();
     if (!waitForCompletion && available<=0) return 0;
     const devices=Prisma.join(localDeviceIds.map(id=>Prisma.sql`${id}::uuid`));
     const perDevice=waitForCompletion?Math.max(1,Math.ceil(limit/localDeviceIds.length)):1;
     const batchSize=waitForCompletion?limit:Math.min(limit,available);
-    const normalSlots=waitForCompletion?limit:this.normalSlots();
+    const normalSlots=waitForCompletion?limit:ordinary;
     const rows=await this.prisma.withPlatformTransaction(tx=>tx.$queryRaw<Array<{
       id:string;charging_device_id:string;protocol_version:string;command_type:string;
     }>>`WITH pending AS (
@@ -335,14 +346,18 @@ export class OcppCommandOutbox {
       if (total >= batchSize) break;
       const version = row.protocol_version as OcppVersion;
       const stop = row.command_type === 'REMOTE_STOP';
+      const capacity=this.dispatchCapacity();
       if ((version === '1.6J' || version === '2.0.1') &&
           !this.dispatchingDevices.has(row.charging_device_id) &&
-          this.dispatchingDevices.size<env.OCPP_MAX_CONCURRENT_CHARGERS &&
-          (stop || this.normalSlots()>0) &&
+          capacity.total>0 && (stop || capacity.ordinary>0) &&
           this.gateway.isLocalChargerReady(row.charging_device_id, version)) {
-        this.dispatchingDevices.set(row.charging_device_id, stop);
+        const slot={stop,persistingResponse:false};
+        this.dispatchingDevices.set(row.charging_device_id, slot);
         let progressed = false;
-        const dispatch=withDatabaseWorkload(stop?'stop':'dispatch', () => this.dispatch(row.id))
+        const dispatch=withDatabaseWorkload(stop?'stop':'dispatch', () => this.dispatch(row.id,()=>{
+          slot.persistingResponse=true;
+          if(!waitForCompletion)onCapacityReleased?.();
+        }))
           .then(result => { progressed = result; }).finally(() => {
             this.dispatchingDevices.delete(row.charging_device_id);
             // An empty claim or temporary DB failure gets the polling fallback.
@@ -364,7 +379,7 @@ export class OcppCommandOutbox {
    * Claims a command *before* the network write. A crash between claim and
    * response leaves it in SENDING until reconcileExpired(), never auto-resends.
    */
-  async dispatch(commandId: string): Promise<boolean> {
+  async dispatch(commandId: string, responseReceived?:()=>void): Promise<boolean> {
     const claim = await this.prisma.withPlatformTransaction(async (tx) => {
       const [row] = await tx.$queryRaw<Array<Prisma.ChargerCommandGetPayload<object>>>`
         SELECT * FROM charger_commands WHERE id = ${commandId}::uuid FOR UPDATE`;
@@ -485,7 +500,7 @@ export class OcppCommandOutbox {
       return {reservation:false,row} as const;
     });
     if (!claim) return false;
-    if (claim.reservation) return this.dispatchReservation(commandId);
+    if (claim.reservation) return this.dispatchReservation(commandId,responseReceived);
     const command=claim.row;
     const claimCommittedAtMs=Date.now();
     const payload = command.command_payload as PreparedCommand;
@@ -521,6 +536,7 @@ export class OcppCommandOutbox {
         {commandId:command.id,sessionId:command.charging_session_id??undefined,
           requestedAtMs:command.requested_at.getTime(),claimCommittedAtMs,
           dispatchDeadlineMs:deadline});
+      responseReceived?.();
       const accepted = result.status === 'Accepted';
       await this.prisma.withPlatformTransaction(async (tx) => {
         await tx.chargerCommand.updateMany({where:{id:command.id,status:'SENDING'},data:{
@@ -565,7 +581,7 @@ export class OcppCommandOutbox {
    * ReserveNow is sent only close to booking start; future bookings must never
    * block a physical EVSE days in advance. Unknown outcomes never confirm.
    */
-  private async dispatchReservation(commandId:string):Promise<boolean>{
+  private async dispatchReservation(commandId:string,responseReceived?:()=>void):Promise<boolean>{
     const row=await this.prisma.withPlatformTransaction(tx=>tx.chargerCommand.findUnique({
       where:{id:commandId},select:{id:true,charging_device_id:true,organization_id:true,
         command_type:true,command_payload:true,protocol_version:true,status:true,
@@ -632,6 +648,7 @@ export class OcppCommandOutbox {
       gatewayInvoked=true;
       const result=await this.gateway.sendCommand(row.charging_device_id,version,
         payload.action,wire,dispatchTimeout,{commandId});
+      responseReceived?.();
       const accepted=result.status==='Accepted';
       await this.prisma.withPlatformTransaction(async tx=>{
         await tx.$queryRaw`SELECT id FROM reservations WHERE id=${payload.reservationId}::uuid FOR UPDATE`;

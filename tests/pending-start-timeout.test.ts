@@ -67,7 +67,7 @@ test('recovery ordering does not hide a newer eligible candidate behind 40 stale
   assert.match(source,/d\.vendor_configuration->'ocppConnectionTimeout'/);
 });
 
-test('pending-start recovery failure leaves existing worker operations running',async()=>{
+test('independent recovery failures leave subsequent work and heartbeat running',async()=>{
   const called:string[]=[];
   const step=(name:string)=>async()=>{called.push(name);return 0;};
   const worker=new OcppCommandWorker(
@@ -77,20 +77,21 @@ test('pending-start recovery failure leaves existing worker operations running',
       recoverNeverSent:step('sessions.unsent'),scan:step('sessions.scan'),
       recoverMissingMeters:step('meters.reconcile'),
       resolveCompletedStopAlerts:step('stops.resolveAlerts')} as never,
-    {recoverMissing:step('invoices.recover')} as never,
-    {snapshot:async()=>({unknownCommands:0,expiredGatewayLeases:0,
+    {recoverMissing:async()=>{called.push('invoices.recover');throw new Error('invoice fixture');}} as never,
+    {snapshot:async()=>{called.push('worker.heartbeat');return {unknownCommands:0,expiredGatewayLeases:0,
       reconciliationBacklog:0,stalledChargingSessions:0,
-      completedUnbilledMeterSessions:0,completedUninvoicedSessions:0})} as never,
+      completedUnbilledMeterSessions:0,completedUninvoicedSessions:0};}} as never,
     {reapExpired:step('leases.reap')} as never,
     {reconcilePending201:step('gateway.reconcile')} as never,
-    {reconcile:step('reservations.reconcile'),remind:step('reservations.remind')} as never,
+    {reconcile:async()=>{called.push('reservations.reconcile');throw new Error('reservation fixture');},
+      remind:step('reservations.remind')} as never,
     {recoverTimedOut:async()=>{called.push('pending.recover');
       throw new Error('fixture failure');}} as never);
   await worker.tick();
   assert.deepEqual(called,['commands.dispatch','leases.reap','commands.reconcile','sessions.rejected',
     'sessions.unsent','pending.recover','sessions.scan',
     'meters.reconcile','gateway.reconcile','invoices.recover',
-    'reservations.reconcile','reservations.remind','stops.resolveAlerts']);
+    'reservations.reconcile','stops.resolveAlerts','worker.heartbeat']);
   await worker.onModuleDestroy();
 });
 

@@ -158,6 +158,40 @@ test('Stop can dispatch in its reserved slot while all general CALL slots await 
   }finally{for(const pending of inflight.values())pending.resolve(false);}
 });
 
+test('response persistence frees a CALL slot within a bounded per-device budget',async()=>{
+  const devices=Array.from({length:12},(_,index)=>`charger-${index}`);
+  let eligible=devices.slice(0,11).map(device=>({id:device,charging_device_id:device,
+    protocol_version:'1.6J',command_type:'REMOTE_START'}));
+  const gateway={readyLocalDeviceIds:()=>devices,isLocalChargerReady:()=>true};
+  const prisma={withPlatformTransaction:async(work:(tx:unknown)=>unknown)=>
+    work({$queryRaw:async()=>eligible})};
+  const outbox=new OcppCommandOutbox(prisma as never,gateway as never);
+  const pending=new Map<string,{respond:()=>void;finish:(value:boolean)=>void}>();
+  outbox.dispatch=async (device,respond)=>{
+    assert(!pending.has(device),'Device was dispatched again before ACK persistence');
+    const completion=Promise.withResolvers<boolean>();
+    pending.set(device,{respond:respond!,finish:completion.resolve});
+    return completion.promise;
+  };
+  let wakes=0;
+  const drain=()=>outbox.drainLocalPending(16,false,()=>wakes++);
+  try {
+    assert.equal(await drain(),4);
+    for(const slot of [...pending.values()])slot.respond();
+    assert.equal(wakes,4);
+    assert.equal(await drain(),4);
+    for(const slot of [...pending.values()].slice(4))slot.respond();
+    assert.equal(await drain(),1);
+    pending.get(devices[8]!)!.respond();
+    assert.equal(await drain(),0,'Ordinary ACK persistence filled its total budget');
+    eligible=[...eligible,{id:devices[11]!,charging_device_id:devices[11]!,
+      protocol_version:'2.0.1',command_type:'REMOTE_STOP'}];
+    assert.equal(await drain(),1);
+    assert.equal(pending.size,10);
+    assert(pending.has(devices[11]!));
+  }finally{for(const slot of pending.values())slot.finish(false);}
+});
+
 test('ordinary work can use seven of ten permits while protocol, Stop and lease each retain one',async()=>{
   const admission=new DatabaseAdmission(10,1,40);
   const release=Promise.withResolvers<void>();

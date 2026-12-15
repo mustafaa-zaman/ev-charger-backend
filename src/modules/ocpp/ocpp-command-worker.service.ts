@@ -124,9 +124,21 @@ export class OcppCommandWorker implements OnModuleInit, OnModuleDestroy {
       await this.sessions.scan(40);
       await this.sessions.recoverMissingMeters(40);
       await this.gateway.reconcilePending201(40);
-      await this.invoices.recoverMissing(30);
-      await this.reservations.reconcile(40);
-      await this.reservations.remind(40);
+      // These phases do not share a transaction. An invoice/booking failure
+      // must not suppress the remaining work or the worker heartbeat.
+      for (const [phase,run] of [
+        ['invoice recovery',()=>this.invoices.recoverMissing(30)],
+        ['reservation maintenance',async()=>{
+          await this.reservations.reconcile(40);
+          await this.reservations.remind(40);
+        }],
+      ] as const) {
+        try { await run(); }
+        catch(error) {
+          this.logger.error({message:'OCPP maintenance phase failed',phase,
+            errorType:error instanceof Error?error.name:'UnknownError'});
+        }
+      }
       await this.sessions.resolveCompletedStopAlerts(40);
       if (Date.now() - this.lastMetricsAt >= 60_000) {
         const stats = await this.operations.snapshot();
