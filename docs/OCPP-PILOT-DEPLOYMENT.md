@@ -38,7 +38,8 @@ The gateway uses `ocpp_connection_leases` (schema migration
 `20261123003000_ocpp_connection_leases`). Each physical charger gets a
 durable, expiring ownership epoch. Two replicas cannot simultaneously claim
 the same live charger: a second WebSocket is rejected with close code 1013.
-A reconnect on the same owner increments the epoch and fences its old socket.
+Every acquired connection gets a new fencing epoch, even if the previous
+lease row was released or reaped.
 The owner renews every 10 seconds against a 30-second lease. Every charger
 message validates ownership; durable worker commands also verify the current
 lease immediately before sending. Expired owners are reaped without clearing

@@ -75,7 +75,8 @@ test('pending-start recovery failure leaves existing worker operations running',
       drainLocalPending:step('commands.dispatch')} as never,
     {reconcileRejected:step('sessions.rejected'),
       recoverNeverSent:step('sessions.unsent'),scan:step('sessions.scan'),
-      recoverMissingMeters:step('meters.reconcile')} as never,
+      recoverMissingMeters:step('meters.reconcile'),
+      resolveCompletedStopAlerts:step('stops.resolveAlerts')} as never,
     {recoverMissing:step('invoices.recover')} as never,
     {snapshot:async()=>({unknownCommands:0,expiredGatewayLeases:0,
       reconciliationBacklog:0,stalledChargingSessions:0,
@@ -89,6 +90,6 @@ test('pending-start recovery failure leaves existing worker operations running',
   assert.deepEqual(called,['leases.reap','commands.reconcile','sessions.rejected',
     'sessions.unsent','pending.recover','commands.dispatch','sessions.scan',
     'meters.reconcile','gateway.reconcile','invoices.recover',
-    'reservations.reconcile','reservations.remind']);
+    'reservations.reconcile','reservations.remind','stops.resolveAlerts']);
   await worker.onModuleDestroy();
 });

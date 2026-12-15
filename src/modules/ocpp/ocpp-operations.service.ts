@@ -1,5 +1,22 @@
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../../database/prisma.service.js';
+import type { Prisma } from '../../generated/prisma/client.js';
+
+export async function countOpenOcppCommands(tx:Prisma.TransactionClient) {
+  const [row]=await tx.$queryRaw<Array<{pending:bigint;unknown:bigint}>>`
+    SELECT count(*) FILTER (WHERE c.status='PENDING') AS pending,
+           count(*) FILTER (WHERE c.status='UNKNOWN') AS unknown
+    FROM charger_commands c
+    WHERE c.status IN ('PENDING','UNKNOWN')
+      AND NOT (c.status='UNKNOWN' AND c.command_type='REMOTE_STOP'
+        AND c.error_code IS NOT DISTINCT FROM 'EXPIRED_BEFORE_SEND'
+        AND c.sent_at IS NULL AND c.acknowledged_at IS NULL AND c.completed_at IS NULL
+        AND EXISTS (SELECT 1 FROM outbox_events r
+          WHERE r.aggregate_type='CHARGER_COMMAND' AND r.aggregate_id=c.id
+            AND r.event_type='CHARGING_RECONCILIATION_RESOLVED'
+            AND r.payload->>'reason'='EXPIRED_BEFORE_SEND'))`;
+  return {pendingCommands:Number(row?.pending??0n),unknownCommands:Number(row?.unknown??0n)};
+}
 
 export interface OcppOperationsSnapshot {
   activeGatewayLeases: number;
@@ -28,8 +45,7 @@ export class OcppOperationsService {
                  count(*) FILTER (WHERE expires_at <= now()) AS expired
           FROM ocpp_connection_leases
         `;
-      const commands=await tx.chargerCommand.groupBy({ by: ['status'],
-        where: { status: { in: ['UNKNOWN','PENDING'] } }, _count: { _all: true } });
+      const commands=await countOpenOcppCommands(tx);
       const reconciliations=await tx.$queryRaw<Array<{count:bigint;oldest:Date|null}>>`
         SELECT count(*) AS count,min(o.occurred_at) AS oldest
         FROM outbox_events o
@@ -52,13 +68,11 @@ export class OcppOperationsService {
       const uninvoiced=await tx.chargingSession.count({where:{
           status:'COMPLETED',invoices:{none:{}},
         }});
-      const toCount = (status: string) =>
-        commands.find(x => x.status === status)?._count._all ?? 0;
       return {
         activeGatewayLeases: Number(lease[0]?.active ?? 0n),
         expiredGatewayLeases: Number(lease[0]?.expired ?? 0n),
         connectedDevices: Number(lease[0]?.active ?? 0n),
-        unknownCommands: toCount('UNKNOWN'), pendingCommands: toCount('PENDING'),
+        ...commands,
         reconciliationBacklog: Number(reconciliations[0]?.count??0n),
         oldestReconciliationPendingAgeSeconds:reconciliations[0]?.oldest ?
           Math.max(0,Math.floor((Date.now()-reconciliations[0].oldest.getTime())/1000)) : null,

@@ -1,6 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../../database/prisma.service.js';
-import type { Prisma } from '../../generated/prisma/client.js';
+import { Prisma } from '../../generated/prisma/client.js';
 import { boundarySampleWithinEvent, boundarySamplesChronological,
   MAX_METER_CLOCK_SKEW_MS } from '../ocpp/transaction-evidence.js';
 import { persistedBoundaryMeasuredAt } from './persisted-boundary.js';
@@ -31,6 +31,57 @@ export class ChargingReconciliationService {
       event_type:'CHARGING_RECONCILIATION_RESOLVED',
       payload:{sessionId,alertId:alert.id,reason},occurred_at:new Date(),
     }});
+  }
+
+  private async resolveExpiredStopAlerts(tx:Prisma.TransactionClient,
+    commandIds:string[]):Promise<void>{
+    if (commandIds.length===0) return;
+    await tx.$executeRaw`
+      INSERT INTO outbox_events (id,aggregate_type,aggregate_id,event_type,payload,occurred_at)
+      SELECT gen_random_uuid(),a.aggregate_type,c.id,'CHARGING_RECONCILIATION_RESOLVED',
+        jsonb_build_object('sessionId',c.charging_session_id,'commandId',c.id,
+          'alertId',a.id,'reason','EXPIRED_BEFORE_SEND'),now()
+      FROM outbox_events a JOIN charger_commands c ON c.id=a.aggregate_id
+      WHERE c.id IN (${Prisma.join(commandIds.map(id=>Prisma.sql`${id}::uuid`))})
+        AND a.aggregate_type='CHARGER_COMMAND'
+        AND a.event_type='OCPP_COMMAND_RECONCILIATION_REQUIRED'
+        AND a.payload->>'reason'='EXPIRED_BEFORE_SEND'
+        AND NOT EXISTS (SELECT 1 FROM outbox_events r
+          WHERE r.aggregate_type=a.aggregate_type AND r.aggregate_id=a.aggregate_id
+            AND r.event_type='CHARGING_RECONCILIATION_RESOLVED'
+            AND r.payload->>'alertId'=a.id::text)`;
+  }
+
+  async resolveCompletedStopAlerts(limit=40):Promise<void>{
+    if (!Number.isInteger(limit) || limit<1 || limit>100)
+      throw new RangeError('Completed stop alert batch size must be 1-100');
+    await this.prisma.withPlatformTransaction(async tx=>{
+      // The existing evidence path owns physical completion. Settle the
+      // command warning only when its exact transaction has a recorded end.
+      const commands=await tx.$queryRaw<Array<{id:string}>>`
+        SELECT c.id FROM charger_commands c
+        JOIN charging_sessions s ON s.id=c.charging_session_id
+          AND s.organization_id=c.organization_id AND s.charging_device_id=c.charging_device_id
+        WHERE c.command_type='REMOTE_STOP' AND c.status='UNKNOWN'
+          AND c.error_code='EXPIRED_BEFORE_SEND' AND c.sent_at IS NULL
+          AND c.acknowledged_at IS NULL AND c.completed_at IS NULL
+          AND s.status='COMPLETED' AND s.stopped_at IS NOT NULL
+          AND c.command_payload->>'protocolTransactionId'=s.protocol_transaction_id
+          AND EXISTS (SELECT 1 FROM charging_session_events e
+            WHERE e.charging_session_id=s.id AND e.event_type='TRANSACTION_ENDED'
+              AND e.occurred_at=s.stopped_at
+              AND e.event_data->>'protocolTransactionId'=s.protocol_transaction_id)
+          AND EXISTS (SELECT 1 FROM outbox_events a
+            WHERE a.aggregate_type='CHARGER_COMMAND' AND a.aggregate_id=c.id
+              AND a.event_type='OCPP_COMMAND_RECONCILIATION_REQUIRED'
+              AND a.payload->>'reason'='EXPIRED_BEFORE_SEND'
+              AND NOT EXISTS (SELECT 1 FROM outbox_events r
+                WHERE r.aggregate_type=a.aggregate_type AND r.aggregate_id=a.aggregate_id
+                  AND r.event_type='CHARGING_RECONCILIATION_RESOLVED'
+                  AND r.payload->>'alertId'=a.id::text))
+        ORDER BY c.updated_at,c.id LIMIT ${limit} FOR UPDATE OF s SKIP LOCKED`;
+      await this.resolveExpiredStopAlerts(tx,commands.map(command=>command.id));
+    });
   }
 
   /**
@@ -239,19 +290,7 @@ export class ChargingReconciliationService {
         }});
         await this.resolveSessionAlert(tx,id,command.error_code,
           expiredBeforeSend?'COMMAND_OUTCOME_UNCONFIRMED':undefined);
-        if (expiredBeforeSend) {
-          const alerts=await tx.outboxEvent.findMany({where:{
-            aggregate_type:'CHARGER_COMMAND',aggregate_id:command.id,
-            event_type:'OCPP_COMMAND_RECONCILIATION_REQUIRED',
-            payload:{path:['reason'],equals:'EXPIRED_BEFORE_SEND'},
-          },select:{id:true}});
-          for (const alert of alerts) await tx.outboxEvent.create({data:{
-            aggregate_type:'CHARGER_COMMAND',aggregate_id:command.id,
-            event_type:'CHARGING_RECONCILIATION_RESOLVED',
-            payload:{sessionId:id,commandId:command.id,alertId:alert.id,reason:command.error_code},
-            occurred_at:now,
-          }});
-        }
+        if (expiredBeforeSend) await this.resolveExpiredStopAlerts(tx,[command.id]);
         return true;
       });
       if (didChange) changed++;
