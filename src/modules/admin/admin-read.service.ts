@@ -6,6 +6,7 @@ import { PrismaService } from '../../database/prisma.service.js';
 import type { AdminListQueryDto } from './admin.dto.js';
 import { organizationBillingSettings } from '../charging/billing-settings.js';
 import { effectiveReservationPolicy } from '../reservations/reservations.service.js';
+import { countOpenOcppCommands } from '../ocpp/ocpp-operations.service.js';
 
 type Tx = Prisma.TransactionClient;
 const page = (q: AdminListQueryDto) => ({ skip: (q.page - 1) * q.limit, take: q.limit });
@@ -220,8 +221,7 @@ export class AdminReadService {
                count(*) FILTER (WHERE expires_at <= now()) AS expired
         FROM ocpp_connection_leases
       `;
-      const pendingCommands=await tx.chargerCommand.count({where:{status:'PENDING'}});
-      const unknownCommands=await tx.chargerCommand.count({where:{status:'UNKNOWN'}});
+      const commands=await countOpenOcppCommands(tx);
       const backlog=await tx.$queryRaw<Array<{total:bigint}>>`
         SELECT count(*) AS total FROM outbox_events o
         WHERE o.event_type IN ('OCPP_COMMAND_RECONCILIATION_REQUIRED',
@@ -236,7 +236,7 @@ export class AdminReadService {
         status:{in:['CHARGING','STOP_REQUESTED']}}});
       return {activeGatewayLeases:Number(rows[0]?.active ?? 0n),
         expiredGatewayLeases:Number(rows[0]?.expired ?? 0n),
-        pendingCommands,unknownCommands,reconciliationBacklog,activeSessions,
+        ...commands,reconciliationBacklog,activeSessions,
         sampledAt:new Date().toISOString()};
     });
   }

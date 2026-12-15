@@ -75,7 +75,8 @@ test('pending-start recovery failure leaves existing worker operations running',
       drainLocalPending:step('commands.dispatch')} as never,
     {reconcileRejected:step('sessions.rejected'),
       recoverNeverSent:step('sessions.unsent'),scan:step('sessions.scan'),
-      recoverMissingMeters:step('meters.reconcile')} as never,
+      recoverMissingMeters:step('meters.reconcile'),
+      resolveCompletedStopAlerts:step('stops.resolveAlerts')} as never,
     {recoverMissing:step('invoices.recover')} as never,
     {snapshot:async()=>({unknownCommands:0,expiredGatewayLeases:0,
       reconciliationBacklog:0,stalledChargingSessions:0,
@@ -86,9 +87,28 @@ test('pending-start recovery failure leaves existing worker operations running',
     {recoverTimedOut:async()=>{called.push('pending.recover');
       throw new Error('fixture failure');}} as never);
   await worker.tick();
-  assert.deepEqual(called,['leases.reap','commands.reconcile','sessions.rejected',
-    'sessions.unsent','pending.recover','commands.dispatch','sessions.scan',
+  assert.deepEqual(called,['commands.dispatch','leases.reap','commands.reconcile','sessions.rejected',
+    'sessions.unsent','pending.recover','sessions.scan',
     'meters.reconcile','gateway.reconcile','invoices.recover',
-    'reservations.reconcile','reservations.remind']);
+    'reservations.reconcile','reservations.remind','stops.resolveAlerts']);
   await worker.onModuleDestroy();
+});
+
+test('an active maintenance pass cannot block the next dispatch scan',async()=>{
+  let release!:()=>void;
+  const hold=new Promise<void>(resolve=>{release=resolve;});
+  let scans=0;
+  const worker=new OcppCommandWorker({
+    drainLocalPending:async(_limit:number,wait:boolean)=>{assert.equal(wait,false);scans++;},
+  } as never,{} as never,{} as never,{} as never,{
+    reapExpired:async()=>{await hold;throw new Error('fixture maintenance failure');},
+  } as never,{} as never,{} as never,{} as never);
+  try{
+    const active=assert.rejects(worker.tick(),/fixture maintenance failure/);
+    await new Promise(resolve=>setImmediate(resolve));
+    await worker.tick();
+    assert.equal(scans,2);
+    release();
+    await active;
+  } finally { release(); await worker.onModuleDestroy(); }
 });

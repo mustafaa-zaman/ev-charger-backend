@@ -19,25 +19,32 @@ export class OcppConnectionLeaseService {
 
   async acquire(deviceId: string): Promise<bigint | null> {
     const rows = await this.prisma.withPlatformTransaction(async (tx) => {
+      // Serialize generation allocation per device. A PostgreSQL transaction
+      // ID does not reset when a released or reaped lease row is reinserted.
+      await tx.$queryRaw`SELECT 1 FROM (SELECT pg_advisory_xact_lock(
+        hashtextextended(${'ocpp-lease:'+deviceId},0))) AS locked`;
       // Ownership and the device projection change atomically. An unexpired
       // connection on another node is never displaced on a second upgrade.
       const acquired = await tx.$queryRaw<Array<{ epoch: bigint }>>`
         INSERT INTO ocpp_connection_leases
           (charging_device_id, owner_id, epoch, expires_at)
-        VALUES (${deviceId}::uuid, ${this.ownerId}::uuid, 1, now() + interval '30 seconds')
+        VALUES (${deviceId}::uuid, ${this.ownerId}::uuid, txid_current(),
+          clock_timestamp() + interval '30 seconds')
         ON CONFLICT (charging_device_id) DO UPDATE
         SET owner_id = EXCLUDED.owner_id,
-            epoch = ocpp_connection_leases.epoch + 1,
-            expires_at = EXCLUDED.expires_at, updated_at = now()
-        WHERE ocpp_connection_leases.expires_at < now()
+            epoch = EXCLUDED.epoch,
+            expires_at = clock_timestamp() + interval '30 seconds',
+            updated_at = clock_timestamp()
+        WHERE ocpp_connection_leases.expires_at <= clock_timestamp()
            OR ocpp_connection_leases.owner_id = EXCLUDED.owner_id
         RETURNING epoch
       `;
       if (acquired.length) {
-        await tx.chargingDevice.update({
-          where: { id: deviceId },
-          data: { connection_status: 'CONNECTED', last_connected_at: new Date() },
-        });
+        await tx.$executeRaw`
+          UPDATE charging_devices SET connection_status='CONNECTED',
+            last_connected_at=clock_timestamp(),updated_at=clock_timestamp(),
+            vendor_configuration=vendor_configuration-'ocppConnectionTimeout'
+          WHERE id=${deviceId}::uuid`;
       }
       return acquired;
     });
@@ -67,7 +74,7 @@ export class OcppConnectionLeaseService {
           WHERE charging_device_id = ${deviceId}::uuid
             AND owner_id = ${this.ownerId}::uuid
             AND epoch = ${epoch}
-            AND expires_at > now()
+            AND expires_at > clock_timestamp()
         ) AS valid
       `);
     return rows[0]?.valid === true && this.held.get(deviceId) === epoch;
@@ -77,15 +84,23 @@ export class OcppConnectionLeaseService {
     if (this.held.get(deviceId) !== epoch) return false;
     const rows = await this.prisma.withPlatformTransaction((tx) =>
       tx.$queryRaw<Array<{ epoch: bigint }>>`
-        UPDATE ocpp_connection_leases
-           SET expires_at = now() + interval '30 seconds', updated_at = now()
-         WHERE charging_device_id = ${deviceId}::uuid
-           AND owner_id = ${this.ownerId}::uuid
-           AND epoch = ${epoch} AND expires_at > now()
-        RETURNING epoch
+        WITH owned AS MATERIALIZED (
+          SELECT charging_device_id, expires_at FROM ocpp_connection_leases
+          WHERE charging_device_id = ${deviceId}::uuid
+            AND owner_id = ${this.ownerId}::uuid AND epoch = ${epoch}
+          FOR UPDATE
+        )
+        UPDATE ocpp_connection_leases l
+           SET expires_at = clock_timestamp() + interval '30 seconds',
+               updated_at = clock_timestamp()
+          FROM owned
+         WHERE l.charging_device_id = owned.charging_device_id
+           AND l.owner_id = ${this.ownerId}::uuid AND l.epoch = ${epoch}
+           AND owned.expires_at > clock_timestamp()
+        RETURNING l.epoch
       `);
     if (rows.length === 0 && this.held.get(deviceId) === epoch) this.held.delete(deviceId);
-    return rows.length === 1;
+    return rows.length === 1 && this.held.get(deviceId) === epoch;
   }
 
   async release(deviceId: string, epoch: bigint): Promise<boolean> {
@@ -116,23 +131,27 @@ export class OcppConnectionLeaseService {
     if (!Number.isInteger(limit) || limit < 1 || limit > 200) {
       throw new RangeError('Lease cleanup batch size must be 1-200');
     }
-    return this.prisma.withPlatformTransaction(async tx => {
-      const stale = await tx.$queryRaw<Array<{ charging_device_id: string }>>`
-        SELECT charging_device_id FROM ocpp_connection_leases
+    const stale = await this.prisma.withPlatformTransaction(async tx => {
+      const expired = await tx.$queryRaw<Array<{
+        charging_device_id: string; owner_id: string; epoch: bigint
+      }>>`
+        SELECT charging_device_id, owner_id, epoch FROM ocpp_connection_leases
         WHERE expires_at <= now() ORDER BY expires_at
         FOR UPDATE SKIP LOCKED LIMIT ${limit}
       `;
-      if (!stale.length) return 0;
-      for (const {charging_device_id: id} of stale) {
+      for (const {charging_device_id: id} of expired) {
         await tx.$executeRaw`DELETE FROM ocpp_connection_leases
           WHERE charging_device_id = ${id}::uuid AND expires_at <= now()`;
         await tx.chargingDevice.update({
           where: { id }, data: { connection_status: 'DISCONNECTED' },
         });
-        this.held.delete(id);
       }
-      return stale.length;
+      return expired;
     });
+    for (const {charging_device_id:id,owner_id,epoch} of stale) {
+      if (owner_id===this.ownerId && this.held.get(id)===epoch) this.held.delete(id);
+    }
+    return stale.length;
   }
 
   ttlSeconds(): number { return LEASE_SECONDS; }

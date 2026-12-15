@@ -261,6 +261,14 @@ export class ChargingService {
     });
   }
   private async liveSnapshot(userId: string, id: string) {
+    // Connector discovery RLS can hide a private or suspended station.
+    // Read configuration through the owner-scoped metadata query and keep
+    // the session and meter readings under the customer's normal RLS.
+    const metadata=await this.prisma.withPlatformTransaction(tx=>tx.chargingSession.findFirst({
+      where:{id,user_id:userId},select:{connector_id:true,connector:{select:{power_type:true}},
+        session_tariff_snapshots:{take:1,select:{tariff_id:true,currency:true,snapshot:true}}},
+    }));
+    if (!metadata) throw new ApiException('CHARGING_SESSION_NOT_FOUND', 'Charging session not found', 404);
     const owned=await this.prisma.withRlsContext({ userId }, async (tx) => {
       const row = await tx.chargingSession.findFirst({ where: { id, user_id: userId },
         select:{...sessionSelect,start_meter_wh:true} });
@@ -270,21 +278,23 @@ export class ChargingService {
         select: { id: true, measured_at: true, measurand: true, value: true, unit: true,
           source_protocol: true }, orderBy: [{ measured_at: 'desc' }, { id: 'desc' }] });
       const electricalSelect={measured_at:true,value:true} as const;
+      const singlePhase=metadata.connector_id===row.connector_id&&metadata.connector.power_type==='AC_1_PHASE';
+      const electricalWindow={gte:row.started_at??row.created_at,lte:row.stopped_at??new Date()};
       const power=await tx.meterValue.findFirst({where:{charging_session_id:id,
-        measurand:'Power.Active.Import',unit:'W',phase:null,value:{gte:0}},
+        measurand:'Power.Active.Import',unit:'W',phase:null,value:{gte:0},measured_at:electricalWindow},
         select:electricalSelect,orderBy:[{measured_at:'desc'},{id:'desc'}]});
       const voltage=await tx.meterValue.findFirst({where:{charging_session_id:id,
-        measurand:'Voltage',unit:'V',phase:null,value:{gte:0}},
+        measurand:'Voltage',unit:'V',value:{gte:0},measured_at:electricalWindow,
+        OR:[{phase:null},...(singlePhase?[{phase:'L1'},{phase:'L1-N'}]:[])]},
         select:electricalSelect,orderBy:[{measured_at:'desc'},{id:'desc'}]});
       const current=await tx.meterValue.findFirst({where:{charging_session_id:id,
-        measurand:'Current.Import',unit:'A',phase:null,value:{gte:0}},
+        measurand:'Current.Import',unit:'A',value:{gte:0},measured_at:electricalWindow,
+        OR:[{phase:null},...(singlePhase?[{phase:'L1'}]:[])]},
         select:electricalSelect,orderBy:[{measured_at:'desc'},{id:'desc'}]});
       return {row,meter,power,voltage,current};
     });
     const progress=await this.progress(userId,owned.row.status==='START_REQUESTED'?[id]:[]);
-    const tariff=await this.prisma.withPlatformTransaction(tx=>
-      tx.sessionTariffSnapshot.findUnique({where:{charging_session_id:id},
-        select:{tariff_id:true,currency:true,snapshot:true}}));
+    const tariff=metadata.session_tariff_snapshots[0];
     const {row,meter,power,voltage,current}=owned;
     const now=new Date();
     const duration=row.duration_seconds??(row.started_at ?
@@ -304,6 +314,10 @@ export class ChargingService {
         energyWh:new Prisma.Decimal(energyWh.toString()),durationSeconds:duration,
         components}).grandTotal;}catch{ /* Invalid snapshots never become displayed estimates. */ }
     }
+    // Use the oldest included sample so one fresh reading cannot make the
+    // other electrical values appear newer than their actual measurements.
+    const electricalTimestamp=[power?.measured_at,voltage?.measured_at,current?.measured_at]
+      .filter((value):value is Date=>value!==undefined).sort((a,b)=>a.getTime()-b.getTime())[0]??null;
     return { session: session(row,progress.get(row.id)), latestMeter: meter ? { id: meter.id,
         measuredAt: meter.measured_at, measurand: meter.measurand,
         value: meter.value.toString(), unit: meter.unit,
@@ -319,8 +333,7 @@ export class ChargingService {
         powerKw:power?power.value.div(1000).toFixed(6):null,
         voltageV:voltage?.value.toFixed(6)??null,
         currentA:current?.value.toFixed(6)??null,
-        electricalTelemetryTimestamp:[power?.measured_at,voltage?.measured_at,current?.measured_at]
-          .filter((value):value is Date=>value!==undefined).sort((a,b)=>b.getTime()-a.getTime())[0]??null,
+        electricalTelemetryTimestamp:electricalTimestamp,
         supportedTelemetry:[
           register!==null&&register!==undefined?'Energy.Active.Import.Register':null,
           power?'Power.Active.Import':null, voltage?'Voltage':null, current?'Current.Import':null,

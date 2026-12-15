@@ -73,7 +73,7 @@ await owner.query(`INSERT INTO charging_sessions(id,organization_id,user_id,stat
   VALUES ($1,$2,$3,$4,$5,$6,$7,'COMPLETED','APP',now()-interval '1 hour',now()-interval '30 minutes',1.250000,1800,now()-interval '30 minutes')`,
   [completedSession,org,u1,near,d1,e1,c1]);
 await owner.query(`INSERT INTO charging_sessions(id,organization_id,user_id,station_id,charging_device_id,evse_id,connector_id,status,start_source,started_at,start_meter_wh)
-  VALUES ($1,$2,$3,$4,$5,$6,$7,'CHARGING','APP',now()-interval '2 minutes',0)`,
+  VALUES ($1,$2,$3,$4,$5,$6,$7,'CHARGING','APP',now()-interval '3 minutes',0)`,
   [liveSession,org,u1,near,d1,e1,c1]);
 await owner.query(`INSERT INTO meter_values(id,organization_id,charging_session_id,charging_device_id,station_id,evse_id,connector_id,measured_at,measurand,value,unit,source_protocol)
   VALUES ($1,$2,$3,$4,$5,$6,$7,now()-interval '30 minutes','ENERGY_ACTIVE_IMPORT_REGISTER',1250,'WH','SIMULATOR')`,
@@ -81,10 +81,10 @@ await owner.query(`INSERT INTO meter_values(id,organization_id,charging_session_
 await owner.query(`INSERT INTO meter_values(id,organization_id,charging_session_id,charging_device_id,station_id,evse_id,connector_id,measured_at,measurand,value,unit,source_protocol)
   VALUES ($1,$2,$3,$4,$5,$6,$7,now()-interval '1 minute','ENERGY_ACTIVE_IMPORT_REGISTER',100,'WH','SIMULATOR')`,
   [liveMeter,org,liveSession,d1,near,e1,c1]);
-await owner.query(`INSERT INTO meter_values(id,organization_id,charging_session_id,charging_device_id,station_id,evse_id,connector_id,measured_at,measurand,value,unit,source_protocol)
-  VALUES ($1,$2,$3,$4,$5,$6,$7,now()-interval '2 minutes 30 seconds','Power.Active.Import',7200,'W','OCPP_1_6J'),
-    ($8,$2,$3,$4,$5,$6,$7,now()-interval '2 minutes 29 seconds','Voltage',230,'V','OCPP_1_6J'),
-    ($9,$2,$3,$4,$5,$6,$7,now()-interval '2 minutes 28 seconds','Current.Import',31.304347,'A','OCPP_1_6J')`,
+await owner.query(`INSERT INTO meter_values(id,organization_id,charging_session_id,charging_device_id,station_id,evse_id,connector_id,measured_at,measurand,value,unit,source_protocol,phase)
+  VALUES ($1,$2,$3,$4,$5,$6,$7,now()-interval '2 minutes 30 seconds','Power.Active.Import',7200,'W','OCPP_1_6J',NULL),
+    ($8,$2,$3,$4,$5,$6,$7,now()-interval '2 minutes 29 seconds','Voltage',230,'V','OCPP_1_6J','L1'),
+    ($9,$2,$3,$4,$5,$6,$7,now()-interval '2 minutes 28 seconds','Current.Import',31.304347,'A','OCPP_1_6J','L1')`,
   [livePower,org,liveSession,d1,near,e1,c1,liveVoltage,liveCurrent]);
 await owner.query(`INSERT INTO meter_values(id,organization_id,charging_session_id,charging_device_id,station_id,evse_id,connector_id,measured_at,measurand,value,unit,source_protocol)
   SELECT gen_random_uuid(),$1,$2,$3,$4,$5,$6,
@@ -1916,6 +1916,17 @@ try {
   assert.ok(openApi.paths['/api/v1/admin/reports/revenue']?.get);
   await owner.query('DELETE FROM user_platform_roles WHERE user_id=$1 AND role_id=$2',[admin,platformRole]);
   assert.equal((await call('GET','/admin/stats',undefined,adminToken)).statusCode,403);
+  await owner.query("UPDATE connectors SET power_type='AC_3_PHASE' WHERE id=$1",[c1]);
+  const threePhase=await call('GET',`/charging/sessions/${liveSession}`,undefined,t1);
+  assert.equal(threePhase.statusCode,200,threePhase.body);
+  assert.equal(threePhase.json().data.metrics.voltageV,null);
+  assert.equal(threePhase.json().data.metrics.currentA,null);
+  await owner.query("UPDATE connectors SET power_type='AC_1_PHASE' WHERE id=$1",[c1]);
+  await owner.query('UPDATE stations SET is_public=false WHERE id=$1',[near]);
+  const privateSession=await call('GET',`/charging/sessions/${liveSession}`,undefined,t1);
+  assert.equal(privateSession.statusCode,200,privateSession.body);
+  assert.equal(privateSession.json().data.metrics.voltageV,'230.000000');
+  await owner.query('UPDATE stations SET is_public=true WHERE id=$1',[near]);
   await app.listen(0, '127.0.0.1');
   const liveUrl = await app.getUrl();
   const liveAbort = new AbortController();
@@ -1950,7 +1961,7 @@ try {
     const metrics=(initial as unknown as {metrics:{consumedEnergyKwh:string;
       elapsedDurationSeconds:string;estimatedCost:string;currency:string;
       tariff:{id:string};meterTimestamp:string;powerKw:string;voltageV:string;
-      currentA:string;supportedTelemetry:string[]}}).metrics;
+      currentA:string;electricalTelemetryTimestamp:string;supportedTelemetry:string[]}}).metrics;
     assert.equal(metrics.consumedEnergyKwh,'0.100000');
     assert.ok(Number(metrics.elapsedDurationSeconds)>=120);
     assert.equal(metrics.estimatedCost,'0.712346');
@@ -1964,6 +1975,9 @@ try {
       ORDER BY measured_at DESC,id DESC LIMIT 1`,[liveSession])).rows[0].measured_at;
     assert.equal(new Date(metrics.meterTimestamp).getTime(),
       new Date(energyEvidence).getTime());
+    const firstElectrical=(await owner.query('SELECT measured_at FROM meter_values WHERE id=$1',
+      [liveVoltage])).rows[0].measured_at;
+    assert.equal(new Date(metrics.electricalTelemetryTimestamp).getTime(),firstElectrical.getTime());
     assert.deepEqual(metrics.supportedTelemetry,['Energy.Active.Import.Register',
       'Power.Active.Import','Voltage','Current.Import']);
     const detail=await call('GET',`/charging/sessions/${liveSession}`,undefined,t1);
@@ -1978,7 +1992,7 @@ try {
     await owner.query(`INSERT INTO meter_values(id,organization_id,charging_session_id,
       charging_device_id,station_id,evse_id,connector_id,measured_at,measurand,
       value,unit,source_protocol)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,now()+interval '1 second',
+      VALUES ($1,$2,$3,$4,$5,$6,$7,now(),
         'Power.Active.Import',8100,'W','OCPP_1_6J')`,
     [id(),org,liveSession,d1,near,e1,c1]);
     assert.equal((await nextLiveEvent()).latestMeter?.value,'1300');

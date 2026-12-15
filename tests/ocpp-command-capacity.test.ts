@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
+import { EventEmitter, once } from 'node:events';
 import { test } from 'node:test';
 import WebSocket from 'ws';
 import { OcppSchemaValidator } from '../src/modules/ocpp/schema-validator.js';
 import { OcppCommandRouter, OcppCommandNotSentError, OcppCommandUnavailableError } from
   '../src/modules/ocpp/ocpp-command-router.js';
 import { OcppGatewayService } from '../src/modules/ocpp/ocpp-gateway.service.js';
+import { OcppCommandOutbox } from '../src/modules/ocpp/ocpp-command-outbox.service.js';
 import { diagnosticAction, diagnosticCode, diagnosticId, diagnosticPort,
   diagnosticUntrustedIdentity } from
   '../src/modules/ocpp/ocpp-diagnostics.js';
@@ -16,6 +18,97 @@ function fakeSocket(): WebSocket {
     close: () => {},
   } as unknown as WebSocket;
 }
+
+for(const version of ['1.6J','2.0.1'] as const){
+  test(`${version} valid traffic extends socket liveness without Heartbeat`,async t=>{
+    t.mock.timers.enable({apis:['setInterval','Date']});
+    let activityWrites=0;
+    const devices={connectionAuthorized:async()=>true,recordBoot:async()=>{},
+      recordStatus:async()=>{},recordProtocolActivity:async()=>{activityWrites++;return true;}};
+    const leases={acquire:async()=>1n,localEpoch:()=>1n,renew:async()=>true,release:async()=>true};
+    const gateway=new OcppGatewayService(devices as never,undefined as never,
+      undefined as never,leases as never,undefined as never,{bind(){},unbind(){}} as never);
+    const internal=gateway as unknown as {
+      connected(identity:Record<string,unknown>,socket:WebSocket):void;
+      discoverConnectionTimeout():Promise<boolean>;
+    };
+    internal.discoverConnectionTimeout=async()=>true;
+    const socket=new class extends EventEmitter {
+      readyState:number=WebSocket.OPEN;
+      closeReason?:string;
+      replyToPing=true;
+      pings=0;
+      send(raw:string){this.emit('reply',JSON.parse(raw));}
+      ping(nonce:Buffer){
+        this.pings++;
+        if(this.replyToPing)this.emit('pong',nonce);
+      }
+      close(code:number,reason:string){
+        this.readyState=WebSocket.CLOSED;
+        this.closeReason=reason;
+        this.emit('close',code);
+      }
+      terminate(){this.close(1006,'Terminated');}
+    }();
+    internal.connected({id:'charger',organizationId:'org',credentialId:'credential',
+      chargePointIdentity:'fixture',hadPriorConnection:false,version,
+      protocol:version==='1.6J'?'ocpp1.6':'ocpp2.0.1'},socket as unknown as WebSocket);
+    const exchange=async (id:string,action:string,payload:object)=>{
+      const reply=once(socket,'reply');
+      socket.emit('message',Buffer.from(JSON.stringify([2,id,action,payload])),false);
+      return (await reply)[0] as unknown[];
+    };
+    try {
+      const boot=version==='1.6J'?{chargePointVendor:'Fixture',chargePointModel:'Fixture'}:
+        {chargingStation:{vendorName:'Fixture',model:'Fixture'},reason:'PowerUp'};
+      assert.equal((await exchange('boot','BootNotification',boot))[0],3);
+      for(let i=0;i<4;i++)t.mock.timers.tick(45_000);
+      assert.equal(socket.readyState,WebSocket.OPEN);
+      assert.equal(socket.pings,4);
+      assert.equal(activityWrites,1,'Pong frames must not refresh protocol readiness');
+      const status=version==='1.6J'?{connectorId:1,errorCode:'NoError',status:'Available'}:
+        {evseId:1,connectorId:1,connectorStatus:'Available',timestamp:new Date().toISOString()};
+      assert.equal((await exchange('status','StatusNotification',status))[0],3);
+      assert.equal(activityWrites,2);
+      socket.replyToPing=false;
+      t.mock.timers.tick(45_000);
+      assert.equal((await exchange('invalid','StatusNotification',{}))[0],4);
+      assert.equal(activityWrites,2);
+      t.mock.timers.tick(30_000);
+      assert.equal(socket.closeReason,'Terminated');
+    } finally {
+      await gateway.onModuleDestroy();
+      t.mock.timers.reset();
+    }
+  });
+}
+
+test('worker scans keep using free charger slots while one response is pending',async()=>{
+  const devices=Array.from({length:6},(_,i)=>`charger-${i}`);
+  let rows=devices.map(device=>({id:device,charging_device_id:device,protocol_version:'1.6J'}));
+  const prisma={withPlatformTransaction:async(work:(tx:unknown)=>unknown)=>
+    work({$queryRaw:async()=>rows})};
+  const gateway={readyLocalDeviceIds:()=>devices,isLocalChargerReady:()=>true};
+  const outbox=new OcppCommandOutbox(prisma as never,gateway as never);
+  const inFlight=new Map<string,()=>void>();
+  const started:string[]=[];
+  outbox.dispatch=async id=>{
+    started.push(id);
+    await new Promise<void>(resolve=>inFlight.set(id,resolve));
+  };
+  try {
+    assert.equal(await outbox.drainLocalPending(16,false),4);
+    assert.equal(inFlight.size,4);
+    assert.equal(await outbox.drainLocalPending(16,false),0);
+    for(const device of devices.slice(1,4))inFlight.get(device)!();
+    await new Promise(resolve=>setImmediate(resolve));
+    rows=[rows[0]!,...rows.slice(4)];
+    assert.equal(await outbox.drainLocalPending(16,false),2);
+    assert.deepEqual(started,devices);
+  } finally {
+    for(const release of inFlight.values())release();
+  }
+});
 
 test('per-charger command flood is capped at 32 pending calls and cleans up on shutdown', async () => {
   const router = new OcppCommandRouter(new OcppSchemaValidator());
@@ -40,7 +133,9 @@ test('replacing a charger socket invalidates old pending commands and requires n
   router.connected('charger-b','1.6J',original);
   router.bootAccepted('charger-b',original);
   const pending=router.sendCommand('charger-b','1.6J','Reset',{type:'Soft'});
-  const failure=assert.rejects(pending,/replaced/i);
+  const failure=assert.rejects(pending,(error:unknown)=>
+    error instanceof OcppCommandUnavailableError &&
+    !(error instanceof OcppCommandNotSentError) && /replaced/i.test(error.message));
   router.connected('charger-b','1.6J',replacement);
   await failure;
   assert.equal(router.ready('charger-b','1.6J'),false);
@@ -303,7 +398,7 @@ test('outgoing command logs correlate safe command, session and OCPP message IDs
   router.connected('charger-id','1.6J',socket);
   router.bootAccepted('charger-id',socket);
   const pending=router.sendCommand('charger-id','1.6J','Reset',{type:'Soft'},5_000,
-    {commandId:'command-id',sessionId:'session-id'});
+    {commandId:'command-id',sessionId:'session-id',requestedAtMs:Date.now()-250});
   const messageId=JSON.parse(sent)[1] as string;
   assert.equal(router.receiveResponse('charger-id',socket,{type:'CALLRESULT',
     messageId,payload:{status:'Rejected'}}),true);
@@ -313,6 +408,7 @@ test('outgoing command logs correlate safe command, session and OCPP message IDs
   assert.equal(events[0]?.commandId,'command-id');
   assert.equal(events[0]?.sessionId,'session-id');
   assert.equal(events[0]?.ocppMessageId,messageId);
+  assert.ok(Number(events[0]?.dispatchLatencyMs)>=250);
   assert.equal(events[1]?.responseStatus,'Rejected');
   assert.equal(JSON.stringify(events).includes('Soft'),false);
   router.shutdown();

@@ -1,5 +1,6 @@
-import { createHash } from 'node:crypto';
-import { OcppCommandNotSentError, OcppCommandRouter, type OcppCommandTrace } from './ocpp-command-router.js';
+import { createHash, randomBytes } from 'node:crypto';
+import { OcppCommandNotSentError, OcppCommandPreconditionError, OcppCommandRouter,
+  type OcppCommandTrace } from './ocpp-command-router.js';
 import { diagnosticAction, diagnosticCode, diagnosticId, diagnosticPort,
   diagnosticUntrustedIdentity } from './ocpp-diagnostics.js';
 import type { Server as HttpServer, IncomingMessage } from 'node:http';
@@ -24,11 +25,18 @@ import { OcppLifecycleService, OcppLifecycleRejectedError,
 import { OcppConnectionLeaseService } from './ocpp-connection-lease.service.js';
 import { Ocpp201SequenceService, Ocpp201SequenceRejectedError } from './ocpp201-sequence.service.js';
 import { reportedConnectionTimeout } from './pending-start-timeout.js';
+import { StaleOcppConnectionError } from './device-lifecycle-lock.js';
 type UpgradeRequest = IncomingMessage & { ocppProtocol?: string };
 const MAX_FRAME_BYTES = 64 * 1024;
 const HEARTBEAT_INTERVAL_SECONDS = 60;
 const BOOT_TIMEOUT_MS = 30_000;
-const HEARTBEAT_TIMEOUT_MS = 3 * HEARTBEAT_INTERVAL_SECONDS * 1_000;
+const TRANSPORT_PING_INTERVAL_MS = 45_000;
+const TRANSPORT_PONG_TIMEOUT_MS = 30_000;
+const PROTOCOL_ACTIVITY_WRITE_INTERVAL_MS = 30_000;
+const RECONNECT_ACTIONS = new Set([
+  'Heartbeat', 'StatusNotification', 'Authorize', 'StartTransaction',
+  'StopTransaction', 'MeterValues', 'TransactionEvent',
+]);
 type AuthenticatedCharger = ChargerIdentity & {
   credentialId:string;chargePointIdentity:string;hadPriorConnection:boolean
 };
@@ -88,9 +96,11 @@ export class OcppGatewayService implements OnModuleDestroy {
     payload: Record<string, unknown>, timeoutMs?: number,
     trace?: OcppCommandTrace): Promise<Record<string, unknown>> {
     const credentialId=this.connectionCredentials.get(deviceId);
+    const connection=this.connections.get(deviceId);
+    const connectionEpoch=this.connectionEpochs.get(deviceId);
     const active=credentialId&&await this.devices.connectionAuthorized(deviceId,credentialId);
-    const recoveryAllowed=['RemoteStopTransaction','RequestStopTransaction',
-      'CancelReservation'].includes(action);
+    const stop=action==='RemoteStopTransaction'||action==='RequestStopTransaction';
+    const recoveryAllowed=stop||action==='CancelReservation';
     if(!active&&(!credentialId||!recoveryAllowed||
       !await this.devices.connectionAuthorized(deviceId,credentialId,true))) {
       this.logger.warn({message:'OCPP command rejected before dispatch',
@@ -116,11 +126,21 @@ export class OcppGatewayService implements OnModuleDestroy {
         (payload.idToken as {idToken:string}).idToken:undefined;
     const wireTokenHash=wireToken?createHash('sha256').update(wireToken).digest('hex'):undefined;
     const beforeSend=async()=>{
-      if(this.connectionCredentials.get(deviceId)!==credentialId || !credentialId ||
+      if(this.connections.get(deviceId)!==connection ||
+          this.connectionEpochs.get(deviceId)!==connectionEpoch ||
+          this.connectionCredentials.get(deviceId)!==credentialId || !credentialId ||
           !await this.devices.connectionAuthorized(deviceId,credentialId,recoveryAllowed))
         return false;
       const epoch=this.leases.localEpoch(deviceId);
       if(epoch===undefined || !await this.leases.valid(deviceId,epoch))return false;
+      if(stop){
+        if(epoch!==connectionEpoch || !trace?.commandId || !trace.sessionId ||
+            !await this.devices.markStopDispatch({
+              deviceId,version,credentialId,epoch,commandId:trace.commandId,
+              sessionId:trace.sessionId,action,transactionId:String(payload.transactionId),
+            }))throw new OcppCommandPreconditionError('Remote stop target changed before dispatch');
+        return true;
+      }
       return !newWork || this.devices.commandTargetHardwareReady(
         deviceId,version,action,trace?.commandId,{markDispatch:true,wireTokenHash});
     };
@@ -238,21 +258,57 @@ export class OcppGatewayService implements OnModuleDestroy {
     // retries after the lease has actually expired.
     let epoch: bigint | null = null;
     let booted = false;
+    let canResume = false;
+    let resumed = false;
+    let timeoutProbe:'pending'|'running'|'done'='pending';
+    const scheduleTimeoutProbe=(deferForPhysicalWork:boolean)=>{
+      if(timeoutProbe!=='pending')return;
+      timeoutProbe='running';
+      setTimeout(()=>{
+        void this.discoverConnectionTimeout(identity,ws,deferForPhysicalWork)
+          .then(attempted=>{timeoutProbe=attempted?'done':'pending';});
+      },0).unref();
+    };
     const connectedAt = Date.now();
-    let lastHeartbeatAt = connectedAt;
+    let lastTransportActivityAt = connectedAt;
+    let outstandingPing:{nonce:Buffer;sentAt:number}|undefined;
+    let lastActivityPersistedAt = -Infinity;
     const charger={chargerId:identity.id,chargePointIdentity:identity.chargePointIdentity};
+    const noteTransportActivity=()=>{
+      lastTransportActivityAt=Date.now();
+      outstandingPing=undefined;
+    };
+    const noteProtocolActivity=async(ownedEpoch:bigint,heartbeatRecorded=false)=>{
+      if(this.connections.get(identity.id)!==ws || ws.readyState!==WebSocket.OPEN)return;
+      noteTransportActivity();
+      const observedAt=lastTransportActivityAt;
+      if(heartbeatRecorded || (observedAt-lastActivityPersistedAt>=
+        PROTOCOL_ACTIVITY_WRITE_INTERVAL_MS &&
+        await this.devices.recordProtocolActivity(identity.id,ownedEpoch))){
+        lastActivityPersistedAt=observedAt;
+      }
+    };
+    ws.on('pong',(nonce:Buffer)=>{
+      if(this.connections.get(identity.id)===ws && ws.readyState===WebSocket.OPEN &&
+          outstandingPing?.nonce.equals(nonce))noteTransportActivity();
+    });
     const idleCheck = setInterval(() => {
       if (ws.readyState !== WebSocket.OPEN) return;
-      if (!booted && Date.now() - connectedAt > BOOT_TIMEOUT_MS) {
+      if (!booted && !canResume && Date.now() - connectedAt > BOOT_TIMEOUT_MS) {
         this.logger.warn({message:'OCPP BootNotification timeout',
           ...charger,errorCode:'BOOT_TIMEOUT'});
         ws.close(1008, 'Boot timeout');
+        return;
       }
-      else if (booted && Date.now() - lastHeartbeatAt > HEARTBEAT_TIMEOUT_MS) {
-        this.logger.warn({message:'OCPP heartbeat timeout',
-          ...charger,errorCode:'HEARTBEAT_TIMEOUT',
-          lastHeartbeatAt:new Date(lastHeartbeatAt).toISOString()});
-        ws.close(1008, 'Heartbeat timeout');
+      if(this.connections.get(identity.id)!==ws)return;
+      const now=Date.now();
+      if(outstandingPing && now-outstandingPing.sentAt>=TRANSPORT_PONG_TIMEOUT_MS){
+        this.logger.warn({message:'OCPP WebSocket keepalive timed out',...charger,
+          errorCode:'WEBSOCKET_PONG_TIMEOUT'});
+        ws.terminate();
+      }else if(!outstandingPing && now-lastTransportActivityAt>=TRANSPORT_PING_INTERVAL_MS){
+        outstandingPing={nonce:randomBytes(8),sentAt:now};
+        ws.ping(outstandingPing.nonce);
       }
     }, 15_000);
     idleCheck.unref();
@@ -266,6 +322,7 @@ export class OcppGatewayService implements OnModuleDestroy {
         return;
       }
       epoch = owned;
+      identity.connectionEpoch=owned;
       if(!await this.devices.connectionAuthorized(identity.id,identity.credentialId,true)){
         this.logger.warn({message:'OCPP charger credential became inactive',
           ...charger,errorCode:'CREDENTIAL_INACTIVE'});
@@ -273,6 +330,10 @@ export class OcppGatewayService implements OnModuleDestroy {
         ws.close(1008,'Credential no longer active');
         return;
       }
+      // A transport reconnect does not invalidate a previously accepted boot
+      // (OCPP-J 1.6 §5.4 and OCPP 2.0.1 Part 4 §5.3). Wait for a valid
+      // inbound CALL before permitting outbound traffic on the new socket.
+      canResume = identity.hadPriorConnection && await this.devices.hasAcceptedBoot(identity);
       if (this.leases.localEpoch(identity.id) !== owned || ws.readyState !== WebSocket.OPEN) {
         await this.leases.release(identity.id, owned);
         return;
@@ -333,6 +394,7 @@ export class OcppGatewayService implements OnModuleDestroy {
           ws.close(1012, 'Charger lease lost');
           return;
         }
+        if(this.connections.get(identity.id)!==ws || ws.readyState!==WebSocket.OPEN)return;
         if (isBinary) {
           this.logger.warn({message:'OCPP binary frame rejected',...charger,
             errorCode:'TEXT_FRAME_REQUIRED'});
@@ -350,12 +412,14 @@ export class OcppGatewayService implements OnModuleDestroy {
           throw error;
         }
         if (frame.type !== 'CALL') {
-          if (!this.commands.receiveResponse(identity.id, ws, frame)) {
+          let validResponse=false;
+          if (!this.commands.receiveResponse(identity.id, ws, frame,()=>{validResponse=true;})) {
             this.logger.warn({message:'Unsolicited OCPP command response',
               ...charger,ocppMessageId:diagnosticId(frame.messageId),
               errorCode:'UNSOLICITED_RESPONSE'});
             ws.close(1002, 'Unsolicited command response');
           }
+          if(validResponse)await noteProtocolActivity(epoch);
           return;
         }
         const fingerprint = createHash('sha256').update(raw).digest('hex');
@@ -364,18 +428,23 @@ export class OcppGatewayService implements OnModuleDestroy {
           if(prior.fingerprint!==fingerprint)this.logger.warn({
             message:'OCPP message ID reused with different payload',...charger,
             ocppMessageId:diagnosticId(frame.messageId),errorCode:'MESSAGE_ID_REUSED'});
+          if(prior.fingerprint===fingerprint && prior.response.startsWith('[3,'))
+            await noteProtocolActivity(epoch);
           this.send(ws, prior.fingerprint === fingerprint ? prior.response :
             JSON.stringify([4, frame.messageId, 'ProtocolError', 'Message ID reused', {}]));
           return;
         }
         let response: string;
+        let resuming = false;
         try {
+          if (frame.action === 'BootNotification') canResume = false;
           this.schemas.validate(identity.version, frame.action, 'Request', frame.payload);
+          resuming = !booted && canResume && RECONNECT_ACTIONS.has(frame.action);
+          const protocolReady = booted || resuming;
           if (frame.action === 'BootNotification') {
             await this.devices.recordBoot(identity, frame.messageId, frame.payload);
             booted = true;
             this.commands.bootAccepted(identity.id, ws);
-            lastHeartbeatAt = Date.now();
             const payload = { currentTime: new Date().toISOString(), interval: HEARTBEAT_INTERVAL_SECONDS,
               status: 'Accepted' };
             this.schemas.validate(identity.version, frame.action, 'Response', payload);
@@ -384,22 +453,24 @@ export class OcppGatewayService implements OnModuleDestroy {
               ocppMessageId:diagnosticId(frame.messageId),protocolVersion:identity.version});
             // Query the charger's own connection timeout after the Boot reply.
             // An unsupported or malformed response leaves the deadline unknown.
-            setTimeout(()=>void this.discoverConnectionTimeout(identity,ws),0).unref();
+            scheduleTimeoutProbe(false);
           } else if (frame.action === 'Heartbeat') {
-            if (!booted) {
+            if (!protocolReady) {
               this.logger.warn({message:'OCPP action before BootNotification',...charger,
                 action:'Heartbeat',ocppMessageId:diagnosticId(frame.messageId),
                 errorCode:'BOOT_REQUIRED'});
               response = JSON.stringify([4, frame.messageId, 'ProtocolError', 'BootNotification required', {}]);
             } else {
-              await this.devices.recordHeartbeat(identity, frame.messageId, frame.payload);
-              lastHeartbeatAt = Date.now();
+              if(!await this.devices.recordHeartbeat(identity,frame.messageId,frame.payload,epoch)){
+                ws.close(1012,'Charger lease lost');
+                return;
+              }
               const payload = { currentTime: new Date().toISOString() };
               this.schemas.validate(identity.version, frame.action, 'Response', payload);
               response = JSON.stringify([3, frame.messageId, payload]);
             }
           } else if (frame.action === 'StatusNotification') {
-            if (!booted) {
+            if (!protocolReady) {
               this.logger.warn({message:'OCPP action before BootNotification',...charger,
                 action:'StatusNotification',ocppMessageId:diagnosticId(frame.messageId),
                 errorCode:'BOOT_REQUIRED'});
@@ -420,7 +491,7 @@ export class OcppGatewayService implements OnModuleDestroy {
               this.schemas.validate(identity.version, frame.action, 'Response', payload);
               response = JSON.stringify([3, frame.messageId, payload]);
             }
-          } else if (booted && frame.action === 'Authorize') {
+          } else if (protocolReady && frame.action === 'Authorize') {
             const p = frame.payload as { idTag?: string; idToken?: {idToken:string;type:string} };
             const token = identity.version === '1.6J'
               ? { value: p.idTag ?? '', type: 'APP' }
@@ -431,17 +502,17 @@ export class OcppGatewayService implements OnModuleDestroy {
               : { idTokenInfo: { status: accepted ? 'Accepted' : 'Invalid' } };
             this.schemas.validate(identity.version, frame.action, 'Response', payload);
             response = JSON.stringify([3, frame.messageId, payload]);
-          } else if (booted && identity.version === '1.6J' && frame.action === 'StartTransaction') {
+          } else if (protocolReady && identity.version === '1.6J' && frame.action === 'StartTransaction') {
             const payload = await this.lifecycle.start16(identity, frame.messageId,
               frame.payload as Parameters<OcppLifecycleService['start16']>[2]);
             this.schemas.validate(identity.version, frame.action, 'Response', payload);
             response = JSON.stringify([3, frame.messageId, payload]);
-          } else if (booted && identity.version === '1.6J' && frame.action === 'StopTransaction') {
+          } else if (protocolReady && identity.version === '1.6J' && frame.action === 'StopTransaction') {
             const payload = await this.lifecycle.stop16(identity, frame.messageId,
               frame.payload as Parameters<OcppLifecycleService['stop16']>[2]);
             this.schemas.validate(identity.version, frame.action, 'Response', payload);
             response = JSON.stringify([3, frame.messageId, payload]);
-          } else if (booted && identity.version === '1.6J' && frame.action === 'MeterValues') {
+          } else if (protocolReady && identity.version === '1.6J' && frame.action === 'MeterValues') {
             const evidence = normalizeMeterValues16(frame.payload as Parameters<typeof normalizeMeterValues16>[0]);
             if (!evidence.transactionId || evidence.connectorNumber === 0) {
               await this.transactions.recordUnattributed16(identity,frame.messageId,
@@ -461,7 +532,7 @@ export class OcppGatewayService implements OnModuleDestroy {
             const payload = {};
             this.schemas.validate(identity.version, frame.action, 'Response', payload);
             response = JSON.stringify([3, frame.messageId, payload]);
-          } else if (booted && identity.version === '2.0.1' && frame.action === 'MeterValues') {
+          } else if (protocolReady && identity.version === '2.0.1' && frame.action === 'MeterValues') {
             const meters=normalizeMeterValues201(
               frame.payload as Parameters<typeof normalizeMeterValues201>[0]);
             await this.transactions.recordStandalone201(identity,frame.messageId,frame.payload,
@@ -469,7 +540,7 @@ export class OcppGatewayService implements OnModuleDestroy {
             const payload={};
             this.schemas.validate(identity.version,frame.action,'Response',payload);
             response=JSON.stringify([3,frame.messageId,payload]);
-          } else if (booted && identity.version === '2.0.1' && frame.action === 'TransactionEvent') {
+          } else if (protocolReady && identity.version === '2.0.1' && frame.action === 'TransactionEvent') {
             const evidence = normalizeTransactionEvent201(
               frame.payload as Parameters<typeof normalizeTransactionEvent201>[0]);
             const state=await this.sequences.check(identity.id,evidence.transactionId,
@@ -480,7 +551,7 @@ export class OcppGatewayService implements OnModuleDestroy {
               // The original frame has only been durably staged. Its empty
               // acknowledgement is not a completed physical outcome.
               await this.sequences.record(identity.id,evidence.transactionId,
-                evidence.sequenceNumber,frame.payload);
+                evidence.sequenceNumber,frame.payload,epoch);
             }else if (state!=='REPLAY') {
               try {
                 if (evidence.eventType !== 'Updated') {
@@ -518,7 +589,7 @@ export class OcppGatewayService implements OnModuleDestroy {
                 transactionResponse={};
               }
               await this.sequences.record(identity.id,evidence.transactionId,
-                evidence.sequenceNumber,frame.payload);
+                evidence.sequenceNumber,frame.payload,epoch);
               if(evidence.eventType==='Started' &&
                   (transactionResponse.idTokenInfo as {status?:string}|undefined)?.status!=='Invalid')
                 await this.recoverPending201(identity,evidence.transactionId);
@@ -526,7 +597,7 @@ export class OcppGatewayService implements OnModuleDestroy {
               // Lifecycle and sequence writes are separate idempotent operations.
               // A crash between them must heal the durable sequence on replay.
               await this.sequences.record(identity.id,evidence.transactionId,
-                evidence.sequenceNumber,frame.payload);
+                evidence.sequenceNumber,frame.payload,epoch);
               const replay=await this.sequences.replayOutcome(identity.id,
                 evidence.transactionId,evidence.sequenceNumber);
               transactionResponse=replay.response;
@@ -548,6 +619,10 @@ export class OcppGatewayService implements OnModuleDestroy {
             response = JSON.stringify([4, frame.messageId, 'NotImplemented', 'Action is not implemented', {}]);
           }
         } catch (error) {
+          if(error instanceof StaleOcppConnectionError){
+            ws.close(1012,'Charger lease lost');
+            return;
+          }
           const code = error instanceof OcppPayloadError ? 'FormationViolation' :
             error instanceof OcppUnsupportedActionError ? 'NotImplemented' :
               error instanceof InvalidStatusEvidenceError || error instanceof InvalidMeterEvidenceError ||
@@ -569,7 +644,11 @@ export class OcppGatewayService implements OnModuleDestroy {
                     'TRANSACTION_EVIDENCE_UNMATCHED':
                     error instanceof InvalidMeterEvidenceError?
                       'INVALID_METER_EVIDENCE':'LIFECYCLE_REJECTED'},'REJECTED');
-            }catch{
+            }catch(auditError){
+              if(auditError instanceof StaleOcppConnectionError){
+                ws.close(1012,'Charger lease lost');
+                return;
+              }
               this.logger.error({message:'Rejected transaction evidence audit failed',...charger,
                 ocppMessageId:diagnosticId(frame.messageId),
                 action:diagnosticAction(frame.action)});
@@ -592,7 +671,23 @@ export class OcppGatewayService implements OnModuleDestroy {
         }
         seen.set(frame.messageId, { fingerprint, response });
         if (seen.size > 1_000) seen.delete(seen.keys().next().value!);
+        if(response.startsWith('[3,'))await noteProtocolActivity(epoch,frame.action==='Heartbeat');
         this.send(ws, response);
+        if (resuming && response.startsWith('[3,') &&
+            this.connections.get(identity.id) === ws && ws.readyState === WebSocket.OPEN) {
+          booted = true;
+          resumed = true;
+          this.commands.bootAccepted(identity.id, ws);
+          this.logger.log({message:'OCPP session resumed after reconnect',...charger,
+            protocolVersion:identity.version,ocppMessageId:diagnosticId(frame.messageId)});
+        }
+        if(resumed && response.startsWith('[3,') &&
+          (resuming || frame.action==='Heartbeat' || frame.action==='StatusNotification' ||
+            frame.action==='StopTransaction' ||
+            (frame.action==='TransactionEvent' &&
+              (frame.payload as {eventType?:string}).eventType==='Ended'))){
+          scheduleTimeoutProbe(true);
+        }
       }).catch((error: unknown) => {
         this.logger.error({ message: 'OCPP connection failed',
           ...charger,
@@ -628,19 +723,26 @@ export class OcppGatewayService implements OnModuleDestroy {
   }
 
   private async discoverConnectionTimeout(identity:AuthenticatedCharger,
-    ws:WebSocket):Promise<void>{
-    if(this.connections.get(identity.id)!==ws || ws.readyState!==WebSocket.OPEN)return;
+    ws:WebSocket,deferForPhysicalWork:boolean):Promise<boolean>{
+    const epoch=this.connectionEpochs.get(identity.id);
+    if(epoch===undefined || this.connections.get(identity.id)!==ws ||
+        ws.readyState!==WebSocket.OPEN)return true;
     const action=identity.version==='1.6J'?'GetConfiguration':'GetVariables';
     const payload=identity.version==='1.6J'?
       {key:['ConnectionTimeOut']}:
       {getVariableData:[{component:{name:'TxCtrlr'},
         variable:{name:'EVConnectionTimeout'},attributeType:'Actual'}]};
     try{
+      // A resumed charger can be in the middle of a physical transaction.
+      // Wait for an idle heartbeat or end frame before querying configuration.
+      if(deferForPhysicalWork && (!await this.devices.connectionTimeoutProbeAllowed(identity.id) ||
+          !await this.devices.connectionAuthorized(identity.id,identity.credentialId) ||
+          !this.commands.idle(identity.id,ws)))return false;
       const response=await this.commands.sendCommand(identity.id,identity.version,
-        action,payload,10_000);
+        action,payload,deferForPhysicalWork?1_000:10_000);
       const seconds=reportedConnectionTimeout(identity.version,response);
-      if(seconds===null || this.connections.get(identity.id)!==ws)return;
-      await this.devices.recordConnectionTimeout(identity.id,
+      if(seconds===null || this.connections.get(identity.id)!==ws)return true;
+      await this.devices.recordConnectionTimeout(identity.id,epoch,
         {seconds,verifiedAt:new Date().toISOString()});
       this.logger.log({message:'Charger connection timeout verified',
         chargerId:identity.id,protocolVersion:identity.version,seconds});
@@ -649,6 +751,7 @@ export class OcppGatewayService implements OnModuleDestroy {
         chargerId:identity.id,protocolVersion:identity.version,
         errorType:error instanceof Error?error.name:'UnknownError'});
     }
+    return true;
   }
 
   private async recoverPending201(identity:ChargerIdentity,transactionId:string):Promise<void>{
@@ -678,7 +781,8 @@ export class OcppGatewayService implements OnModuleDestroy {
           await this.lifecycle.event201(identity,pending.messageId,frame,true,pending);
         }
       }catch(error){
-        await this.transactions.deferPending201(pending.id);
+        if(error instanceof StaleOcppConnectionError)throw error;
+        await this.transactions.deferPending201(pending.id,identity);
         this.logger.warn({message:'Pending OCPP transaction evidence awaits reconciliation',
           chargerId:identity.id,errorType:error instanceof Error?error.name:'UnknownError'});
       }

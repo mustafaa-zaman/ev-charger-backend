@@ -119,6 +119,47 @@ try {
     const retry=await userStops.requestStop(ids.user,ids.session,'retry-stop-after-rejection-123');
     assert.equal(retry.status,'STOP_REQUESTED');
     assert.equal(await rejected.reconcileRejected(),0); // older rejection cannot unwind newer retry.
+    const { OcppCommandOutbox: StopOutbox } =
+      await import('../dist/modules/ocpp/ocpp-command-outbox.service.js');
+    const stopOutbox=new StopOutbox(prisma,{} as never);
+    await owner.query("UPDATE charger_commands SET expires_at=now()-interval '1 second' WHERE id=$1",
+      [retry.commandId]);
+    assert.equal(await stopOutbox.reconcileExpired(),1);
+    await owner.query("UPDATE charger_commands SET sent_at=now() WHERE id=$1",[retry.commandId]);
+    assert.equal(await rejected.reconcileRejected(),0);
+    assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
+      [ids.session])).rows[0].status,'STOP_REQUESTED');
+    await owner.query("UPDATE charger_commands SET sent_at=NULL WHERE id=$1",[retry.commandId]);
+    await owner.query("UPDATE charger_commands SET error_code='COMMAND_OUTCOME_UNKNOWN' WHERE id=$1",
+      [retry.commandId]);
+    assert.equal(await rejected.reconcileRejected(),0);
+    await owner.query("UPDATE charger_commands SET error_code='EXPIRED_BEFORE_SEND' WHERE id=$1",
+      [retry.commandId]);
+    assert.equal((await Promise.all([rejected.reconcileRejected(),
+      new RejectRecovery(prisma).reconcileRejected()])).reduce((a,b)=>a+b),1);
+    assert.deepEqual((await owner.query(
+      'SELECT status,stopped_at,protocol_transaction_id FROM charging_sessions WHERE id=$1',
+      [ids.session])).rows[0],{status:'CHARGING',stopped_at:null,protocol_transaction_id:transaction});
+    assert.equal((await owner.query('SELECT status FROM evses WHERE id=$1',[ids.evse]))
+      .rows[0].status,'CHARGING');
+    assert.deepEqual((await owner.query(
+      'SELECT status,error_code,sent_at FROM charger_commands WHERE id=$1',
+      [retry.commandId])).rows[0],{status:'UNKNOWN',error_code:'EXPIRED_BEFORE_SEND',sent_at:null});
+    assert.equal((await owner.query(`SELECT count(*)::int AS count FROM outbox_events
+      WHERE aggregate_id=$1 AND event_type='CHARGING_RECONCILIATION_RESOLVED'`,
+      [retry.commandId])).rows[0].count,1);
+    assert.equal(await rejected.reconcileRejected(),0);
+    const nextStop=await userStops.requestStop(ids.user,ids.session,'retry-after-unsent-stop-123');
+    assert.notEqual(nextStop.commandId,retry.commandId);
+    assert.equal(await rejected.reconcileRejected(),0);
+    await owner.query(`UPDATE charger_commands SET status='REJECTED',
+      error_code='COMMAND_PRECONDITION_CHANGED',sent_at=now() WHERE id=$1`,[nextStop.commandId]);
+    assert.equal(await rejected.reconcileRejected(),0);
+    await owner.query('UPDATE charger_commands SET sent_at=NULL WHERE id=$1',[nextStop.commandId]);
+    assert.equal(await rejected.reconcileRejected(),1);
+    assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
+      [ids.session])).rows[0].status,'CHARGING');
+    const finalStop=await userStops.requestStop(ids.user,ids.session,'retry-after-stop-precondition');
     process.env.OCPP_COMMAND_WORKER_ENABLED='false';
     const stopAck = await simulator.stop({
       commandId:randomUUID(),sessionId:ids.session,protocolTransactionId:transaction,
@@ -127,7 +168,24 @@ try {
     assert.equal(stopAck.outcome,'ACCEPTED');
     assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',[ids.session])).rows[0].status,
       'STOP_REQUESTED'); // ACK alone cannot finish physical charging.
+    await owner.query("UPDATE charger_commands SET expires_at=now()-interval '1 second' WHERE id=$1",
+      [finalStop.commandId]);
+    assert.equal(await stopOutbox.reconcileExpired(),1);
     await simulator.finish(port,2350n,'EVDisconnected');
+    const { OcppOperationsService } = await import('../dist/modules/ocpp/ocpp-operations.service.js');
+    const operations=new OcppOperationsService(prisma);
+    const beforeResolution=await operations.snapshot();
+    assert.equal(beforeResolution.unknownCommands,1);
+    await Promise.all([rejected.resolveCompletedStopAlerts(),
+      new RejectRecovery(prisma).resolveCompletedStopAlerts()]);
+    const afterResolution=await operations.snapshot();
+    assert.equal(afterResolution.unknownCommands,0);
+    assert.equal(afterResolution.reconciliationBacklog,beforeResolution.reconciliationBacklog-1);
+    assert.equal((await owner.query(`SELECT count(*)::int AS count FROM outbox_events
+      WHERE aggregate_id=$1 AND event_type='CHARGING_RECONCILIATION_RESOLVED'`,
+      [finalStop.commandId])).rows[0].count,1);
+    assert.equal((await owner.query('SELECT status FROM charger_commands WHERE id=$1',
+      [finalStop.commandId])).rows[0].status,'UNKNOWN');
     const final = (await owner.query(`SELECT status,energy_kwh::text AS energy,protocol_transaction_id,
       start_meter_wh::text AS initial,end_meter_wh::text AS final
       FROM charging_sessions WHERE id=$1`,[ids.session])).rows[0];
@@ -138,7 +196,7 @@ try {
     assert.equal((await owner.query('SELECT count(*)::int AS count FROM meter_values WHERE charging_session_id=$1',
       [ids.session])).rows[0].count,3);
     assert.equal((await owner.query('SELECT count(*)::int AS count FROM charging_session_events WHERE charging_session_id=$1',
-      [ids.session])).rows[0].count,6);
+      [ids.session])).rows[0].count,10);
     assert.equal((await owner.query('SELECT count(*)::int AS count FROM payments')).rows[0].count,0);
     // The physical outcome can be quoted and invoiced as a DRAFT without
     // representing any provider payment as captured or legally issued.
@@ -621,11 +679,8 @@ try {
     assert.equal((await owner.query('SELECT status FROM evses WHERE id=$1',
       [gapEvse])).rows[0].status,'AVAILABLE');
     assert.equal(await rejected.recoverMissingMeters(),0);
-    const { OcppOperationsService } =
-      await import('../dist/modules/ocpp/ocpp-operations.service.js');
-    const metrics=new OcppOperationsService(prisma);
-    assert.equal((await metrics.snapshot()).completedUnbilledMeterSessions,1);
-    assert.equal((await metrics.snapshot()).completedUninvoicedSessions,1);
+    assert.equal((await operations.snapshot()).completedUnbilledMeterSessions,1);
+    assert.equal((await operations.snapshot()).completedUninvoicedSessions,1);
     assert.equal((await owner.query('SELECT count(*)::int AS count FROM invoices WHERE charging_session_id=$1',
       [gapSession])).rows[0].count,0);
     const { OcppTransactionRepository } =
@@ -656,9 +711,9 @@ try {
       beginRaw,{protocolTransactionId:gapTx,samples:[{reportedAt:gapStart,meterWh:new Prisma.Decimal(100)}]});
     assert.equal(await rejected.recoverMissingMeters(),1);
     assert.equal(await rejected.recoverMissingMeters(),0);
-    assert.equal((await metrics.snapshot()).completedUnbilledMeterSessions,0);
+    assert.equal((await operations.snapshot()).completedUnbilledMeterSessions,0);
     assert.equal(await accrual.recoverMissing(),1);
-    assert.equal((await metrics.snapshot()).completedUninvoicedSessions,0);
+    assert.equal((await operations.snapshot()).completedUninvoicedSessions,0);
     const restored=await accrual.accrue(gapSession);
     assert.equal(restored.amount,'8.050000'); // 1.15 kWh * 7 in snapshot
     assert.equal((await owner.query(`SELECT count(*)::int AS count FROM invoices

@@ -3,6 +3,7 @@ import 'dotenv/config';
 import 'reflect-metadata';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import pg from 'pg';
 
 if (!/^ev_charger_lease_verify(?:_[a-z0-9]+)?$/.test(process.env.DB_VERIFY_DATABASE ?? '')) {
@@ -40,14 +41,14 @@ try {
     const first=new OcppConnectionLeaseService(prisma);
     const competitor=new OcppConnectionLeaseService(prisma);
     const epoch1=await first.acquire(device);
-    assert.equal(epoch1,1n);
+    assert.ok(epoch1 && epoch1>0n);
     assert.equal((await operations.snapshot()).activeGatewayLeases,1);
     assert.equal(first.hasLocalLease(device),true);
     assert.equal(await competitor.acquire(device),null);
     assert.equal(await first.valid(device,epoch1!),true);
     assert.equal(await first.renew(device,epoch1!),true);
     const reconnect=await first.acquire(device);
-    assert.equal(reconnect,2n);
+    assert.ok(reconnect && reconnect>epoch1);
     assert.equal(await first.valid(device,epoch1!),false);
     assert.equal(await first.release(device,epoch1!),false);
     assert.equal((await owner.query('SELECT connection_status FROM charging_devices WHERE id=$1',
@@ -56,7 +57,7 @@ try {
     await owner.query(`UPDATE ocpp_connection_leases SET expires_at=now()-interval '1 second'
       WHERE charging_device_id=$1`,[device]);
     const epoch3=await competitor.acquire(device);
-    assert.equal(epoch3,3n);
+    assert.ok(epoch3 && epoch3>reconnect);
     assert.equal(await first.renew(device,reconnect!),false);
     assert.equal(await first.valid(device,reconnect!),false);
     assert.equal(await first.release(device,reconnect!),false);
@@ -70,7 +71,10 @@ try {
     // A crashed owner leaves a stale CONNECTED projection until cleanup;
     // lease reaping must repair the projection without disturbing live leases.
     const abandoned=await first.acquire(device);
-    assert.ok(abandoned);
+    assert.ok(abandoned && abandoned>epoch3);
+    assert.equal(await first.release(device,reconnect),false);
+    assert.equal(await first.renew(device,reconnect),false);
+    assert.equal(await first.valid(device,abandoned),true);
     await owner.query(`UPDATE ocpp_connection_leases
       SET expires_at=now()-interval '1 second' WHERE charging_device_id=$1`,[device]);
     assert.equal(await competitor.reapExpired(),1);
@@ -78,6 +82,58 @@ try {
     assert.equal(await first.renew(device,abandoned!),false);
     assert.equal((await owner.query('SELECT connection_status FROM charging_devices WHERE id=$1',
       [device])).rows[0].connection_status,'DISCONNECTED');
+    const afterReap=await first.acquire(device);
+    assert.ok(afterReap && afterReap>abandoned);
+    assert.equal(await first.release(device,abandoned),false);
+    assert.equal(await first.renew(device,abandoned),false);
+    assert.equal(await first.valid(device,afterReap),true);
+    assert.equal(await first.release(device,afterReap),true);
+    const secondDevice=randomUUID();
+    await owner.query(`INSERT INTO charging_devices(id,organization_id,station_id,
+      protocol_version,charge_point_identity,connection_status)
+      VALUES($1,$2,$3,'2.0.1','fenced-lease-device-201','DISCONNECTED')`,
+    [secondDevice,org,station]);
+    const locker=new pg.Client({connectionString:ownerUrl.toString()});
+    await locker.connect();
+    try {
+      const lockerPid=(await locker.query('SELECT pg_backend_pid() AS pid')).rows[0].pid;
+      for(const id of [device,secondDevice]){
+        const previous=await first.acquire(id);
+        assert.ok(previous);
+        await owner.query(`UPDATE ocpp_connection_leases
+          SET expires_at=clock_timestamp()+interval '1500 milliseconds'
+          WHERE charging_device_id=$1`,[id]);
+        await locker.query('BEGIN');
+        // Hold a row lock without creating a new tuple version. UPDATE can
+        // otherwise qualify the old expiry before waiting for this lock.
+        await locker.query('SELECT epoch FROM ocpp_connection_leases WHERE charging_device_id=$1 FOR UPDATE',[id]);
+        const renewal=first.renew(id,previous);
+        try {
+          let waiting=false;
+          for(let attempt=0;attempt<100 && !waiting;attempt++){
+            waiting=(await owner.query(`SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+              WHERE $1=ANY(pg_blocking_pids(pid))) AS waiting`,[lockerPid])).rows[0].waiting;
+            if(!waiting)await delay(10);
+          }
+          assert.equal(waiting,true,'renewal should reach the PostgreSQL row lock');
+          await owner.query(`SELECT pg_sleep(GREATEST(0,
+            EXTRACT(epoch FROM expires_at-clock_timestamp()))::double precision+0.05)
+            FROM ocpp_connection_leases WHERE charging_device_id=$1`,[id]);
+        } finally {
+          await locker.query('COMMIT');
+        }
+        assert.equal(await renewal,false);
+        const successor=await competitor.acquire(id);
+        assert.ok(successor && successor>previous);
+        assert.equal(await first.release(id,previous),false);
+        assert.equal(await first.renew(id,previous),false);
+        assert.equal(await competitor.valid(id,successor),true);
+        assert.equal(await competitor.release(id,successor),true);
+      }
+    } finally {
+      await locker.end();
+    }
+    console.log('PASS both charger versions reject a renewal delayed beyond expiry by a row lock');
     // Race many independent nodes: exactly one wins an unexpired lease.
     const racers=Array.from({length:8},()=>new OcppConnectionLeaseService(prisma));
     const claims=await Promise.all(racers.map(async lease=>({lease,epoch:await lease.acquire(device)})));

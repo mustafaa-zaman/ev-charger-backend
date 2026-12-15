@@ -6,7 +6,7 @@ import type { StatusEvidence } from './status-evidence.js';
 import { InvalidStatusEvidenceError } from './status-evidence.js';
 import { sanitizedOcppAudit } from './ocpp-audit.js';
 import { MAX_ACTIVE_CHARGER_CREDENTIALS } from './charger-password.js';
-import { lockDeviceLifecycle } from './device-lifecycle-lock.js';
+import { fenceOcppEvidence, lockDeviceLifecycle } from './device-lifecycle-lock.js';
 import { diagnosticId } from './ocpp-diagnostics.js';
 import { projectedEvseStatus } from './evse-status-projection.js';
 import { connectorHardwareEvidenceSafe, connectorStartEligible } from
@@ -19,15 +19,66 @@ const ACTIVE_EVIDENCE_GRACE_MS=24*60*60*1000;
 export class OcppDeviceRepository {
   constructor(private readonly prisma: PrismaService) {}
 
-  async recordConnectionTimeout(deviceId:string,
+  async markStopDispatch(target:{
+    deviceId:string;version:string;credentialId:string;epoch:bigint;commandId:string;
+    sessionId:string;action:string;transactionId:string;
+  }):Promise<boolean>{
+    return this.prisma.withPlatformTransaction(async tx=>{
+      await lockDeviceLifecycle(tx,target.deviceId);
+      await fenceOcppEvidence(tx,target.deviceId,target.epoch);
+      await tx.$queryRaw`SELECT id FROM charging_sessions
+        WHERE id=${target.sessionId}::uuid FOR UPDATE`;
+      return await tx.$executeRaw`
+        UPDATE charger_commands c SET sent_at=clock_timestamp(),updated_at=clock_timestamp()
+        FROM charging_sessions s, charging_devices d, charger_credentials cr, ocpp_connection_leases l
+        WHERE c.id=${target.commandId}::uuid AND c.charging_session_id=s.id
+          AND s.id=${target.sessionId}::uuid AND s.charging_device_id=d.id
+          AND d.id=${target.deviceId}::uuid AND c.charging_device_id=d.id
+          AND c.organization_id=s.organization_id AND s.organization_id=d.organization_id
+          AND s.station_id=d.station_id AND s.user_id=c.requested_by_user_id
+          AND c.command_type='REMOTE_STOP' AND c.protocol_version=d.protocol_version
+          AND d.protocol_version=${target.version} AND d.commissioned_at IS NOT NULL
+          AND d.security_profile=2 AND d.connection_status='CONNECTED'
+          AND c.status='SENDING' AND c.sent_at IS NULL AND c.acknowledged_at IS NULL
+          AND c.completed_at IS NULL AND c.expires_at>clock_timestamp()
+          AND c.command_payload->>'action'=${target.action}
+          AND c.command_payload->>'protocolTransactionId'=${target.transactionId}
+          AND s.status='STOP_REQUESTED' AND s.started_at IS NOT NULL AND s.stopped_at IS NULL
+          AND s.protocol_transaction_id=${target.transactionId}
+          AND l.charging_device_id=d.id AND l.epoch=${target.epoch}
+          AND l.expires_at>clock_timestamp()
+          AND cr.id=${target.credentialId}::uuid AND cr.charging_device_id=d.id
+          AND cr.credential_type='BASIC_AUTH' AND cr.revoked_at IS NULL
+          AND (cr.valid_from IS NULL OR cr.valid_from<=clock_timestamp())
+          AND (cr.valid_until IS NULL OR cr.valid_until>clock_timestamp() OR (
+            s.created_at<=cr.valid_until AND
+            cr.valid_until>=clock_timestamp()-${ACTIVE_EVIDENCE_GRACE_MS}::bigint*interval '1 millisecond'))
+          AND NOT EXISTS (SELECT 1 FROM charging_session_events e
+            WHERE e.charging_session_id=s.id AND e.event_type='TRANSACTION_ENDED')
+          AND NOT EXISTS (SELECT 1 FROM charger_commands newer
+            WHERE newer.charging_session_id=s.id AND newer.command_type='REMOTE_STOP'
+              AND (newer.requested_at,newer.id)>(c.requested_at,c.id))`===1;
+    });
+  }
+
+  async connectionTimeoutProbeAllowed(deviceId:string):Promise<boolean>{
+    return this.prisma.withPlatformTransaction(async tx=>!await tx.chargingSession.findFirst({
+      where:{charging_device_id:deviceId,status:{in:['START_REQUESTED','CHARGING','STOP_REQUESTED']}},
+      select:{id:true},
+    }));
+  }
+
+  async recordConnectionTimeout(deviceId:string,epoch:bigint,
     evidence:ConnectionTimeoutEvidence):Promise<void>{
-    await this.prisma.withPlatformTransaction(tx=>tx.$executeRaw`
-      UPDATE charging_devices SET vendor_configuration=jsonb_set(
-        vendor_configuration,'{ocppConnectionTimeout}',
-        jsonb_build_object('seconds',${evidence.seconds}::integer,
-          'verifiedAt',${evidence.verifiedAt}::text),true)
-      WHERE id=${deviceId}::uuid AND last_connected_at<=${new Date(evidence.verifiedAt)}
-    `);
+    await this.prisma.withPlatformTransaction(async tx=>{
+      await fenceOcppEvidence(tx,deviceId,epoch);
+      await tx.$executeRaw`
+        UPDATE charging_devices SET vendor_configuration=jsonb_set(
+          vendor_configuration,'{ocppConnectionTimeout}',
+          jsonb_build_object('seconds',${evidence.seconds}::integer,
+            'verifiedAt',${evidence.verifiedAt}::text),true)
+        WHERE id=${deviceId}::uuid AND last_connected_at<=${new Date(evidence.verifiedAt)}`;
+    });
   }
 
   /** Final new-work admission at the serialized socket boundary. A queued
@@ -240,15 +291,52 @@ export class OcppDeviceRepository {
 
   async recordBoot(identity: ChargerIdentity, messageId: string, payload: unknown): Promise<void> {
     await this.prisma.withPlatformTransaction(async (tx) => {
+      await fenceOcppEvidence(tx,identity.id,identity.connectionEpoch);
       await tx.chargerEvent.create({ data: this.event(identity, 'BootNotification', messageId, payload) });
     });
   }
 
-  async recordHeartbeat(identity: ChargerIdentity, messageId: string, payload: unknown): Promise<void> {
-    await this.prisma.withPlatformTransaction(async (tx) => {
+  async hasAcceptedBoot(identity: ChargerIdentity): Promise<boolean> {
+    return this.prisma.withPlatformTransaction(async tx => {
+      const rows = await tx.$queryRaw<Array<{ accepted: boolean }>>`
+        SELECT EXISTS (
+          SELECT 1 FROM charger_events e
+          JOIN charging_devices d ON d.id = e.charging_device_id
+            AND d.organization_id = e.organization_id
+          WHERE e.charging_device_id = ${identity.id}::uuid
+            AND e.organization_id = ${identity.organizationId}::uuid
+            AND e.protocol_version = ${identity.version}
+            AND e.action = 'BootNotification' AND e.direction = 'IN'
+            AND e.processing_status = 'PROCESSED'
+            AND e.received_at >= d.commissioned_at
+        ) AS accepted`;
+      return rows[0]?.accepted === true;
+    });
+  }
+
+  private async writeProtocolActivity(tx:Prisma.TransactionClient,
+    deviceId:string,epoch:bigint):Promise<boolean>{
+    return await tx.$executeRaw`
+      WITH owned AS MATERIALIZED (
+        SELECT charging_device_id,expires_at FROM ocpp_connection_leases
+        WHERE charging_device_id=${deviceId}::uuid AND epoch=${epoch}
+        FOR SHARE
+      )
+      UPDATE charging_devices d SET last_heartbeat_at=clock_timestamp(),updated_at=clock_timestamp()
+      FROM owned WHERE d.id=owned.charging_device_id AND d.connection_status='CONNECTED'
+        AND owned.expires_at>clock_timestamp()`===1;
+  }
+
+  async recordProtocolActivity(deviceId:string,epoch:bigint):Promise<boolean>{
+    return this.prisma.withPlatformTransaction(tx=>this.writeProtocolActivity(tx,deviceId,epoch));
+  }
+
+  async recordHeartbeat(identity: ChargerIdentity, messageId: string, payload: unknown,
+    epoch:bigint):Promise<boolean>{
+    return this.prisma.withPlatformTransaction(async (tx) => {
+      if(!await this.writeProtocolActivity(tx,identity.id,epoch))return false;
       await tx.chargerEvent.create({ data: this.event(identity, 'Heartbeat', messageId, payload) });
-      await tx.chargingDevice.update({ where: { id: identity.id },
-        data: { last_heartbeat_at: new Date() } });
+      return true;
     });
   }
 
@@ -256,6 +344,7 @@ export class OcppDeviceRepository {
     evidence: StatusEvidence): Promise<void> {
     await this.prisma.withPlatformTransaction(async (tx) => {
       await lockDeviceLifecycle(tx,identity.id);
+      await fenceOcppEvidence(tx,identity.id,identity.connectionEpoch);
       if (evidence.connectorNumber === 0) {
         if (identity.version !== '1.6J' ||
             !['AVAILABLE','UNAVAILABLE','FAULTED'].includes(evidence.status))
@@ -317,6 +406,7 @@ export class OcppDeviceRepository {
     const protectedPayload={...(sanitizedOcppAudit(raw) as {
       fingerprint:string;canonicalFingerprint:string}),response};
     await this.prisma.withPlatformTransaction(async tx=>{
+      await fenceOcppEvidence(tx,identity.id,identity.connectionEpoch);
       await tx.$queryRaw`SELECT 1 FROM (
         SELECT pg_advisory_xact_lock(hashtextextended(
           ${identity.id+':audit:'+action+':'+messageId},0))

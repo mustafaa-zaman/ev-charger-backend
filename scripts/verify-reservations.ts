@@ -715,6 +715,15 @@ try{
       assert.equal(booked.statusCode,201,booked.body);
       const bookedId=booked.json().data.id as string;
       assert.equal(booked.json().data.status,'PENDING');
+      const replay=await request('POST','/reservations',ownerToken,bookingBody);
+      assert.equal(replay.statusCode,201,replay.body);
+      assert.equal(replay.json().data.id,bookedId);
+      const changedVehicle=await request('POST','/reservations',ownerToken,
+        {...bookingBody,vehicleId:dcVehicle});
+      assert.equal(changedVehicle.statusCode,409,changedVehicle.body);
+      assert.equal(changedVehicle.json().error.code,'IDEMPOTENCY_CONFLICT');
+      assert.equal((await owner.query('SELECT vehicle_id FROM reservations WHERE id=$1',
+        [bookedId])).rows[0].vehicle_id,compatibleVehicle);
       const dcBooking=await request('POST','/reservations',ownerToken,{
         ...bookingBody,startsAt:new Date(startMs+600000).toISOString(),
         endsAt:new Date(startMs+900000).toISOString(),vehicleId:dcVehicle,
