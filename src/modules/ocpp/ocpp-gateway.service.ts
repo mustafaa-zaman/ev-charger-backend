@@ -682,7 +682,8 @@ export class OcppGatewayService implements OnModuleDestroy {
             protocolVersion:identity.version,ocppMessageId:diagnosticId(frame.messageId)});
         }
         if(resumed && response.startsWith('[3,') &&
-          (resuming || frame.action==='Heartbeat' || frame.action==='StopTransaction' ||
+          (resuming || frame.action==='Heartbeat' || frame.action==='StatusNotification' ||
+            frame.action==='StopTransaction' ||
             (frame.action==='TransactionEvent' &&
               (frame.payload as {eventType?:string}).eventType==='Ended'))){
           scheduleTimeoutProbe(true);
@@ -735,6 +736,7 @@ export class OcppGatewayService implements OnModuleDestroy {
       // A resumed charger can be in the middle of a physical transaction.
       // Wait for an idle heartbeat or end frame before querying configuration.
       if(deferForPhysicalWork && (!await this.devices.connectionTimeoutProbeAllowed(identity.id) ||
+          !await this.devices.connectionAuthorized(identity.id,identity.credentialId) ||
           !this.commands.idle(identity.id,ws)))return false;
       const response=await this.commands.sendCommand(identity.id,identity.version,
         action,payload,deferForPhysicalWork?1_000:10_000);

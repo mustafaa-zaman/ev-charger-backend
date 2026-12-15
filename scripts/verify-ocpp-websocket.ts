@@ -176,6 +176,7 @@ async function opened(ws: WebSocket): Promise<WebSocket> {
 }
 async function exchange(ws: WebSocket, frame: unknown): Promise<unknown[]> {
   const outgoing=frame as unknown[];
+  assert.equal(ws.readyState,WebSocket.OPEN,`Socket closed before ${String(outgoing[1])}`);
   const reply=new Promise<unknown[]>((resolve,reject)=>{
     const timer=setTimeout(()=>{
       ws.off('message',receive);
