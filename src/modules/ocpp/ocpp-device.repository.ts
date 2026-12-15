@@ -7,13 +7,24 @@ import { InvalidStatusEvidenceError } from './status-evidence.js';
 import { canonicalOcppFingerprint, sanitizedOcppAudit } from './ocpp-audit.js';
 import { MAX_ACTIVE_CHARGER_CREDENTIALS } from './charger-password.js';
 import { fenceOcppEvidence, lockDeviceLifecycle } from './device-lifecycle-lock.js';
-import { diagnosticId } from './ocpp-diagnostics.js';
+import { diagnosticCode, diagnosticId } from './ocpp-diagnostics.js';
 import { projectedEvseStatus } from './evse-status-projection.js';
-import { connectorHardwareEvidenceSafe, connectorStartEligible } from
+import { connectorHardwareEvidenceSafe, connectorStartEligible, OCPP_STATUS_EPOCH_PREFIX } from
   './connector-start-eligibility.js';
 import { connectionTimeoutMatches, type ConnectionTimeoutEvidence } from './pending-start-timeout.js';
 
 const ACTIVE_EVIDENCE_GRACE_MS=24*60*60*1000;
+export interface InventoryReportPart {
+  requestId: number;
+  seqNo: number;
+  generatedAt: string;
+  tbc?: boolean;
+  reportData?: Array<{
+    component: { name: string; instance?: string; evse?: { id: number; connectorId?: number } };
+    variable: { name: string; instance?: string };
+    variableAttribute: Array<{ type?: string; mutability?: string; persistent?: boolean; constant?: boolean }>;
+  }>;
+}
 const SECURITY_EVENT_TYPES = new Set([
   'FirmwareUpdated', 'FailedToAuthenticateAtCentralSystem', 'CentralSystemFailedToAuthenticate',
   'FailedToAuthenticateAtCsms', 'CsmsFailedToAuthenticate', 'SettingSystemTime',
@@ -77,6 +88,46 @@ export class OcppDeviceRepository {
       where:{charging_device_id:deviceId,status:{in:['START_REQUESTED','CHARGING','STOP_REQUESTED']}},
       select:{id:true},
     }));
+  }
+
+  async inventoryProbeAllowed(deviceId: string): Promise<boolean> {
+    return this.prisma.withPlatformTransaction(async tx => {
+      const [row] = await tx.$queryRaw<Array<{ eligible: boolean }>>`
+        SELECT EXISTS (SELECT 1 FROM charger_capabilities
+          WHERE charging_device_id=${deviceId}::uuid AND capability_key='fullInventoryOnBoot'
+            AND is_supported AND verified_at IS NOT NULL)
+          AND NOT EXISTS (SELECT 1 FROM charging_sessions
+            WHERE charging_device_id=${deviceId}::uuid
+              AND status IN ('START_REQUESTED','CHARGING','STOP_REQUESTED'))
+          AND NOT EXISTS (SELECT 1 FROM charger_commands
+            WHERE charging_device_id=${deviceId}::uuid AND status IN ('PENDING','SENDING')) AS eligible`;
+      return row?.eligible === true;
+    });
+  }
+
+  async recordInventoryPart(identity: ChargerIdentity, messageId: string,
+    part: InventoryReportPart): Promise<void> {
+    // Inventory can include passwords, certificates, personal settings and arbitrary
+    // vendor data. Keep the device model descriptors and omit attribute values.
+    const items = part.reportData?.map(({ component, variable, variableAttribute }) => ({
+      component: { name: diagnosticCode(component.name),
+        ...(component.instance ? { instance: diagnosticId(component.instance) } : {}),
+        ...(component.evse ? { evseId: component.evse.id, connectorId: component.evse.connectorId } : {}) },
+      variable: { name: diagnosticCode(variable.name),
+        ...(variable.instance ? { instance: diagnosticId(variable.instance) } : {}) },
+      attributes: variableAttribute.map(attribute => ({
+        type: attribute.type ?? 'Actual', mutability: attribute.mutability,
+        persistent: attribute.persistent, constant: attribute.constant,
+      })),
+    })) ?? [];
+    await this.prisma.withPlatformTransaction(async tx => {
+      await fenceOcppEvidence(tx, identity.id, identity.connectionEpoch);
+      await tx.chargerEvent.create({ data: this.event(identity, 'NotifyReport', diagnosticId(messageId)!, {
+        reportBase: 'FullInventory', requestId: part.requestId, seqNo: part.seqNo,
+        generatedAt: part.generatedAt, tbc: part.tbc === true,
+        connectionEpoch: identity.connectionEpoch?.toString(), items,
+      }) });
+    });
   }
 
   async recordConnectionTimeout(deviceId:string,epoch:bigint,
@@ -462,7 +513,8 @@ export class OcppDeviceRepository {
       }) });
       await tx.connectorStatusHistory.create({ data: {
         organization_id: connector.organization_id, connector_id: connector.id,
-        status: evidence.status, error_code: evidence.errorCode, info: null,
+        status: evidence.status, error_code: evidence.errorCode,
+        info: identity.connectionEpoch === undefined ? null : OCPP_STATUS_EPOCH_PREFIX + identity.connectionEpoch,
         source: newer?'OCPP':'OCPP_STALE', recorded_at: evidence.reportedAt,
       } });
       if (newer) {

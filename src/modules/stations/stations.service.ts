@@ -7,6 +7,7 @@ import { AuthService } from '../auth/auth.service.js';
 import type { NearbyQueryDto, StationListQueryDto } from './stations.dto.js';
 import { organizationBillingSettings } from '../charging/billing-settings.js';
 import { ChargingTariffSnapshotService } from '../charging/charging-tariff-snapshot.service.js';
+import { currentConnectorStatusEvidence } from '../ocpp/connector-start-eligibility.js';
 
 const stationSummary = { id: true, name: true, city: true, country_code: true,
   latitude: true, longitude: true } as const;
@@ -35,12 +36,7 @@ export class StationsService {
           ${query.connectorStandard ? Prisma.sql`AND c.connector_standard=${query.connectorStandard}` : Prisma.empty}
           ${query.minPowerKw !== undefined ? Prisma.sql`AND c.max_power_kw>=${query.minPowerKw}` : Prisma.empty}
           AND c.last_status_at<=now()+interval '1 minute'
-          AND (EXISTS (SELECT 1 FROM connector_status_history h
-            WHERE h.connector_id=c.id AND h.recorded_at=c.last_status_at
-              AND h.source='OCPP'
-              AND h.created_at>=d.last_connected_at)
-            OR (c.last_status_at>=d.last_connected_at AND NOT EXISTS
-              (SELECT 1 FROM connector_status_history h WHERE h.connector_id=c.id)))
+          AND ${currentConnectorStatusEvidence}
           AND d.connection_status='CONNECTED' AND d.last_heartbeat_at>=now()-interval '5 minutes'
           AND NOT EXISTS (SELECT 1 FROM charging_sessions active_session
             WHERE active_session.evse_id=e.id AND active_session.status IN
@@ -154,11 +150,7 @@ export class StationsService {
       const freshPorts=await tx.$queryRaw<Array<{id:string}>>`
         SELECT c.id FROM connectors c JOIN charging_devices d ON d.id=c.charging_device_id
         WHERE c.station_id=${id}::uuid AND c.last_status_at<=now()+interval '1 minute'
-          AND (EXISTS (SELECT 1 FROM connector_status_history h
-            WHERE h.connector_id=c.id AND h.recorded_at=c.last_status_at
-              AND h.source='OCPP' AND h.created_at>=d.last_connected_at)
-            OR (c.last_status_at>=d.last_connected_at AND NOT EXISTS
-              (SELECT 1 FROM connector_status_history h WHERE h.connector_id=c.id)))`;
+          AND ${currentConnectorStatusEvidence}`;
       return {controllers,activeSessions,freshPorts};
     });
     const controllerStatus=new Map(controllers.map(c=>[c.charging_device_id,c.status]));

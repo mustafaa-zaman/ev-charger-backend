@@ -1,4 +1,23 @@
-import type { Prisma } from '../../generated/prisma/client.js';
+import { Prisma } from '../../generated/prisma/client.js';
+
+export const OCPP_STATUS_EPOCH_PREFIX = 'ocpp-epoch:';
+
+/** Current-socket status for a connector c and its charging device d. The
+ * time comparison remains available for evidence written before epoch tagging. */
+export const currentConnectorStatusEvidence = Prisma.sql`
+  (COALESCE((SELECT CASE WHEN h.info LIKE ${OCPP_STATUS_EPOCH_PREFIX + '%'}
+      THEN (h.info=${OCPP_STATUS_EPOCH_PREFIX} || lease.epoch::text) IS TRUE
+      ELSE h.created_at>=d.last_connected_at END
+    FROM connector_status_history h
+    LEFT JOIN ocpp_connection_leases lease ON lease.charging_device_id=d.id
+      AND lease.expires_at>clock_timestamp()
+    WHERE h.connector_id=c.id AND h.recorded_at=c.last_status_at AND h.source='OCPP'
+    ORDER BY ((h.info=${OCPP_STATUS_EPOCH_PREFIX} || lease.epoch::text) IS TRUE) DESC,
+      (h.info LIKE ${OCPP_STATUS_EPOCH_PREFIX + '%'}) DESC NULLS LAST,
+      h.created_at DESC LIMIT 1),
+    c.last_status_at>=d.last_connected_at AND NOT EXISTS (
+      SELECT 1 FROM connector_status_history h WHERE h.connector_id=c.id
+    )))`;
 
 type Port = { id:string; charging_device_id:string;
   evse_id?:string;
@@ -20,23 +39,11 @@ export async function connectorHardwareEvidenceSafe(tx:Prisma.TransactionClient,
   if(incident)return false;
   if (!port.last_status_at || !connectedAt ||
       port.last_status_at.getTime()>Date.now()+60_000) return false;
-  // Charger timestamps order physical events; server receipt establishes that
-  // the accepted frame belongs to this connection despite clock skew.
-  const received=await tx.$queryRaw<Array<{created_at:Date}>>`
-    SELECT created_at FROM connector_status_history
-    WHERE connector_id=${port.id}::uuid AND recorded_at=${port.last_status_at}
-      AND source='OCPP'
-    ORDER BY created_at DESC LIMIT 1`;
-  if(received[0]) {
-    if(received[0].created_at<connectedAt)return false;
-  } else {
-    // Preserve the pre-existing direct-status fixture/legacy path only when
-    // this connector has never received a hardware status history row.
-    const history=await tx.$queryRaw<Array<{present:boolean}>>`
-      SELECT EXISTS (SELECT 1 FROM connector_status_history
-        WHERE connector_id=${port.id}::uuid) AS present`;
-    if(history[0]?.present || port.last_status_at<connectedAt)return false;
-  }
+  const evidence=await tx.$queryRaw<Array<{current:boolean}>>`
+    SELECT ${currentConnectorStatusEvidence} AS current
+    FROM connectors c JOIN charging_devices d ON d.id=c.charging_device_id
+    WHERE c.id=${port.id}::uuid`;
+  if(evidence[0]?.current!==true)return false;
   if (['FAULTED','UNAVAILABLE'].includes(port.current_status) ||
       ['FAULTED','UNAVAILABLE'].includes(port.evse.status)) return false;
   if (version==='1.6J') {

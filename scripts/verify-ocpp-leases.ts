@@ -37,6 +37,20 @@ try {
   ]);
   const prisma = new PrismaService();
   try {
+    const expiredEvent=randomUUID();
+    let transactionAttempts=0;
+    await assert.rejects(prisma.withPlatformTransaction(async tx=>{
+      transactionAttempts++;
+      await tx.outboxEvent.create({data:{id:expiredEvent,aggregate_type:'CHARGING_DEVICE',
+        aggregate_id:device,event_type:'OCPP_TEST_TRANSACTION_EXPIRED',payload:{},occurred_at:new Date()}});
+      // Model a stalled fixture after a write. The normal transaction budget
+      // expires and neither a commit nor an automatic retry is permitted.
+      await delay(5_150);
+    }),{code:'P2028'});
+    assert.equal(transactionAttempts,1);
+    assert.equal((await owner.query('SELECT count(*)::int AS count FROM outbox_events WHERE id=$1',
+      [expiredEvent])).rows[0].count,0);
+    console.log('PASS expired Prisma transaction rolls back and releases the database permit without retry');
     const operations=new OcppOperationsService(prisma);
     const first=new OcppConnectionLeaseService(prisma);
     const competitor=new OcppConnectionLeaseService(prisma);

@@ -152,6 +152,7 @@ await app.listen(0,'127.0.0.1');
 const url = (await app.getUrl()).replace(/^http/, 'ws');
 let appClosed = false;
 const configQueriesSeen=new WeakMap<WebSocket,number>();
+const inventoryRequestsSeen=new WeakMap<WebSocket,{requestId:number;reportBase:string}>();
 
 function connect(name: string, protocol: string, secret = fixtureSecret) {
   const authorization = 'Basic ' + Buffer.from(`${name}:${secret}`).toString('base64');
@@ -164,6 +165,11 @@ async function opened(ws: WebSocket): Promise<WebSocket> {
     const incoming=JSON.parse(raw.toString()) as unknown[];
     if(incoming[0]!==2 || typeof incoming[1]!=='string')return;
     const action=incoming[2];
+    if(action==='GetBaseReport'){
+      inventoryRequestsSeen.set(ws,incoming[3] as {requestId:number;reportBase:string});
+      ws.send(JSON.stringify([3,incoming[1],{status:'Accepted'}]));
+      return;
+    }
     if(action!=='GetConfiguration' && action!=='GetVariables')return;
     configQueriesSeen.set(ws,(configQueriesSeen.get(ws)??0)+1);
     const response=action==='GetConfiguration'?
@@ -300,6 +306,8 @@ try {
       FROM evses e JOIN connectors c ON c.evse_id=e.id WHERE c.id=$1`,
       [freshConnector.id])).rows[0],{evse_status:'UNKNOWN',connector_status:'UNKNOWN'});
     await config.commissionCharger(adminId,registered.id);
+    if(version==='2.0.1')await config.capability(adminId,registered.id,{
+      capabilityKey:'fullInventoryOnBoot',isSupported:true});
     let dynamic=await opened(connect(identity,protocol,registered.password));
     assert.equal(dynamic.protocol,protocol);
     const boot=version==='1.6J'
@@ -316,6 +324,33 @@ try {
       if(verified==='45')break;
       if(attempt===199)throw new Error(`Charger timeout setting was not recorded; queries=${configQueriesSeen.get(dynamic)??0}`);
       await new Promise(resolve=>setTimeout(resolve,50));
+    }
+    if(version==='2.0.1'){
+      for(let attempt=0;attempt<100&&!inventoryRequestsSeen.has(dynamic);attempt++)
+        await new Promise(resolve=>setTimeout(resolve,25));
+      const request=inventoryRequestsSeen.get(dynamic);
+      assert.equal(request?.reportBase,'FullInventory');
+      assert.ok(request&&Number.isSafeInteger(request.requestId)&&request.requestId>=0);
+      const part={requestId:request.requestId,seqNo:0,tbc:true,generatedAt:new Date().toISOString(),
+        reportData:[{component:{name:'SecurityCtrlr'},variable:{name:'BasicAuthPassword'},
+          variableAttribute:[{type:'Actual',mutability:'WriteOnly',value:'fixture-sensitive-inventory-value'}]}]};
+      assert.equal((await exchange(dynamic,[2,'inventory-unsolicited','NotifyReport',
+        {...part,requestId:request.requestId+1}]))[2],'ProtocolError');
+      assert.equal((await exchange(dynamic,[2,'inventory-future-part','NotifyReport',
+        {...part,seqNo:1}]))[2],'ProtocolError');
+      assert.deepEqual(await exchange(dynamic,[2,'inventory-first','NotifyReport',part]),[3,'inventory-first',{}]);
+      assert.deepEqual(await exchange(dynamic,[2,'inventory-first-replay','NotifyReport',part]),
+        [3,'inventory-first-replay',{}]);
+      const final={...part,seqNo:1,tbc:false,generatedAt:new Date().toISOString(),
+        reportData:[{component:{name:'TxCtrlr'},variable:{name:'EVConnectionTimeout'},
+          variableAttribute:[{type:'Actual',mutability:'ReadWrite',value:'45'}]}]};
+      assert.deepEqual(await exchange(dynamic,[2,'inventory-last','NotifyReport',final]),[3,'inventory-last',{}]);
+      const {rows:reports}=await owner.query(`SELECT payload FROM charger_events
+        WHERE charging_device_id=$1 AND action='NotifyReport' ORDER BY (payload->>'seqNo')::integer`,[registered.id]);
+      assert.deepEqual(reports.map(row=>[row.payload.seqNo,row.payload.tbc]),[[0,true],[1,false]]);
+      assert.deepEqual(reports[0].payload.items[0].attributes,[{type:'Actual',mutability:'WriteOnly'}]);
+      assert.equal(reports[1].payload.items[0].variable.name,'EVConnectionTimeout');
+      await config.capability(adminId,registered.id,{capabilityKey:'fullInventoryOnBoot',isSupported:false});
     }
     const idleDisconnect=once(dynamic,'close');
     dynamic.terminate();
@@ -373,8 +408,10 @@ try {
     await owner.query(`UPDATE connectors SET last_status_at=$2
       WHERE id=$1`,[freshConnector.id,idleStatusAt]);
     await owner.query(`UPDATE connector_status_history
-      SET recorded_at=$2
-      WHERE connector_id=$1 AND source='OCPP'`,[freshConnector.id,idleStatusAt]);
+      SET recorded_at=$2, created_at=d.last_connected_at-interval '19 milliseconds'
+      FROM charging_devices d
+      WHERE connector_id=$1 AND source='OCPP' AND d.id=$3`,
+    [freshConnector.id,idleStatusAt,registered.id]);
     const idleQr=await config.issueQr(adminId,{stationId:station,
       evseId:freshEvse.id,connectorId:freshConnector.id});
     process.env.OCPP_COMMAND_WORKER_ENABLED='true';
@@ -1352,6 +1389,10 @@ try {
     assert.equal((await exchange(replacement,[2,`fresh-reconnect-heart-${version}`,
       'Heartbeat',{}]))[0],3);
     process.env.OCPP_COMMAND_WORKER_ENABLED='true';
+    await owner.query(`UPDATE connector_status_history h
+      SET created_at=d.last_connected_at+interval '19 milliseconds'
+      FROM charging_devices d WHERE h.connector_id=$1 AND h.source='OCPP' AND d.id=$2`,
+    [secondConnector.id,registered.id]);
     assert.equal((await app.get(ChargingService).resolveQr(customer,issued.code)).canStart,false);
     const previousStatus=(await owner.query('SELECT last_status_at FROM connectors WHERE id=$1',
       [secondConnector.id])).rows[0].last_status_at as Date;
@@ -2044,13 +2085,18 @@ try {
   v201.terminate();
   await interrupted201;
   v201 = await opened(connect(identity201,'ocpp2.0.1'));
+  const signedMeterValue = {
+    signedMeterData: Buffer.from('synthetic signed-meter envelope').toString('base64'),
+    signingMethod: 'FixtureSignature', encodingMethod: 'FixtureEnvelope',
+    publicKey: Buffer.from('synthetic meter key').toString('base64'),
+  };
   const endPayload201 = {
     eventType:'Ended',timestamp:new Date(Date.now()+1000).toISOString(),
     triggerReason:'EVDeparted',seqNo:3,
     transactionInfo:{transactionId:'tx-authorized-201',stoppedReason:'EVDisconnected'},
     evse:{id:2,connectorId:1},
     meterValue:[{timestamp:new Date(Date.now()+1000).toISOString(),
-      sampledValue:[{value:1350,context:'Transaction.End'}]}],
+      sampledValue:[{value:1350,context:'Transaction.End',signedMeterValue}]}],
   };
   const ended201 = await exchange(v201,[2,'end-authorized-201','TransactionEvent',endPayload201]);
   assert.equal(ended201[0],3);
@@ -2060,6 +2106,14 @@ try {
   assert.equal(settled201.status,'COMPLETED');
   assert.equal(Number(settled201.energy),1.25);
   assert.equal((await exchange(v201,[2,'end-replayed-201','TransactionEvent',endPayload201]))[0],3);
+  const signedAudit=await owner.query(`SELECT payload #>
+    '{frame,meterValue,0,sampledValue,0,signedMeterValue}' AS signed,
+    payload #>> '{frame,idToken,idToken}' AS token
+    FROM charger_events WHERE charging_device_id=$1 AND action='TransactionEvent'
+      AND message_id='end-authorized-201' AND processing_status='PROCESSED'`,[device201]);
+  assert.equal(signedAudit.rowCount,1);
+  assert.deepEqual(signedAudit.rows[0].signed,signedMeterValue);
+  assert.equal(signedAudit.rows[0].token,null);
   assert.equal((await owner.query(`SELECT count(*)::int AS n FROM charging_session_events
     WHERE charging_session_id=$1 AND event_type='TRANSACTION_ENDED'`,[session201])).rows[0].n,1);
   assert.equal((await owner.query('SELECT status FROM reservations WHERE id=$1',

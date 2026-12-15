@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, randomInt } from 'node:crypto';
 import { OcppCommandNotSentError, OcppCommandPreconditionError, OcppCommandRouter,
   type OcppCommandTrace } from './ocpp-command-router.js';
 import { diagnosticAction, diagnosticCode, diagnosticId, diagnosticPort,
@@ -11,7 +11,8 @@ import WebSocket, { WebSocketServer, type RawData } from 'ws';
 import { env } from '../../config/env.js';
 import { OcppFrameError, OcppPayloadError, OcppSchemaValidator,
   OcppUnsupportedActionError, parseOcppFrame, type OcppVersion } from './schema-validator.js';
-import { OcppDeviceRepository } from './ocpp-device.repository.js';
+import { OcppDeviceRepository, type InventoryReportPart } from './ocpp-device.repository.js';
+import { canonicalOcppFingerprint } from './ocpp-audit.js';
 import { MAX_ACTIVE_CHARGER_CREDENTIALS, verifyChargerPassword } from './charger-password.js';
 import { OcppAdmissionState } from './ocpp-admission-state.js';
 import type { ChargerIdentity } from './ocpp.types.js';
@@ -35,6 +36,8 @@ const BOOT_TIMEOUT_MS = 30_000;
 const TRANSPORT_PING_INTERVAL_MS = 45_000;
 const TRANSPORT_PONG_TIMEOUT_MS = 30_000;
 const PROTOCOL_ACTIVITY_WRITE_INTERVAL_MS = 30_000;
+const INVENTORY_REPORT_TIMEOUT_MS = 60_000;
+const MAX_INVENTORY_PARTS = 128;
 const RECONNECT_ACTIONS = new Set([
   'Heartbeat', 'StatusNotification', 'Authorize', 'StartTransaction',
   'StopTransaction', 'MeterValues', 'TransactionEvent',
@@ -275,13 +278,36 @@ export class OcppGatewayService implements OnModuleDestroy {
     let booted = false;
     let canResume = false;
     let resumed = false;
+    let inventory: { requestId: number; parts: string[];
+      expiresAt: number; accepted: boolean; complete: boolean } | undefined;
+    const collectInventory = async () => {
+      if (identity.version !== '2.0.1' || inventory ||
+          this.connections.get(identity.id) !== ws || !this.commands.idle(identity.id, ws)) return;
+      try {
+        if (!await this.devices.inventoryProbeAllowed(identity.id) ||
+            this.connections.get(identity.id) !== ws || !this.commands.idle(identity.id, ws)) return;
+        const requestId = randomInt(2_147_483_648);
+        inventory = { requestId, parts: [], expiresAt: Date.now() + INVENTORY_REPORT_TIMEOUT_MS,
+          accepted: false, complete: false };
+        const result = await this.sendCommand(identity.id, identity.version, 'GetBaseReport',
+          { requestId, reportBase: 'FullInventory' }, 1_000);
+        inventory.accepted = result.status === 'Accepted';
+      } catch (error) {
+        this.logger.warn({ message: 'Charger inventory request unavailable', chargerId: identity.id,
+          errorType: error instanceof Error ? error.name : 'UnknownError' });
+      }
+    };
     let timeoutProbe:'pending'|'running'|'done'='pending';
     const scheduleTimeoutProbe=(deferForPhysicalWork:boolean)=>{
       if(timeoutProbe!=='pending')return;
       timeoutProbe='running';
       setTimeout(()=>{
         void this.discoverConnectionTimeout(identity,ws,deferForPhysicalWork)
-          .then(attempted=>{timeoutProbe=attempted?'done':'pending';});
+          .then(attempted=>{
+            timeoutProbe=attempted?'done':'pending';
+            if (attempted && !deferForPhysicalWork)
+              return withDatabaseWorkload('maintenance', collectInventory);
+          });
       },0).unref();
     };
     const connectedAt = Date.now();
@@ -522,6 +548,24 @@ export class OcppGatewayService implements OnModuleDestroy {
               this.schemas.validate(identity.version, frame.action, 'Response', payload);
               response = JSON.stringify([3, frame.messageId, payload]);
             }
+          } else if (frame.action === 'NotifyReport' && identity.version === '2.0.1') {
+            const part = frame.payload as InventoryReportPart;
+            const hash = canonicalOcppFingerprint(part);
+            if (!booted || !inventory?.accepted || inventory.requestId !== part.requestId ||
+                inventory.expiresAt <= Date.now() || part.seqNo < 0 ||
+                (part.seqNo < inventory.parts.length ? inventory.parts[part.seqNo] !== hash :
+                  (part.seqNo !== inventory.parts.length || inventory.complete ||
+                   part.seqNo >= MAX_INVENTORY_PARTS ||
+                   (part.seqNo === MAX_INVENTORY_PARTS - 1 && part.tbc === true)))) {
+              response = JSON.stringify([4, frame.messageId, 'ProtocolError', 'Inventory report does not match a pending request', {}]);
+            } else {
+              if (part.seqNo === inventory.parts.length) {
+                await this.devices.recordInventoryPart(identity, frame.messageId, part);
+                inventory.parts.push(hash);
+                inventory.complete = part.tbc !== true;
+              }
+              response = JSON.stringify([3, frame.messageId, {}]);
+            }
           } else if (frame.action === 'SecurityEventNotification' || frame.action === 'DataTransfer') {
             if (!booted && !canResume) {
               response = JSON.stringify([4, frame.messageId, 'ProtocolError', 'BootNotification required', {}]);
@@ -720,7 +764,7 @@ export class OcppGatewayService implements OnModuleDestroy {
           if(code==='InternalError')this.logger.error(detail);
           else this.logger.warn(detail);
           response = JSON.stringify([4, frame.messageId, code, 'Request could not be processed', {}]);
-          if (code === 'InternalError' && frame.action === 'SecurityEventNotification') {
+          if (code === 'InternalError' && ['SecurityEventNotification', 'NotifyReport'].includes(frame.action)) {
             // The station may replay an unconfirmed event after storage recovers.
             this.send(ws, response);
             return;
