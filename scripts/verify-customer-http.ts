@@ -81,10 +81,10 @@ await owner.query(`INSERT INTO meter_values(id,organization_id,charging_session_
 await owner.query(`INSERT INTO meter_values(id,organization_id,charging_session_id,charging_device_id,station_id,evse_id,connector_id,measured_at,measurand,value,unit,source_protocol)
   VALUES ($1,$2,$3,$4,$5,$6,$7,now()-interval '1 minute','ENERGY_ACTIVE_IMPORT_REGISTER',100,'WH','SIMULATOR')`,
   [liveMeter,org,liveSession,d1,near,e1,c1]);
-await owner.query(`INSERT INTO meter_values(id,organization_id,charging_session_id,charging_device_id,station_id,evse_id,connector_id,measured_at,measurand,value,unit,source_protocol)
-  VALUES ($1,$2,$3,$4,$5,$6,$7,now()-interval '2 minutes 30 seconds','Power.Active.Import',7200,'W','OCPP_1_6J'),
-    ($8,$2,$3,$4,$5,$6,$7,now()-interval '2 minutes 29 seconds','Voltage',230,'V','OCPP_1_6J'),
-    ($9,$2,$3,$4,$5,$6,$7,now()-interval '2 minutes 28 seconds','Current.Import',31.304347,'A','OCPP_1_6J')`,
+await owner.query(`INSERT INTO meter_values(id,organization_id,charging_session_id,charging_device_id,station_id,evse_id,connector_id,measured_at,measurand,value,unit,source_protocol,phase)
+  VALUES ($1,$2,$3,$4,$5,$6,$7,now()-interval '2 minutes 30 seconds','Power.Active.Import',7200,'W','OCPP_1_6J',NULL),
+    ($8,$2,$3,$4,$5,$6,$7,now()-interval '2 minutes 29 seconds','Voltage',230,'V','OCPP_1_6J','L1'),
+    ($9,$2,$3,$4,$5,$6,$7,now()-interval '2 minutes 28 seconds','Current.Import',31.304347,'A','OCPP_1_6J','L1')`,
   [livePower,org,liveSession,d1,near,e1,c1,liveVoltage,liveCurrent]);
 await owner.query(`INSERT INTO meter_values(id,organization_id,charging_session_id,charging_device_id,station_id,evse_id,connector_id,measured_at,measurand,value,unit,source_protocol)
   SELECT gen_random_uuid(),$1,$2,$3,$4,$5,$6,
@@ -1916,8 +1916,6 @@ try {
   assert.ok(openApi.paths['/api/v1/admin/reports/revenue']?.get);
   await owner.query('DELETE FROM user_platform_roles WHERE user_id=$1 AND role_id=$2',[admin,platformRole]);
   assert.equal((await call('GET','/admin/stats',undefined,adminToken)).statusCode,403);
-  await owner.query("UPDATE meter_values SET phase='L1' WHERE id IN ($1,$2)",
-    [liveVoltage,liveCurrent]);
   await owner.query("UPDATE connectors SET power_type='AC_3_PHASE' WHERE id=$1",[c1]);
   const threePhase=await call('GET',`/charging/sessions/${liveSession}`,undefined,t1);
   assert.equal(threePhase.statusCode,200,threePhase.body);
