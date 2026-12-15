@@ -3,7 +3,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { Prisma } from '../../generated/prisma/client.js';
 import { PrismaService } from '../../database/prisma.service.js';
 import { OcppGatewayService } from './ocpp-gateway.service.js';
-import { OcppCommandNotSentError } from './ocpp-command-router.js';
+import { OcppCommandNotSentError, OcppCommandPreconditionError } from './ocpp-command-router.js';
 import type { OcppVersion } from './schema-validator.js';
 import { validOcpp16TransactionId } from './ocpp16-transaction-id.js';
 import { organizationBillingSettings } from '../charging/billing-settings.js';
@@ -12,6 +12,7 @@ import { connectorStartEligible } from './connector-start-eligibility.js';
 export class UnsafeOcppCommandError extends Error {}
 
 type CommandKind = 'REMOTE_START' | 'REMOTE_STOP';
+const MAX_CONCURRENT_CHARGERS=4;
 type EncryptionEnvelope = {
   nonce: string; ciphertext: string; tag: string;
 };
@@ -81,6 +82,7 @@ export function decryptToken(envelope: EncryptionEnvelope, aad: string): string 
 @Injectable()
 export class OcppCommandOutbox {
   private readonly logger = new Logger(OcppCommandOutbox.name);
+  private readonly dispatchingDevices=new Set<string>();
   constructor(private readonly prisma: PrismaService,
     private readonly gateway: OcppGatewayService) {}
 
@@ -246,14 +248,18 @@ export class OcppCommandOutbox {
    * A worker dispatches only commands for chargers booted on THIS process.
    * Unknown outcomes are fenced and reconciled rather than replayed.
    */
-  async drainLocalPending(limit = 16): Promise<number> {
+  async drainLocalPending(limit = 16, waitForCompletion = true): Promise<number> {
     if (!Number.isInteger(limit) || limit < 1 || limit > 64) {
       throw new RangeError('Worker batch size must be 1-64');
     }
-    const localDeviceIds = this.gateway.readyLocalDeviceIds();
+    const localDeviceIds = this.gateway.readyLocalDeviceIds()
+      .filter(id=>!this.dispatchingDevices.has(id));
     if (!localDeviceIds.length) return 0;
+    const available=MAX_CONCURRENT_CHARGERS-this.dispatchingDevices.size;
+    if (!waitForCompletion && available<=0) return 0;
     const devices=Prisma.join(localDeviceIds.map(id=>Prisma.sql`${id}::uuid`));
-    const perDevice=Math.max(1,Math.ceil(limit/localDeviceIds.length));
+    const perDevice=waitForCompletion?Math.max(1,Math.ceil(limit/localDeviceIds.length)):1;
+    const batchSize=waitForCompletion?limit:Math.min(limit,available);
     const rows=await this.prisma.withPlatformTransaction(tx=>tx.$queryRaw<Array<{
       id:string;charging_device_id:string;protocol_version:string;
     }>>`WITH pending AS (
@@ -270,14 +276,24 @@ export class OcppCommandOutbox {
       LEFT JOIN last_work w ON w.charging_device_id=p.charging_device_id
       WHERE p.rn<=${perDevice}
       ORDER BY w.processed_at NULLS FIRST,p.rn,p.requested_at,p.id
-      LIMIT ${limit}`);
+      LIMIT ${batchSize}`);
     let total = 0;
     for (const row of rows) {
-      if (total >= limit) break;
+      if (total >= batchSize) break;
       const version = row.protocol_version as OcppVersion;
       if ((version === '1.6J' || version === '2.0.1') &&
+          !this.dispatchingDevices.has(row.charging_device_id) &&
+          this.dispatchingDevices.size<MAX_CONCURRENT_CHARGERS &&
           this.gateway.isLocalChargerReady(row.charging_device_id, version)) {
-        await this.dispatch(row.id);
+        this.dispatchingDevices.add(row.charging_device_id);
+        const dispatch=this.dispatch(row.id).finally(()=>
+          this.dispatchingDevices.delete(row.charging_device_id));
+        if(waitForCompletion)await dispatch;
+        else void dispatch.catch((error:unknown)=>this.logger.error({
+          message:'OCPP command dispatch task failed',commandId:row.id,
+          chargerId:row.charging_device_id,
+          errorType:error instanceof Error?error.name:'UnknownError',
+        }));
         total++;
       }
     }
@@ -411,7 +427,7 @@ export class OcppCommandOutbox {
         }
       }
       await tx.chargerCommand.update({where:{id:row.id},data:{
-        status:'SENDING', sent_at:row.command_type==='REMOTE_START'?null:now,
+        status:'SENDING', sent_at:null,
       }});
       return row;
     });
@@ -439,15 +455,15 @@ export class OcppCommandOutbox {
       if (!await this.gateway.isLocalLeaseValid(command.charging_device_id, version)) {
         throw new UnsafeOcppCommandError('Local charger ownership lost before dispatch');
       }
-      const remaining=command.expires_at?.getTime()??0;
-      const dispatchTimeout=command.command_type==='REMOTE_START'?
-        Math.min(15_000,remaining-Date.now()):15_000;
+      const deadline=command.expires_at?.getTime()??0;
+      const dispatchTimeout=Math.min(15_000,deadline-Date.now());
       if(dispatchTimeout<50)throw new OcppCommandNotSentError(
         'Charger command expired before socket dispatch');
       gatewayInvoked=true;
       const result = await this.gateway.sendCommand(
         command.charging_device_id, version, payload.action, outbound, dispatchTimeout,
-        {commandId:command.id,sessionId:command.charging_session_id??undefined});
+        {commandId:command.id,sessionId:command.charging_session_id??undefined,
+          requestedAtMs:command.requested_at.getTime(),dispatchDeadlineMs:deadline});
       const accepted = result.status === 'Accepted';
       await this.prisma.withPlatformTransaction(async (tx) => {
         await tx.chargerCommand.updateMany({where:{id:command.id,status:'SENDING'},data:{
@@ -458,24 +474,28 @@ export class OcppCommandOutbox {
       });
     } catch (error) {
       const neverSent=!gatewayInvoked || error instanceof OcppCommandNotSentError;
+      const precondition=command.command_type==='REMOTE_STOP' &&
+        error instanceof OcppCommandPreconditionError;
+      const reason=precondition?'COMMAND_PRECONDITION_CHANGED':
+        neverSent?'EXPIRED_BEFORE_SEND':'COMMAND_OUTCOME_UNKNOWN';
       this.logger.warn({message:neverSent?'Remote charger command was not sent':
         'Remote charger command outcome requires reconciliation',
         chargerId:command.charging_device_id,commandId:command.id,
         sessionId:command.charging_session_id,action:payload.action,
-        errorCode:neverSent?'EXPIRED_BEFORE_SEND':'COMMAND_OUTCOME_UNKNOWN',
+        errorCode:reason,
         errorType:error instanceof Error?error.name:'UnknownError'});
       await this.prisma.withPlatformTransaction(async (tx) => {
         const updated = await tx.chargerCommand.updateMany({
           where:{id:command.id,status:'SENDING'},data:{
-            status:'UNKNOWN', error_code:neverSent?'EXPIRED_BEFORE_SEND':'COMMAND_OUTCOME_UNKNOWN',
+            status:precondition?'REJECTED':'UNKNOWN', error_code:reason,
             ...(neverSent?{sent_at:null}:{}),
           },
         });
-        if (updated.count) {
+        if (updated.count && !precondition) {
           await tx.outboxEvent.create({data:{
             aggregate_type:'CHARGER_COMMAND',aggregate_id:command.id,
             event_type:'OCPP_COMMAND_RECONCILIATION_REQUIRED',
-            payload:{commandId:command.id,reason:neverSent?'EXPIRED_BEFORE_SEND':'COMMAND_OUTCOME_UNKNOWN'},
+            payload:{commandId:command.id,reason},
             occurred_at:new Date(),
           }});
         }

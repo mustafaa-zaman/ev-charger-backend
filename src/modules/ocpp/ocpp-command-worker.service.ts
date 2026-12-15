@@ -14,9 +14,12 @@ import { OcppPendingStartService } from './ocpp-pending-start.service.js';
 export class OcppCommandWorker implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(OcppCommandWorker.name);
   private timer?: ReturnType<typeof setInterval>;
-  private busy = false;
+  private dispatchBusy = false;
+  private maintenanceBusy = false;
   private closed = false;
+  private lastMaintenanceAt = -Infinity;
   private lastMetricsAt = 0;
+  private lastDispatchScanDurationMs = 0;
 
   constructor(private readonly outbox: OcppCommandOutbox,
     private readonly sessions: ChargingReconciliationService,
@@ -44,15 +47,35 @@ export class OcppCommandWorker implements OnModuleInit, OnModuleDestroy {
         this.logger.error({message:'OCPP command worker tick failed',
           errorType:error instanceof Error?error.name:'UnknownError'});
       });
-    }, 5_000);
+    }, 1_000);
     this.timer.unref();
   }
 
   async tick(): Promise<void> {
-    if (this.closed || this.busy) return;
-    this.busy = true;
+    if (this.closed) return;
+    // Independent guards let the next dispatch scan run even while the
+    // previous maintenance pass is still waiting on PostgreSQL.
+    await Promise.all([this.dispatchPending(),this.maintain()]);
+  }
+
+  private async dispatchPending():Promise<void>{
+    if(this.dispatchBusy)return;
+    this.dispatchBusy=true;
+    const started=performance.now();
     try {
-      // Mark stale or expired commands UNKNOWN before inspecting pending ones.
+      await this.outbox.drainLocalPending(16,false);
+    } finally {
+      this.lastDispatchScanDurationMs=Math.round(performance.now()-started);
+      this.dispatchBusy=false;
+    }
+  }
+
+  private async maintain():Promise<void>{
+    if(this.maintenanceBusy || Date.now()-this.lastMaintenanceAt<5_000)return;
+    this.maintenanceBusy=true;
+    this.lastMaintenanceAt=Date.now();
+    const started=performance.now();
+    try {
       await this.leases.reapExpired(100);
       await this.outbox.reconcileExpired();
       await this.sessions.reconcileRejected(40);
@@ -63,7 +86,6 @@ export class OcppCommandWorker implements OnModuleInit, OnModuleDestroy {
         this.logger.error({message:'Pending start recovery failed',
           errorType:error instanceof Error?error.name:'UnknownError'});
       }
-      await this.outbox.drainLocalPending(16);
       await this.sessions.scan(40);
       await this.sessions.recoverMissingMeters(40);
       await this.gateway.reconcilePending201(40);
@@ -74,17 +96,19 @@ export class OcppCommandWorker implements OnModuleInit, OnModuleDestroy {
       if (Date.now() - this.lastMetricsAt >= 60_000) {
         const stats = await this.operations.snapshot();
         this.lastMetricsAt = Date.now();
+        const timings={maintenanceDurationMs:Math.round(performance.now()-started),
+          dispatchScanDurationMs:this.lastDispatchScanDurationMs};
         if (stats.unknownCommands > 0 || stats.expiredGatewayLeases > 0 ||
             stats.reconciliationBacklog > 0 || stats.stalledChargingSessions > 0 ||
             stats.completedUnbilledMeterSessions > 0 ||
             stats.completedUninvoicedSessions > 0) {
-          this.logger.warn({ message: 'OCPP operational reconciliation required', ...stats });
+          this.logger.warn({ message: 'OCPP operational reconciliation required', ...stats,...timings });
         } else {
-          this.logger.log({ message: 'OCPP operational heartbeat', ...stats });
+          this.logger.log({ message: 'OCPP operational heartbeat', ...stats,...timings });
         }
       }
     } finally {
-      this.busy = false;
+      this.maintenanceBusy = false;
     }
   }
 

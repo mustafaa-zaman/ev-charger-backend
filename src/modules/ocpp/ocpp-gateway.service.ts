@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
-import { OcppCommandNotSentError, OcppCommandRouter, type OcppCommandTrace } from './ocpp-command-router.js';
+import { OcppCommandNotSentError, OcppCommandPreconditionError, OcppCommandRouter,
+  type OcppCommandTrace } from './ocpp-command-router.js';
 import { diagnosticAction, diagnosticCode, diagnosticId, diagnosticPort,
   diagnosticUntrustedIdentity } from './ocpp-diagnostics.js';
 import type { Server as HttpServer, IncomingMessage } from 'node:http';
@@ -92,9 +93,11 @@ export class OcppGatewayService implements OnModuleDestroy {
     payload: Record<string, unknown>, timeoutMs?: number,
     trace?: OcppCommandTrace): Promise<Record<string, unknown>> {
     const credentialId=this.connectionCredentials.get(deviceId);
+    const connection=this.connections.get(deviceId);
+    const connectionEpoch=this.connectionEpochs.get(deviceId);
     const active=credentialId&&await this.devices.connectionAuthorized(deviceId,credentialId);
-    const recoveryAllowed=['RemoteStopTransaction','RequestStopTransaction',
-      'CancelReservation'].includes(action);
+    const stop=action==='RemoteStopTransaction'||action==='RequestStopTransaction';
+    const recoveryAllowed=stop||action==='CancelReservation';
     if(!active&&(!credentialId||!recoveryAllowed||
       !await this.devices.connectionAuthorized(deviceId,credentialId,true))) {
       this.logger.warn({message:'OCPP command rejected before dispatch',
@@ -120,11 +123,21 @@ export class OcppGatewayService implements OnModuleDestroy {
         (payload.idToken as {idToken:string}).idToken:undefined;
     const wireTokenHash=wireToken?createHash('sha256').update(wireToken).digest('hex'):undefined;
     const beforeSend=async()=>{
-      if(this.connectionCredentials.get(deviceId)!==credentialId || !credentialId ||
+      if(this.connections.get(deviceId)!==connection ||
+          this.connectionEpochs.get(deviceId)!==connectionEpoch ||
+          this.connectionCredentials.get(deviceId)!==credentialId || !credentialId ||
           !await this.devices.connectionAuthorized(deviceId,credentialId,recoveryAllowed))
         return false;
       const epoch=this.leases.localEpoch(deviceId);
       if(epoch===undefined || !await this.leases.valid(deviceId,epoch))return false;
+      if(stop){
+        if(epoch!==connectionEpoch || !trace?.commandId || !trace.sessionId ||
+            !await this.devices.markStopDispatch({
+              deviceId,version,credentialId,epoch,commandId:trace.commandId,
+              sessionId:trace.sessionId,action,transactionId:String(payload.transactionId),
+            }))throw new OcppCommandPreconditionError('Remote stop target changed before dispatch');
+        return true;
+      }
       return !newWork || this.devices.commandTargetHardwareReady(
         deviceId,version,action,trace?.commandId,{markDispatch:true,wireTokenHash});
     };
@@ -243,6 +256,16 @@ export class OcppGatewayService implements OnModuleDestroy {
     let epoch: bigint | null = null;
     let booted = false;
     let canResume = false;
+    let resumed = false;
+    let timeoutProbe:'pending'|'running'|'done'='pending';
+    const scheduleTimeoutProbe=(deferForPhysicalWork:boolean)=>{
+      if(timeoutProbe!=='pending')return;
+      timeoutProbe='running';
+      setTimeout(()=>{
+        void this.discoverConnectionTimeout(identity,ws,deferForPhysicalWork)
+          .then(attempted=>{timeoutProbe=attempted?'done':'pending';});
+      },0).unref();
+    };
     const connectedAt = Date.now();
     let lastHeartbeatAt = connectedAt;
     const charger={chargerId:identity.id,chargePointIdentity:identity.chargePointIdentity};
@@ -397,7 +420,7 @@ export class OcppGatewayService implements OnModuleDestroy {
               ocppMessageId:diagnosticId(frame.messageId),protocolVersion:identity.version});
             // Query the charger's own connection timeout after the Boot reply.
             // An unsupported or malformed response leaves the deadline unknown.
-            setTimeout(()=>void this.discoverConnectionTimeout(identity,ws),0).unref();
+            scheduleTimeoutProbe(false);
           } else if (frame.action === 'Heartbeat') {
             if (!protocolReady) {
               this.logger.warn({message:'OCPP action before BootNotification',...charger,
@@ -609,10 +632,17 @@ export class OcppGatewayService implements OnModuleDestroy {
         if (resuming && response.startsWith('[3,') &&
             this.connections.get(identity.id) === ws && ws.readyState === WebSocket.OPEN) {
           booted = true;
+          resumed = true;
           lastHeartbeatAt = Date.now();
           this.commands.bootAccepted(identity.id, ws);
           this.logger.log({message:'OCPP session resumed after reconnect',...charger,
             protocolVersion:identity.version,ocppMessageId:diagnosticId(frame.messageId)});
+        }
+        if(resumed && response.startsWith('[3,') &&
+          (resuming || frame.action==='Heartbeat' || frame.action==='StopTransaction' ||
+            (frame.action==='TransactionEvent' &&
+              (frame.payload as {eventType?:string}).eventType==='Ended'))){
+          scheduleTimeoutProbe(true);
         }
       }).catch((error: unknown) => {
         this.logger.error({ message: 'OCPP connection failed',
@@ -649,19 +679,25 @@ export class OcppGatewayService implements OnModuleDestroy {
   }
 
   private async discoverConnectionTimeout(identity:AuthenticatedCharger,
-    ws:WebSocket):Promise<void>{
-    if(this.connections.get(identity.id)!==ws || ws.readyState!==WebSocket.OPEN)return;
+    ws:WebSocket,deferForPhysicalWork:boolean):Promise<boolean>{
+    const epoch=this.connectionEpochs.get(identity.id);
+    if(epoch===undefined || this.connections.get(identity.id)!==ws ||
+        ws.readyState!==WebSocket.OPEN)return true;
     const action=identity.version==='1.6J'?'GetConfiguration':'GetVariables';
     const payload=identity.version==='1.6J'?
       {key:['ConnectionTimeOut']}:
       {getVariableData:[{component:{name:'TxCtrlr'},
         variable:{name:'EVConnectionTimeout'},attributeType:'Actual'}]};
     try{
+      // A resumed charger can be in the middle of a physical transaction.
+      // Wait for an idle heartbeat or end frame before querying configuration.
+      if(deferForPhysicalWork && (!await this.devices.connectionTimeoutProbeAllowed(identity.id) ||
+          !this.commands.idle(identity.id,ws)))return false;
       const response=await this.commands.sendCommand(identity.id,identity.version,
-        action,payload,10_000);
+        action,payload,deferForPhysicalWork?1_000:10_000);
       const seconds=reportedConnectionTimeout(identity.version,response);
-      if(seconds===null || this.connections.get(identity.id)!==ws)return;
-      await this.devices.recordConnectionTimeout(identity.id,
+      if(seconds===null || this.connections.get(identity.id)!==ws)return true;
+      await this.devices.recordConnectionTimeout(identity.id,epoch,
         {seconds,verifiedAt:new Date().toISOString()});
       this.logger.log({message:'Charger connection timeout verified',
         chargerId:identity.id,protocolVersion:identity.version,seconds});
@@ -670,6 +706,7 @@ export class OcppGatewayService implements OnModuleDestroy {
         chargerId:identity.id,protocolVersion:identity.version,
         errorType:error instanceof Error?error.name:'UnknownError'});
     }
+    return true;
   }
 
   private async recoverPending201(identity:ChargerIdentity,transactionId:string):Promise<void>{

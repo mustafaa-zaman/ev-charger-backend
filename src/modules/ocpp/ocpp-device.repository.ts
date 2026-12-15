@@ -19,7 +19,55 @@ const ACTIVE_EVIDENCE_GRACE_MS=24*60*60*1000;
 export class OcppDeviceRepository {
   constructor(private readonly prisma: PrismaService) {}
 
-  async recordConnectionTimeout(deviceId:string,
+  async markStopDispatch(target:{
+    deviceId:string;version:string;credentialId:string;epoch:bigint;commandId:string;
+    sessionId:string;action:string;transactionId:string;
+  }):Promise<boolean>{
+    return this.prisma.withPlatformTransaction(async tx=>{
+      await lockDeviceLifecycle(tx,target.deviceId);
+      await tx.$queryRaw`SELECT id FROM charging_sessions
+        WHERE id=${target.sessionId}::uuid FOR UPDATE`;
+      return await tx.$executeRaw`
+        UPDATE charger_commands c SET sent_at=clock_timestamp(),updated_at=clock_timestamp()
+        FROM charging_sessions s, charging_devices d, charger_credentials cr, ocpp_connection_leases l
+        WHERE c.id=${target.commandId}::uuid AND c.charging_session_id=s.id
+          AND s.id=${target.sessionId}::uuid AND s.charging_device_id=d.id
+          AND d.id=${target.deviceId}::uuid AND c.charging_device_id=d.id
+          AND c.organization_id=s.organization_id AND s.organization_id=d.organization_id
+          AND s.station_id=d.station_id AND s.user_id=c.requested_by_user_id
+          AND c.command_type='REMOTE_STOP' AND c.protocol_version=d.protocol_version
+          AND d.protocol_version=${target.version} AND d.commissioned_at IS NOT NULL
+          AND d.security_profile=2 AND d.connection_status='CONNECTED'
+          AND c.status='SENDING' AND c.sent_at IS NULL AND c.acknowledged_at IS NULL
+          AND c.completed_at IS NULL AND c.expires_at>clock_timestamp()
+          AND c.command_payload->>'action'=${target.action}
+          AND c.command_payload->>'protocolTransactionId'=${target.transactionId}
+          AND s.status='STOP_REQUESTED' AND s.started_at IS NOT NULL AND s.stopped_at IS NULL
+          AND s.protocol_transaction_id=${target.transactionId}
+          AND l.charging_device_id=d.id AND l.epoch=${target.epoch}
+          AND l.expires_at>clock_timestamp()
+          AND cr.id=${target.credentialId}::uuid AND cr.charging_device_id=d.id
+          AND cr.credential_type='BASIC_AUTH' AND cr.revoked_at IS NULL
+          AND (cr.valid_from IS NULL OR cr.valid_from<=clock_timestamp())
+          AND (cr.valid_until IS NULL OR cr.valid_until>clock_timestamp() OR (
+            s.created_at<=cr.valid_until AND
+            cr.valid_until>=clock_timestamp()-${ACTIVE_EVIDENCE_GRACE_MS}::bigint*interval '1 millisecond'))
+          AND NOT EXISTS (SELECT 1 FROM charging_session_events e
+            WHERE e.charging_session_id=s.id AND e.event_type='TRANSACTION_ENDED')
+          AND NOT EXISTS (SELECT 1 FROM charger_commands newer
+            WHERE newer.charging_session_id=s.id AND newer.command_type='REMOTE_STOP'
+              AND (newer.requested_at,newer.id)>(c.requested_at,c.id))`===1;
+    });
+  }
+
+  async connectionTimeoutProbeAllowed(deviceId:string):Promise<boolean>{
+    return this.prisma.withPlatformTransaction(async tx=>!await tx.chargingSession.findFirst({
+      where:{charging_device_id:deviceId,status:{in:['START_REQUESTED','CHARGING','STOP_REQUESTED']}},
+      select:{id:true},
+    }));
+  }
+
+  async recordConnectionTimeout(deviceId:string,epoch:bigint,
     evidence:ConnectionTimeoutEvidence):Promise<void>{
     await this.prisma.withPlatformTransaction(tx=>tx.$executeRaw`
       UPDATE charging_devices SET vendor_configuration=jsonb_set(
@@ -27,6 +75,9 @@ export class OcppDeviceRepository {
         jsonb_build_object('seconds',${evidence.seconds}::integer,
           'verifiedAt',${evidence.verifiedAt}::text),true)
       WHERE id=${deviceId}::uuid AND last_connected_at<=${new Date(evidence.verifiedAt)}
+        AND EXISTS (SELECT 1 FROM ocpp_connection_leases l
+          WHERE l.charging_device_id=${deviceId}::uuid AND l.epoch=${epoch}
+            AND l.expires_at>clock_timestamp())
     `);
   }
 

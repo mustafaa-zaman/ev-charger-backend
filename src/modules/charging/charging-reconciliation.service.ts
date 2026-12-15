@@ -184,8 +184,10 @@ export class ChargingReconciliationService {
         FROM charger_commands c
         JOIN charging_sessions s ON s.id=c.charging_session_id
         WHERE ((c.status='REJECTED' AND c.error_code='CHARGER_REJECTED')
-          OR (c.command_type='REMOTE_STOP' AND c.status='UNKNOWN'
-            AND c.error_code='EXPIRED_BEFORE_SEND' AND c.sent_at IS NULL
+          OR (c.command_type='REMOTE_STOP'
+            AND ((c.status='UNKNOWN' AND c.error_code='EXPIRED_BEFORE_SEND')
+              OR (c.status='REJECTED' AND c.error_code='COMMAND_PRECONDITION_CHANGED'))
+            AND c.sent_at IS NULL
             AND c.acknowledged_at IS NULL AND c.completed_at IS NULL
             AND c.organization_id=s.organization_id
             AND c.charging_device_id=s.charging_device_id
@@ -211,8 +213,9 @@ export class ChargingReconciliationService {
           AND NOT EXISTS (SELECT 1 FROM charger_commands later
             WHERE later.charging_session_id=s.id
               AND later.command_type=c.command_type
-              AND later.requested_at>c.requested_at
-              AND later.status IN ('PENDING','SENDING','ACKNOWLEDGED','UNKNOWN'))
+              AND (later.requested_at,later.id)>(c.requested_at,c.id)
+              AND (c.command_type='REMOTE_STOP' OR
+                later.status IN ('PENDING','SENDING','ACKNOWLEDGED','UNKNOWN')))
         ORDER BY c.updated_at,c.id LIMIT ${limit}`);
     let changed=0;
     for (const command of candidates) {
@@ -226,12 +229,15 @@ export class ChargingReconciliationService {
             charging_token_id:true,authorization_id:true,reservation_id:true}});
         if (!session) return false;
         const expiredBeforeSend=command.error_code==='EXPIRED_BEFORE_SEND';
+        const provenUnsent=expiredBeforeSend||command.error_code==='COMMAND_PRECONDITION_CHANGED';
         // A rejected earlier attempt must never revert a newer stop/start
         // command while the customer is already retrying.
         const newer=await tx.chargerCommand.findFirst({where:{
           charging_session_id:id,command_type:command.command_type,
-          requested_at:{gt:command.requested_at},
-          status:{in:['PENDING','SENDING','ACKNOWLEDGED','UNKNOWN']},
+          OR:[{requested_at:{gt:command.requested_at}},
+            {requested_at:command.requested_at,id:{gt:command.id}}],
+          ...(command.command_type==='REMOTE_STOP'?{}:
+            {status:{in:['PENDING','SENDING','ACKNOWLEDGED','UNKNOWN']}}),
         },select:{id:true}});
         if (newer) return false;
         const isStart=command.command_type==='REMOTE_START';
@@ -239,11 +245,11 @@ export class ChargingReconciliationService {
             session.protocol_transaction_id!==null :
             session.status!=='STOP_REQUESTED' || !session.protocol_transaction_id ||
               session.stopped_at!==null) return false;
-        if (expiredBeforeSend) {
+        if (provenUnsent) {
           const unsent=await tx.chargerCommand.findFirst({where:{
             id:command.id,charging_session_id:id,command_type:'REMOTE_STOP',
             charging_device_id:session.charging_device_id,organization_id:session.organization_id,
-            status:'UNKNOWN',error_code:'EXPIRED_BEFORE_SEND',sent_at:null,
+            status:expiredBeforeSend?'UNKNOWN':'REJECTED',error_code:command.error_code,sent_at:null,
             acknowledged_at:null,completed_at:null,
             command_payload:{path:['protocolTransactionId'],equals:session.protocol_transaction_id!},
           },select:{id:true}});
@@ -278,7 +284,7 @@ export class ChargingReconciliationService {
           previous_status:isStart?'START_REQUESTED':'STOP_REQUESTED',
           new_status:target,
           event_data:{eventKey:`rejected-command:${command.id}`,commandId:command.id,
-            ...(expiredBeforeSend?{reason:command.error_code}:{})},
+            ...(provenUnsent?{reason:command.error_code}:{})},
           source:'SYSTEM',occurred_at:now,
         }});
         await tx.outboxEvent.create({data:{
@@ -289,7 +295,7 @@ export class ChargingReconciliationService {
           occurred_at:now,
         }});
         await this.resolveSessionAlert(tx,id,command.error_code,
-          expiredBeforeSend?'COMMAND_OUTCOME_UNCONFIRMED':undefined);
+          provenUnsent?'COMMAND_OUTCOME_UNCONFIRMED':undefined);
         if (expiredBeforeSend) await this.resolveExpiredStopAlerts(tx,[command.id]);
         return true;
       });

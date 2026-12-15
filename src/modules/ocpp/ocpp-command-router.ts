@@ -29,12 +29,15 @@ const centralActions: Record<OcppVersion, ReadonlySet<string>> = {
 
 export class OcppCommandUnavailableError extends Error {}
 export class OcppCommandNotSentError extends OcppCommandUnavailableError {}
+export class OcppCommandPreconditionError extends OcppCommandNotSentError {}
 export class OcppCommandTimeoutError extends Error {}
 export class OcppCommandProtocolError extends Error {}
 export class OcppRemoteCommandError extends Error {
   constructor(readonly ocppCode: string) { super('Charger returned an OCPP CALLERROR'); }
 }
-export interface OcppCommandTrace { commandId?:string;sessionId?:string }
+export interface OcppCommandTrace {
+  commandId?:string;sessionId?:string;requestedAtMs?:number;dispatchDeadlineMs?:number;
+}
 
 interface PendingCommand {
   action: string;
@@ -90,6 +93,11 @@ export class OcppCommandRouter {
   readyDeviceIds(): string[] {
     return [...this.states].filter(([id,state])=>this.ready(id,state.version))
       .map(([id])=>id);
+  }
+
+  idle(deviceId:string,socket:WebSocket):boolean{
+    const state=this.states.get(deviceId);
+    return state?.socket===socket&&!state.pumping&&!state.pending.size&&!state.queue.length;
   }
 
   bootAccepted(deviceId: string, socket: WebSocket): void {
@@ -152,8 +160,12 @@ export class OcppCommandRouter {
     state.pumping=true;
     const job=state.queue[0]!;
     let admissible=true;
+    let admissionError:OcppCommandNotSentError|undefined;
     try { if(job.beforeSend) admissible=await job.beforeSend(); }
-    catch { admissible=false; }
+    catch(error) {
+      admissible=false;
+      if(error instanceof OcppCommandNotSentError)admissionError=error;
+    }
     // Queue timeout or socket replacement can occur while the final database
     // check is in flight. Neither case may write the old frame to the socket.
     if(state.queue[0]!==job){
@@ -164,11 +176,16 @@ export class OcppCommandRouter {
     state.queue.shift();
     clearTimeout(job.timeout);
     state.pumping=false;
+    if(job.trace?.dispatchDeadlineMs!==undefined && Date.now()>=job.trace.dispatchDeadlineMs){
+      job.reject(new OcppCommandNotSentError('Charger command expired before socket dispatch'));
+      void this.pump(state);
+      return;
+    }
     if(!admissible){
       this.logger.warn({message:'OCPP command not dispatched',chargerId:state.deviceId,
         commandId:job.trace?.commandId,sessionId:job.trace?.sessionId,
         ocppMessageId:diagnosticId(job.id),action:job.action,errorCode:'PRE_SEND_CHECK_FAILED'});
-      job.reject(new OcppCommandNotSentError('Charger command admission changed before send'));
+      job.reject(admissionError??new OcppCommandNotSentError('Charger command admission changed before send'));
       void this.pump(state);
       return;
     }
@@ -195,7 +212,9 @@ export class OcppCommandRouter {
       trace:job.trace});
     this.logger.log({message:'OCPP command dispatching',chargerId:state.deviceId,
       commandId:job.trace?.commandId,sessionId:job.trace?.sessionId,
-      ocppMessageId:diagnosticId(job.id),action:job.action});
+      ocppMessageId:diagnosticId(job.id),action:job.action,
+      dispatchLatencyMs:job.trace?.requestedAtMs===undefined?undefined:
+        Math.max(0,Date.now()-job.trace.requestedAtMs)});
     try{
       state.socket.send(job.frame,(error?:Error)=>{
         if(error)this.failOne(state,job.id,

@@ -125,6 +125,8 @@ for(let i=3;i<=8;i++){
 process.env.DATABASE_URL = appUrl.toString();
 const { AppModule } = await import('../dist/app.module.js');
 const { OcppGatewayService } = await import('../dist/modules/ocpp/ocpp-gateway.service.js');
+const { ChargingReconciliationService } =
+  await import('../dist/modules/charging/charging-reconciliation.service.js');
 const { OcppAdmissionState } = await import('../dist/modules/ocpp/ocpp-admission-state.js');
 const { PrismaService } = await import('../dist/database/prisma.service.js');
 const { AdminConfigurationService } = await import('../dist/modules/admin/admin-configuration.service.js');
@@ -265,6 +267,22 @@ try {
       if(attempt===199)throw new Error(`Charger timeout setting was not recorded; queries=${configQueriesSeen.get(dynamic)??0}`);
       await new Promise(resolve=>setTimeout(resolve,50));
     }
+    const idleDisconnect=once(dynamic,'close');
+    dynamic.terminate();
+    await idleDisconnect;
+    dynamic=await opened(connect(identity,protocol,registered.password));
+    assert.equal((await exchange(dynamic,[2,`resume-idle-${version}`,'Heartbeat',{}]))[0],3);
+    for(let attempt=0;attempt<100;attempt++){
+      const fresh=(await owner.query(`SELECT
+        (vendor_configuration->'ocppConnectionTimeout'->>'verifiedAt')::timestamptz
+          >=last_connected_at AS verified FROM charging_devices WHERE id=$1`,
+        [registered.id])).rows[0].verified;
+      if(fresh)break;
+      if(attempt===99)throw new Error(`Timeout evidence did not refresh on ${version} reconnect`);
+      await new Promise(resolve=>setTimeout(resolve,25));
+    }
+    assert.equal((await exchange(dynamic,[2,`resume-again-${version}`,'Heartbeat',{}]))[0],3);
+    assert.equal(configQueriesSeen.get(dynamic),1);
     const status=(port:number,state:string,stamp:string)=>version==='1.6J'
       ? {connectorId:port,errorCode:'NoError',status:state,timestamp:stamp}
       : {evseId:1,connectorId:port,connectorStatus:state,timestamp:stamp};
@@ -667,6 +685,46 @@ try {
     console.log(`PASS ${version} suspended recovery: unsent denied, dispatched physical evidence completed`);
     await owner.query("UPDATE charging_sessions SET status='FAILED' WHERE id=$1",
       [recoverySession]);
+    const holdSocket=async()=>{
+      const outbound=once(dynamic,'message');
+      const result=app.get(OcppGatewayService).sendCommand(registered.id,version,
+        'CancelReservation',{reservationId:901},5_000);
+      const call=JSON.parse((await outbound)[0].toString());
+      assert.equal(call[2],'CancelReservation');
+      return async()=>{
+        dynamic.send(JSON.stringify([3,call[1],{status:'Accepted'}]));
+        await result;
+      };
+    };
+    const releaseExpiry=await holdSocket();
+    const expiringStop=await app.get(OcppCustomerStopService).requestStop(customer,
+      started.sessionId,`stop-expires-${fixture}`);
+    await owner.query("UPDATE charger_commands SET expires_at=now()+interval '700 ms' WHERE id=$1",
+      [expiringStop.commandId]);
+    await app.get(OcppCommandOutbox).dispatch(expiringStop.commandId);
+    await releaseExpiry();
+    assert.deepEqual((await owner.query('SELECT status,error_code,sent_at FROM charger_commands WHERE id=$1',
+      [expiringStop.commandId])).rows[0],
+    {status:'UNKNOWN',error_code:'EXPIRED_BEFORE_SEND',sent_at:null});
+    await app.get(ChargingReconciliationService).reconcileRejected();
+    const releaseChanged=await holdSocket();
+    const changedStop=await app.get(OcppCustomerStopService).requestStop(customer,
+      started.sessionId,`stop-changed-${fixture}`);
+    const changedDispatch=app.get(OcppCommandOutbox).dispatch(changedStop.commandId);
+    for(let attempt=0;attempt<100;attempt++){
+      const state=(await owner.query('SELECT status FROM charger_commands WHERE id=$1',
+        [changedStop.commandId])).rows[0].status;
+      if(state==='SENDING')break;
+      if(attempt===99)throw new Error('RemoteStop did not reach the queued send boundary');
+      await new Promise(resolve=>setTimeout(resolve,10));
+    }
+    await owner.query("UPDATE charging_sessions SET status='CHARGING' WHERE id=$1",
+      [started.sessionId]);
+    await releaseChanged();
+    await changedDispatch;
+    assert.deepEqual((await owner.query('SELECT status,error_code,sent_at FROM charger_commands WHERE id=$1',
+      [changedStop.commandId])).rows[0],
+    {status:'REJECTED',error_code:'COMMAND_PRECONDITION_CHANGED',sent_at:null});
     const stopped=await app.get(OcppCustomerStopService).requestStop(customer,
       started.sessionId,`fresh-stop-${version.replaceAll('.','')}`);
     const outboundStop=once(dynamic,'message');

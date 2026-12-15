@@ -39,10 +39,11 @@ export class OcppConnectionLeaseService {
         RETURNING epoch
       `;
       if (acquired.length) {
-        await tx.chargingDevice.update({
-          where: { id: deviceId },
-          data: { connection_status: 'CONNECTED', last_connected_at: new Date() },
-        });
+        await tx.$executeRaw`
+          UPDATE charging_devices SET connection_status='CONNECTED',
+            last_connected_at=clock_timestamp(),updated_at=clock_timestamp(),
+            vendor_configuration=vendor_configuration-'ocppConnectionTimeout'
+          WHERE id=${deviceId}::uuid`;
       }
       return acquired;
     });

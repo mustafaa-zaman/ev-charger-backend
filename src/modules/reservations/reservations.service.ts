@@ -242,6 +242,7 @@ export class ReservationsService {
       const previous=await tx.reservation.findUnique({where:{reservation_code:code}});
       if(previous){
         if(previous.user_id!==userId||previous.evse_id!==evse.id||
+          previous.vehicle_id!==(input.vehicleId??null)||
           previous.starts_at.getTime()!==start.getTime()||
           previous.ends_at.getTime()!==end.getTime())
           throw new ApiException('IDEMPOTENCY_CONFLICT','Booking key reused',409);
