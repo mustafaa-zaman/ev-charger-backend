@@ -37,6 +37,7 @@ export class OcppRemoteCommandError extends Error {
 }
 export interface OcppCommandTrace {
   commandId?:string;sessionId?:string;requestedAtMs?:number;dispatchDeadlineMs?:number;
+  claimCommittedAtMs?:number;
 }
 
 interface PendingCommand {
@@ -210,11 +211,14 @@ export class OcppCommandRouter {
     timeout.unref();
     state.pending.set(job.id,{action:job.action,timeout,resolve:job.resolve,reject:job.reject,
       trace:job.trace});
+    const dispatchAt=Date.now();
     this.logger.log({message:'OCPP command dispatching',chargerId:state.deviceId,
       commandId:job.trace?.commandId,sessionId:job.trace?.sessionId,
       ocppMessageId:diagnosticId(job.id),action:job.action,
       dispatchLatencyMs:job.trace?.requestedAtMs===undefined?undefined:
-        Math.max(0,Date.now()-job.trace.requestedAtMs)});
+        Math.max(0,dispatchAt-job.trace.requestedAtMs),
+      claimToSocketMs:job.trace?.claimCommittedAtMs===undefined?undefined:
+        Math.max(0,dispatchAt-job.trace.claimCommittedAtMs)});
     try{
       state.socket.send(job.frame,(error?:Error)=>{
         if(error)this.failOne(state,job.id,

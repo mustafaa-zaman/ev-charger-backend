@@ -36,7 +36,26 @@ try {
   assert.equal(await count(), 1);
   await assert.rejects(count('invalid-id'), /Invalid organization ID/);
   await assert.rejects(service.withRlsContext({ userId: 'invalid-id' }, async () => 0), /Invalid user ID/);
-  console.log('PASS: 6 Prisma transaction-local RLS context checks');
+  const scopes=await Promise.all(Array.from({length:20},(_,index)=>
+    index%2===0?service.withPlatformTransaction(async tx=>
+      (await tx.$queryRaw<Array<{ admin:string; user_id:string; org_id:string }>>`
+        SELECT current_setting('app.is_platform_admin') AS admin,
+          current_setting('app.user_id') AS user_id,current_setting('app.organization_id') AS org_id`)[0]):
+      service.withRlsContext({userId,organizationId:orgA},async tx=>
+        (await tx.$queryRaw<Array<{ admin:string; user_id:string; org_id:string }>>`
+          SELECT current_setting('app.is_platform_admin') AS admin,
+            current_setting('app.user_id') AS user_id,current_setting('app.organization_id') AS org_id`)[0]),
+  ));
+  scopes.forEach((scope,index)=>assert.deepEqual(scope,index%2===0?
+    {admin:'true',user_id:'',org_id:''}:{admin:'false',user_id:userId,org_id:orgA}));
+  await assert.rejects(service.withPlatformTransaction(async()=>{throw new Error('rollback probe');}),
+    /rollback probe/);
+  assert.deepEqual(await service.withAnonymousTransaction(async tx=>
+    (await tx.$queryRaw<Array<{ admin:string; user_id:string; org_id:string }>>`
+      SELECT current_setting('app.is_platform_admin') AS admin,
+        current_setting('app.user_id') AS user_id,current_setting('app.organization_id') AS org_id`)[0]),
+  {admin:'false',user_id:'',org_id:''});
+  console.log('PASS: tenant, platform, and anonymous transaction-local RLS context checks under pooled concurrency');
 } finally {
   await service.onApplicationShutdown();
 }

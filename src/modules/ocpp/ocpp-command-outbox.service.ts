@@ -333,21 +333,14 @@ export class OcppCommandOutbox {
    * response leaves it in SENDING until reconcileExpired(), never auto-resends.
    */
   async dispatch(commandId: string): Promise<void> {
-    const readiness = await this.prisma.withPlatformTransaction((tx) =>
-      tx.chargerCommand.findUnique({where:{id:commandId},
-        select:{charging_device_id:true,protocol_version:true,status:true,command_type:true}}));
-    if (readiness && ['RESERVE','CANCEL_RESERVATION'].includes(readiness.command_type)) {
-      await this.dispatchReservation(commandId);
-      return;
-    }
-    if (!readiness || readiness.status !== 'PENDING' ||
-        !this.gateway.isLocalChargerReady(
-          readiness.charging_device_id, readiness.protocol_version as OcppVersion)) return;
-    const command = await this.prisma.withPlatformTransaction(async (tx) => {
-      await tx.$queryRaw`SELECT id FROM charger_commands
-        WHERE id = ${commandId}::uuid FOR UPDATE`;
-      const row = await tx.chargerCommand.findUnique({where:{id:commandId}});
+    const claim = await this.prisma.withPlatformTransaction(async (tx) => {
+      const [row] = await tx.$queryRaw<Array<Prisma.ChargerCommandGetPayload<object>>>`
+        SELECT * FROM charger_commands WHERE id = ${commandId}::uuid FOR UPDATE`;
       if (!row || row.status !== 'PENDING') return null;
+      if (row.command_type==='RESERVE' || row.command_type==='CANCEL_RESERVATION')
+        return {reservation:true} as const;
+      if (!this.gateway.isLocalChargerReady(
+        row.charging_device_id,row.protocol_version as OcppVersion)) return null;
       const now = new Date();
       if (row.expires_at && row.expires_at <= now) {
         await tx.chargerCommand.update({where:{id:row.id},data:{
@@ -457,9 +450,15 @@ export class OcppCommandOutbox {
       await tx.chargerCommand.update({where:{id:row.id},data:{
         status:'SENDING', sent_at:null,
       }});
-      return row;
+      return {reservation:false,row} as const;
     });
-    if (!command) return;
+    if (!claim) return;
+    if (claim.reservation) {
+      await this.dispatchReservation(commandId);
+      return;
+    }
+    const command=claim.row;
+    const claimCommittedAtMs=Date.now();
     const payload = command.command_payload as PreparedCommand;
     const version = command.protocol_version as OcppVersion;
     let gatewayInvoked=false;
@@ -480,7 +479,7 @@ export class OcppCommandOutbox {
           ? {transactionId:Number(payload.protocolTransactionId)}
           : {transactionId:payload.protocolTransactionId};
       }
-      if (!await this.gateway.isLocalLeaseValid(command.charging_device_id, version)) {
+      if (!await this.gateway.isLocalLeaseValid(command.charging_device_id, version, false)) {
         throw new UnsafeOcppCommandError('Local charger ownership lost before dispatch');
       }
       const deadline=command.expires_at?.getTime()??0;
@@ -491,7 +490,8 @@ export class OcppCommandOutbox {
       const result = await this.gateway.sendCommand(
         command.charging_device_id, version, payload.action, outbound, dispatchTimeout,
         {commandId:command.id,sessionId:command.charging_session_id??undefined,
-          requestedAtMs:command.requested_at.getTime(),dispatchDeadlineMs:deadline});
+          requestedAtMs:command.requested_at.getTime(),claimCommittedAtMs,
+          dispatchDeadlineMs:deadline});
       const accepted = result.status === 'Accepted';
       await this.prisma.withPlatformTransaction(async (tx) => {
         await tx.chargerCommand.updateMany({where:{id:command.id,status:'SENDING'},data:{

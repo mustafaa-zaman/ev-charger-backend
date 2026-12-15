@@ -1,4 +1,5 @@
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { OcppCommandOutbox } from './ocpp-command-outbox.service.js';
 import { ChargingReconciliationService } from '../charging/charging-reconciliation.service.js';
 import { ChargingInvoiceAccrualService } from '../charging/charging-invoice-accrual.service.js';
@@ -15,11 +16,16 @@ export class OcppCommandWorker implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(OcppCommandWorker.name);
   private timer?: ReturnType<typeof setInterval>;
   private dispatchBusy = false;
+  private dispatchRequested = false;
+  private wakeScheduled = false;
   private maintenanceBusy = false;
   private closed = false;
   private lastMaintenanceAt = -Infinity;
   private lastMetricsAt = 0;
   private lastDispatchScanDurationMs = 0;
+  private readonly eventLoopDelay=monitorEventLoopDelay({resolution:20});
+  private lastCpu=process.cpuUsage();
+  private lastCpuSampleAt=performance.now();
 
   constructor(private readonly outbox: OcppCommandOutbox,
     private readonly sessions: ChargingReconciliationService,
@@ -41,6 +47,7 @@ export class OcppCommandWorker implements OnModuleInit, OnModuleDestroy {
       throw new Error('Production OCPP worker requires a directly TLS-enabled WSS gateway');
     }
     await this.leases.assertReady();
+    this.eventLoopDelay.enable();
     this.logger.log('OCPP command worker enabled with Postgres-fenced local connection affinity');
     this.timer = setInterval(() => {
       void this.tick().catch((error: unknown) => {
@@ -58,15 +65,38 @@ export class OcppCommandWorker implements OnModuleInit, OnModuleDestroy {
     await Promise.all([this.dispatchPending(),this.maintain()]);
   }
 
+  // Only called after a request transaction has committed. Polling remains
+  // authoritative across a lost hint, process restart, or another socket owner.
+  notifyCommitted(): void {
+    if (!this.timer || this.closed) return;
+    this.dispatchRequested=true;
+    this.scheduleDispatchWake();
+  }
+
+  private scheduleDispatchWake(): void {
+    if (this.closed || this.dispatchBusy || this.wakeScheduled || !this.dispatchRequested) return;
+    this.wakeScheduled=true;
+    setImmediate(() => {
+      this.wakeScheduled=false;
+      if (this.closed || !this.dispatchRequested) return;
+      void this.dispatchPending().catch((error:unknown)=>{
+        this.logger.error({message:'OCPP command worker wake failed',
+          errorType:error instanceof Error?error.name:'UnknownError'});
+      });
+    }).unref();
+  }
+
   private async dispatchPending():Promise<void>{
-    if(this.dispatchBusy)return;
+    if(this.dispatchBusy||this.closed)return;
     this.dispatchBusy=true;
+    this.dispatchRequested=false;
     const started=performance.now();
     try {
       await this.outbox.drainLocalPending(16,false);
     } finally {
       this.lastDispatchScanDurationMs=Math.round(performance.now()-started);
       this.dispatchBusy=false;
+      this.scheduleDispatchWake();
     }
   }
 
@@ -96,8 +126,16 @@ export class OcppCommandWorker implements OnModuleInit, OnModuleDestroy {
       if (Date.now() - this.lastMetricsAt >= 60_000) {
         const stats = await this.operations.snapshot();
         this.lastMetricsAt = Date.now();
+        const cpu=process.cpuUsage(this.lastCpu);
+        const cpuElapsed=performance.now()-this.lastCpuSampleAt;
         const timings={maintenanceDurationMs:Math.round(performance.now()-started),
-          dispatchScanDurationMs:this.lastDispatchScanDurationMs};
+          dispatchScanDurationMs:this.lastDispatchScanDurationMs,
+          eventLoopP99Ms:Math.round(this.eventLoopDelay.percentile(99)/1e6),
+          rssMiB:Math.round(process.memoryUsage.rss()/1_048_576),
+          cpuPercentOfOneCore:Math.round((cpu.user+cpu.system)/Math.max(1,cpuElapsed)/10)};
+        this.eventLoopDelay.reset();
+        this.lastCpu=process.cpuUsage();
+        this.lastCpuSampleAt=performance.now();
         if (stats.unknownCommands > 0 || stats.expiredGatewayLeases > 0 ||
             stats.reconciliationBacklog > 0 || stats.stalledChargingSessions > 0 ||
             stats.completedUnbilledMeterSessions > 0 ||
@@ -114,6 +152,7 @@ export class OcppCommandWorker implements OnModuleInit, OnModuleDestroy {
 
   async onModuleDestroy(): Promise<void> {
     this.closed = true;
+    this.eventLoopDelay.disable();
     if (this.timer) clearInterval(this.timer);
     // Any SENDING command after termination remains fenced; next process
     // marks it UNKNOWN and does not reissue a potentially physical action.

@@ -1176,6 +1176,49 @@ try {
     assert.equal((await exchange(dynamic,[2,`dispatch-recover-${version}`,
       'StatusNotification',status(2,'Available',new Date().toISOString())]))[0],3);
     console.log(`PASS ${version} final send vetoes connector fault after command claim`);
+    for(const change of ['suspension','credential-revocation'] as const){
+      const blocked=await app.get(OcppCustomerStartService).requestStart(customer,{
+        connectorId:secondConnector.id,idempotencyKey:`final-${change}-${version.replaceAll('.','')}-${fixture}`});
+      const sent:string[]=[];
+      const collect=(raw:WebSocket.RawData)=>{
+        const frame=JSON.parse(raw.toString()) as unknown[];
+        if(frame[0]===2)sent.push(String(frame[2]));
+      };
+      dynamic.on('message',collect);
+      const [credential]=(await owner.query<{id:string}>(`
+        SELECT id FROM charger_credentials WHERE charging_device_id=$1 AND revoked_at IS NULL`,
+      [registered.id])).rows;
+      assert.ok(credential);
+      const devices=app.get(OcppDeviceRepository);
+      const validate=devices.commandTargetHardwareReady.bind(devices);
+      let changed=false;
+      devices.commandTargetHardwareReady=async(...args)=>{
+        if(args[3]===blocked.commandId && args[4]?.markDispatch){
+          changed=true;
+          if(change==='suspension')
+            await owner.query("UPDATE organizations SET status='SUSPENDED' WHERE id=$1",[organization]);
+          else
+            await owner.query("UPDATE charger_credentials SET revoked_at=now() WHERE id=$1",[credential.id]);
+        }
+        return validate(...args);
+      };
+      try {
+        await app.get(OcppCommandOutbox).dispatch(blocked.commandId);
+        assert.equal(changed,true,'Start must reach the final serialized check');
+        assert.deepEqual((await owner.query('SELECT status,error_code,sent_at FROM charger_commands WHERE id=$1',
+          [blocked.commandId])).rows[0],{status:'UNKNOWN',error_code:'EXPIRED_BEFORE_SEND',sent_at:null});
+        assert.equal(sent.some(action=>action==='RemoteStartTransaction'||action==='RequestStartTransaction'),false);
+      } finally {
+        devices.commandTargetHardwareReady=validate;
+        dynamic.off('message',collect);
+        if(change==='suspension')
+          await owner.query("UPDATE organizations SET status='ACTIVE' WHERE id=$1",[organization]);
+        else
+          await owner.query("UPDATE charger_credentials SET revoked_at=NULL WHERE id=$1",[credential.id]);
+      }
+      await owner.query("UPDATE charging_sessions SET status='FAILED' WHERE id=$1",[blocked.sessionId]);
+      console.log(`PASS ${version} start checks ${change} at the final socket boundary`);
+    }
     // Hold the serialized socket with one unanswered CALL. The next start is
     // claimed but cannot cross the final send boundary before its DB deadline.
     const blockerFrame=once(dynamic,'message');

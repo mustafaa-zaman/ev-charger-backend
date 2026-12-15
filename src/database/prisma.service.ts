@@ -37,9 +37,7 @@ export class PrismaService implements OnApplicationShutdown {
     if (context.organizationId && !uuid.test(context.organizationId)) throw new Error('Invalid organization ID');
 
     return this.client.$transaction(async (tx) => {
-      await tx.$queryRaw`SELECT set_config('app.user_id', ${context.userId}, true)`;
-      await tx.$queryRaw`SELECT set_config('app.organization_id', ${context.organizationId ?? ''}, true)`;
-      await tx.$queryRaw`SELECT set_config('app.is_platform_admin', 'false', true)`;
+      await this.setRlsContext(tx, context.userId, context.organizationId ?? '', false);
       if (context.organizationId) {
         const rows = await tx.$queryRaw<Array<{ allowed: boolean }>>`
           SELECT EXISTS (
@@ -58,9 +56,7 @@ export class PrismaService implements OnApplicationShutdown {
   async withAnonymousTransaction<T>(work: (tx: Prisma.TransactionClient) => Promise<T>): Promise<T> {
     if (!this.client) throw new Error('Database is not configured');
     return this.client.$transaction(async (tx) => {
-      await tx.$queryRaw`SELECT set_config('app.user_id', '', true)`;
-      await tx.$queryRaw`SELECT set_config('app.organization_id', '', true)`;
-      await tx.$queryRaw`SELECT set_config('app.is_platform_admin', 'false', true)`;
+      await this.setRlsContext(tx, '', '', false);
       return work(tx);
     });
   }
@@ -69,9 +65,7 @@ export class PrismaService implements OnApplicationShutdown {
   async withPlatformTransaction<T>(work: (tx: Prisma.TransactionClient) => Promise<T>): Promise<T> {
     if (!this.client) throw new Error('Database is not configured');
     return this.client.$transaction(async (tx) => {
-      await tx.$queryRaw`SELECT set_config('app.user_id', '', true)`;
-      await tx.$queryRaw`SELECT set_config('app.organization_id', '', true)`;
-      await tx.$queryRaw`SELECT set_config('app.is_platform_admin', 'true', true)`;
+      await this.setRlsContext(tx, '', '', true);
       return work(tx);
     });
   }
@@ -85,10 +79,8 @@ export class PrismaService implements OnApplicationShutdown {
       throw new ApiException('PLATFORM_ADMIN_REQUIRED', 'Platform admin role required', 403);
     }
     return this.client.$transaction(async (tx) => {
-      await tx.$queryRaw`SELECT set_config('app.user_id', ${userId}, true)`;
-      await tx.$queryRaw`SELECT set_config('app.organization_id', '', true)`;
       // Only the fixed verification query runs with this temporary privilege.
-      await tx.$queryRaw`SELECT set_config('app.is_platform_admin', 'true', true)`;
+      await this.setRlsContext(tx, userId, '', true);
       const rows = await tx.$queryRaw<Array<{ allowed: boolean }>>`
         SELECT EXISTS (
           SELECT 1 FROM users u
@@ -104,6 +96,14 @@ export class PrismaService implements OnApplicationShutdown {
       }
       return work(tx);
     });
+  }
+
+  private async setRlsContext(tx: Prisma.TransactionClient, userId: string,
+    organizationId: string, platformAdmin: boolean): Promise<void> {
+    await tx.$queryRaw`
+      SELECT set_config('app.user_id', ${userId}, true),
+        set_config('app.organization_id', ${organizationId}, true),
+        set_config('app.is_platform_admin', ${String(platformAdmin)}, true)`;
   }
 
   async onApplicationShutdown(): Promise<void> {

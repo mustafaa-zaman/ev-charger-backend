@@ -84,11 +84,13 @@ export class OcppGatewayService implements OnModuleDestroy {
     return this.commands.readyDeviceIds().filter(id=>this.leases.hasLocalLease(id));
   }
 
-  async isLocalLeaseValid(deviceId: string, version: OcppVersion): Promise<boolean> {
+  async isLocalLeaseValid(deviceId: string, version: OcppVersion,
+    authorizeCredential = true): Promise<boolean> {
     const epoch = this.leases.localEpoch(deviceId);
     const credentialId=this.connectionCredentials.get(deviceId);
     return epoch !== undefined && this.commands.ready(deviceId, version) &&
-      credentialId !== undefined && await this.devices.connectionAuthorized(deviceId,credentialId,true) &&
+      credentialId !== undefined && (!authorizeCredential ||
+        await this.devices.connectionAuthorized(deviceId,credentialId,true)) &&
       this.leases.renew(deviceId, epoch);
   }
 
@@ -98,8 +100,15 @@ export class OcppGatewayService implements OnModuleDestroy {
     const credentialId=this.connectionCredentials.get(deviceId);
     const connection=this.connections.get(deviceId);
     const connectionEpoch=this.connectionEpochs.get(deviceId);
-    const active=credentialId&&await this.devices.connectionAuthorized(deviceId,credentialId);
     const stop=action==='RemoteStopTransaction'||action==='RequestStopTransaction';
+    const start=version==='1.6J'&&action==='RemoteStartTransaction'||
+      version==='2.0.1'&&action==='RequestStartTransaction';
+    // Physical commands from the durable outbox authorize in the final
+    // transaction. A check here cannot authorize a CALL waiting behind another.
+    const fenced=(start||stop) && !!connection && connectionEpoch!==undefined &&
+      !!trace?.commandId && !!trace.sessionId;
+    const active=fenced || (credentialId&&
+      await this.devices.connectionAuthorized(deviceId,credentialId));
     const recoveryAllowed=stop||action==='CancelReservation';
     if(!active&&(!credentialId||!recoveryAllowed||
       !await this.devices.connectionAuthorized(deviceId,credentialId,true))) {
@@ -108,10 +117,8 @@ export class OcppGatewayService implements OnModuleDestroy {
         sessionId:trace?.sessionId,errorCode:'CREDENTIAL_INACTIVE'});
       throw new OcppCommandNotSentError('Charger credential is no longer active');
     }
-    const newWork=action==='ReserveNow'||
-      version==='1.6J'&&action==='RemoteStartTransaction'||
-      version==='2.0.1'&&action==='RequestStartTransaction';
-    if(newWork && !await this.devices.commandTargetHardwareReady(
+    const newWork=action==='ReserveNow'||start;
+    if(!fenced && newWork && !await this.devices.commandTargetHardwareReady(
       deviceId,version,action,trace?.commandId)){
       this.logger.warn({message:'OCPP command rejected before dispatch',
         chargerId:deviceId,action:diagnosticAction(action),commandId:trace?.commandId,
@@ -128,11 +135,12 @@ export class OcppGatewayService implements OnModuleDestroy {
     const beforeSend=async()=>{
       if(this.connections.get(deviceId)!==connection ||
           this.connectionEpochs.get(deviceId)!==connectionEpoch ||
-          this.connectionCredentials.get(deviceId)!==credentialId || !credentialId ||
-          !await this.devices.connectionAuthorized(deviceId,credentialId,recoveryAllowed))
+          this.connectionCredentials.get(deviceId)!==credentialId || !credentialId)
         return false;
       const epoch=this.leases.localEpoch(deviceId);
-      if(epoch===undefined || !await this.leases.valid(deviceId,epoch))return false;
+      if(epoch===undefined || (fenced && epoch!==connectionEpoch))return false;
+      if(!fenced && (!await this.devices.connectionAuthorized(deviceId,credentialId,recoveryAllowed) ||
+          !await this.leases.valid(deviceId,epoch)))return false;
       if(stop){
         if(epoch!==connectionEpoch || !trace?.commandId || !trace.sessionId ||
             !await this.devices.markStopDispatch({
@@ -142,7 +150,8 @@ export class OcppGatewayService implements OnModuleDestroy {
         return true;
       }
       return !newWork || this.devices.commandTargetHardwareReady(
-        deviceId,version,action,trace?.commandId,{markDispatch:true,wireTokenHash});
+        deviceId,version,action,trace?.commandId,{markDispatch:true,wireTokenHash,
+          ...(fenced ? {fence:{credentialId,epoch,sessionId:trace.sessionId!}} : {})});
     };
     // Router preflight failures and rejected queued checks are proven unsent.
     try { return this.commands.sendCommand(deviceId, version, action, payload,

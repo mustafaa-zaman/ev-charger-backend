@@ -112,3 +112,42 @@ test('an active maintenance pass cannot block the next dispatch scan',async()=>{
     await active;
   } finally { release(); await worker.onModuleDestroy(); }
 });
+
+test('commit hints coalesce during a busy scan and trigger one follow-up scan',async()=>{
+  const first=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+  const followUp=Promise.withResolvers<void>();
+  let scans=0;
+  const worker=new OcppCommandWorker({
+    drainLocalPending:async()=>{
+      if(++scans===1){first.resolve();await release.promise;}
+      else followUp.resolve();
+    },
+  } as never,{} as never,{} as never,{} as never,{
+    assertReady:async()=>{},
+  } as never,{} as never,{} as never,{} as never);
+  const previousEnabled=process.env.OCPP_COMMAND_WORKER_ENABLED;
+  const previousKey=process.env.OCPP_COMMAND_KEY_BASE64;
+  process.env.OCPP_COMMAND_WORKER_ENABLED='true';
+  process.env.OCPP_COMMAND_KEY_BASE64=Buffer.alloc(32).toString('base64');
+  const deadline=setTimeout(()=>followUp.reject(new Error('Wake did not run')),500);
+  try {
+    await worker.onModuleInit();
+    worker.notifyCommitted();
+    await Promise.race([first.promise,followUp.promise]);
+    worker.notifyCommitted();
+    worker.notifyCommitted();
+    assert.equal(scans,1);
+    release.resolve();
+    await followUp.promise;
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(scans,2);
+  } finally {
+    clearTimeout(deadline);
+    release.resolve();
+    await worker.onModuleDestroy();
+    if(previousEnabled===undefined)delete process.env.OCPP_COMMAND_WORKER_ENABLED;
+    else process.env.OCPP_COMMAND_WORKER_ENABLED=previousEnabled;
+    if(previousKey===undefined)delete process.env.OCPP_COMMAND_KEY_BASE64;
+    else process.env.OCPP_COMMAND_KEY_BASE64=previousKey;
+  }
+});

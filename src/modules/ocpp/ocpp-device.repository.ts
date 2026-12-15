@@ -84,9 +84,32 @@ export class OcppDeviceRepository {
   /** Final new-work admission at the serialized socket boundary. A queued
    * SENDING command has no sent_at marker until every check below succeeds. */
   async commandTargetHardwareReady(deviceId:string,version:string,action:string,
-    commandId?:string,options?:{markDispatch?:boolean;wireTokenHash?:string}):Promise<boolean>{
+    commandId?:string,options?:{markDispatch?:boolean;wireTokenHash?:string;
+      fence?:{credentialId:string;epoch:bigint;sessionId:string}}):Promise<boolean>{
     if(!commandId)return false;
     return this.prisma.withPlatformTransaction(async tx=>{
+      const fence=options?.fence;
+      if(fence){
+        await lockDeviceLifecycle(tx,deviceId);
+        await fenceOcppEvidence(tx,deviceId,fence.epoch);
+        const authorized=await tx.$queryRaw<Array<{id:string}>>`
+          SELECT c.id FROM charger_credentials c
+          JOIN charging_devices d ON d.id=c.charging_device_id
+          JOIN stations s ON s.id=d.station_id AND s.organization_id=d.organization_id
+          JOIN organizations o ON o.id=d.organization_id
+          JOIN charging_sessions work ON work.charging_device_id=d.id
+            AND work.organization_id=d.organization_id AND work.station_id=s.id
+          JOIN charging_tokens token ON token.id=work.charging_token_id
+          JOIN charging_authorizations auth ON auth.id=work.authorization_id
+          WHERE c.id=${fence.credentialId}::uuid AND d.id=${deviceId}::uuid
+            AND work.id=${fence.sessionId}::uuid AND work.status='START_REQUESTED'
+            AND c.credential_type='BASIC_AUTH' AND c.revoked_at IS NULL
+            AND (c.valid_from IS NULL OR c.valid_from<=clock_timestamp())
+            AND (c.valid_until IS NULL OR c.valid_until>clock_timestamp())
+            AND s.status='ACTIVE' AND o.status='ACTIVE'
+          FOR UPDATE OF work FOR SHARE OF c,s,o,token,auth`;
+        if (!authorized.length)return false;
+      }
       const command=await tx.chargerCommand.findUnique({where:{id:commandId},select:{
           organization_id:true,charging_device_id:true,charging_session_id:true,
           command_type:true,command_payload:true,status:true,expires_at:true,
@@ -100,6 +123,7 @@ export class OcppDeviceRepository {
         }});
       const now=new Date();
       if(!command||!device||command.charging_device_id!==deviceId||
+          (fence && command.charging_session_id!==fence.sessionId)||
           command.organization_id!==device.organization_id||
           command.status!=='SENDING'||!command.expires_at||command.expires_at<=now||
           device.protocol_version!==version||
@@ -113,6 +137,27 @@ export class OcppDeviceRepository {
         if(!options?.markDispatch)return true;
         // The update rechecks expiry after all reads, immediately before the
         // router attempts its socket write. No queued start has sent_at set.
+        if(fence){
+          return await tx.$executeRaw`
+            UPDATE charger_commands c SET sent_at=clock_timestamp(),updated_at=clock_timestamp()
+            WHERE c.id=${commandId}::uuid AND c.status='SENDING' AND c.sent_at IS NULL
+              AND c.acknowledged_at IS NULL AND c.completed_at IS NULL AND c.expires_at>clock_timestamp()
+              AND EXISTS (SELECT 1 FROM ocpp_connection_leases l
+                WHERE l.charging_device_id=${deviceId}::uuid AND l.epoch=${fence.epoch}
+                  AND l.expires_at>clock_timestamp())
+              AND EXISTS (SELECT 1 FROM charger_credentials k
+                WHERE k.id=${fence.credentialId}::uuid AND k.revoked_at IS NULL
+                  AND (k.valid_until IS NULL OR k.valid_until>clock_timestamp()))
+              AND EXISTS (SELECT 1 FROM charging_sessions s
+                JOIN charging_tokens t ON t.id=s.charging_token_id
+                JOIN charging_authorizations a ON a.id=s.authorization_id
+                WHERE s.id=c.charging_session_id AND s.status='START_REQUESTED'
+                  AND t.status='ACTIVE' AND (t.valid_until IS NULL OR t.valid_until>clock_timestamp())
+                  AND a.status='AUTHORIZED' AND a.expires_at>clock_timestamp()
+                  AND (s.reservation_id IS NULL OR EXISTS (SELECT 1 FROM reservations b
+                    WHERE b.id=s.reservation_id AND b.status='CONFIRMED'
+                      AND b.ends_at>clock_timestamp())))`===1;
+        }
         const marked=await tx.chargerCommand.updateMany({where:{id:commandId,
           status:'SENDING',sent_at:null,expires_at:{gt:new Date()}},
           data:{sent_at:new Date()}});
@@ -134,9 +179,11 @@ export class OcppDeviceRepository {
           await tx.chargingAuthorization.findUnique({
             where:{id:session.authorization_id},select:{charging_token_id:true,
               status:true,authorized_at:true,expires_at:true}}):null;
-        const reservation=session.reservation_id?await tx.reservation.findUnique({
-          where:{id:session.reservation_id},select:{status:true,ends_at:true,
-            connector_id:true}}):null;
+        const reservation=session.reservation_id ? (await tx.$queryRaw<Array<{
+          status:string;ends_at:Date;connector_id:string|null;
+        }>>`SELECT status,ends_at,connector_id FROM reservations
+          WHERE id=${session.reservation_id}::uuid
+          ${fence ? Prisma.sql`FOR SHARE` : Prisma.empty}`)[0] : null;
         const port=await tx.connector.findUnique({where:{id:session.connector_id},
           select:{id:true,evse_id:true,charging_device_id:true,connector_number:true,
             current_status:true,last_status_at:true,

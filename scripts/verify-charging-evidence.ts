@@ -888,7 +888,7 @@ try {
       import('../dist/modules/auth/auth.service.js'),
     ]);
     const module=await Test.createTestingModule({imports:[AppModule]})
-      .overrideProvider(OcppCommandWorker).useValue({})
+      .overrideProvider(OcppCommandWorker).useValue({notifyCommitted() {}})
       .overrideProvider(OTP_DELIVERY).useValue({send:async()=>{throw new Error('OTP not used')}})
       .compile();
     const app=module.createNestApplication<NestFastifyApplication>(new FastifyAdapter());
