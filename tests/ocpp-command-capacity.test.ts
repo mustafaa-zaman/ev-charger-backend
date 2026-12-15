@@ -36,7 +36,13 @@ for(const version of ['1.6J','2.0.1'] as const){
     const socket=new class extends EventEmitter {
       readyState:number=WebSocket.OPEN;
       closeReason?:string;
+      replyToPing=true;
+      pings=0;
       send(raw:string){this.emit('reply',JSON.parse(raw));}
+      ping(nonce:Buffer){
+        this.pings++;
+        if(this.replyToPing)this.emit('pong',nonce);
+      }
       close(code:number,reason:string){
         this.readyState=WebSocket.CLOSED;
         this.closeReason=reason;
@@ -56,17 +62,20 @@ for(const version of ['1.6J','2.0.1'] as const){
       const boot=version==='1.6J'?{chargePointVendor:'Fixture',chargePointModel:'Fixture'}:
         {chargingStation:{vendorName:'Fixture',model:'Fixture'},reason:'PowerUp'};
       assert.equal((await exchange('boot','BootNotification',boot))[0],3);
-      t.mock.timers.tick(120_000);
+      for(let i=0;i<4;i++)t.mock.timers.tick(45_000);
+      assert.equal(socket.readyState,WebSocket.OPEN);
+      assert.equal(socket.pings,4);
+      assert.equal(activityWrites,1,'Pong frames must not refresh protocol readiness');
       const status=version==='1.6J'?{connectorId:1,errorCode:'NoError',status:'Available'}:
         {evseId:1,connectorId:1,connectorStatus:'Available',timestamp:new Date().toISOString()};
       assert.equal((await exchange('status','StatusNotification',status))[0],3);
       assert.equal(activityWrites,2);
-      t.mock.timers.tick(165_000);
-      assert.equal(socket.readyState,WebSocket.OPEN);
+      socket.replyToPing=false;
+      t.mock.timers.tick(45_000);
       assert.equal((await exchange('invalid','StatusNotification',{}))[0],4);
       assert.equal(activityWrites,2);
       t.mock.timers.tick(30_000);
-      assert.equal(socket.closeReason,'Protocol idle timeout');
+      assert.equal(socket.closeReason,'Terminated');
     } finally {
       await gateway.onModuleDestroy();
       t.mock.timers.reset();

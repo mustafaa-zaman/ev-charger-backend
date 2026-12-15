@@ -3,7 +3,7 @@ import { Prisma } from '../../generated/prisma/client.js';
 import { PrismaService } from '../../database/prisma.service.js';
 import { sanitizedOcppAudit } from './ocpp-audit.js';
 import type { ChargerIdentity } from './ocpp.types.js';
-import { lockDeviceLifecycle } from './device-lifecycle-lock.js';
+import { fenceOcppEvidence, lockDeviceLifecycle } from './device-lifecycle-lock.js';
 import { boundarySampleWithinEvent, MAX_METER_CLOCK_SKEW_MS, type PhysicalMeterSample,
   type VerifiedTelemetrySample } from './transaction-evidence.js';
 
@@ -27,6 +27,7 @@ export class OcppTransactionRepository {
     raw:unknown,sessionId:string,connectorId:string):Promise<void>{
     await this.prisma.withPlatformTransaction(async tx=>{
       await lockDeviceLifecycle(tx,identity.id);
+      await fenceOcppEvidence(tx,identity.id,identity.connectionEpoch);
       const audit=sanitizedOcppAudit(raw) as Record<string,unknown>;
       const connector=await tx.connector.findUnique({where:{id:connectorId},
         select:{evse_id:true}});
@@ -63,6 +64,7 @@ export class OcppTransactionRepository {
     if(!Number.isSafeInteger(seqNo) || (seqNo as number)<0)
       throw new UnmatchedTransactionEvidenceError('Invalid pending sequence');
     return this.prisma.withPlatformTransaction(async tx=>{
+      await fenceOcppEvidence(tx,identity.id,identity.connectionEpoch);
       const owned=await tx.chargingSession.findFirst({where:{
         charging_device_id:identity.id,organization_id:identity.organizationId,
         protocol_transaction_id:transactionId,
@@ -163,8 +165,9 @@ export class OcppTransactionRepository {
       LIMIT ${limit}`);
   }
 
-  async deferPending201(id:string):Promise<void>{
+  async deferPending201(id:string,identity?:ChargerIdentity):Promise<void>{
     await this.prisma.withPlatformTransaction(async tx=>{
+      if(identity)await fenceOcppEvidence(tx,identity.id,identity.connectionEpoch);
       await tx.$queryRaw`SELECT id FROM charger_events WHERE id=${id}::uuid FOR UPDATE`;
       const pending=await tx.chargerEvent.findUnique({where:{id},
         select:{processing_status:true}});
@@ -201,6 +204,7 @@ export class OcppTransactionRepository {
     if(matches.length!==1)throw new UnmatchedTransactionEvidenceError(
       'Unmatched 2.0.1 updated transaction');
     await this.prisma.withPlatformTransaction(async tx=>{
+      await fenceOcppEvidence(tx,identity.id,identity.connectionEpoch);
       await tx.$queryRaw`SELECT 1 FROM (SELECT pg_advisory_xact_lock(
         hashtextextended(${identity.id+':TransactionEvent:'+messageId},0))) AS locked`;
       const previous=await tx.chargerEvent.findFirst({where:{
@@ -286,6 +290,7 @@ export class OcppTransactionRepository {
   private async recordUnattributedMeter(identity:ChargerIdentity,messageId:string,
     raw:unknown):Promise<void>{
     await this.prisma.withPlatformTransaction(async tx=>{
+      await fenceOcppEvidence(tx,identity.id,identity.connectionEpoch);
       await tx.$queryRaw`SELECT 1 FROM (SELECT pg_advisory_xact_lock(
         hashtextextended(${identity.id+':MeterValues:'+messageId},0))) AS locked`;
       const previous=await tx.chargerEvent.findFirst({where:{
@@ -325,6 +330,7 @@ export class OcppTransactionRepository {
       },select:{id:true},take:2}));
     if(matches.length!==1)return false;
     await this.prisma.withPlatformTransaction(async tx=>{
+      await fenceOcppEvidence(tx,identity.id,identity.connectionEpoch);
       await tx.$queryRaw`SELECT 1 FROM (SELECT pg_advisory_xact_lock(
         hashtextextended(${identity.id+':MeterValues:'+messageId},0))) AS locked`;
       const session=await tx.chargingSession.findUnique({where:{id:matches[0]!.id},
@@ -375,6 +381,7 @@ export class OcppTransactionRepository {
       throw new UnmatchedTransactionEvidenceError('Transaction and cumulative meter evidence required');
     }
     await this.prisma.withPlatformTransaction(async (tx) => {
+      await fenceOcppEvidence(tx,identity.id,identity.connectionEpoch);
       // Serialize replays across socket replacement and concurrent gateway requests.
       await tx.$queryRaw`SELECT 1 AS acquired FROM (SELECT pg_advisory_xact_lock(
         hashtextextended(${identity.id + ':' + action + ':' + messageId}, 0)

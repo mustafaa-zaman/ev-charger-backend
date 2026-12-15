@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../../database/prisma.service.js';
+import { fenceOcppEvidence } from './device-lifecycle-lock.js';
 import { canonicalOcppFingerprint } from './ocpp-audit.js';
 
 export class Ocpp201SequenceRejectedError extends Error {}
@@ -50,9 +51,11 @@ export class Ocpp201SequenceService {
     return 'NEW';
   }
 
-  async record(deviceId:string,transactionId:string,sequence:number,raw:unknown):Promise<void>{
+  async record(deviceId:string,transactionId:string,sequence:number,raw:unknown,
+    connectionEpoch?:bigint):Promise<void>{
     const hash=canonicalOcppFingerprint(raw);
     const rows=await this.prisma.withPlatformTransaction(async tx=>{
+      await fenceOcppEvidence(tx,deviceId,connectionEpoch);
       const previous=await tx.$queryRaw<Array<{last_seq_no:number}>>`
         SELECT last_seq_no FROM ocpp201_transaction_sequences
         WHERE charging_device_id=${deviceId}::uuid AND transaction_id=${transactionId}

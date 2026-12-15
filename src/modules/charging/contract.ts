@@ -39,6 +39,7 @@ export type CommandAcknowledgement = {
 };
 
 interface ChargerEvidenceBase {
+  connectionEpoch?: bigint;
   eventKey: string;
   sessionId: string;
   port: ChargingPort;

@@ -348,6 +348,7 @@ export class OcppLifecycleService {
     }
     await this.evidence.ingest({
       eventKey, sessionId: session.id, port: portOf(session), occurredAt: startedAt,
+      connectionEpoch:identity.connectionEpoch,
       source: 'OCPP_1_6J', type: 'TRANSACTION_STARTED',
       protocolTransactionId: String(transactionId), meterWh, requestFingerprint,
     });
@@ -409,6 +410,7 @@ export class OcppLifecycleService {
     }
     await this.evidence.ingest({
       eventKey: `${identity.id}:StopTransaction:${messageId}`,
+      connectionEpoch:identity.connectionEpoch,
       sessionId: session.id, port: portOf(session), occurredAt: endedAt,
       source: 'OCPP_1_6J', type: 'TRANSACTION_ENDED',
       protocolTransactionId: String(payload.transactionId), meterWh,
@@ -593,6 +595,7 @@ export class OcppLifecycleService {
       {idTokenInfo:{status:tokenStatus?'Accepted' as const:'Invalid' as const}} : {};
     const evidence: ChargerEvidence = {
       eventKey: `${identity.id}:TransactionEvent:${messageId}`,
+      connectionEpoch:identity.connectionEpoch,
       sessionId: session.id, port: portOf(session), occurredAt: startedOrEndedAt,
       source: 'OCPP_2_0_1',
       type: normalized.eventType === 'Started' ? 'TRANSACTION_STARTED' : 'TRANSACTION_ENDED',
