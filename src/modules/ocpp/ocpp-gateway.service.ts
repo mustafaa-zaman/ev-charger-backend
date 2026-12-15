@@ -655,11 +655,14 @@ export class OcppGatewayService implements OnModuleDestroy {
               response=JSON.stringify([3,frame.messageId,payload]);
             }
           } else {
-            this.logger.warn({message:booted?'Unsupported OCPP action':
+            const registered = booted || canResume;
+            const code = registered ? 'NotSupported' : 'ProtocolError';
+            this.logger.warn({message:registered?'Unsupported OCPP action':
               'OCPP action before BootNotification',...charger,
               ocppMessageId:diagnosticId(frame.messageId),
-              action:diagnosticAction(frame.action),errorCode:booted?'NOT_IMPLEMENTED':'BOOT_REQUIRED'});
-            response = JSON.stringify([4, frame.messageId, 'NotImplemented', 'Action is not implemented', {}]);
+              action:diagnosticAction(frame.action),errorCode:registered?'NOT_SUPPORTED':'BOOT_REQUIRED'});
+            response = JSON.stringify([4, frame.messageId, code,
+              registered ? 'Action is not supported' : 'BootNotification required', {}]);
           }
         } catch (error) {
           if (error instanceof DatabaseCapacityError) {

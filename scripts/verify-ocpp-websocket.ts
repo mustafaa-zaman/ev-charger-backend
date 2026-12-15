@@ -204,6 +204,9 @@ async function verifySecurityAndVendorResponses(ws: WebSocket, deviceId: string,
   version === '1.6J' ? 'FormationViolation' : 'FormatViolation');
   assert.deepEqual(await exchange(ws, [2, 'unknown-vendor', 'DataTransfer', { vendorId: 'test-vendor' }]),
     [3, 'unknown-vendor', { status: 'UnknownVendorId' }]);
+  const reset = version === '1.6J' ? { type: 'Soft' } : { type: 'OnIdle' };
+  assert.equal((await exchange(ws, [2, 'unsupported-action', 'Reset', reset]))[2], 'NotSupported');
+  assert.equal((await exchange(ws, [2, 'unknown-action', 'UnregisteredAction', {}]))[2], 'NotImplemented');
   await verifySecurityAudit(deviceId, version);
 }
 async function verifySecurityAudit(deviceId: string, version: '1.6J' | '2.0.1'): Promise<void> {
@@ -1604,7 +1607,6 @@ try {
   assert.equal((await owner.query(`SELECT payload->>'status' AS status FROM charger_events
     WHERE charging_device_id=$1 AND action='ControllerStatus'
     ORDER BY received_at DESC LIMIT 1`,[device16])).rows[0].status,'AVAILABLE');
-  assert.equal((await exchange(v16,[2,'unsupported-16','Reset',{type:'Soft'}]))[2],'NotImplemented');
   // Valid meter frames must not be accepted without a matching funded/authorized active session.
   const meter16 = [2,'active-meter-16','MeterValues',{
     connectorId:1,transactionId:42,

@@ -2,9 +2,13 @@
 
 Application SHA `8926d18d7b46746b4978be97f1e304947fe168ec`. Both GitHub workflows completed successfully, including isolated PostGIS suites, authorization, the generated security matrix, schema coverage, authenticated WebSockets, charging evidence, leases and reservations. [Push CI](https://github.com/mustafaa-zaman/ev-charger-backend/actions/runs/49653342568) · [Pull-request CI](https://github.com/mustafaa-zaman/ev-charger-backend/actions/runs/49653354389)
 
+The final protocol review distinguishes recognized unsupported and unknown actions according to the 1.6J JSON specification and 2.0.1 Part 4. Both WebSocket fixtures exercise that distinction. The correction applies to unhandled inbound CALLs. The benchmark sends supported actions and uses the application SHA above. [OCA OCPP downloads](https://openchargealliance.org/my-oca/ocpp/)
+
 The changed WebSocket assertions cover registration before diagnostic admission, authoritative lease checks already used by the gateway, acknowledgement after persistence, retry after a simulated storage failure, redaction, same-connection message-ID collision, duplicate evidence after reconnect, no premature command readiness, 2.0.1 CustomData and rejecting a vendor transfer. This suite also exercises both OCPP versions through discovery, QR, physical transaction and meter simulation, Start/Stop, rejection, expiry, cancellation, reconnect and final billing. Isolated OpenSSL checks returned HTTP 200 with TLS 1.2 and 1.3 and alert 70 with TLS 1.1. Official OCTT and lab cases remain unrun. [Case matrix](csms-case-matrix.csv)
 
 The test-induced storage failure logged a charger-scoped error with the safe message correlation ID and action `SecurityEventNotification` and returned `InternalError`. The same message subsequently returned an empty CALLRESULT and the database assertion found one processed event. A differently structured message using the same ID on the open socket returned `ProtocolError`. The isolated simulator response assertions for vendor transfers were `{ "status": "UnknownVendorId" }`. These are application regression observations. The record count, version and redacted payload were asserted directly against the disposable PostgreSQL database.
+
+The emulated local PostgreSQL reruns intermittently returned HTTP 500 in existing customer fixtures. The sanitized trace on charger commissioning identified Prisma `P2028` after a transaction expired. A separate local WebSocket fixture logged a commit at 15.217 s against the existing 5 s timeout. Both GitHub workflows completed the same suites successfully. These local observations remain separate from the VPS burst runs, where the measured HTTP errors were 503 admission rejections.
 
 ## VPS synthetic benchmarks
 
