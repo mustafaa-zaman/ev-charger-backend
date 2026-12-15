@@ -39,19 +39,21 @@ export class OcppTransactionRepository {
           throw new UnmatchedTransactionEvidenceError('Late start message conflict');
         return;
       }
+      const [receipt]=await tx.$queryRaw<Array<{received_at:Date}>>`
+        SELECT clock_timestamp() AS received_at`;
       await tx.chargerEvent.create({data:{
         organization_id:identity.organizationId,charging_device_id:identity.id,
         protocol_version:identity.version,action:'LateStartIncident',
         message_id:messageId,direction:'IN',
         payload:{...audit,sessionId,connectorId,evseId:connector?.evse_id} as Prisma.InputJsonValue,
-        received_at:new Date(),processing_status:'PENDING',
+        received_at:receipt!.received_at,processing_status:'PENDING',
         error:'LATE_PHYSICAL_START_UNRESOLVED',
       }});
       await tx.outboxEvent.create({data:{
         aggregate_type:'CHARGING_SESSION',aggregate_id:sessionId,
         event_type:'CHARGING_RECONCILIATION_REQUIRED',
         payload:{sessionId,reason:'LATE_PHYSICAL_START_UNRESOLVED',
-          chargerId:identity.id,connectorId,messageId},occurred_at:new Date(),
+          chargerId:identity.id,connectorId,messageId},occurred_at:receipt!.received_at,
       }});
     });
   }

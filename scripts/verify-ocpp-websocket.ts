@@ -18,6 +18,10 @@ const appUrl = new URL(process.env.DATABASE_URL!);
 ownerUrl.pathname = appUrl.pathname = `/${process.env.DB_VERIFY_DATABASE}`;
 const owner = new pg.Client({ connectionString: ownerUrl.toString() });
 await owner.connect();
+async function fixtureReceiptTime():Promise<Date>{
+  return (await owner.query<{received_at:Date}>('SELECT clock_timestamp() AS received_at'))
+    .rows[0]!.received_at;
+}
 await owner.query('GRANT USAGE ON SCHEMA public TO ev_charger_app');
 await owner.query('GRANT SELECT,INSERT,UPDATE,DELETE ON ALL TABLES IN SCHEMA public TO ev_charger_app');
 
@@ -1039,7 +1043,7 @@ try {
       WHERE aggregate_id=$1 AND event_type='CHARGING_RECONCILIATION_RESOLVED'`,
       [timedStart.sessionId])).rows[0].n,1);
 
-    const failedObservedAt=new Date();
+    const failedObservedAt=await fixtureReceiptTime();
     await new Promise(resolve=>setTimeout(resolve,5));
     assert.equal((await exchange(dynamic,[2,`failed-reconcile-available-${version}`,
       'StatusNotification',status(2,'Available',new Date().toISOString())]))[0],3);
@@ -1050,11 +1054,11 @@ try {
         'LATE_PHYSICAL_START_UNRESOLVED')`,
       [randomUUID(),organization,registered.id,version,
         `failed-late-${version}`,timedStart.sessionId,secondConnector.id,
-        freshEvse.id,new Date()]);
+        freshEvse.id,await fixtureReceiptTime()]);
     await owner.query(`INSERT INTO outbox_events(id,aggregate_type,aggregate_id,event_type,
       payload,occurred_at) VALUES($1,'CHARGING_SESSION',$2,
-      'CHARGING_RECONCILIATION_REQUIRED','{}',$3)`,
-    [randomUUID(),timedStart.sessionId,new Date()]);
+      'CHARGING_RECONCILIATION_REQUIRED','{}',clock_timestamp())`,
+    [randomUUID(),timedStart.sessionId]);
     await assert.rejects(pending.operatorResolve(adminId,timedStart.sessionId,
       'fixture-failed-late-start-no-transaction',failedObservedAt),
       {code:'RECOVERY_NOT_VERIFIED'});
@@ -1071,7 +1075,7 @@ try {
     const operatorFrame=JSON.parse((await operatorCall)[0].toString()) as unknown[];
     dynamic.send(JSON.stringify([3,operatorFrame[1],{status:'Accepted'}]));
     await operatorDispatch;
-    const observedAt=new Date();
+    const observedAt=await fixtureReceiptTime();
     await assert.rejects(app.get(OcppPendingStartService).operatorResolve(
       adminId,operatorStart.sessionId,'fixture-charger-screen-no-transaction',
       observedAt),{code:'RECOVERY_NOT_VERIFIED'});
@@ -1113,7 +1117,7 @@ try {
       'CANCELLED');
     assert.equal((await app.get(ChargingService).resolveQr(customer,issued.code)).canStart,
       false);
-    const incidentObservedAt=new Date();
+    const incidentObservedAt=await fixtureReceiptTime();
     await refreshAvailable(`late-incident-available-${version}`);
     assert.equal((await pending.operatorResolve(adminId,operatorStart.sessionId,
       'fixture-late-incident-no-transaction',incidentObservedAt)).status,'CANCELLED');
@@ -1122,7 +1126,7 @@ try {
         AND processing_status='PENDING'`,[registered.id])).rows[0].n,0);
     // A newer unresolved incident cannot be cleared by the Available frame
     // that preceded it; only a fresh server-received frame may resolve it.
-    const historicalIncidentObservedAt=new Date();
+    const historicalIncidentObservedAt=await fixtureReceiptTime();
     await owner.query(`INSERT INTO charger_events(id,organization_id,charging_device_id,
       protocol_version,action,message_id,direction,payload,received_at,processing_status,error)
       VALUES($1,$2,$3,$4,'LateStartIncident',$5,'IN',jsonb_build_object(
@@ -1130,11 +1134,11 @@ try {
         'LATE_PHYSICAL_START_UNRESOLVED')`,
       [randomUUID(),organization,registered.id,version,
         `late-historical-${version}`,operatorStart.sessionId,secondConnector.id,
-        freshEvse.id,new Date()]);
+        freshEvse.id,await fixtureReceiptTime()]);
     await owner.query(`INSERT INTO outbox_events(id,aggregate_type,aggregate_id,event_type,
       payload,occurred_at) VALUES($1,'CHARGING_SESSION',$2,
-      'CHARGING_RECONCILIATION_REQUIRED','{}',$3)`,
-    [randomUUID(),operatorStart.sessionId,new Date()]);
+      'CHARGING_RECONCILIATION_REQUIRED','{}',clock_timestamp())`,
+    [randomUUID(),operatorStart.sessionId]);
     await assert.rejects(pending.operatorResolve(adminId,operatorStart.sessionId,
       'fixture-historical-available',historicalIncidentObservedAt),
       {code:'RECOVERY_NOT_VERIFIED'});
@@ -1153,7 +1157,7 @@ try {
     assert.equal((await owner.query(`SELECT count(*)::int AS n FROM charger_events
       WHERE charging_device_id=$1 AND action='LateStartIncident'
         AND processing_status='PENDING'`,[registered.id])).rows[0].n,1);
-    const newStartObservedAt=new Date();
+    const newStartObservedAt=await fixtureReceiptTime();
     await refreshAvailable(`late-new-start-available-${version}`);
     await app.get(OcppPendingStartService).operatorResolve(adminId,operatorStart.sessionId,
       'fixture-new-start-after-cancel-no-transaction',newStartObservedAt);
@@ -1177,7 +1181,7 @@ try {
     await bookedDispatch;
     assert.equal((await pending.cancelCustomer(customer,bookedStart.sessionId)).status,
       'CANCELLATION_PENDING');
-    const bookedObservedAt=new Date();
+    const bookedObservedAt=await fixtureReceiptTime();
     await refreshAvailable(`booked-available-${version}`);
     assert.equal((await pending.operatorResolve(adminId,bookedStart.sessionId,
       'fixture-booked-no-transaction',bookedObservedAt)).status,'CANCELLED');
@@ -1206,7 +1210,7 @@ try {
     assert.equal((await owner.query(`SELECT count(*)::int AS n FROM charging_session_events
       WHERE charging_session_id=$1 AND event_type='TRANSACTION_STARTED'`,
     [bookedStart.sessionId])).rows[0].n,0);
-    const bookedLateObservedAt=new Date();
+    const bookedLateObservedAt=await fixtureReceiptTime();
     await refreshAvailable(`booked-late-clear-${version}`);
     await pending.operatorResolve(adminId,bookedStart.sessionId,
       'fixture-booked-late-no-transaction',bookedLateObservedAt);

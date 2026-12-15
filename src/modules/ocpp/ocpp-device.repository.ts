@@ -511,12 +511,14 @@ export class OcppDeviceRepository {
         status:evidence.status,reportedStatus:reported.status??reported.connectorStatus,
         errorCode:evidence.errorCode,reportedAt:evidence.reportedAt.toISOString(),
       }) });
-      await tx.connectorStatusHistory.create({ data: {
-        organization_id: connector.organization_id, connector_id: connector.id,
-        status: evidence.status, error_code: evidence.errorCode,
-        info: identity.connectionEpoch === undefined ? null : OCPP_STATUS_EPOCH_PREFIX + identity.connectionEpoch,
-        source: newer?'OCPP':'OCPP_STALE', recorded_at: evidence.reportedAt,
-      } });
+      const epochMarker = identity.connectionEpoch === undefined ? null :
+        OCPP_STATUS_EPOCH_PREFIX + identity.connectionEpoch;
+      await tx.$executeRaw`
+        INSERT INTO connector_status_history
+          (id,organization_id,connector_id,status,error_code,info,source,recorded_at,created_at)
+        VALUES (gen_random_uuid(),${connector.organization_id}::uuid,${connector.id}::uuid,
+          ${evidence.status},${evidence.errorCode},${epochMarker},${newer ? 'OCPP' : 'OCPP_STALE'},
+          ${evidence.reportedAt},clock_timestamp())`;
       if (newer) {
         await tx.connector.update({ where: { id: connector.id },
           data: { current_status: evidence.status, last_status_at: evidence.reportedAt } });
