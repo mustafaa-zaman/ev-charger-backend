@@ -1,0 +1,88 @@
+{
+    "migrations": {
+        "sourceCount": 24,
+        "targetCount": 24,
+        "match": true,
+        "sourceSha256": "59a85d98a99700b28d5799836f367e60094d529c2c6d4897483843df516a707a",
+        "targetSha256": "59a85d98a99700b28d5799836f367e60094d529c2c6d4897483843df516a707a"
+    },
+    "columns": {
+        "sourceCount": 814,
+        "targetCount": 814,
+        "match": true,
+        "sourceSha256": "80b5ecadff7b6fc82c5068e252205c3dd7fab118fb9e176fbb0b423a8d0e80da",
+        "targetSha256": "80b5ecadff7b6fc82c5068e252205c3dd7fab118fb9e176fbb0b423a8d0e80da"
+    },
+    "constraints": {
+        "sourceCount": 295,
+        "targetCount": 295,
+        "match": true,
+        "sourceSha256": "893490ca5b623e3ffc3ed4650287acbd553468da832e6327bd9664269652ab75",
+        "targetSha256": "893490ca5b623e3ffc3ed4650287acbd553468da832e6327bd9664269652ab75"
+    },
+    "indexes": {
+        "sourceCount": 286,
+        "targetCount": 286,
+        "match": true,
+        "sourceSha256": "2301b4e8e218915b93185fa7fa97ce4fcb050e4cdca5541e7ae1f0c8bf25323a",
+        "targetSha256": "2301b4e8e218915b93185fa7fa97ce4fcb050e4cdca5541e7ae1f0c8bf25323a"
+    },
+    "policies": {
+        "sourceCount": 191,
+        "targetCount": 191,
+        "match": true,
+        "sourceSha256": "410d5595f946466ca7e46ddaf7bdf70ee9d6177cad1a2e4a97266dfe89472d84",
+        "targetSha256": "410d5595f946466ca7e46ddaf7bdf70ee9d6177cad1a2e4a97266dfe89472d84"
+    },
+    "functions": {
+        "sourceCount": 15,
+        "targetCount": 15,
+        "match": true,
+        "sourceSha256": "df9148caabd49d2e885d93db834aa3261af58b872c40ac59d7083a1ed0951cf3",
+        "targetSha256": "df9148caabd49d2e885d93db834aa3261af58b872c40ac59d7083a1ed0951cf3"
+    },
+    "triggers": {
+        "sourceCount": 17,
+        "targetCount": 17,
+        "match": true,
+        "sourceSha256": "55d6534c9c78748fc72df8f88adbffa86eec7365adf2ce60bc325f256827ba86",
+        "targetSha256": "55d6534c9c78748fc72df8f88adbffa86eec7365adf2ce60bc325f256827ba86"
+    },
+    "extensions": {
+        "sourceCount": 3,
+        "targetCount": 3,
+        "match": false,
+        "sourceSha256": "e21651ef949aa4100740e0061ccc77db2df1cd9410a7f1a0c40cbf65dc2e60d2",
+        "targetSha256": "99dbc3fe1447a3f238db41b3ebac85bbe179be22a1bb23d24cd16f95cb07d812",
+        "versions": {
+            "source": [
+                {
+                    "extname": "btree_gist",
+                    "extversion": "1.7"
+                },
+                {
+                    "extname": "citext",
+                    "extversion": "1.6"
+                },
+                {
+                    "extname": "postgis",
+                    "extversion": "3.5.7"
+                }
+            ],
+            "target": [
+                {
+                    "extname": "btree_gist",
+                    "extversion": "1.7"
+                },
+                {
+                    "extname": "citext",
+                    "extversion": "1.6"
+                },
+                {
+                    "extname": "postgis",
+                    "extversion": "3.7.0"
+                }
+            ]
+        }
+    }
+}
