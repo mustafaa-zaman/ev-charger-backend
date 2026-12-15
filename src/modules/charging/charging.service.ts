@@ -261,16 +261,24 @@ export class ChargingService {
     });
   }
   private async liveSnapshot(userId: string, id: string) {
+    // Connector discovery RLS can hide a private or suspended station.
+    // Read configuration through the owner-scoped metadata query and keep
+    // the session and meter readings under the customer's normal RLS.
+    const metadata=await this.prisma.withPlatformTransaction(tx=>tx.chargingSession.findFirst({
+      where:{id,user_id:userId},select:{connector_id:true,connector:{select:{power_type:true}},
+        session_tariff_snapshots:{take:1,select:{tariff_id:true,currency:true,snapshot:true}}},
+    }));
+    if (!metadata) throw new ApiException('CHARGING_SESSION_NOT_FOUND', 'Charging session not found', 404);
     const owned=await this.prisma.withRlsContext({ userId }, async (tx) => {
       const row = await tx.chargingSession.findFirst({ where: { id, user_id: userId },
-        select:{...sessionSelect,start_meter_wh:true,connector:{select:{power_type:true}}} });
+        select:{...sessionSelect,start_meter_wh:true} });
       if (!row) throw new ApiException('CHARGING_SESSION_NOT_FOUND', 'Charging session not found', 404);
       const meter = await tx.meterValue.findFirst({ where: { charging_session_id: id,
         measurand: {in: ['Energy.Active.Import.Register','ENERGY_ACTIVE_IMPORT_REGISTER']} },
         select: { id: true, measured_at: true, measurand: true, value: true, unit: true,
           source_protocol: true }, orderBy: [{ measured_at: 'desc' }, { id: 'desc' }] });
       const electricalSelect={measured_at:true,value:true} as const;
-      const singlePhase=row.connector.power_type==='AC_1_PHASE';
+      const singlePhase=metadata.connector_id===row.connector_id&&metadata.connector.power_type==='AC_1_PHASE';
       const electricalWindow={gte:row.started_at??row.created_at,lte:row.stopped_at??new Date()};
       const power=await tx.meterValue.findFirst({where:{charging_session_id:id,
         measurand:'Power.Active.Import',unit:'W',phase:null,value:{gte:0},measured_at:electricalWindow},
@@ -286,9 +294,7 @@ export class ChargingService {
       return {row,meter,power,voltage,current};
     });
     const progress=await this.progress(userId,owned.row.status==='START_REQUESTED'?[id]:[]);
-    const tariff=await this.prisma.withPlatformTransaction(tx=>
-      tx.sessionTariffSnapshot.findUnique({where:{charging_session_id:id},
-        select:{tariff_id:true,currency:true,snapshot:true}}));
+    const tariff=metadata.session_tariff_snapshots[0];
     const {row,meter,power,voltage,current}=owned;
     const now=new Date();
     const duration=row.duration_seconds??(row.started_at ?

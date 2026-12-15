@@ -1922,6 +1922,11 @@ try {
   assert.equal(threePhase.json().data.metrics.voltageV,null);
   assert.equal(threePhase.json().data.metrics.currentA,null);
   await owner.query("UPDATE connectors SET power_type='AC_1_PHASE' WHERE id=$1",[c1]);
+  await owner.query('UPDATE stations SET is_public=false WHERE id=$1',[near]);
+  const privateSession=await call('GET',`/charging/sessions/${liveSession}`,undefined,t1);
+  assert.equal(privateSession.statusCode,200,privateSession.body);
+  assert.equal(privateSession.json().data.metrics.voltageV,'230.000000');
+  await owner.query('UPDATE stations SET is_public=true WHERE id=$1',[near]);
   await app.listen(0, '127.0.0.1');
   const liveUrl = await app.getUrl();
   const liveAbort = new AbortController();
