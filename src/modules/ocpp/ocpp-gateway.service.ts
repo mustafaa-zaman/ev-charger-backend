@@ -26,8 +26,10 @@ import { OcppConnectionLeaseService } from './ocpp-connection-lease.service.js';
 import { Ocpp201SequenceService, Ocpp201SequenceRejectedError } from './ocpp201-sequence.service.js';
 import { reportedConnectionTimeout } from './pending-start-timeout.js';
 import { StaleOcppConnectionError } from './device-lifecycle-lock.js';
+import { DatabaseCapacityError, withDatabaseWorkload } from '../../database/database-admission.js';
 type UpgradeRequest = IncomingMessage & { ocppProtocol?: string };
 const MAX_FRAME_BYTES = 64 * 1024;
+const MAX_QUEUED_INBOUND_FRAMES = 32;
 const HEARTBEAT_INTERVAL_SECONDS = 60;
 const BOOT_TIMEOUT_MS = 30_000;
 const TRANSPORT_PING_INTERVAL_MS = 45_000;
@@ -58,7 +60,9 @@ export class OcppGatewayService implements OnModuleDestroy {
     handleProtocols: (_protocols, request) => (request as UpgradeRequest).ocppProtocol ?? false });
   private server?: HttpServer;
   private readonly upgrade = (request: IncomingMessage, socket: Duplex, head: Buffer) => {
-    void this.handleUpgrade(request as UpgradeRequest, socket, head).catch((error: unknown) => {
+    void withDatabaseWorkload('protocol', () => this.handleUpgrade(request, socket, head))
+      .catch((error: unknown) => {
+      if (error instanceof DatabaseCapacityError) { this.reject(socket, 503); return; }
       this.logger.error({ message: 'Charger upgrade failed',
         errorType: error instanceof Error ? error.name : 'UnknownError' });
       socket.destroy();
@@ -132,7 +136,9 @@ export class OcppGatewayService implements OnModuleDestroy {
       typeof (payload.idToken as {idToken?:unknown}).idToken==='string'?
         (payload.idToken as {idToken:string}).idToken:undefined;
     const wireTokenHash=wireToken?createHash('sha256').update(wireToken).digest('hex'):undefined;
-    const beforeSend=async()=>{
+    // A prior CALL response can resume the router from an inbound socket
+    // callback. Keep the final fence in the original dispatch workload.
+    const beforeSend=()=>withDatabaseWorkload(stop?'stop':'dispatch',async()=>{
       if(this.connections.get(deviceId)!==connection ||
           this.connectionEpochs.get(deviceId)!==connectionEpoch ||
           this.connectionCredentials.get(deviceId)!==credentialId || !credentialId)
@@ -152,7 +158,7 @@ export class OcppGatewayService implements OnModuleDestroy {
       return !newWork || this.devices.commandTargetHardwareReady(
         deviceId,version,action,trace?.commandId,{markDispatch:true,wireTokenHash,
           ...(fenced ? {fence:{credentialId,epoch,sessionId:trace.sessionId!}} : {})});
-    };
+    });
     // Router preflight failures and rejected queued checks are proven unsent.
     try { return this.commands.sendCommand(deviceId, version, action, payload,
       timeoutMs, trace, beforeSend); }
@@ -323,7 +329,7 @@ export class OcppGatewayService implements OnModuleDestroy {
     idleCheck.unref();
     const seen = new Map<string, { fingerprint: string; response: string }>();
     let connectionReady = false;
-    const connectWrite = this.leases.acquire(identity.id).then(async (owned) => {
+    const connectWrite = withDatabaseWorkload('lease', () => this.leases.acquire(identity.id).then(async (owned) => {
       if (owned === null) {
         this.logger.warn({message:'OCPP charger connection ownership unavailable',
           ...charger,errorCode:'LEASE_HELD_ELSEWHERE'});
@@ -363,41 +369,57 @@ export class OcppGatewayService implements OnModuleDestroy {
         ...charger,
         errorType: error instanceof Error ? error.name : 'UnknownError' });
       ws.close(1011, 'Connection ownership unavailable');
-    });
+    }));
     this.connectWrites.add(connectWrite);
     void connectWrite.finally(() => this.connectWrites.delete(connectWrite));
+    const renewAuthorized=(owned:bigint)=>this.leases.renewAuthorized(identity.id,owned,tx=>
+      this.devices.connectionAuthorizedIn(tx,identity.id,identity.credentialId,true));
+    let leaseChecking = false;
+    let frameVerification = false;
     const leaseCheck = setInterval(() => {
-      if (!connectionReady || epoch === null || ws.readyState !== WebSocket.OPEN) return;
-      void Promise.all([this.leases.renew(identity.id, epoch),
-        this.devices.connectionAuthorized(identity.id,identity.credentialId,true)]).then(([ok,authorized]) => {
-        if (!ok){
-          this.logger.warn({message:'OCPP charger lease lost',...charger,
-            errorCode:'LEASE_LOST'});
-          ws.close(1012, 'Charger lease lost');
-        }else if(!authorized){
+      const owned = epoch;
+      if (!connectionReady || owned === null || ws.readyState !== WebSocket.OPEN ||
+          leaseChecking || frameVerification) return;
+      leaseChecking = true;
+      void withDatabaseWorkload('lease', () => renewAuthorized(owned)).then(({owned:valid,authorized}) => {
+        if(!authorized){
           this.logger.warn({message:'OCPP charger credential became inactive',
             ...charger,errorCode:'CREDENTIAL_INACTIVE'});
           ws.close(1008,'Credential no longer active');
+        }else if(!valid){
+          this.logger.warn({message:'OCPP charger lease lost',...charger,errorCode:'LEASE_LOST'});
+          ws.close(1012,'Charger lease lost');
         }
       }).catch((error: unknown) => {
         this.logger.error({ message: 'Charger lease renewal failed',
           ...charger,
           errorType: error instanceof Error ? error.name : 'UnknownError' });
         ws.close(1011, 'Charger lease unavailable');
-      });
+      }).finally(() => { leaseChecking = false; });
     }, 10_000);
     leaseCheck.unref();
     let chain = connectWrite;
+    let queuedFrames = 0;
     ws.on('message', (data: RawData, isBinary: boolean) => {
-      chain = chain.then(async () => {
+      if (queuedFrames >= MAX_QUEUED_INBOUND_FRAMES) {
+        ws.close(1013, 'Protocol queue busy');
+        return;
+      }
+      queuedFrames++;
+      chain = chain.then(() => withDatabaseWorkload('protocol', async () => {
         // A displaced socket must never commit evidence after its successor connects.
-        if (this.connections.get(identity.id) !== ws || !connectionReady || epoch === null) return;
-        if(!await this.devices.connectionAuthorized(identity.id,identity.credentialId,true)){
+        if (this.connections.get(identity.id) !== ws || !connectionReady || epoch === null ||
+            ws.readyState !== WebSocket.OPEN) return;
+        frameVerification=true;
+        let verified;
+        try{verified=await renewAuthorized(epoch);}
+        finally{frameVerification=false;}
+        if(!verified.authorized){
           this.logger.warn({message:'OCPP charger credential became inactive',
             ...charger,errorCode:'CREDENTIAL_INACTIVE'});
           ws.close(1008,'Credential no longer active');return;
         }
-        if (!await this.leases.renew(identity.id, epoch)) {
+        if (!verified.owned) {
           this.logger.warn({message:'OCPP charger lease lost',...charger,
             errorCode:'LEASE_LOST'});
           ws.close(1012, 'Charger lease lost');
@@ -628,6 +650,11 @@ export class OcppGatewayService implements OnModuleDestroy {
             response = JSON.stringify([4, frame.messageId, 'NotImplemented', 'Action is not implemented', {}]);
           }
         } catch (error) {
+          if (error instanceof DatabaseCapacityError) {
+            // A transient admission failure is never a durable replay outcome.
+            this.send(ws, JSON.stringify([4, frame.messageId, 'InternalError', 'Database busy', {}]));
+            return;
+          }
           if(error instanceof StaleOcppConnectionError){
             ws.close(1012,'Charger lease lost');
             return;
@@ -697,12 +724,13 @@ export class OcppGatewayService implements OnModuleDestroy {
               (frame.payload as {eventType?:string}).eventType==='Ended'))){
           scheduleTimeoutProbe(true);
         }
-      }).catch((error: unknown) => {
+      })).catch((error: unknown) => {
+        if (error instanceof DatabaseCapacityError) { ws.close(1013, 'Database busy'); return; }
         this.logger.error({ message: 'OCPP connection failed',
           ...charger,
           errorType: error instanceof Error ? error.name : 'UnknownError' });
         ws.close(1011, 'Internal error');
-      });
+      }).finally(() => { queuedFrames--; });
     });
     ws.on('close', (closeCode:number) => {
       this.logger.log({message:'OCPP charger disconnected',...charger,closeCode,booted});
@@ -713,9 +741,11 @@ export class OcppGatewayService implements OnModuleDestroy {
       this.connections.delete(identity.id);
       this.connectionEpochs.delete(identity.id);
       this.connectionCredentials.delete(identity.id);
-      if(epoch!==null)this.admission.unbind(identity.id,epoch);
-      if (epoch === null) return;
-      const write = this.leases.release(identity.id, epoch).then(() => {}).catch((error: unknown) => {
+      const owned = epoch;
+      if (owned === null) return;
+      this.admission.unbind(identity.id,owned);
+      const write = withDatabaseWorkload('lease', () => this.leases.release(identity.id, owned))
+        .then(() => {}).catch((error: unknown) => {
         this.logger.error({ message: 'Charger lease release failed',
           ...charger,
           errorType: error instanceof Error ? error.name : 'UnknownError' });
@@ -813,7 +843,7 @@ export class OcppGatewayService implements OnModuleDestroy {
 
   private reject(socket: Duplex, status: number): void {
     socket.end(`HTTP/1.1 ${status} ${status === 401 ? 'Unauthorized' : 'Rejected'}\r\n`+
-      (status===429?'Retry-After: 1\r\n':'')+'Connection: close\r\nContent-Length: 0\r\n\r\n');
+      (status===429||status===503?'Retry-After: 1\r\n':'')+'Connection: close\r\nContent-Length: 0\r\n\r\n');
   }
 
   async onModuleDestroy(): Promise<void> {

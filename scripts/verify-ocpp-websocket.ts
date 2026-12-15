@@ -1176,9 +1176,20 @@ try {
     assert.equal((await exchange(dynamic,[2,`dispatch-recover-${version}`,
       'StatusNotification',status(2,'Available',new Date().toISOString())]))[0],3);
     console.log(`PASS ${version} final send vetoes connector fault after command claim`);
-    for(const change of ['suspension','credential-revocation'] as const){
+    for(const change of ['suspension','credential-revocation','token-expiry','reservation-cancelled'] as const){
       const blocked=await app.get(OcppCustomerStartService).requestStart(customer,{
         connectorId:secondConnector.id,idempotencyKey:`final-${change}-${version.replaceAll('.','')}-${fixture}`});
+      const booking=change==='reservation-cancelled'?randomUUID():null;
+      if(booking){
+        await owner.query(`INSERT INTO reservations(id,organization_id,user_id,station_id,
+          charging_device_id,evse_id,connector_id,reservation_code,status,starts_at,
+          ends_at,policy_snapshot,currency)
+          VALUES($1,$2,$3,$4,$5,$6,$7,$8,'CONFIRMED',now()-interval '1 minute',
+            now()+interval '1 hour','{}','INR')`,[booking,organization,customer,station,
+          registered.id,freshEvse.id,secondConnector.id,`final-booking-${version}-${fixture}`]);
+        await owner.query('UPDATE charging_sessions SET reservation_id=$2 WHERE id=$1',
+          [blocked.sessionId,booking]);
+      }
       const sent:string[]=[];
       const collect=(raw:WebSocket.RawData)=>{
         const frame=JSON.parse(raw.toString()) as unknown[];
@@ -1197,8 +1208,24 @@ try {
           changed=true;
           if(change==='suspension')
             await owner.query("UPDATE organizations SET status='SUSPENDED' WHERE id=$1",[organization]);
-          else
+          else if(change==='credential-revocation')
             await owner.query("UPDATE charger_credentials SET revoked_at=now() WHERE id=$1",[credential.id]);
+          else if(change==='token-expiry')
+            await owner.query(`UPDATE charging_tokens SET valid_from=now()-interval '1 hour',
+              valid_until=now()-interval '1 minute' WHERE id=(SELECT charging_token_id FROM
+              charging_sessions WHERE id=$1)`,[blocked.sessionId]);
+          else {
+            await owner.query('BEGIN');
+            try {
+              await owner.query("UPDATE reservations SET status='CANCELLED' WHERE id=$1",[booking]);
+              const finalCheck=validate(...args);
+              // The dispatch transaction must wait behind the booking writer
+              // before inspecting authorization/token rows and finalizing.
+              await new Promise(resolve=>setTimeout(resolve,35));
+              await owner.query('COMMIT');
+              return await finalCheck;
+            } catch(error) { await owner.query('ROLLBACK'); throw error; }
+          }
         }
         return validate(...args);
       };
@@ -1213,7 +1240,7 @@ try {
         dynamic.off('message',collect);
         if(change==='suspension')
           await owner.query("UPDATE organizations SET status='ACTIVE' WHERE id=$1",[organization]);
-        else
+        else if(change==='credential-revocation')
           await owner.query("UPDATE charger_credentials SET revoked_at=NULL WHERE id=$1",[credential.id]);
       }
       await owner.query("UPDATE charging_sessions SET status='FAILED' WHERE id=$1",[blocked.sessionId]);

@@ -4,6 +4,7 @@ import { ApiException } from '../../common/api-exception.js';
 import { Prisma } from '../../generated/prisma/client.js';
 import { validOcpp16TransactionId } from './ocpp16-transaction-id.js';
 import { OcppCommandWorker } from './ocpp-command-worker.service.js';
+import { withDatabaseWorkload } from '../../database/database-admission.js';
 
 /**
  * Authenticated stop requests are accepted only for already physically active,
@@ -26,7 +27,7 @@ export class OcppCustomerStopService {
       throw new ApiException('INVALID_IDEMPOTENCY_KEY','Invalid stop request key',400);
     }
     const scope=`REMOTE_STOP:${key}`;
-    const result=await this.prisma.withPlatformTransaction(async (tx) => {
+    const result=await withDatabaseWorkload('stop', () => this.prisma.withPlatformTransaction(async (tx) => {
       await tx.$queryRaw`SELECT id FROM charging_sessions WHERE id=${sessionId}::uuid FOR UPDATE`;
       const session=await tx.chargingSession.findUnique({
         where:{id:sessionId},
@@ -100,7 +101,7 @@ export class OcppCustomerStopService {
         occurred_at:now,
       }});
       return {sessionId:session.id,commandId:command.id,status:'STOP_REQUESTED' as const};
-    });
+    }));
     this.worker?.notifyCommitted();
     return result;
   }

@@ -8,11 +8,12 @@ import type { OcppVersion } from './schema-validator.js';
 import { validOcpp16TransactionId } from './ocpp16-transaction-id.js';
 import { organizationBillingSettings } from '../charging/billing-settings.js';
 import { connectorStartEligible } from './connector-start-eligibility.js';
+import { env } from '../../config/env.js';
+import { withDatabaseWorkload } from '../../database/database-admission.js';
 
 export class UnsafeOcppCommandError extends Error {}
 
 type CommandKind = 'REMOTE_START' | 'REMOTE_STOP';
-const MAX_CONCURRENT_CHARGERS=4;
 type EncryptionEnvelope = {
   nonce: string; ciphertext: string; tag: string;
 };
@@ -82,7 +83,14 @@ export function decryptToken(envelope: EncryptionEnvelope, aad: string): string 
 @Injectable()
 export class OcppCommandOutbox {
   private readonly logger = new Logger(OcppCommandOutbox.name);
-  private readonly dispatchingDevices=new Set<string>();
+  private readonly dispatchingDevices=new Map<string, boolean>();
+
+  private normalSlots(): number {
+    // Reserve a CALL slot for a Stop on another device while ordinary
+    // chargers are waiting for their acknowledgements.
+    const normal = [...this.dispatchingDevices.values()].filter(stop => !stop).length;
+    return env.OCPP_MAX_CONCURRENT_CHARGERS - 1 - normal;
+  }
   constructor(private readonly prisma: PrismaService,
     private readonly gateway: OcppGatewayService) {}
 
@@ -248,23 +256,26 @@ export class OcppCommandOutbox {
    * A worker dispatches only commands for chargers booted on THIS process.
    * Unknown outcomes are fenced and reconciled rather than replayed.
    */
-  async drainLocalPending(limit = 16, waitForCompletion = true): Promise<number> {
+  async drainLocalPending(limit = 16, waitForCompletion = true,
+    onCapacityReleased?: () => void): Promise<number> {
     if (!Number.isInteger(limit) || limit < 1 || limit > 64) {
       throw new RangeError('Worker batch size must be 1-64');
     }
     const localDeviceIds = this.gateway.readyLocalDeviceIds()
       .filter(id=>!this.dispatchingDevices.has(id));
     if (!localDeviceIds.length) return 0;
-    const available=MAX_CONCURRENT_CHARGERS-this.dispatchingDevices.size;
+    const available=env.OCPP_MAX_CONCURRENT_CHARGERS-this.dispatchingDevices.size;
     if (!waitForCompletion && available<=0) return 0;
     const devices=Prisma.join(localDeviceIds.map(id=>Prisma.sql`${id}::uuid`));
     const perDevice=waitForCompletion?Math.max(1,Math.ceil(limit/localDeviceIds.length)):1;
     const batchSize=waitForCompletion?limit:Math.min(limit,available);
+    const normalSlots=waitForCompletion?limit:this.normalSlots();
     const rows=await this.prisma.withPlatformTransaction(tx=>tx.$queryRaw<Array<{
-      id:string;charging_device_id:string;protocol_version:string;
+      id:string;charging_device_id:string;protocol_version:string;command_type:string;
     }>>`WITH pending AS (
-        SELECT c.id,c.charging_device_id,c.protocol_version,c.requested_at,
-          row_number() OVER (PARTITION BY c.charging_device_id ORDER BY c.requested_at,c.id) AS rn
+        SELECT c.id,c.charging_device_id,c.protocol_version,c.command_type,c.requested_at,
+          row_number() OVER (PARTITION BY c.charging_device_id
+            ORDER BY (c.command_type='REMOTE_STOP') DESC,c.requested_at,c.id) AS rn
         FROM charger_commands c
         JOIN charging_devices d ON d.id=c.charging_device_id
           AND d.organization_id=c.organization_id AND d.protocol_version=c.protocol_version
@@ -277,6 +288,7 @@ export class OcppCommandOutbox {
             THEN (c.command_payload->>'reservationId')::uuid END
           AND r.charging_device_id=c.charging_device_id AND r.organization_id=c.organization_id
         WHERE c.status='PENDING' AND c.charging_device_id IN (${devices})
+          AND (${normalSlots}>0 OR c.command_type='REMOTE_STOP')
           AND c.protocol_version IN ('1.6J','2.0.1')
           AND d.commissioned_at IS NOT NULL AND d.security_profile=2 AND d.connection_status='CONNECTED'
           AND c.requested_at<=statement_timestamp() AND c.expires_at>statement_timestamp()
@@ -289,7 +301,8 @@ export class OcppCommandOutbox {
             (c.command_type='REMOTE_START' AND s.status='START_REQUESTED'
               AND st.status='ACTIVE' AND org.status='ACTIVE'
               AND d.last_heartbeat_at>statement_timestamp()-interval '180 seconds')
-            OR (c.command_type='REMOTE_STOP' AND s.status='STOP_REQUESTED' AND s.stopped_at IS NULL
+            OR (c.command_type='REMOTE_STOP' AND s.status='STOP_REQUESTED'
+              AND s.started_at IS NOT NULL AND s.stopped_at IS NULL
               AND s.protocol_transaction_id=c.command_payload->>'protocolTransactionId')
             OR (c.command_type='RESERVE' AND r.status='PENDING' AND r.ends_at>statement_timestamp()
               AND st.status='ACTIVE' AND org.status='ACTIVE')
@@ -299,23 +312,42 @@ export class OcppCommandOutbox {
         SELECT charging_device_id,max(updated_at) AS processed_at
         FROM charger_commands WHERE status<>'PENDING'
           AND charging_device_id IN (${devices}) GROUP BY charging_device_id
+      ), ranked AS (
+        SELECT p.*,
+          row_number() OVER (ORDER BY
+            CASE WHEN p.requested_at<=statement_timestamp()-interval '2 seconds' THEN 0
+              WHEN p.command_type='REMOTE_STOP' THEN 1 ELSE 2 END,
+            CASE WHEN p.requested_at<=statement_timestamp()-interval '2 seconds'
+              THEN p.requested_at END,
+            w.processed_at NULLS FIRST,p.rn,p.requested_at,p.id) AS priority
+        FROM pending p LEFT JOIN last_work w ON w.charging_device_id=p.charging_device_id
+        WHERE p.rn<=${perDevice}
+      ), limited AS (
+        SELECT ranked.*,row_number() OVER (PARTITION BY (command_type='REMOTE_STOP')
+          ORDER BY priority) AS class_rank FROM ranked
       )
-      SELECT p.id,p.charging_device_id,p.protocol_version FROM pending p
-      LEFT JOIN last_work w ON w.charging_device_id=p.charging_device_id
-      WHERE p.rn<=${perDevice}
-      ORDER BY w.processed_at NULLS FIRST,p.rn,p.requested_at,p.id
+      SELECT id,charging_device_id,protocol_version,command_type FROM limited
+      WHERE command_type='REMOTE_STOP' OR class_rank<=${normalSlots}
+      ORDER BY priority
       LIMIT ${batchSize}`);
     let total = 0;
     for (const row of rows) {
       if (total >= batchSize) break;
       const version = row.protocol_version as OcppVersion;
+      const stop = row.command_type === 'REMOTE_STOP';
       if ((version === '1.6J' || version === '2.0.1') &&
           !this.dispatchingDevices.has(row.charging_device_id) &&
-          this.dispatchingDevices.size<MAX_CONCURRENT_CHARGERS &&
+          this.dispatchingDevices.size<env.OCPP_MAX_CONCURRENT_CHARGERS &&
+          (stop || this.normalSlots()>0) &&
           this.gateway.isLocalChargerReady(row.charging_device_id, version)) {
-        this.dispatchingDevices.add(row.charging_device_id);
-        const dispatch=this.dispatch(row.id).finally(()=>
-          this.dispatchingDevices.delete(row.charging_device_id));
+        this.dispatchingDevices.set(row.charging_device_id, stop);
+        let progressed = false;
+        const dispatch=withDatabaseWorkload(stop?'stop':'dispatch', () => this.dispatch(row.id))
+          .then(result => { progressed = result; }).finally(() => {
+            this.dispatchingDevices.delete(row.charging_device_id);
+            // An empty claim or temporary DB failure gets the polling fallback.
+            if (progressed && !waitForCompletion) onCapacityReleased?.();
+          });
         if(waitForCompletion)await dispatch;
         else void dispatch.catch((error:unknown)=>this.logger.error({
           message:'OCPP command dispatch task failed',commandId:row.id,
@@ -332,7 +364,7 @@ export class OcppCommandOutbox {
    * Claims a command *before* the network write. A crash between claim and
    * response leaves it in SENDING until reconcileExpired(), never auto-resends.
    */
-  async dispatch(commandId: string): Promise<void> {
+  async dispatch(commandId: string): Promise<boolean> {
     const claim = await this.prisma.withPlatformTransaction(async (tx) => {
       const [row] = await tx.$queryRaw<Array<Prisma.ChargerCommandGetPayload<object>>>`
         SELECT * FROM charger_commands WHERE id = ${commandId}::uuid FOR UPDATE`;
@@ -452,11 +484,8 @@ export class OcppCommandOutbox {
       }});
       return {reservation:false,row} as const;
     });
-    if (!claim) return;
-    if (claim.reservation) {
-      await this.dispatchReservation(commandId);
-      return;
-    }
+    if (!claim) return false;
+    if (claim.reservation) return this.dispatchReservation(commandId);
     const command=claim.row;
     const claimCommittedAtMs=Date.now();
     const payload = command.command_payload as PreparedCommand;
@@ -529,30 +558,32 @@ export class OcppCommandOutbox {
         }
       });
     }
+    return true;
   }
 
   /** Reservation commands reuse the existing encrypted command/outbox model.
    * ReserveNow is sent only close to booking start; future bookings must never
    * block a physical EVSE days in advance. Unknown outcomes never confirm.
    */
-  private async dispatchReservation(commandId:string):Promise<void>{
+  private async dispatchReservation(commandId:string):Promise<boolean>{
     const row=await this.prisma.withPlatformTransaction(tx=>tx.chargerCommand.findUnique({
       where:{id:commandId},select:{id:true,charging_device_id:true,organization_id:true,
         command_type:true,command_payload:true,protocol_version:true,status:true,
         requested_at:true,expires_at:true},
     }));
-    if(!row || row.status!=='PENDING')return;
+    if(!row || row.status!=='PENDING')return false;
     const payload=row.command_payload as {
       reservationId:string;ocppReservationId:number;action:string;
       connectorNumber:number;evseNumericId:number|null;encryptedToken?:EncryptionEnvelope;
       expiresAt:string;sendNotBefore?:string;
     };
     if (!payload.reservationId || !['RESERVE','CANCEL_RESERVATION'].includes(row.command_type) ||
-        payload.sendNotBefore && new Date(payload.sendNotBefore)>new Date())return;
+        payload.sendNotBefore && new Date(payload.sendNotBefore)>new Date())return false;
     const version=row.protocol_version as OcppVersion;
     if (!this.gateway.isLocalChargerReady(row.charging_device_id,version) ||
-        !await this.gateway.isLocalLeaseValid(row.charging_device_id,version))return;
+        !await this.gateway.isLocalLeaseValid(row.charging_device_id,version))return false;
     const claimed=await this.prisma.withPlatformTransaction(async tx=>{
+      await tx.$queryRaw`SELECT id FROM reservations WHERE id=${payload.reservationId}::uuid FOR UPDATE`;
       await tx.$queryRaw`SELECT id FROM charger_commands WHERE id=${commandId}::uuid FOR UPDATE`;
       const current=await tx.chargerCommand.findUnique({where:{id:commandId},
         select:{status:true}});
@@ -576,7 +607,7 @@ export class OcppCommandOutbox {
       }});
       return true;
     });
-    if(!claimed)return;
+    if(!claimed)return false;
     let gatewayInvoked=false;
     try{
       let wire:Record<string,unknown>;
@@ -740,6 +771,7 @@ export class OcppCommandOutbox {
         }});
       });
     }
+    return true;
   }
 
   async reconcileExpired(): Promise<number> {

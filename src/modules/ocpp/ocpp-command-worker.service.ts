@@ -8,6 +8,8 @@ import { OcppOperationsService } from './ocpp-operations.service.js';
 import { OcppConnectionLeaseService } from './ocpp-connection-lease.service.js';
 import { OcppGatewayService } from './ocpp-gateway.service.js';
 import { OcppPendingStartService } from './ocpp-pending-start.service.js';
+import { withDatabaseWorkload } from '../../database/database-admission.js';
+import { env } from '../../config/env.js';
 
 // Opt-in to avoid multiple instances sending on a shared queue before
 // production-grade per-charger ownership and worker coordination is configured.
@@ -62,7 +64,7 @@ export class OcppCommandWorker implements OnModuleInit, OnModuleDestroy {
     if (this.closed) return;
     // Independent guards let the next dispatch scan run even while the
     // previous maintenance pass is still waiting on PostgreSQL.
-    await Promise.all([this.dispatchPending(),this.maintain()]);
+    await Promise.all([this.dispatchPending(),withDatabaseWorkload('maintenance', () => this.maintain())]);
   }
 
   // Only called after a request transaction has committed. Polling remains
@@ -92,7 +94,8 @@ export class OcppCommandWorker implements OnModuleInit, OnModuleDestroy {
     this.dispatchRequested=false;
     const started=performance.now();
     try {
-      await this.outbox.drainLocalPending(16,false);
+      await withDatabaseWorkload('dispatch', () =>
+        this.outbox.drainLocalPending(env.OCPP_MAX_CONCURRENT_CHARGERS,false,() => this.notifyCommitted()));
     } finally {
       this.lastDispatchScanDurationMs=Math.round(performance.now()-started);
       this.dispatchBusy=false;

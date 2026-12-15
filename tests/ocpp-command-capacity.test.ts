@@ -7,6 +7,8 @@ import { OcppCommandRouter, OcppCommandNotSentError, OcppCommandUnavailableError
   '../src/modules/ocpp/ocpp-command-router.js';
 import { OcppGatewayService } from '../src/modules/ocpp/ocpp-gateway.service.js';
 import { OcppCommandOutbox } from '../src/modules/ocpp/ocpp-command-outbox.service.js';
+import { DatabaseAdmission, DatabaseCapacityError, withDatabaseWorkload } from
+  '../src/database/database-admission.js';
 import { diagnosticAction, diagnosticCode, diagnosticId, diagnosticPort,
   diagnosticUntrustedIdentity } from
   '../src/modules/ocpp/ocpp-diagnostics.js';
@@ -25,7 +27,8 @@ for(const version of ['1.6J','2.0.1'] as const){
     let activityWrites=0;
     const devices={connectionAuthorized:async()=>true,recordBoot:async()=>{},
       recordStatus:async()=>{},recordProtocolActivity:async()=>{activityWrites++;return true;}};
-    const leases={acquire:async()=>1n,localEpoch:()=>1n,renew:async()=>true,release:async()=>true};
+    const leases={acquire:async()=>1n,localEpoch:()=>1n,
+      renewAuthorized:async()=>({authorized:true,owned:true}),release:async()=>true};
     const gateway=new OcppGatewayService(devices as never,undefined as never,
       undefined as never,leases as never,undefined as never,{bind(){},unbind(){}} as never);
     const internal=gateway as unknown as {
@@ -95,6 +98,7 @@ test('worker scans keep using free charger slots while one response is pending',
   outbox.dispatch=async id=>{
     started.push(id);
     await new Promise<void>(resolve=>inFlight.set(id,resolve));
+    return true;
   };
   try {
     assert.equal(await outbox.drainLocalPending(16,false),4);
@@ -108,6 +112,50 @@ test('worker scans keep using free charger slots while one response is pending',
   } finally {
     for(const release of inFlight.values())release();
   }
+});
+
+test('Stop can dispatch in its reserved slot while all general CALL slots await ACK',async()=>{
+  const devices=Array.from({length:6},(_,i)=>`charger-${i}`);
+  const rows=devices.map((device,i)=>({id:device,charging_device_id:device,
+    protocol_version:i%2?'2.0.1':'1.6J',command_type:i===5?'REMOTE_STOP':'REMOTE_START'}));
+  const prisma={withPlatformTransaction:async(work:(tx:unknown)=>unknown)=>
+    work({$queryRaw:async()=>rows})};
+  const gateway={readyLocalDeviceIds:()=>devices,isLocalChargerReady:()=>true};
+  const outbox=new OcppCommandOutbox(prisma as never,gateway as never);
+  const inflight=new Map<string,PromiseWithResolvers<boolean>>();
+  outbox.dispatch=async id=>{
+    const completion=Promise.withResolvers<boolean>();
+    inflight.set(id,completion);
+    return completion.promise;
+  };
+  let wakes=0;
+  try {
+    assert.equal(await outbox.drainLocalPending(16,false,()=>wakes++),5);
+    assert.deepEqual([...inflight.keys()],[...devices.slice(0,4),devices[5]]);
+    assert.equal(await outbox.drainLocalPending(16,false,()=>wakes++),0);
+    inflight.get(devices[0]!)!.resolve(true);
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(wakes,1);
+    inflight.get(devices[1]!)!.resolve(false);
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(wakes,1,'An empty claim must not create an immediate rescan loop');
+  }finally{for(const pending of inflight.values())pending.resolve(false);}
+});
+
+test('bounded customer admission preserves protocol, Stop and maintenance capacity',async()=>{
+  const admission=new DatabaseAdmission(10,1,40);
+  const release=Promise.withResolvers<void>();
+  const busy=Array.from({length:4},()=>admission.run(()=>release.promise));
+  let expiredWorkRan=false;
+  const expired=assert.rejects(admission.run(async()=>{expiredWorkRan=true;}),DatabaseCapacityError);
+  try {
+    await assert.rejects(admission.run(async()=>{}),DatabaseCapacityError);
+    for(const lane of ['protocol','stop','dispatch','lease','maintenance','sse'] as const)
+      assert.equal(await withDatabaseWorkload(lane,()=>admission.run(async()=>lane)),lane);
+    await expired;
+    assert.equal(expiredWorkRan,false);
+  }finally{release.resolve();await Promise.all(busy);}
+  assert.equal(await admission.run(async()=>true),true);
 });
 
 test('per-charger command flood is capped at 32 pending calls and cleans up on shutdown', async () => {

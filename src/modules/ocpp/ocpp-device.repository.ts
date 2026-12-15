@@ -89,26 +89,41 @@ export class OcppDeviceRepository {
     if(!commandId)return false;
     return this.prisma.withPlatformTransaction(async tx=>{
       const fence=options?.fence;
+      type Booking = {status:string|null;ends_at:Date|null;connector_id:string|null};
+      let lockedBooking: Booking|undefined;
       if(fence){
         await lockDeviceLifecycle(tx,deviceId);
         await fenceOcppEvidence(tx,deviceId,fence.epoch);
-        const authorized=await tx.$queryRaw<Array<{id:string}>>`
-          SELECT c.id FROM charger_credentials c
+        // Reservation cancellation and settlement lock the booking before its
+        // token. Acquire the same order before sharing the token/auth rows.
+        const [authorized]=await tx.$queryRaw<Booking[]>`
+          WITH work AS MATERIALIZED (
+            SELECT id,charging_device_id,organization_id,station_id,reservation_id,
+              charging_token_id,authorization_id FROM charging_sessions
+            WHERE id=${fence.sessionId}::uuid AND charging_device_id=${deviceId}::uuid
+              AND status='START_REQUESTED' FOR UPDATE
+          ), booking AS MATERIALIZED (
+            SELECT r.id,r.status,r.ends_at,r.connector_id FROM reservations r
+            JOIN work ON work.reservation_id=r.id FOR SHARE OF r
+          )
+          SELECT b.status,b.ends_at,b.connector_id FROM charger_credentials c
           JOIN charging_devices d ON d.id=c.charging_device_id
           JOIN stations s ON s.id=d.station_id AND s.organization_id=d.organization_id
           JOIN organizations o ON o.id=d.organization_id
-          JOIN charging_sessions work ON work.charging_device_id=d.id
+          JOIN work ON work.charging_device_id=d.id
             AND work.organization_id=d.organization_id AND work.station_id=s.id
+          LEFT JOIN booking b ON b.id=work.reservation_id
           JOIN charging_tokens token ON token.id=work.charging_token_id
           JOIN charging_authorizations auth ON auth.id=work.authorization_id
           WHERE c.id=${fence.credentialId}::uuid AND d.id=${deviceId}::uuid
-            AND work.id=${fence.sessionId}::uuid AND work.status='START_REQUESTED'
+            AND (work.reservation_id IS NULL OR b.id IS NOT NULL)
             AND c.credential_type='BASIC_AUTH' AND c.revoked_at IS NULL
             AND (c.valid_from IS NULL OR c.valid_from<=clock_timestamp())
             AND (c.valid_until IS NULL OR c.valid_until>clock_timestamp())
             AND s.status='ACTIVE' AND o.status='ACTIVE'
-          FOR UPDATE OF work FOR SHARE OF c,s,o,token,auth`;
-        if (!authorized.length)return false;
+          FOR SHARE OF c,s,o,token,auth`;
+        if (!authorized)return false;
+        lockedBooking=authorized;
       }
       const command=await tx.chargerCommand.findUnique({where:{id:commandId},select:{
           organization_id:true,charging_device_id:true,charging_session_id:true,
@@ -179,11 +194,9 @@ export class OcppDeviceRepository {
           await tx.chargingAuthorization.findUnique({
             where:{id:session.authorization_id},select:{charging_token_id:true,
               status:true,authorized_at:true,expires_at:true}}):null;
-        const reservation=session.reservation_id ? (await tx.$queryRaw<Array<{
-          status:string;ends_at:Date;connector_id:string|null;
-        }>>`SELECT status,ends_at,connector_id FROM reservations
-          WHERE id=${session.reservation_id}::uuid
-          ${fence ? Prisma.sql`FOR SHARE` : Prisma.empty}`)[0] : null;
+        const reservation=session.reservation_id ? lockedBooking ?? (await tx.$queryRaw<Booking[]>`
+          SELECT status,ends_at,connector_id FROM reservations
+          WHERE id=${session.reservation_id}::uuid`)[0] : null;
         const port=await tx.connector.findUnique({where:{id:session.connector_id},
           select:{id:true,evse_id:true,charging_device_id:true,connector_number:true,
             current_status:true,last_status_at:true,
@@ -206,7 +219,7 @@ export class OcppDeviceRepository {
           authorization.expires_at>now&&
           (!session.reservation_id||!!reservation&&
             reservation.status==='CONFIRMED'&&
-            reservation.ends_at>now&&
+            !!reservation.ends_at&&reservation.ends_at>now&&
             (!reservation.connector_id||
               reservation.connector_id===port.id))&&
           session.organization_id===command.organization_id&&
@@ -278,7 +291,12 @@ export class OcppDeviceRepository {
 
   async connectionAuthorized(deviceId:string,credentialId:string,
     allowEvidenceRecovery=false):Promise<boolean>{
-    return this.prisma.withPlatformTransaction(async tx=>{
+    return this.prisma.withPlatformTransaction(tx=>
+      this.connectionAuthorizedIn(tx,deviceId,credentialId,allowEvidenceRecovery));
+  }
+
+  async connectionAuthorizedIn(tx:Prisma.TransactionClient,deviceId:string,credentialId:string,
+    allowEvidenceRecovery:boolean):Promise<boolean>{
       const device=await tx.chargingDevice.findUnique({where:{id:deviceId},select:{
         commissioned_at:true,security_profile:true,
         station:{select:{status:true,organization:{select:{status:true}}}}}});
@@ -317,7 +335,6 @@ export class OcppDeviceRepository {
           status:{in:['PENDING','CONFIRMED','ACTIVE']},
           created_at:{lte:credential.valid_until!}}});
       return sessions>0||reservations>0;
-    });
   }
 
   async markConnected(id: string): Promise<void> {
