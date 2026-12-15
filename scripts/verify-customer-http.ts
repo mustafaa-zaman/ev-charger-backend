@@ -1916,9 +1916,14 @@ try {
   assert.ok(openApi.paths['/api/v1/admin/reports/revenue']?.get);
   await owner.query('DELETE FROM user_platform_roles WHERE user_id=$1 AND role_id=$2',[admin,platformRole]);
   assert.equal((await call('GET','/admin/stats',undefined,adminToken)).statusCode,403);
-  await owner.query("UPDATE connectors SET power_type='AC_1_PHASE' WHERE id=$1",[c1]);
   await owner.query("UPDATE meter_values SET phase='L1' WHERE id IN ($1,$2)",
     [liveVoltage,liveCurrent]);
+  await owner.query("UPDATE connectors SET power_type='AC_3_PHASE' WHERE id=$1",[c1]);
+  const threePhase=await call('GET',`/charging/sessions/${liveSession}`,undefined,t1);
+  assert.equal(threePhase.statusCode,200,threePhase.body);
+  assert.equal(threePhase.json().data.metrics.voltageV,null);
+  assert.equal(threePhase.json().data.metrics.currentA,null);
+  await owner.query("UPDATE connectors SET power_type='AC_1_PHASE' WHERE id=$1",[c1]);
   await app.listen(0, '127.0.0.1');
   const liveUrl = await app.getUrl();
   const liveAbort = new AbortController();
@@ -1968,7 +1973,7 @@ try {
     assert.equal(new Date(metrics.meterTimestamp).getTime(),
       new Date(energyEvidence).getTime());
     const firstElectrical=(await owner.query('SELECT measured_at FROM meter_values WHERE id=$1',
-      [livePower])).rows[0].measured_at;
+      [liveVoltage])).rows[0].measured_at;
     assert.equal(new Date(metrics.electricalTelemetryTimestamp).getTime(),firstElectrical.getTime());
     assert.deepEqual(metrics.supportedTelemetry,['Energy.Active.Import.Register',
       'Power.Active.Import','Voltage','Current.Import']);
