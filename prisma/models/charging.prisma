@@ -115,6 +115,7 @@ model ChargingSession {
   meter_values                 MeterValue[]                @relation("R_meter_values_charging_session_id_organization_id_charging_sessions")
   session_tariff_snapshots     SessionTariffSnapshot[]     @relation("R_session_tariff_snapshots_charging_session_id_organization_id_charging_sessions")
   wallet_transactions          WalletTransaction[]         @relation("R_wallet_transactions_charging_session_id_user_id_charging_sessions")
+  wallet_holds                 WalletHold[]
   charging_session_adjustments ChargingSessionAdjustment[] @relation("R_charging_session_adjustments_charging_session_id_charging_sessions")
   user                         User                        @relation("R_charging_sessions_user_id_users", fields: [user_id], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_charging_sessions_user_id_users")
 

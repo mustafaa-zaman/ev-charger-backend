@@ -29,6 +29,7 @@ model PaymentIntent {
   charging_session_id String?          @db.Uuid
   reservation_id      String?          @db.Uuid
   wallet_id           String?          @db.Uuid
+  invoice_id          String?          @db.Uuid
   amount              Decimal          @db.Decimal(20, 6)
   currency            String           @db.Char(3)
   status              String           @db.VarChar(25)
@@ -39,7 +40,9 @@ model PaymentIntent {
   charging_session    ChargingSession? @relation("R_payment_intents_charging_session_id_user_id_organization_id_charging_sessions", fields: [charging_session_id, user_id, organization_id], references: [id, user_id, organization_id], onDelete: Restrict, onUpdate: NoAction, map: "fk_payment_intents_charging_session_id_user_id_or_59e32cebd1")
   reservation         Reservation?     @relation("R_payment_intents_reservation_id_user_id_organization_id_reservations", fields: [reservation_id, user_id, organization_id], references: [id, user_id, organization_id], onDelete: Restrict, onUpdate: NoAction, map: "fk_payment_intents_reservation_id_user_id_organiz_2751c5401c")
   wallet              Wallet?          @relation("R_payment_intents_wallet_id_user_id_currency_wallets", fields: [wallet_id, user_id, currency], references: [id, user_id, currency], onDelete: Restrict, onUpdate: NoAction, map: "fk_payment_intents_wallet_id_user_id_currency_wallets")
+  invoice             Invoice?         @relation("R_payment_intents_invoice_id_user_id_currency_invoices", fields: [invoice_id, user_id, currency], references: [id, user_id, currency], onDelete: Restrict, onUpdate: NoAction, map: "payment_intents_invoice_owner_fk")
   payments            Payment[]        @relation("R_payments_payment_intent_id_user_id_currency_payment_intents")
+  provider_orders      ProviderOrder[]
   organization        Organization?    @relation("R_payment_intents_organization_id_organizations", fields: [organization_id], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_payment_intents_organization_id_organizations")
   user                User             @relation("R_payment_intents_user_id_users", fields: [user_id], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_payment_intents_user_id_users")
 
@@ -49,7 +52,35 @@ model PaymentIntent {
   @@index([organization_id], map: "ix_payment_intents_organization_id")
   @@index([reservation_id], map: "ix_payment_intents_reservation_id")
   @@index([wallet_id], map: "ix_payment_intents_wallet_id")
+  @@index([invoice_id], map: "payment_intents_invoice_idx")
   @@map("payment_intents")
+}
+
+model ProviderOrder {
+  id                String        @id @default(uuid()) @db.Uuid
+  payment_intent_id String        @db.Uuid
+  user_id           String        @db.Uuid
+  provider          String        @db.VarChar(40)
+  attempt_number    Int
+  provider_order_id String?       @db.VarChar(255)
+  receipt           String        @db.VarChar(40)
+  amount_minor      BigInt        @db.BigInt
+  currency          String        @db.Char(3)
+  status            String        @db.VarChar(20)
+  created_at        DateTime      @default(now()) @db.Timestamptz(6)
+  updated_at        DateTime      @default(now()) @updatedAt @db.Timestamptz(6)
+  reconcile_after   DateTime      @default(now()) @db.Timestamptz(6)
+  reconcile_lease_until DateTime? @db.Timestamptz(6)
+  reconcile_attempts Int          @default(0)
+  reconcile_error_code String?    @db.VarChar(80)
+  payment_intent    PaymentIntent @relation(fields: [payment_intent_id, user_id, currency], references: [id, user_id, currency], onDelete: Restrict, onUpdate: NoAction)
+
+  @@unique([payment_intent_id, provider, attempt_number], map: "provider_orders_attempt_uq")
+  @@unique([provider, provider_order_id], map: "provider_orders_provider_id_uq")
+  @@unique([provider, receipt], map: "provider_orders_receipt_uq")
+  @@index([reconcile_after, id], map: "provider_orders_reconcile_idx")
+  @@index([user_id, created_at(sort: Desc)], map: "provider_orders_user_created_idx")
+  @@map("provider_orders")
 }
 
 model Payment {
@@ -118,6 +149,10 @@ model PaymentWebhookEvent {
   processed_at       DateTime? @db.Timestamptz(6)
   created_at         DateTime  @default(now()) @db.Timestamptz(6)
   updated_at         DateTime  @default(now()) @updatedAt @db.Timestamptz(6)
+  next_attempt_at    DateTime  @default(now()) @db.Timestamptz(6)
+  processing_lease_until DateTime? @db.Timestamptz(6)
+  attempt_count      Int       @default(0)
+  last_error_code    String?   @db.VarChar(80)
 
   @@unique([provider, provider_event_id], map: "uq_payment_webhook_events_provider_provider_event_id")
   @@map("payment_webhook_events")

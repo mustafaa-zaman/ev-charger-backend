@@ -1,6 +1,8 @@
 import { Module } from '@nestjs/common';
-import { PaymentMethodsController, PaymentsController } from './payments.controller.js';
+import { PaymentMethodsController, PaymentsController,
+  PaymentWebhooksController } from './payments.controller.js';
 import { PaymentsService } from './payments.service.js';
 
-@Module({ controllers: [PaymentMethodsController, PaymentsController], providers: [PaymentsService] })
+@Module({ controllers: [PaymentMethodsController, PaymentsController,
+  PaymentWebhooksController], providers: [PaymentsService] })
 export class PaymentsModule {}

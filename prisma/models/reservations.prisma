@@ -54,6 +54,7 @@ model Reservation {
   payment_intents     PaymentIntent[]     @relation("R_payment_intents_reservation_id_user_id_organization_id_reservations")
   vehicle             Vehicle?            @relation("R_reservations_vehicle_id_user_id_vehicles", fields: [vehicle_id, user_id], references: [id, user_id], onDelete: Restrict, onUpdate: NoAction, map: "fk_reservations_vehicle_id_user_id_vehicles")
   wallet_transactions WalletTransaction[] @relation("R_wallet_transactions_reservation_id_user_id_reservations")
+  wallet_holds        WalletHold[]
   reservation_events  ReservationEvent[]  @relation("R_reservation_events_reservation_id_reservations")
   user                User                @relation("R_reservations_user_id_users", fields: [user_id], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_reservations_user_id_users")
 

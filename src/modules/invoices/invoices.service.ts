@@ -76,6 +76,8 @@ export class InvoicesService {
         invoice_number:true,currency:true,status:true,issued_at:true,
         subtotal:true,tax_total:true,grand_total:true,
         billing_snapshot:true,
+        invoice_settlements:{select:{amount_applied:true}},
+        credit_notes:{select:{amount:true}},
         invoice_items:{select:{description:true,quantity:true,unit_price:true,
           line_total:true},orderBy:{id:'asc'}},
       },
@@ -90,12 +92,16 @@ export class InvoicesService {
     if(typeof supplierName!=='string'||!supplierName.trim())
       throw new ApiException('INVOICE_DOCUMENT_UNAVAILABLE',
         'Issued invoice supplier snapshot is unavailable',503);
+    const due=row.invoice_settlements.reduce(
+      (amount,settlement)=>amount.minus(settlement.amount_applied),
+      row.credit_notes.reduce(
+        (amount,credit)=>amount.minus(credit.amount),row.grand_total));
     const bytes=await renderInvoicePdf({
       number:row.invoice_number,issuedAt:row.issued_at,
       supplier:supplierName,
       currency:row.currency,subtotal:row.subtotal.toFixed(6),
       tax:row.tax_total.toFixed(6),total:row.grand_total.toFixed(6),
-      due:row.grand_total.toFixed(6),status:'ISSUED',
+      due:Prisma.Decimal.max(due,0).toFixed(6),status:row.status,
       items:row.invoice_items.map(item=>({
         description:item.description,quantity:item.quantity.toString(),
         price:item.unit_price.toFixed(6),total:item.line_total.toFixed(6),

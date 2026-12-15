@@ -34,6 +34,7 @@ test('Swagger serves executable numeric query parameters across the API', async 
       'GET /api/v1/chargers/{id}/status',
       'GET /api/v1/stations/{stationId}/reviews', 'GET /api/v1/promotions',
       'GET /api/v1/stations/{stationId}/reservation-slots',
+      'POST /api/v1/payments/webhooks/razorpay',
     ]);
     let numericParameters = 0;
     let operationCount = 0;

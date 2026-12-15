@@ -11,6 +11,7 @@ model Wallet {
   updated_at          DateTime            @default(now()) @updatedAt @db.Timestamptz(6)
   payment_intents     PaymentIntent[]     @relation("R_payment_intents_wallet_id_user_id_currency_wallets")
   wallet_transactions WalletTransaction[] @relation("R_wallet_transactions_wallet_id_user_id_currency_wallets")
+  wallet_holds         WalletHold[]
   user                User                @relation("R_wallets_user_id_users", fields: [user_id], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_wallets_user_id_users")
 
   @@unique([id, user_id, currency], map: "uq_wallets_id_user_id_currency")
@@ -31,6 +32,7 @@ model WalletTransaction {
   topup_payment_id         String?                @db.Uuid
   refund_payment_id        String?                @db.Uuid
   reverses_transaction_id  String?                @db.Uuid
+  wallet_hold_id           String?                @db.Uuid
   idempotency_key          String                 @db.VarChar(150)
   status                   String                 @db.VarChar(20)
   description              String?
@@ -44,6 +46,7 @@ model WalletTransaction {
   charging_session         ChargingSession?       @relation("R_wallet_transactions_charging_session_id_user_id_charging_sessions", fields: [charging_session_id, user_id], references: [id, user_id], onDelete: Restrict, onUpdate: NoAction, map: "fk_wallet_transactions_charging_session_id_user_i_e98a09b856")
   reservation              Reservation?           @relation("R_wallet_transactions_reservation_id_user_id_reservations", fields: [reservation_id, user_id], references: [id, user_id], onDelete: Restrict, onUpdate: NoAction, map: "fk_wallet_transactions_reservation_id_user_id_reservations")
   reverses_transaction     WalletTransaction?     @relation("R_wallet_transactions_reverses_transaction_id_wallet_id_wallet_transactions", fields: [reverses_transaction_id, wallet_id], references: [id, wallet_id], onDelete: Restrict, onUpdate: NoAction, map: "fk_wallet_transactions_reverses_transaction_id_wa_7baf52e25e")
+  wallet_hold              WalletHold?            @relation(fields: [wallet_hold_id, wallet_id, user_id, currency], references: [id, wallet_id, user_id, currency], onDelete: Restrict, onUpdate: NoAction)
   wallet_transactions      WalletTransaction[]    @relation("R_wallet_transactions_reverses_transaction_id_wallet_id_wallet_transactions")
   financial_ledger_entries FinancialLedgerEntry[] @relation("R_financial_ledger_entries_wallet_transaction_id_wallet_transactions")
 
@@ -57,6 +60,33 @@ model WalletTransaction {
   @@index([reverses_transaction_id], map: "ix_wallet_transactions_reverses_transaction_id")
   @@index([topup_payment_id], map: "ix_wallet_transactions_topup_payment_id")
   @@map("wallet_transactions")
+}
+
+model WalletHold {
+  id                  String              @id @default(uuid()) @db.Uuid
+  wallet_id           String              @db.Uuid
+  user_id             String              @db.Uuid
+  currency            String              @db.Char(3)
+  charging_session_id String?             @db.Uuid
+  reservation_id      String?             @db.Uuid
+  amount              Decimal             @db.Decimal(20, 6)
+  status              String              @db.VarChar(20)
+  idempotency_key     String              @db.VarChar(150)
+  created_at          DateTime            @default(now()) @db.Timestamptz(6)
+  updated_at          DateTime            @default(now()) @updatedAt @db.Timestamptz(6)
+  expires_at          DateTime?           @db.Timestamptz(6)
+  released_at         DateTime?           @db.Timestamptz(6)
+  wallet              Wallet              @relation(fields: [wallet_id, user_id, currency], references: [id, user_id, currency], onDelete: Restrict, onUpdate: NoAction)
+  charging_session    ChargingSession?    @relation(fields: [charging_session_id, user_id], references: [id, user_id], onDelete: Restrict, onUpdate: NoAction)
+  reservation         Reservation?        @relation(fields: [reservation_id, user_id], references: [id, user_id], onDelete: Restrict, onUpdate: NoAction)
+  wallet_transactions WalletTransaction[]
+
+  @@unique([id, wallet_id, user_id, currency], map: "wallet_holds_owner_uq")
+  @@unique([wallet_id, idempotency_key], map: "wallet_holds_idempotency_uq")
+  @@index([wallet_id, status], map: "wallet_holds_available_idx")
+  @@index([charging_session_id], map: "wallet_holds_session_idx")
+  @@index([reservation_id], map: "wallet_holds_reservation_idx")
+  @@map("wallet_holds")
 }
 
 model FinancialLedgerEntry {
