@@ -62,9 +62,10 @@ const traceEnabled=process.env.PERF_TRACE==='1';
 type Span={stage:string;from:number;to:number;fingerprint?:string};
 const traceContext=new AsyncLocalStorage<Span[]>();
 const commandSpans=new Map<string,Span[]>();
-const firstSelected=new Map<string,number>();
+const firstSelected=new Map<string,Span>();
 const socketSent=new Map<string,number>();
 const routerResponse=new Map<string,number>();
+const queuedDriverCalls=new Map<string,number>();
 function span(stage:string,from:number,detail?:string,trace=traceContext.getStore()){
   trace?.push({stage,from,to:performance.now(),...(detail?{fingerprint:detail}:{})});
 }
@@ -97,15 +98,23 @@ if(delay||traceEnabled){
       (typeof first==='object'&&first!==null&&'text' in first?String(first.text):'');
     const trace=traceContext.getStore(),started=performance.now();
     const ranking=traceEnabled&&statement.includes('WITH pending AS');
-    const fingerprint=trace?createHash('sha256').update(statement.replace(/\s+/g,' ').trim())
+    const fingerprint=traceEnabled?createHash('sha256').update(statement.replace(/\s+/g,' ').trim())
       .digest('hex').slice(0,16):undefined;
+    if(traceEnabled&&(this as pg.Client&{_queryQueue?:unknown[]})._queryQueue?.length){
+      const relation=statement.match(/\b(?:FROM|UPDATE|INTO)\s+((?:"public"\.)?"?[a-z_]+"?)/i)?.[1];
+      const key=(relation??'unknown')+':'+fingerprint;
+      queuedDriverCalls.set(key,(queuedDriverCalls.get(key)??0)+1);
+    }
     const stage=/^\s*commit\b/i.test(statement)?'commit client round trip':/\bFOR (?:NO KEY )?UPDATE\b/i.test(statement)?
       'lock-bearing SQL client round trip':'SQL client round trip';
     const record=(value:unknown)=>{
       if(trace)span(stage,started,fingerprint,trace);
       if(ranking&&typeof value==='object'&&value!==null&&'rows' in value&&Array.isArray(value.rows)){
-        for(const row of value.rows)if(typeof row.id==='string'&&!firstSelected.has(row.id))
-          firstSelected.set(row.id,performance.now());
+        for(const row of value.rows){
+          const id=Array.isArray(row)?row[0]:row.id;
+          if(typeof id==='string'&&!firstSelected.has(id))
+            firstSelected.set(id,{stage:'first ranked selection observed',from:started,to:performance.now(),fingerprint});
+        }
       }
     };
     const callbackIndex=args.findIndex(arg=>typeof arg==='function');
@@ -161,14 +170,25 @@ if(traceEnabled){
     finally{span('HTTP access guard inclusive',began);}
   };
   const dispatch=OcppCommandOutbox.prototype.dispatch;
+  const claimTraces=new WeakSet<Span[]>();
   OcppCommandOutbox.prototype.dispatch=function(commandId){
     const started=performance.now();
     const trace:Span[]=[];
+    claimTraces.add(trace);
     commandSpans.set(commandId,trace);
     return traceContext.run(trace,async()=>{
       try{return await dispatch.call(this,commandId);}
       finally{span('worker claim through durable outcome inclusive',started);}
     });
+  };
+  const platformTransaction=PrismaService.prototype.withPlatformTransaction;
+  PrismaService.prototype.withPlatformTransaction=function<T>(
+    this:InstanceType<typeof PrismaService>,work:Parameters<typeof platformTransaction<T>>[0]){
+    const invoke=()=>Reflect.apply(platformTransaction,this,[work]) as Promise<T>;
+    const trace=traceContext.getStore();
+    if(!trace||!claimTraces.delete(trace))return invoke();
+    const at=performance.now();
+    return invoke().finally(()=>span('command claim transaction inclusive',at,undefined,trace));
   };
   const send=OcppCommandRouter.prototype.sendCommand;
   OcppCommandRouter.prototype.sendCommand=function(device,version,action,payload,timeout,metadata,fence){
@@ -567,6 +587,9 @@ async function verifyStopPressure(instance:NestFastifyApplication,fixtures:Fixtu
   assert.equal(process.env.OCPP_MAX_CONCURRENT_CHARGERS,'3');
   assert.equal(process.env.DATABASE_POOL_MAX,'10');
   const base=await instance.getUrl();
+  const {OcppConnectionLeaseService}=await import('../dist/modules/ocpp/ocpp-connection-lease.service.js');
+  const {withDatabaseWorkload}=await import('../dist/database/database-admission.js');
+  const leases=instance.get(OcppConnectionLeaseService);
   const active=await Promise.all(fixtures.slice(0,2).map(async f=>{
     const start=await fetchCommand(base,f,'start',{connectorId:f.connector,idempotencyKey:randomUUID()},startAction(f));
     return {f,sessionId:start.sessionId,transactionId:await beginPhysical(f,start.frame),epoch:await lease(f)};
@@ -598,9 +621,15 @@ async function verifyStopPressure(instance:NestFastifyApplication,fixtures:Fixtu
     await Promise.all(streams.map(x=>x.initial.promise));
     const read=(path:string,fixture=active[0]!.f)=>instance.inject({method:'GET',
       url:'/api/v1/'+path,remoteAddress:fixture.ip,headers:headers(fixture.bearer)});
+    const admin=fixtures[2]!;
+    const role=randomUUID();
+    await owner.query("INSERT INTO roles(id,key,name,scope,is_system) VALUES($1,'SUPER_ADMIN','Super Admin','PLATFORM',true)",[role]);
+    await owner.query('INSERT INTO user_platform_roles(user_id,role_id) VALUES($1,$2)',[admin.user,role]);
     const ordinary=['users/me','stations','charging/sessions','invoices','reservations','admin/stats'];
-    const before=await Promise.all(ordinary.map(path=>read(path)));
-    assert.deepEqual(before.map(response=>response.statusCode),[200,200,200,200,200,403]);
+    const readOrdinary=()=>Promise.all(ordinary.map(path=>read(path,path.startsWith('admin/')?admin:undefined)));
+    const before=await readOrdinary();
+    assert.deepEqual(before.map(response=>response.statusCode),[200,200,200,200,200,200]);
+    assert.equal((await read('admin/stats')).statusCode,403);
     // Prove real pool occupancy before initiating the competing HTTP and OCPP work.
     holds=Array.from({length:7},()=>prisma.withPlatformTransaction(async tx=>{
       const [backend]=await tx.$queryRaw<Array<{pid:number}>>`SELECT pg_backend_pid() AS pid`;
@@ -613,8 +642,9 @@ async function verifyStopPressure(instance:NestFastifyApplication,fixtures:Fixtu
     const peak=(await owner.query(`SELECT count(DISTINCT pid)::int AS n FROM pg_locks
       WHERE pid=ANY($1::int[]) AND locktype='virtualxid' AND granted`,[holdingPids])).rows[0]?.n;
     assert.equal(peak,7);
-    const ordinaryWhileBusy=Promise.all(ordinary.map(path=>read(path)));
+    const ordinaryWhileBusy=readOrdinary();
     const readiness=read('health/ready');
+    const renewed=withDatabaseWorkload('lease',()=>leases.renew(active[0]!.f.device,BigInt(active[0]!.epoch.epoch)));
     const started=performance.now();
     const captured=await Promise.all(active.map(async item=>{
       const {f,sessionId,transactionId}=item;
@@ -632,6 +662,7 @@ async function verifyStopPressure(instance:NestFastifyApplication,fixtures:Fixtu
       return {...item,commandId:stop.commandId,dispatchMs};
     }));
     const pressure=await readiness;
+    assert.equal(await renewed,true);
     assert.equal(pressure.statusCode,503);
     assert.match(pressure.body,/Database capacity is temporarily unavailable/);
     const other=await ordinaryWhileBusy;
@@ -651,9 +682,11 @@ async function verifyStopPressure(instance:NestFastifyApplication,fixtures:Fixtu
     assert.deepEqual(fixtures.map(f=>matches.get(f.device)??0),[1,1,0,0]);
     assert.equal((await read('health/ready')).statusCode,200);
     console.log(JSON.stringify({scenario:'protected Stop SQL scan',result:'PASS',ordinaryHeld:peak,
-      ordinaryStatus:other.map(r=>r.statusCode),readinessBeforeRelease:pressure.statusCode,
+      idleStatus:before.map(r=>r.statusCode),ordinaryStatus:other.map(r=>r.statusCode),
+      leaseProgress:true,readinessBeforeRelease:pressure.statusCode,
       dispatch:captured.map(({f,commandId,dispatchMs})=>({protocol:f.version,commandId,dispatchMs})),
-      terminalStreams:2,invoices:2,duplicatePhysicalCalls:0}));
+      terminalStreams:2,invoices:2,duplicatePhysicalCalls:0,
+      ...(traceEnabled?{queuedDriverCalls:Object.fromEntries(queuedDriverCalls)}:{})}));
   }finally{
     release.resolve();
     await Promise.allSettled(holds);
@@ -1115,7 +1148,9 @@ try{
 
 async function exerciseLoad(app:NestFastifyApplication,fixtures:Fixture[],
   databaseProbe:Awaited<ReturnType<typeof probeDatabase>>){
-  const observer=new pg.Client({connectionString:ownerUrl.toString()});
+  // PostgreSQL masks wait details for ordinary roles inspecting other roles.
+  // Use a separate connection under the synthetic runtime role for sampling.
+  const observer=new pg.Client({connectionString:appUrl.toString(),application_name:'ocpp-perf-observer'});
   await observer.connect();
   let lockSample:Promise<unknown>|undefined;
   const sampleLocks=setInterval(()=>{
@@ -1194,6 +1229,7 @@ async function exerciseLoad(app:NestFastifyApplication,fixtures:Fixture[],
     succeeded:passed.length,failed:records.length-passed.length,eventLoopP99Ms:Math.round(eventLoop.percentile(99)/1e6),
     poolCheckoutMs:distribution(checkoutTimesMs),peakQueuedCheckouts,peakPoolConnections,peakDatabaseLockWaiters,
     databaseProbe,dispatch,sessionStates,commandStates,socketCloseCodes,
+    ...(traceEnabled?{queuedDriverCalls:Object.fromEntries(queuedDriverCalls)}:{}),
     databaseAdmission:app.get(PrismaService).databaseAdmissionSnapshot?.(),result,
     trials:trials.map((t,i)=>{
       const outcome=records[i]!;
