@@ -135,8 +135,11 @@ export class OcppOperatorService {
         if(!previous||!artifact.location)throw this.diagnosticObservationUnavailable();
         const data=previous.command_payload as Prepared;
         const digest=this.destinationDigest(artifact.location);
+        const legacy=artifact.legacyDiagnostic;
+        const matchesOriginal=data.diagnosticDestination?data.diagnosticDestination.digest===digest:
+          legacy?.operationId===previous.id&&legacy.sha256===digest;
         if(data.fingerprint!==canonicalOcppFingerprint({kind:'DIAGNOSTICS',input:{destinationId:trigger.destinationId}})||
-          (data.diagnosticDestination&&data.diagnosticDestination.digest!==digest))
+          !matchesOriginal)
           throw this.diagnosticObservationUnavailable();
         const expiresAt=data.diagnosticDestination
           ?data.diagnosticDestination.expiresAt:signedNeonExpiry(artifact.location);
@@ -180,7 +183,7 @@ export class OcppOperatorService {
       if(kind==='DIAGNOSTICS'){
         const artifact=approvedOperatorArtifact(deviceId,parseOperatorInput(kind,input).destinationId);
         const location=artifact.location!;
-        const expiresAt=artifact.expiresAt??signedNeonExpiry(location);
+        const expiresAt=signedNeonExpiry(location)??artifact.expiresAt??null;
         if(expiresAt&&Date.parse(expiresAt)<=+now)
           throw new ApiException('INVALID_OCPP_OPERATOR_REQUEST','The approved diagnostic directory has expired',400);
         envelope.diagnosticDestination={digest:this.destinationDigest(location),expiresAt};
@@ -742,7 +745,13 @@ export class OcppOperatorService {
   }
 
   private sanitizedResult(row:OperatorRow,wire:Record<string,unknown>,reply:Record<string,unknown>):Result {
-    if(row.command_type==='OPERATOR_DIAGNOSTICS')return {status:typeof reply.fileName==='string'?'Accepted':'Rejected'};
+    if(row.command_type==='OPERATOR_DIAGNOSTICS'){
+      if(typeof reply.fileName!=='string'||!reply.fileName.length)return {status:'Rejected'};
+      // A filename acknowledges collection. Only a basename can be mapped
+      // to the private receiver, and only device progress resolves the operation.
+      const safeName=/^[A-Za-z0-9][A-Za-z0-9._-]{0,190}$/.test(reply.fileName);
+      return {status:'Accepted',result:safeName?{fileName:reply.fileName}:{filenameUsable:false}};
+    }
     if(row.command_type==='OPERATOR_CONFIG_READ'){
       const oldKeys=wire.key as string[]|undefined;
       if(oldKeys){

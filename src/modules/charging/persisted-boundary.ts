@@ -7,10 +7,11 @@ import { boundarySampleWithinEvent } from '../ocpp/transaction-evidence.js';
 export async function persistedBoundaryMeasuredAt(tx:Prisma.TransactionClient,
   input:{sessionId:string;organizationId:string;transactionId:string;
     type:'TRANSACTION_STARTED'|'TRANSACTION_ENDED';meterWh:Prisma.Decimal;
-    physicalAt:Date}):Promise<Date|null>{
+    physicalAt:Date;source?:'OCPP_1_6J'|'OCPP_2_0_1'}):Promise<Date|null>{
+  const source=input.source??'OCPP_2_0_1';
   const events=await tx.chargingSessionEvent.findMany({where:{
     charging_session_id:input.sessionId,organization_id:input.organizationId,
-    event_type:input.type,source:'OCPP_2_0_1',
+    event_type:input.type,source,
     event_data:{path:['protocolTransactionId'],equals:input.transactionId},
   },select:{event_data:true,occurred_at:true},take:2});
   if(events.length!==1 ||
@@ -21,7 +22,7 @@ export async function persistedBoundaryMeasuredAt(tx:Prisma.TransactionClient,
       !new Prisma.Decimal(data.meterWh).eq(input.meterWh))return null;
   const meters=await tx.meterValue.findMany({where:{
     charging_session_id:input.sessionId,organization_id:input.organizationId,
-    source_message_key:data.eventKey,source_protocol:'OCPP_2_0_1',
+    source_message_key:data.eventKey,source_protocol:source,
     raw_event_id:null,measurand:'Energy.Active.Import.Register',unit:'Wh',
     value:input.meterWh,
   },select:{measured_at:true},take:2});

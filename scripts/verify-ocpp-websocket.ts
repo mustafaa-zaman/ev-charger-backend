@@ -1015,15 +1015,15 @@ try {
       const startSample=sample(recoveredStartAt,'458.025','Transaction.Begin');
       const stopPayload={transactionId:recoveryProtocolTransaction,meterStop:458,timestamp:endedAt,
         transactionData:[startSample,sample(endSampleAt,'458.1','Transaction.End')]};
-      const lower={...stopPayload,transactionData:[startSample,sample(endSampleAt,'458.09','Transaction.End')]};
-      assert.equal((await exchange(dynamic,[2,'lower-fractional-stop','StopTransaction',lower]))[2],
-        'PropertyConstraintViolation');
       assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
         [delayed.sessionId])).rows[0].status,'STOP_REQUESTED');
       const reply=await exchange(dynamic,[2,'delayed-end-1.6J','StopTransaction',stopPayload]);
       assert.equal(reply[0],3);
       const replay=await exchange(dynamic,[2,'delayed-end-frac-replay','StopTransaction',stopPayload]);
       assert.equal(replay[0],3);
+      const lower={...stopPayload,transactionData:[startSample,sample(endSampleAt,'458.09','Transaction.End')]};
+      assert.equal((await exchange(dynamic,[2,'lower-fractional-stop','StopTransaction',lower]))[2],
+        'PropertyConstraintViolation');
       assert.equal((await exchange(dynamic,[2,'delayed-end-frac-conflict','StopTransaction',{
         ...stopPayload,transactionData:[startSample,sample(endSampleAt,'458.2','Transaction.End')],
       }]))[2],'PropertyConstraintViolation');
@@ -1173,28 +1173,9 @@ try {
       const periodic=(offset:number,value:string)=>({timestamp:at(offset),
         sampledValue:[{value,unit:'Wh',context:'Sample.Periodic'}]});
       const stopPayload={...stopEnvelope,transactionData:[periodic(15,'1499.08'),periodic(25,'1499.1')]};
-      const badStops=[
-        {id:'lower-integer-stop',body:{...stopEnvelope,meterStop:1498,timestamp:at(50),idTag:'fixture-private-tag'},
-          reason:'METER_REGISTER_DECREASED'},
-        {id:'out-of-order-stop',body:{...stopEnvelope,timestamp:at(5)},reason:'METER_TIMESTAMP_OUT_OF_ORDER'},
-        {id:'later-unmatched-register',body:{...stopEnvelope,meterStop:1500},reason:'METER_TIMESTAMP_OUT_OF_ORDER'},
-      ];
-      for(const {id,body,reason} of badStops){
-        assert.equal((await exchange(dynamic,[2,id,'StopTransaction',body]))[2],'PropertyConstraintViolation');
-        const {rows:[audit]}=await owner.query(`SELECT processing_status,payload->'response'->>'diagnosticReason' reason,
-          payload->'frame'->>'idTag' idtag FROM charger_events WHERE charging_device_id=$1 AND message_id=$2`,
-        [registered.id,id]);
-        assert.deepEqual(audit,{processing_status:'REJECTED',reason,
-          idtag:'idTag' in body?'[REDACTED]':null});
-      }
-      for(const [messageId,transactionData] of [
-        ['embedded-above-whole-wh',[periodic(15,'1500.1')]],
-        ['embedded-counter-decrease',[periodic(15,'1499.04')]],
-        ['embedded-after-stop',[periodic(31,'1499.1')]],
-      ] as const){
-        assert.equal((await exchange(dynamic,[2,messageId,'StopTransaction',
-          {...stopEnvelope,transactionData}]))[2],'PropertyConstraintViolation');
-      }
+      assert.equal((await exchange(dynamic,[2,'stop-before-start','StopTransaction',{
+        ...stopEnvelope,timestamp:'2020-01-01T00:00:00Z',
+      }]))[2],'PropertyConstraintViolation');
       assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
         [started.sessionId])).rows[0].status,'STOP_REQUESTED');
       assert.equal((await owner.query('SELECT count(*)::int AS n FROM invoices WHERE charging_session_id=$1',
@@ -1311,6 +1292,53 @@ try {
       [secondConnector.id])).rows[0].last_status_at as Date;
     await new Promise(resolve=>setTimeout(resolve,
       Math.max(0,dispatchStatus.getTime()-Date.now()+5)));
+    if(version==='1.6J'){
+      const next=await app.get(OcppCustomerStartService).requestStart(customer,{
+        connectorId:secondConnector.id,idempotencyKey:`disputed-meter-start-${fixture}`});
+      const outbound=once(dynamic,'message');
+      const dispatch=app.get(OcppCommandOutbox).dispatch(next.commandId);
+      const frame=JSON.parse((await outbound)[0].toString());
+      dynamic.send(JSON.stringify([3,frame[1],{status:'Accepted'}]));
+      await dispatch;
+      const physical=await exchange(dynamic,[2,'meter-review-start','StartTransaction',{
+        connectorId:2,idTag:frame[3].idTag,meterStart:0,timestamp:new Date().toISOString(),
+      }]);
+      assert.equal(physical[0],3);
+      const txId=(physical[2] as {transactionId:number}).transactionId;
+      const at=new Date(Date.now()+15);
+      const stopTimestamp=new Date(+at+1).toISOString();
+      const meter=(timestamp:string,value:string,context:string)=>({timestamp,
+        sampledValue:[{value,unit:'Wh',context}]});
+      assert.equal((await exchange(dynamic,[2,'meter-review-periodic','MeterValues',{
+        connectorId:2,transactionId:txId,meterValue:[meter(at.toISOString(),'458.1','Sample.Periodic')],
+      }]))[0],3);
+      const stop={transactionId:txId,meterStop:457,timestamp:stopTimestamp};
+      assert.deepEqual(await exchange(dynamic,[2,'meter-review-stop','StopTransaction',stop]),
+        [3,'meter-review-stop',{}]);
+      const reconciler=app.get(ChargingReconciliationService);
+      await reconciler.recoverMissingMeters();
+      assert.deepEqual((await owner.query(`SELECT status,end_meter_wh,energy_kwh FROM charging_sessions WHERE id=$1`,
+        [next.sessionId])).rows[0],{status:'COMPLETED',end_meter_wh:null,energy_kwh:null});
+      assert.equal((await exchange(dynamic,[2,'meter-review-final','MeterValues',{
+        connectorId:2,transactionId:txId,meterValue:[meter(stopTimestamp,'458.2','Transaction.End')],
+      }]))[0],3);
+      assert.equal(await reconciler.recoverMissingMeters(),1);
+      assert.equal(await reconciler.recoverMissingMeters(),0);
+      assert.equal((await owner.query(`SELECT end_meter_wh::text FROM charging_sessions WHERE id=$1`,
+        [next.sessionId])).rows[0].end_meter_wh,'458.200000');
+      const accrual=app.get((await import('../dist/modules/charging/charging-invoice-accrual.service.js'))
+        .ChargingInvoiceAccrualService);
+      assert.deepEqual(await accrual.accrue(next.sessionId),await accrual.accrue(next.sessionId));
+      assert.deepEqual((await owner.query(`SELECT
+        (SELECT count(*)::int FROM invoices WHERE charging_session_id=$1) invoices,
+        (SELECT count(*)::int FROM outbox_events resolved JOIN outbox_events alert
+          ON alert.id::text=resolved.payload->>'alertId' WHERE resolved.aggregate_id=$1
+          AND alert.event_type='CHARGING_METER_RECONCILIATION_REQUIRED') resolutions`,[next.sessionId])).rows[0],
+      {invoices:1,resolutions:1});
+      await exchange(dynamic,[2,'meter-review-available','StatusNotification',
+        status(2,'Available',new Date(Math.max(Date.now(),+at+2)).toISOString())]);
+      console.log('PASS 1.6J disputed stop reconciles only from independent exact-time Transaction.End and invoices once');
+    }
     const timedStart=await app.get(OcppCustomerStartService).requestStart(customer,{
       connectorId:secondConnector.id,
       idempotencyKey:`timeout-${version.replaceAll('.','')}-${fixture}`});
@@ -2104,6 +2132,18 @@ try {
       assert.equal((await ops.status(adminId,unit.id,target)).completedAt,null);
       await assert.rejects(ops.enqueue(adminId,unit.id,'TRIGGER','wrong-diagnostic-destination',
         {...statusInquiry,destinationId:`diagnostics-${suffix}`}),{code:'OCPP_DIAGNOSTIC_RECOVERY_UNVERIFIED'});
+      const originalDestination=(await owner.query(`SELECT command_payload->'diagnosticDestination' destination
+        FROM charger_commands WHERE id=$1`,[target])).rows[0].destination;
+      await owner.query(`UPDATE charger_commands SET command_payload=jsonb_set(command_payload,
+        '{diagnosticDestination,digest}',to_jsonb(repeat('0',64))) WHERE id=$1`,[target]);
+      await assert.rejects(ops.enqueue(adminId,unit.id,'TRIGGER','replaced-diagnostic-destination',statusInquiry),
+        {code:'OCPP_DIAGNOSTIC_RECOVERY_UNVERIFIED'});
+      await owner.query(`UPDATE charger_commands SET command_payload=command_payload-'diagnosticDestination'
+        WHERE id=$1`,[target]);
+      await assert.rejects(ops.enqueue(adminId,unit.id,'TRIGGER','unverified-legacy-diagnostic',statusInquiry),
+        {code:'OCPP_DIAGNOSTIC_RECOVERY_UNVERIFIED'});
+      await owner.query(`UPDATE charger_commands SET command_payload=jsonb_set(command_payload,
+        '{diagnosticDestination}',$2::jsonb) WHERE id=$1`,[target,JSON.stringify(originalDestination)]);
       await issue('TRIGGER',statusInquiry,'rejected-diagnostic-observation',{status:'Rejected'},
         async()=>{await exchange(ws,[2,'rejected-observation-idle','DiagnosticsStatusNotification',{status:'Idle'}]);});
       assert.equal((await ops.status(adminId,unit.id,target)).completedAt,null);
@@ -2125,7 +2165,9 @@ try {
       assert.equal(retired.errorCode,'OPERATOR_DIAGNOSTICS_INCONCLUSIVE');
       assert.ok(retired.events.some(e=>(e.data as {status?:string;diagnosticProbeId?:string}).status==='Inconclusive'&&
         (e.data as {diagnosticProbeId?:string}).diagnosticProbeId===probe.queued.operationId));
-      assert.doesNotMatch(JSON.stringify(retired),/expired-fixture-url|expired-fixture.log/);
+      assert.doesNotMatch(JSON.stringify(retired),/expired-fixture-url/);
+      assert.ok(retired.events.some(e=>(e.data as {result?:{fileName?:string}}).result?.fileName===
+        'expired-fixture.log'));
       console.log('PASS OCPP 1.6J authenticated diagnostic Idle reconciles only the expired matching attempt');
       const destinationId=`diagnostics-${suffix}`;
       const failedDiagnostics=await issue('DIAGNOSTICS',{destinationId},'private-diagnostics-failed',
@@ -2147,10 +2189,18 @@ try {
       assert.ok(failedStatus.completedAt,'UploadFailed must close the acknowledged diagnostic operation');
       assert.equal(failedStatus.errorCode,'OPERATOR_DEVICE_REPORTED_FAILURE');
       assert.ok(failedStatus.events.some(e=>(e.data as {status?:string}).status==='UploadFailed'));
-      assert.doesNotMatch(JSON.stringify(failedStatus),/private-fixture-url|diagnostics-fixture.log/);
+      assert.doesNotMatch(JSON.stringify(failedStatus),/private-fixture-url/);
+      assert.ok(failedStatus.events.some(e=>(e.data as {result?:{fileName?:string}}).result?.fileName===
+        'diagnostics-fixture.log'));
 
       const retry=await issue('DIAGNOSTICS',{destinationId},'private-diagnostics-retry',
-        {fileName:'diagnostics-retry.log'});
+        {fileName:'../private-do-not-disclose.log'});
+      const retryAcknowledged=await ops.status(adminId,unit.id,retry.queued.operationId);
+      assert.equal(retryAcknowledged.status,'ACKNOWLEDGED');
+      assert.equal(retryAcknowledged.completedAt,null);
+      assert.doesNotMatch(JSON.stringify(retryAcknowledged),/private-do-not-disclose/);
+      assert.ok(retryAcknowledged.events.some(e=>
+        (e.data as {result?:{filenameUsable?:boolean}}).result?.filenameUsable===false));
       assert.equal((await exchange(ws,[2,'diagnostics-uploaded','DiagnosticsStatusNotification',
         {status:'Uploaded'}]))[0],3);
       const retriedStatus=await ops.status(adminId,unit.id,retry.queued.operationId);
@@ -2759,6 +2809,42 @@ try {
   assert.equal((await exchange(replay16,[2,'start-authorized-16','StartTransaction',
     {...startPayload16,meterStart:201}]))[2],'ProtocolError');
   await owner.query("UPDATE charging_tokens SET status='ACTIVE' WHERE id=$1",[tokenId]);
+  // Transaction 42 already produced a verified 1500 Wh sample before the
+  // reconnect. Give this fixture the same ownership links as a live session.
+  const disputeAuthorization=randomUUID();
+  await owner.query(`INSERT INTO charging_authorizations(id,user_id,charging_token_id,organization_id,
+    station_id,charging_device_id,evse_id,connector_id,authorization_method,status,authorized_at,expires_at)
+    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'APP','AUTHORIZED',now()-interval '5 minutes',now()+interval '1 hour')`,
+  [disputeAuthorization,customer,tokenId,organization,station,device16,evse16,connector16]);
+  await owner.query(`UPDATE charging_sessions SET authorization_id=$2,charging_token_id=$3
+    WHERE id=$1`,[activeSession16,disputeAuthorization,tokenId]);
+  const disputedStop={transactionId:42,meterStop:1499,timestamp:new Date().toISOString(),
+    idTag:'private-stop-tag'};
+  assert.equal((await exchange(replay16,[2,'unowned-stop','StopTransaction',{
+    ...disputedStop,transactionId:12345,
+  }]))[2],'PropertyConstraintViolation');
+  assert.deepEqual(await exchange(replay16,[2,'disputed-stop','StopTransaction',disputedStop]),
+    [3,'disputed-stop',{idTagInfo:{status:'Invalid'}}]);
+  assert.deepEqual(await exchange(replay16,[2,'disputed-stop-replay','StopTransaction',disputedStop]),
+    [3,'disputed-stop-replay',{idTagInfo:{status:'Invalid'}}]);
+  assert.equal((await exchange(replay16,[2,'disputed-stop-changed','StopTransaction',{
+    ...disputedStop,meterStop:1501,
+  }]))[2],'PropertyConstraintViolation');
+  assert.deepEqual((await owner.query(`SELECT status,end_meter_wh,energy_kwh
+    FROM charging_sessions WHERE id=$1`,[activeSession16])).rows[0],
+  {status:'COMPLETED',end_meter_wh:null,energy_kwh:null});
+  assert.deepEqual((await owner.query(`SELECT processing_status,payload->'response'->>'diagnosticReason' reason,
+    payload->'frame'->>'idTag' idtag FROM charger_events WHERE charging_device_id=$1 AND message_id='disputed-stop'`,
+  [device16])).rows[0],{processing_status:'PROCESSED',reason:'METER_REGISTER_DECREASED',idtag:'[REDACTED]'});
+  await app.get(ChargingReconciliationService).recoverMissingMeters();
+  assert.deepEqual((await owner.query(`SELECT
+    (SELECT count(*)::int FROM charging_session_events WHERE charging_session_id=$1 AND event_type='TRANSACTION_ENDED') ends,
+    (SELECT count(*)::int FROM outbox_events WHERE aggregate_id=$1 AND event_type='CHARGING_METER_RECONCILIATION_REQUIRED'
+      AND payload->>'reason'='METER_REGISTER_DECREASED') alerts,
+    (SELECT count(*)::int FROM invoices WHERE charging_session_id=$1) invoices,
+    (SELECT count(*)::int FROM wallet_transactions WHERE charging_session_id=$1) debits`,[activeSession16])).rows[0],
+  {ends:1,alerts:1,invoices:0,debits:0});
+  console.log('PASS 1.6J owned disputed stop acknowledged once with audited billing hold and no invoice or debit');
 
   let v201 = await opened(connect(identity201,'ocpp2.0.1'));
   assert.equal(v201.protocol,'ocpp2.0.1');

@@ -10,7 +10,7 @@ import type { ChargerIdentity } from './ocpp.types.js';
 import { boundarySamplesChronological, InvalidMeterEvidenceError,
   MAX_METER_CLOCK_SKEW_MS, normalizeMeterValues16, normalizeTransactionEvent201,
   preciseBoundary16, transactionBoundary201 } from './transaction-evidence.js';
-import { OcppTransactionRepository } from './ocpp-transaction.repository.js';
+import { ContradictoryMeterHistoryError, OcppTransactionRepository } from './ocpp-transaction.repository.js';
 import { canonicalOcppFingerprint } from './ocpp-audit.js';
 
 type SessionMatch = {
@@ -364,7 +364,6 @@ export class OcppLifecycleService {
     idTag?: string; reason?: string; transactionData?: unknown[];
   }): Promise<{idTagInfo?:{status:'Accepted'|'Invalid'}}> {
     const endedAt = timestamp(payload.timestamp);
-    const reportedStopWh = safeMeter(payload.meterStop);
     if (!Number.isSafeInteger(payload.transactionId) || payload.transactionId < 1) {
       throw new OcppLifecycleRejectedError('Invalid transaction ID');
     }
@@ -378,81 +377,117 @@ export class OcppLifecycleService {
     const stoppingTokenAccepted = payload.idTag === undefined ? undefined :
       session.charging_token.token_uid_hash ===
       createHash('sha256').update(payload.idTag).digest('hex');
+    const response=stoppingTokenAccepted===undefined?{}:{
+      idTagInfo:{status:stoppingTokenAccepted?'Accepted' as const:'Invalid' as const},
+    };
     const startedAt=session.started_at;
-    const connector=payload.transactionData?.length?await this.prisma.withPlatformTransaction(tx=>
-      tx.connector.findUnique({where:{id:session.connector_id},select:{connector_number:true}})):null;
-    if(payload.transactionData?.length&&!connector)
-      throw new OcppLifecycleRejectedError('Stop transaction connector not found');
-    const embedded=connector?normalizeMeterValues16({
-      connectorId:connector.connector_number,transactionId:payload.transactionId,
-      meterValue:payload.transactionData as Parameters<typeof normalizeMeterValues16>[0]['meterValue'],
-    }).samples:[];
-    if(embedded.length && (!startedAt || session.start_meter_wh===null))
-      throw new OcppLifecycleRejectedError('Stop transaction has no physical start meter');
-    const preciseStart=embedded.length?preciseBoundary16(embedded,'Started',startedAt!,
-      session.start_meter_wh!.floor().toString()):undefined;
-    const preciseEnd=preciseBoundary16(embedded,'Ended',endedAt,reportedStopWh);
-    const integerStop=!preciseEnd;
-    const meterWh=preciseEnd?.meterWh.toString()??reportedStopWh;
-    // With no explicit closing sample, price the two OCPP integer registers.
-    // Keep an embedded opening or periodic sample as evidence, not a substitute register.
-    const preciseMeter16=preciseEnd?{
-      ...(preciseStart?{startWh:preciseStart.meterWh.toString(),startAt:preciseStart.reportedAt.toISOString()}:{}),
-      endAt:preciseEnd.reportedAt.toISOString(),
-    }:undefined;
-    if(preciseStart&&preciseEnd&&(preciseStart.reportedAt>preciseEnd.reportedAt ||
-        (preciseStart.location!==undefined&&preciseEnd.location!==undefined&&
-          preciseStart.location!==preciseEnd.location)))
-      throw new OcppLifecycleRejectedError('Embedded transaction boundaries conflict');
-    if(embedded.some(sample=>sample.reportedAt<startedAt! || sample.reportedAt>endedAt ||
-        (integerStop?sample.meterWh.floor():sample.meterWh).gt(meterWh) ||
-        (preciseStart && sample.meterWh.lt(preciseStart.meterWh))))
-      throw new OcppLifecycleRejectedError('Stop transaction data conflicts with boundary');
-    if (session.status === 'COMPLETED') {
-      const {completed,original}=await this.prisma.withPlatformTransaction(async tx=>{
-        const completed=await tx.chargingSession.findUnique({
-          where:{id:session.id},select:{stopped_at:true,start_meter_wh:true,end_meter_wh:true},
-        });
-        const recorded=preciseStart||preciseEnd?await tx.chargingSessionEvent.findFirst({where:{
-          charging_session_id:session.id,event_type:'TRANSACTION_ENDED',source:'OCPP_1_6J',
-        },select:{event_data:true}}):null;
-        const original=(recorded?.event_data as {preciseMeter16?:typeof preciseMeter16}|undefined)?.preciseMeter16;
-        return {completed,original};
-      });
-      if (!completed?.stopped_at || completed.stopped_at.getTime() !== endedAt.getTime() ||
-          completed.end_meter_wh?.toString() !== meterWh ||
-          (preciseStart && (preciseEnd || original?.startAt) &&
-            !completed.start_meter_wh?.eq(preciseStart.meterWh)) ||
-          (original && (original.startAt!==preciseStart?.reportedAt.toISOString() ||
-            original.endAt!==preciseEnd?.reportedAt.toISOString()))) {
-        throw new OcppLifecycleRejectedError('Conflicting completed transaction evidence');
-      }
-      await this.devices?.recordTransaction(identity,'StopTransaction',messageId,payload);
-      return stoppingTokenAccepted === undefined ? {} :
-        {idTagInfo:{status:stoppingTokenAccepted?'Accepted':'Invalid'}};
-    }
-    if(connector&&embedded.length){
-      await this.transactions.recordMeterEvidence(identity,messageId,
-        'StopTransaction',payload,{
-          protocolTransactionId:String(payload.transactionId),
-          connectorNumber:connector.connector_number,samples:embedded,
-        });
-    }
-    await this.evidence.ingest({
-      eventKey: `${identity.id}:StopTransaction:${messageId}`,
+    if(!startedAt||endedAt<startedAt)
+      throw new UnmatchedChargingEvidenceError('End predates start','STOP_BEFORE_START');
+    const requestFingerprint=canonicalOcppFingerprint(payload);
+    const termination={
+      eventKey:`${identity.id}:StopTransaction:${messageId}`,
       connectionEpoch:identity.connectionEpoch,
-      sessionId: session.id, port: portOf(session), occurredAt: endedAt,
-      source: 'OCPP_1_6J', type: 'TRANSACTION_ENDED',
-      protocolTransactionId: String(payload.transactionId), meterWh,
-      ...(integerStop?{integerMeterStop16:true as const}:{}),
-      ...(preciseEnd?{meterMeasuredAt:preciseEnd.reportedAt}:{}),
-      ...(preciseMeter16?{preciseMeter16}:{}),
-      requestFingerprint:createHash('sha256').update(JSON.stringify(payload)).digest('hex'),
-      ...(payload.reason ? {reason:payload.reason}:{}),
-    });
+      sessionId:session.id,port:portOf(session),occurredAt:endedAt,
+      source:'OCPP_1_6J',type:'TRANSACTION_ENDED',
+      protocolTransactionId:String(payload.transactionId),requestFingerprint,
+      ...(payload.reason?{reason:payload.reason}:{}),
+    } as const;
+    if(session.status==='COMPLETED'){
+      const recorded=await this.prisma.withPlatformTransaction(tx=>tx.chargingSessionEvent.findFirst({where:{
+        charging_session_id:session.id,event_type:'TRANSACTION_ENDED',source:'OCPP_1_6J',
+      },select:{event_data:true,occurred_at:true}}));
+      const original=recorded?.event_data as {requestFingerprint?:string;disputedMeter16?:string}|undefined;
+      if(recorded&&original?.disputedMeter16){
+        if(original.requestFingerprint!==requestFingerprint||+recorded.occurred_at!==+endedAt)
+          throw new OcppLifecycleRejectedError('Conflicting completed transaction evidence');
+        await this.devices?.recordTransaction(identity,'StopTransaction',messageId,payload,false,
+          {...response,diagnosticReason:original.disputedMeter16});
+        return response;
+      }
+    }
+    try{
+      const reportedStopWh = safeMeter(payload.meterStop);
+      const connector=payload.transactionData?.length?await this.prisma.withPlatformTransaction(tx=>
+        tx.connector.findUnique({where:{id:session.connector_id},select:{connector_number:true}})):null;
+      if(payload.transactionData?.length&&!connector)
+        throw new OcppLifecycleRejectedError('Stop transaction connector not found');
+      const embedded=connector?normalizeMeterValues16({
+        connectorId:connector.connector_number,transactionId:payload.transactionId,
+        meterValue:payload.transactionData as Parameters<typeof normalizeMeterValues16>[0]['meterValue'],
+      }).samples:[];
+      if(embedded.length && session.start_meter_wh===null)
+        throw new InvalidMeterEvidenceError('Stop transaction has no verified opening register');
+      const preciseStart=embedded.length?preciseBoundary16(embedded,'Started',startedAt,
+        session.start_meter_wh!.floor().toString()):undefined;
+      const preciseEnd=preciseBoundary16(embedded,'Ended',endedAt,reportedStopWh);
+      const integerStop=!preciseEnd;
+      const meterWh=preciseEnd?.meterWh.toString()??reportedStopWh;
+      // With no explicit closing sample, price the two OCPP integer registers.
+      // Keep an embedded opening or periodic sample as evidence, not a substitute register.
+      const preciseMeter16=preciseEnd?{
+        ...(preciseStart?{startWh:preciseStart.meterWh.toString(),startAt:preciseStart.reportedAt.toISOString()}:{}),
+        endAt:preciseEnd.reportedAt.toISOString(),
+      }:undefined;
+      if(preciseStart&&preciseEnd&&(preciseStart.reportedAt>preciseEnd.reportedAt ||
+          (preciseStart.location!==undefined&&preciseEnd.location!==undefined&&
+            preciseStart.location!==preciseEnd.location)))
+        throw new InvalidMeterEvidenceError('Embedded transaction boundaries conflict');
+      if(embedded.some(sample=>sample.reportedAt<startedAt || sample.reportedAt>endedAt ||
+          (integerStop?sample.meterWh.floor():sample.meterWh).gt(meterWh) ||
+          (preciseStart && sample.meterWh.lt(preciseStart.meterWh))))
+        throw new InvalidMeterEvidenceError('Stop transaction data conflicts with boundary');
+      if (session.status === 'COMPLETED') {
+        const {completed,original}=await this.prisma.withPlatformTransaction(async tx=>{
+          const completed=await tx.chargingSession.findUnique({
+            where:{id:session.id},select:{stopped_at:true,start_meter_wh:true,end_meter_wh:true},
+          });
+          const recorded=preciseStart||preciseEnd?await tx.chargingSessionEvent.findFirst({where:{
+            charging_session_id:session.id,event_type:'TRANSACTION_ENDED',source:'OCPP_1_6J',
+          },select:{event_data:true}}):null;
+          const original=(recorded?.event_data as {preciseMeter16?:typeof preciseMeter16}|undefined)?.preciseMeter16;
+          return {completed,original};
+        });
+        if (!completed?.stopped_at || completed.stopped_at.getTime() !== endedAt.getTime() ||
+            completed.end_meter_wh?.toString() !== meterWh ||
+            (preciseStart && (preciseEnd || original?.startAt) &&
+              !completed.start_meter_wh?.eq(preciseStart.meterWh)) ||
+            (original && (original.startAt!==preciseStart?.reportedAt.toISOString() ||
+              original.endAt!==preciseEnd?.reportedAt.toISOString()))) {
+          throw new OcppLifecycleRejectedError('Conflicting completed transaction evidence');
+        }
+        await this.devices?.recordTransaction(identity,'StopTransaction',messageId,payload);
+        return response;
+      }
+      if(connector&&embedded.length){
+        await this.transactions.recordMeterEvidence(identity,messageId,
+          'StopTransaction',payload,{
+            protocolTransactionId:String(payload.transactionId),
+            connectorNumber:connector.connector_number,samples:embedded,
+          });
+      }
+      await this.evidence.ingest({
+        ...termination,meterWh,
+        ...(integerStop?{integerMeterStop16:true as const}:{}),
+        ...(preciseEnd?{meterMeasuredAt:preciseEnd.reportedAt}:{}),
+        ...(preciseMeter16?{preciseMeter16}:{}),
+      });
+    }catch(error){
+      // OCPP 1.6 §4.10 treats StopTransaction as notification of an end. An
+      // authenticated, correlated end can close the session with billing held.
+      // Lease, transaction, chronology and persistence failures still fail normally.
+      const reason=error instanceof UnmatchedChargingEvidenceError?error.reasonCode:
+        error instanceof ContradictoryMeterHistoryError?'METER_REGISTER_DECREASED':
+        error instanceof InvalidMeterEvidenceError?'INVALID_EMBEDDED_METER':undefined;
+      if(session.status==='COMPLETED'||!reason||reason==='STOP_BEFORE_START')throw error;
+      const disputedMeter16=Number.isSafeInteger(payload.meterStop)&&payload.meterStop>=0?
+        reason:'INVALID_STOP_METER';
+      await this.evidence.ingest({...termination,disputedMeter16});
+      await this.devices?.recordTransaction(identity,'StopTransaction',messageId,payload,false,
+        {...response,diagnosticReason:disputedMeter16});
+      return response;
+    }
     await this.devices?.recordTransaction(identity,'StopTransaction',messageId,payload);
-    return stoppingTokenAccepted === undefined ? {} :
-      {idTagInfo:{status:stoppingTokenAccepted?'Accepted':'Invalid'}};
+    return response;
   }
 
   private async replayPhysical201(identity:ChargerIdentity,messageId:string,

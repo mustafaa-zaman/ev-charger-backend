@@ -8,6 +8,7 @@ import { boundarySampleWithinEvent, MAX_METER_CLOCK_SKEW_MS, type PhysicalMeterS
   type VerifiedTelemetrySample } from './transaction-evidence.js';
 
 export class UnmatchedTransactionEvidenceError extends Error {}
+export class ContradictoryMeterHistoryError extends UnmatchedTransactionEvidenceError {}
 const invalidTokenResponse = {idTokenInfo:{status:'Invalid'}} as const;
 
 type Unmatched201Outcome = boolean|'INVALID_TOKEN';
@@ -501,7 +502,7 @@ export class OcppTransactionRepository {
           if (sample.meterWh.lt(lower) || (after && sample.meterWh.gt(after.value)) ||
               (previousBatch && (sample.reportedAt.getTime()===previousBatch.reportedAt.getTime()
                 ? !sample.meterWh.eq(previousBatch.meterWh) : sample.meterWh.lt(previousBatch.meterWh)))) {
-            throw new UnmatchedTransactionEvidenceError('Contradictory meter history');
+            throw new ContradictoryMeterHistoryError('Contradictory meter history');
           }
         }
         previousBatch=sample;

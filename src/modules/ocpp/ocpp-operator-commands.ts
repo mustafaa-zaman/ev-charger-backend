@@ -137,6 +137,7 @@ function safeHttps(value:string):boolean {
 const artifact=z.strictObject({
   deviceId:z.uuid(),location:z.string().max(512).refine(safeHttps).optional(),
   expiresAt:date.optional(),
+  legacyDiagnostic:z.strictObject({operationId:z.uuid(),sha256:z.string().regex(/^[a-f0-9]{64}$/)}).optional(),
   signingCertificate:z.string().max(5500).optional(),
   signature:z.string().regex(/^[A-Za-z0-9+/]+={0,2}$/).max(800).optional(),
   certificate:z.string().max(5500).optional(),

@@ -235,7 +235,7 @@ export class ChargingEvidenceStore {
         await tx.outboxEvent.create({data:{
           aggregate_type:'CHARGING_SESSION',aggregate_id:session.id,
           event_type:'CHARGING_METER_RECONCILIATION_REQUIRED',
-          payload:{sessionId:session.id,reason:'INCOMPLETE_FINAL_METER_EVIDENCE'},
+          payload:{sessionId:session.id,reason:evidence.disputedMeter16??'INCOMPLETE_FINAL_METER_EVIDENCE'},
           occurred_at:new Date(),
         }});
       }
@@ -248,6 +248,8 @@ export class ChargingEvidenceStore {
         event_data: { eventKey: evidence.eventKey, type: evidence.type,
           protocolTransactionId: transactionId ?? null, meterWh: meter?.toString() ?? null,
           ...(precision?{preciseMeter16:precision}:{}),
+          ...(evidence.type==='TRANSACTION_ENDED'&&evidence.disputedMeter16?
+            {disputedMeter16:evidence.disputedMeter16}:{}),
           requestFingerprint: evidence.requestFingerprint ?? null,
           sequenceNumber:evidence.sequenceNumber ?? null,
           protocolResponse:evidence.protocolResponse ?? null,

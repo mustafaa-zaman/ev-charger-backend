@@ -54,6 +54,17 @@ test('official 2.0.1 draft-06 schemas keep EVSE-era message semantics separate',
   assert.throws(() => schemas.validate('1.6J', '../BootNotification', 'Request', {}), OcppUnsupportedActionError);
 });
 
+test('OCPP 1.6 JSON erratum 2025-04 accepts both Celsius spellings in meter and stop data', () => {
+  const timestamp='2026-12-16T00:00:00Z';
+  for(const unit of ['Celcius','Celsius']){
+    const samples=[{timestamp,sampledValue:[{value:'20.5',measurand:'Temperature',unit}]}];
+    schemas.validate('1.6J','MeterValues','Request',{connectorId:1,meterValue:samples});
+    schemas.validate('1.6J','StopTransaction','Request',{
+      transactionId:1,meterStop:458,timestamp,transactionData:samples,
+    });
+  }
+});
+
 test('security event notifications use the official extension payload and response for both versions', () => {
   for (const version of ['1.6J', '2.0.1'] as const) {
     const payload = { type: 'InvalidCentralSystemCertificate', timestamp: '2026-12-16T00:00:00Z' };

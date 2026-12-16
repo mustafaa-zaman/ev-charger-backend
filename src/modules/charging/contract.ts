@@ -73,6 +73,9 @@ export type ChargerEvidence =
       preciseMeter16?: { startWh?: string; startAt?: string; endAt?: string };
       /** Whole-Wh OCPP 1.6 StopTransaction without an explicit closing register. */
       integerMeterStop16?: true;
+      /** Reason an authenticated stop is durable but its register is unusable for billing. */
+      disputedMeter16?: 'INVALID_STOP_METER' | 'INVALID_EMBEDDED_METER' |
+        'METER_REGISTER_DECREASED' | 'METER_TIMESTAMP_OUT_OF_ORDER';
       reason?: string;
     })
   | (ChargerEvidenceBase & {

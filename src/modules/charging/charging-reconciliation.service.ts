@@ -332,7 +332,13 @@ export class ChargingReconciliationService {
             SELECT 1 FROM meter_values m WHERE m.charging_session_id=s.id
               AND m.context='Transaction.End' AND m.raw_event_id IS NOT NULL
               AND m.measurand='Energy.Active.Import.Register' AND m.unit='Wh'
-              AND m.source_protocol IN ('2.0.1','OCPP_2_0_1')))
+              AND (m.source_protocol IN ('2.0.1','OCPP_2_0_1') OR
+                (m.source_protocol='1.6J' AND m.measured_at=s.stopped_at
+                  AND EXISTS (SELECT 1 FROM charger_events ce WHERE ce.id=m.raw_event_id
+                    AND ce.action='MeterValues' AND ce.processing_status='PROCESSED')
+                  AND EXISTS (SELECT 1 FROM charging_session_events e
+                    WHERE e.charging_session_id=s.id AND e.event_type='TRANSACTION_ENDED'
+                      AND e.source='OCPP_1_6J' AND e.event_data ? 'disputedMeter16')))))
           AND NOT EXISTS (SELECT 1 FROM outbox_events deferred
             WHERE deferred.aggregate_type='CHARGING_SESSION'
               AND deferred.aggregate_id=s.id
@@ -357,6 +363,10 @@ export class ChargingReconciliationService {
         const missingStart=session.start_meter_wh===null;
         const missingEnd=session.end_meter_wh===null;
         if(!missingStart && !missingEnd)return false;
+        const disputedStop16=!missingStart&&missingEnd&&await tx.chargingSessionEvent.findFirst({where:{
+          charging_session_id:session.id,source:'OCPP_1_6J',event_type:'TRANSACTION_ENDED',
+          event_data:{path:['disputedMeter16'],string_contains:'METER'},
+        },select:{id:true}});
         const meters=await tx.meterValue.findMany({where:{
           charging_session_id:session.id,
           charging_device_id:session.charging_device_id,
@@ -377,7 +387,16 @@ export class ChargingReconciliationService {
           return distinct.length===1?eligible[0]!:null;
         };
         const opening=missingStart?candidatesFor('Transaction.Begin'):null;
-        const closing=missingEnd?candidatesFor('Transaction.End'):null;
+        let closing=missingEnd?candidatesFor('Transaction.End'):null;
+        if(disputedStop16){
+          const explicit=meters.filter(m=>m.source_protocol==='1.6J'&&m.context==='Transaction.End'&&
+            +m.measured_at===+session.stopped_at!&&m.raw_event_id!==null&&m.value.gte(0));
+          const origins=await tx.chargerEvent.findMany({where:{id:{in:explicit.map(m=>m.raw_event_id!)},
+            charging_device_id:session.charging_device_id,organization_id:session.organization_id,
+            action:'MeterValues',processing_status:'PROCESSED'},select:{id:true}});
+          const verified=explicit.filter(m=>origins.some(origin=>origin.id===m.raw_event_id));
+          closing=new Set(verified.map(m=>m.value.toString())).size===1?verified[0]!:null;
+        }
         const start=missingStart?opening?.value??null:session.start_meter_wh;
         const end=missingEnd?closing?.value??null:session.end_meter_wh;
         if(start===null || end===null || end.lt(start))return false;
@@ -386,6 +405,7 @@ export class ChargingReconciliationService {
             sessionId:session.id,organizationId:session.organization_id,
             transactionId:session.protocol_transaction_id,type:'TRANSACTION_STARTED',
             meterWh:start,physicalAt:session.started_at,
+            ...(disputedStop16?{source:'OCPP_1_6J' as const}:{}),
           });
         const closingAt=missingEnd?closing?.measured_at??null:
           await persistedBoundaryMeasuredAt(tx,{
@@ -396,6 +416,7 @@ export class ChargingReconciliationService {
         if(!openingAt || !closingAt ||
           !boundarySamplesChronological(openingAt,closingAt))return false;
         if(meters.some(m=>m.value.lt(start) || m.value.gt(end) ||
+          (disputedStop16 && m.measured_at>=closingAt && !m.value.eq(end)) ||
           m.measured_at.getTime()<session.started_at!.getTime()-MAX_METER_CLOCK_SKEW_MS ||
           m.measured_at.getTime()>session.stopped_at!.getTime()+MAX_METER_CLOCK_SKEW_MS))return false;
         // A prior invoice or issued settlement is never silently repriced.
@@ -428,6 +449,16 @@ export class ChargingReconciliationService {
           event_type:'CHARGING_INVOICE_ACCRUAL_REQUESTED',occurred_at:now,
           payload:{sessionId:session.id,reason:'RECOVERED_VERIFIED_METERS'},
         }});
+        if(disputedStop16)await tx.$executeRaw`
+          INSERT INTO outbox_events (id,aggregate_type,aggregate_id,event_type,payload,occurred_at)
+          SELECT gen_random_uuid(),a.aggregate_type,a.aggregate_id,'CHARGING_RECONCILIATION_RESOLVED',
+            jsonb_build_object('sessionId',a.aggregate_id,'alertId',a.id,'reason','RECOVERED_VERIFIED_METERS'),now()
+          FROM outbox_events a
+          WHERE a.aggregate_type='CHARGING_SESSION' AND a.aggregate_id=${session.id}::uuid
+            AND a.event_type='CHARGING_METER_RECONCILIATION_REQUIRED'
+            AND NOT EXISTS (SELECT 1 FROM outbox_events r
+              WHERE r.aggregate_type=a.aggregate_type AND r.aggregate_id=a.aggregate_id
+                AND r.event_type='CHARGING_RECONCILIATION_RESOLVED' AND r.payload->>'alertId'=a.id::text)`;
         return true;
       });
       if(changed)recovered++;
