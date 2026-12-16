@@ -438,6 +438,7 @@ export class OcppLifecycleService {
       sessionId: session.id, port: portOf(session), occurredAt: endedAt,
       source: 'OCPP_1_6J', type: 'TRANSACTION_ENDED',
       protocolTransactionId: String(payload.transactionId), meterWh,
+      ...(!payload.transactionData?.length?{integerMeterStop16:true as const}:{}),
       ...(preciseEnd?{meterMeasuredAt:preciseEnd.reportedAt}:{}),
       ...(preciseMeter16?{preciseMeter16}:{}),
       requestFingerprint:createHash('sha256').update(JSON.stringify(payload)).digest('hex'),

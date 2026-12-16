@@ -1160,17 +1160,21 @@ try {
     }
     async function stopAndReplay16(){
       const txId=Number(protocolTransactionId);
-      const measuredAt=new Date();
-      assert.equal((await exchange(dynamic,[2,'stop-fractional-sample','MeterValues',{
-        connectorId:2,transactionId:txId,meterValue:[{timestamp:measuredAt.toISOString(),
-          sampledValue:[{value:'1499.1',unit:'Wh'}]}],
-      }]))[0],3);
-      const stopPayload={transactionId:txId,meterStop:1500,timestamp:stamp(100),reason:'Remote'};
+      const base=Date.now();
+      const at=(offset:number)=>new Date(base+offset).toISOString();
+      for(const [offset,value,context] of [[10,'1499.05','Sample.Periodic'],
+        [20,'1499.1','Sample.Periodic'],[40,'1499.1','Trigger']] as const){
+        assert.equal((await exchange(dynamic,[2,`integer-stop-meter-${offset}`,'MeterValues',{
+          connectorId:2,transactionId:txId,meterValue:[{timestamp:at(offset),
+            sampledValue:[{value,unit:'Wh',context}]}],
+        }]))[0],3);
+      }
+      const stopPayload={transactionId:txId,meterStop:1499,timestamp:at(30),reason:'Remote'};
       const badStops=[
-        {id:'lower-integer-stop',body:{...stopPayload,meterStop:1499,idTag:'fixture-private-tag'},
+        {id:'lower-integer-stop',body:{...stopPayload,meterStop:1498,timestamp:at(50),idTag:'fixture-private-tag'},
           reason:'METER_REGISTER_DECREASED'},
-        {id:'out-of-order-stop',body:{...stopPayload,
-          timestamp:new Date(measuredAt.getTime()-1).toISOString()},reason:'METER_TIMESTAMP_OUT_OF_ORDER'},
+        {id:'out-of-order-stop',body:{...stopPayload,timestamp:at(5)},reason:'METER_TIMESTAMP_OUT_OF_ORDER'},
+        {id:'later-unmatched-register',body:{...stopPayload,meterStop:1500},reason:'METER_TIMESTAMP_OUT_OF_ORDER'},
       ];
       for(const {id,body,reason} of badStops){
         assert.equal((await exchange(dynamic,[2,id,'StopTransaction',body]))[2],'PropertyConstraintViolation');
@@ -1180,6 +1184,8 @@ try {
         assert.deepEqual(audit,{processing_status:'REJECTED',reason,
           idtag:'idTag' in body?'[REDACTED]':null});
       }
+      assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
+        [started.sessionId])).rows[0].status,'STOP_REQUESTED');
       const store=app.get(ChargingEvidenceStore);
       const ingest=store.ingest;
       const frame=[2,'fresh-physical-stop-16','StopTransaction',stopPayload];
@@ -1191,11 +1197,16 @@ try {
         assert.equal((await exchange(dynamic,frame))[2],'InternalError');
         assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
           [started.sessionId])).rows[0].status,'STOP_REQUESTED');
-        assert.equal((await exchange(dynamic,[2,frame[1],frame[2],{...stopPayload,meterStop:1501}]))[2],
+        assert.equal((await exchange(dynamic,[2,frame[1],frame[2],{...stopPayload,meterStop:1500}]))[2],
           'ProtocolError');
       }finally{
         store.ingest=ingest;
       }
+      const disconnected=once(dynamic,'close');
+      dynamic.terminate();
+      await disconnected;
+      dynamic=await opened(connect(identity,protocol,registered.password));
+      assert.equal((await exchange(dynamic,[2,'integer-stop-reconnected','Heartbeat',{}]))[0],3);
       store.ingest=async function(evidence){
         await ingest.call(this,evidence);
         throw new Error('Synthetic transient failure after evidence commit');
@@ -1221,7 +1232,10 @@ try {
       assert.deepEqual(await accrual.accrue(started.sessionId),invoice);
       assert.equal((await owner.query('SELECT count(*)::int AS n FROM invoices WHERE charging_session_id=$1',
         [started.sessionId])).rows[0].n,1);
-      console.log('PASS 1.6J stop boundary diagnostics, original CALL replay and one invoice');
+      const boundary=(await owner.query(`SELECT end_meter_wh::text AS meter,energy_kwh::text AS energy
+        FROM charging_sessions WHERE id=$1`,[started.sessionId])).rows[0];
+      assert.deepEqual(boundary,{meter:'1499.000000',energy:'1.499000'});
+      console.log('PASS 1.6J buffered integer-only stop, reconnect, replay and one invoice');
       return accepted;
     }
     const ended=version==='1.6J'
@@ -1253,7 +1267,7 @@ try {
       assert.equal((await owner.query(`SELECT count(*)::int AS n FROM meter_values
         WHERE charging_session_id=$1`,[started.sessionId])).rows[0].n,beforeLate);
       assert.equal((await owner.query('SELECT energy_kwh::text AS energy FROM charging_sessions WHERE id=$1',
-        [started.sessionId])).rows[0].energy,'1.500000');
+        [started.sessionId])).rows[0].energy,'1.499000');
       assert.equal((await exchange(dynamic,[2,'fresh-unmatched-meter-16','MeterValues',{
         connectorId:2,transactionId:999999,
         meterValue:[{timestamp:new Date().toISOString(),

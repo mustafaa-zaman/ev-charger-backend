@@ -139,17 +139,23 @@ export class ChargingEvidenceStore {
       });
       if (meter !== undefined) {
         const measuredAt=evidence.meterMeasuredAt??evidence.occurredAt;
+        const integerStop=evidence.type==='TRANSACTION_ENDED'&&evidence.source==='OCPP_1_6J'&&
+          evidence.integerMeterStop16===true&&meter.isInteger();
+        // An integer-only 1.6 stop has whole-Wh resolution. Compare earlier
+        // telemetry at that resolution while keeping the actual stop register for billing.
+        const precedingRegister=integerStop?prev?.value.floor():prev?.value;
         if (prev && measuredAt < prev.measured_at) {
-          // Buffered exact closing evidence may arrive after unchanged register
-          // samples. A different later reading still contradicts the boundary.
-          const contradicts=precision?.endAt&&prev.value.eq(meter)?await tx.meterValue.findFirst({
+          // Buffering may put unchanged samples after the reported stop. Check
+          // all later readings at their original precision for further energy.
+          const canFollowStop=(precision?.endAt||integerStop)&&precedingRegister?.eq(meter);
+          const contradicts=canFollowStop?await tx.meterValue.findFirst({
             where:{charging_session_id:session.id,measurand:'Energy.Active.Import.Register',
-              measured_at:{gt:measuredAt},value:{not:meter}},select:{id:true},
+              measured_at:{gt:measuredAt},value:{not:prev.value}},select:{id:true},
           }):true;
           if(contradicts)
             throw new UnmatchedChargingEvidenceError('Stale energy reading','METER_TIMESTAMP_OUT_OF_ORDER');
         }
-        if (meter.lt(0) || (prev && meter.lt(prev.value)) ||
+        if (meter.lt(0) || (precedingRegister && meter.lt(precedingRegister)) ||
             (opening && meter.lt(opening)))
           throw new UnmatchedChargingEvidenceError('Decreasing energy reading','METER_REGISTER_DECREASED');
       }

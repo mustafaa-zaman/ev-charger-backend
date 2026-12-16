@@ -1221,6 +1221,58 @@ try {
     assert.equal(dueAfterPartial.minus(dueBeforePartial).toFixed(6),'70.000000');
     console.log('PASS partial boundary recovery uses actual persisted meter chronology');
 
+    // Whole-Wh boundaries and last fractional readings from successful STOSHI-TEST
+    // sessions, plus an explicitly synthetic terminal boundary for the unresolved case.
+    const integerStops=[
+      {name:'dec10',opening:'42',last:'127.9',closing:'135',start:'2026-12-10T07:31:01Z',stop:'2026-12-10T07:37:22Z',
+        offsets:[-14_000],energy:'0.093000'},
+      {name:'dec15-delayed',opening:'135',last:'197.7',closing:'428',start:'2026-12-15T10:40:23Z',stop:'2026-12-15T11:00:55Z',
+        offsets:[-923_000],energy:'0.293000'},
+      {name:'dec15-remote',opening:'428',last:'450.6',closing:'458',start:'2026-12-15T12:17:12Z',stop:'2026-12-15T12:19:52Z',
+        offsets:[-27_000],energy:'0.030000'},
+      {name:'synthetic-458',opening:'458',last:'458.1',closing:'458',start:'2026-12-16T11:19:08Z',stop:'2026-12-16T11:19:49Z',
+        offsets:[-33_000,27_000,3_984_000],energy:'0.000000'},
+    ];
+    for(const sample of integerStops){
+      const endedAt=new Date(sample.stop);
+      const startedAt=new Date(sample.start);
+      const sessionId=randomUUID();
+      const protocolTransactionId=`whole-wh-${sample.name}`;
+      await owner.query(`INSERT INTO charging_sessions(
+        id,organization_id,user_id,station_id,charging_device_id,evse_id,connector_id,
+        authorization_id,status,start_source,protocol_transaction_id,started_at,start_meter_wh)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8,'STOP_REQUESTED','APP',$9,$10,$11)`,
+      [sessionId,ids.org,ids.user,ids.station,ids.device,gapEvse,gapConnector,gapAuth,
+        protocolTransactionId,startedAt,sample.opening]);
+      await owner.query(`INSERT INTO session_tariff_snapshots(
+        id,organization_id,charging_session_id,currency,snapshot,calculated_at)
+        VALUES($1,$2,$3,'INR',$4::jsonb,now())`,
+      [randomUUID(),ids.org,sessionId,JSON.stringify(approvedSnapshot)]);
+      const hardwarePort={...port,evseId:gapEvse,connectorId:gapConnector};
+      for(const offset of sample.offsets){
+        await store.ingest({eventKey:`${protocolTransactionId}:meter:${offset}`,
+          source:'OCPP_1_6J',type:'METER_READING',port:hardwarePort,sessionId,protocolTransactionId,
+          occurredAt:new Date(endedAt.getTime()+offset),meterWh:sample.last});
+      }
+      const terminal={eventKey:`${protocolTransactionId}:stop`,source:'OCPP_1_6J',
+        type:'TRANSACTION_ENDED',port:hardwarePort,sessionId,protocolTransactionId,
+        occurredAt:endedAt,meterWh:sample.closing,integerMeterStop16:true} as const;
+      await store.ingest(terminal);
+      await store.ingest(terminal);
+      const {rows:[row]}=await owner.query(`SELECT status,end_meter_wh::text AS closing,
+        energy_kwh::text AS energy,stopped_at FROM charging_sessions WHERE id=$1`,[sessionId]);
+      assert.deepEqual(row,{status:'COMPLETED',closing:Number(sample.closing).toFixed(6),
+        energy:sample.energy,stopped_at:endedAt});
+      const invoice=await accrual.accrue(sessionId);
+      assert.equal(invoice.amount,new Prisma.Decimal(sample.energy).times(7).toFixed(6));
+      assert.deepEqual(await accrual.accrue(sessionId),invoice);
+      assert.equal((await owner.query(`SELECT count(*)::int AS n FROM invoices WHERE charging_session_id=$1`,
+        [sessionId])).rows[0].n,1);
+      assert.equal((await owner.query(`SELECT count(*)::int AS n FROM wallet_transactions WHERE charging_session_id=$1`,
+        [sessionId])).rows[0].n,0);
+    }
+    console.log('PASS historical whole-Wh billing, buffered zero-energy fixture and idempotent invoices');
+
   } finally {
     await prisma.onApplicationShutdown();
   }
