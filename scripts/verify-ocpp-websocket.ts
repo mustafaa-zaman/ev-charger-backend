@@ -1068,10 +1068,74 @@ try {
       [olderCommands[0]])).rows[0].status,'PENDING');
     await owner.query("UPDATE charger_commands SET status='REJECTED' WHERE id=$1",[olderCommands[0]]);
     await owner.query("UPDATE reservations SET status='EXPIRED' WHERE id=$1",[futureBooking]);
+    async function stopAndReplay16(){
+      const txId=Number(protocolTransactionId);
+      const measuredAt=new Date();
+      assert.equal((await exchange(dynamic,[2,'stop-fractional-sample','MeterValues',{
+        connectorId:2,transactionId:txId,meterValue:[{timestamp:measuredAt.toISOString(),
+          sampledValue:[{value:'1499.1',unit:'Wh'}]}],
+      }]))[0],3);
+      const stopPayload={transactionId:txId,meterStop:1500,timestamp:stamp(100),reason:'Remote'};
+      const badStops=[
+        {id:'lower-integer-stop',body:{...stopPayload,meterStop:1499,idTag:'fixture-private-tag'},
+          reason:'METER_REGISTER_DECREASED'},
+        {id:'out-of-order-stop',body:{...stopPayload,
+          timestamp:new Date(measuredAt.getTime()-1).toISOString()},reason:'METER_TIMESTAMP_OUT_OF_ORDER'},
+      ];
+      for(const {id,body,reason} of badStops){
+        assert.equal((await exchange(dynamic,[2,id,'StopTransaction',body]))[2],'PropertyConstraintViolation');
+        const {rows:[audit]}=await owner.query(`SELECT processing_status,payload->'response'->>'diagnosticReason' reason,
+          payload->'frame'->>'idTag' idtag FROM charger_events WHERE charging_device_id=$1 AND message_id=$2`,
+        [registered.id,id]);
+        assert.deepEqual(audit,{processing_status:'REJECTED',reason,
+          idtag:'idTag' in body?'[REDACTED]':null});
+      }
+      const store=app.get(ChargingEvidenceStore);
+      const ingest=store.ingest;
+      const frame=[2,'fresh-physical-stop-16','StopTransaction',stopPayload];
+      store.ingest=async function(evidence){
+        assert.equal(evidence.sessionId,started.sessionId);
+        throw new Error('Synthetic transient failure before evidence commit');
+      };
+      try{
+        assert.equal((await exchange(dynamic,frame))[2],'InternalError');
+        assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
+          [started.sessionId])).rows[0].status,'STOP_REQUESTED');
+        assert.equal((await exchange(dynamic,[2,frame[1],frame[2],{...stopPayload,meterStop:1501}]))[2],
+          'ProtocolError');
+      }finally{
+        store.ingest=ingest;
+      }
+      store.ingest=async function(evidence){
+        await ingest.call(this,evidence);
+        throw new Error('Synthetic transient failure after evidence commit');
+      };
+      try{
+        assert.equal((await exchange(dynamic,frame))[2],'InternalError');
+        assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
+          [started.sessionId])).rows[0].status,'COMPLETED');
+      }finally{
+        store.ingest=ingest;
+      }
+      // Once the physical session is complete, suspension no longer grants
+      // recovery admission. Restore the fixture's normal admission to replay.
+      await app.get(AdminActionsService).organizationStatus(adminId,organization,'ACTIVE');
+      const accepted=await exchange(dynamic,frame);
+      assert.equal(accepted[0],3);
+      assert.deepEqual(await exchange(dynamic,frame),accepted);
+      assert.equal((await owner.query(`SELECT count(*)::int AS n FROM charging_session_events
+        WHERE charging_session_id=$1 AND event_type='TRANSACTION_ENDED'`,[started.sessionId])).rows[0].n,1);
+      const {ChargingInvoiceAccrualService}=await import('../dist/modules/charging/charging-invoice-accrual.service.js');
+      const accrual=app.get(ChargingInvoiceAccrualService);
+      const invoice=await accrual.accrue(started.sessionId);
+      assert.deepEqual(await accrual.accrue(started.sessionId),invoice);
+      assert.equal((await owner.query('SELECT count(*)::int AS n FROM invoices WHERE charging_session_id=$1',
+        [started.sessionId])).rows[0].n,1);
+      console.log('PASS 1.6J stop boundary diagnostics, original CALL replay and one invoice');
+      return accepted;
+    }
     const ended=version==='1.6J'
-      ? await exchange(dynamic,[2,'fresh-physical-stop-16','StopTransaction',{
-        transactionId:Number(protocolTransactionId),meterStop:1500,
-        timestamp:new Date().toISOString(),reason:'Remote'}])
+      ? await stopAndReplay16()
       : await exchange(dynamic,[2,'fresh-physical-stop-201','TransactionEvent',{
         eventType:'Ended',timestamp:new Date().toISOString(),triggerReason:'RemoteStop',
         seqNo:3,transactionInfo:{transactionId,stoppedReason:'Remote'},
@@ -1081,7 +1145,7 @@ try {
     assert.equal(ended[0],3);
     assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
       [started.sessionId])).rows[0].status,'COMPLETED');
-    await app.get(AdminActionsService).organizationStatus(adminId,organization,'ACTIVE');
+    if(version==='2.0.1')await app.get(AdminActionsService).organizationStatus(adminId,organization,'ACTIVE');
     if(version==='1.6J'){
       const beforeLate=(await owner.query(`SELECT count(*)::int AS n FROM meter_values
         WHERE charging_session_id=$1`,[started.sessionId])).rows[0].n;

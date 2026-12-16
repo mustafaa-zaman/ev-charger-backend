@@ -22,6 +22,27 @@ export function diagnosticCode(value: unknown): string {
     ? value : 'INVALID_CODE';
 }
 
+/** Record the meter boundary without copying idTag or embedded meter payloads. */
+export function diagnosticStopBoundary(payload: unknown) {
+  const input=payload as {transactionId?:unknown;meterStop?:unknown;timestamp?:unknown;
+    transactionData?:unknown}|null;
+  const timestamp=input?.timestamp;
+  const time=typeof timestamp==='string'&&timestamp.length<=64?Date.parse(timestamp):NaN;
+  return {
+    transactionId:Number.isSafeInteger(input?.transactionId)?input?.transactionId:undefined,
+    meterStop:typeof input?.meterStop==='number'&&Number.isFinite(input.meterStop)?input.meterStop:undefined,
+    stopTimestamp:Number.isFinite(time)?new Date(time).toISOString():undefined,
+    embeddedMeterBatches:Array.isArray(input?.transactionData)?input.transactionData.length:undefined,
+  };
+}
+
+/** Prisma and PostgreSQL error codes are safe to record. Their messages are not. */
+export function diagnosticDatabaseCodes(error: unknown) {
+  const value=error as {code?:unknown;meta?:{code?:unknown}}|null;
+  const code=(input:unknown)=>typeof input==='string'&&/^[0-9A-Z]{5}$/.test(input)?input:undefined;
+  return {databaseCode:code(value?.code),databaseCauseCode:code(value?.meta?.code)};
+}
+
 export function diagnosticPort(payload: unknown): {
   evseNumericId?:number;connectorNumber?:number
 } {

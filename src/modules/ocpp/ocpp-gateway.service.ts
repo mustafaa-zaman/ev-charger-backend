@@ -2,7 +2,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { OcppCommandNotSentError, OcppCommandPreconditionError, OcppCommandRouter,
   type OcppCommandTrace } from './ocpp-command-router.js';
 import { diagnosticAction, diagnosticCode, diagnosticId, diagnosticPort,
-  diagnosticUntrustedIdentity } from './ocpp-diagnostics.js';
+  diagnosticDatabaseCodes, diagnosticStopBoundary, diagnosticUntrustedIdentity } from './ocpp-diagnostics.js';
 import type { Server as HttpServer, IncomingMessage } from 'node:http';
 import type { Duplex } from 'node:stream';
 import type { TLSSocket } from 'node:tls';
@@ -29,6 +29,7 @@ import { OcppInventoryCollection } from './ocpp-inventory-collection.js';
 import { OcppOperatorService } from './ocpp-operator.service.js';
 import { StaleOcppConnectionError } from './device-lifecycle-lock.js';
 import { DatabaseCapacityError, withDatabaseWorkload } from '../../database/database-admission.js';
+import { UnmatchedChargingEvidenceError } from '../charging/charging-evidence.store.js';
 type UpgradeRequest = IncomingMessage & { ocppProtocol?: string };
 const MAX_FRAME_BYTES = 64 * 1024;
 const MAX_QUEUED_INBOUND_FRAMES = 32;
@@ -344,7 +345,7 @@ export class OcppGatewayService implements OnModuleDestroy {
       }
     }, 15_000);
     idleCheck.unref();
-    const seen = new Map<string, { fingerprint: string; response: string }>();
+    const seen = new Map<string, { fingerprint: string; response?: string }>();
     let connectionReady = false;
     const connectWrite = withDatabaseWorkload('lease', () => this.leases.acquire(identity.id).then(async (owned) => {
       if (owned === null) {
@@ -473,17 +474,19 @@ export class OcppGatewayService implements OnModuleDestroy {
         }
         const fingerprint = createHash('sha256').update(raw).digest('hex');
         const prior = seen.get(frame.messageId);
-        if (prior) {
-          if(prior.fingerprint!==fingerprint)this.logger.warn({
-            message:'OCPP message ID reused with different payload',...charger,
+        if (prior && prior.fingerprint!==fingerprint) {
+          this.logger.warn({message:'OCPP message ID reused with different payload',...charger,
             ocppMessageId:diagnosticId(frame.messageId),errorCode:'MESSAGE_ID_REUSED'});
-          if(booted && prior.fingerprint===fingerprint && prior.response.startsWith('[3,'))
-            await noteProtocolActivity(epoch);
-          this.send(ws, prior.fingerprint === fingerprint ? prior.response :
-            JSON.stringify([4, frame.messageId, 'ProtocolError', 'Message ID reused', {}]));
+          this.send(ws,JSON.stringify([4, frame.messageId, 'ProtocolError', 'Message ID reused', {}]));
+          return;
+        }
+        if (prior?.response!==undefined) {
+          if(booted && prior.response.startsWith('[3,'))await noteProtocolActivity(epoch);
+          this.send(ws,prior.response);
           return;
         }
         let response: string;
+        let retryableStop=false;
         let resuming = false;
         try {
           if (frame.action === 'BootNotification') canResume = false;
@@ -704,7 +707,8 @@ export class OcppGatewayService implements OnModuleDestroy {
               registered ? 'Action is not supported' : 'BootNotification required', {}]);
           }
         } catch (error) {
-          if (error instanceof DatabaseCapacityError) {
+          const stop16=identity.version==='1.6J'&&frame.action==='StopTransaction';
+          if (error instanceof DatabaseCapacityError && !stop16) {
             // A transient admission failure is never a durable replay outcome.
             this.send(ws, JSON.stringify([4, frame.messageId, 'InternalError', 'Database busy', {}]));
             return;
@@ -713,15 +717,22 @@ export class OcppGatewayService implements OnModuleDestroy {
             ws.close(1012,'Charger lease lost');
             return;
           }
+          const stopEvidenceError=stop16&&error instanceof UnmatchedChargingEvidenceError?error:undefined;
+          const diagnosticReason=stopEvidenceError?
+            stopEvidenceError.reasonCode??'CHARGING_EVIDENCE_UNMATCHED':
+            error instanceof UnmatchedTransactionEvidenceError?'TRANSACTION_EVIDENCE_UNMATCHED':
+            error instanceof InvalidMeterEvidenceError?'INVALID_METER_EVIDENCE':
+            error instanceof OcppLifecycleRejectedError?'LIFECYCLE_REJECTED':undefined;
           const code = error instanceof OcppPayloadError ?
             (identity.version === '1.6J' ? 'FormationViolation' : 'FormatViolation') :
             error instanceof OcppUnsupportedActionError ? 'NotImplemented' :
               error instanceof InvalidStatusEvidenceError || error instanceof InvalidMeterEvidenceError ||
                 error instanceof UnmatchedTransactionEvidenceError ||
                 error instanceof OcppLifecycleRejectedError ||
-                error instanceof Ocpp201SequenceRejectedError ? 'PropertyConstraintViolation' : 'InternalError';
+                error instanceof Ocpp201SequenceRejectedError || stopEvidenceError ?
+                  'PropertyConstraintViolation' : 'InternalError';
           if(!(error instanceof LateStartReconciliationError) &&
-              (error instanceof InvalidMeterEvidenceError ||
+              (stopEvidenceError || error instanceof InvalidMeterEvidenceError ||
               error instanceof UnmatchedTransactionEvidenceError &&
                 frame.action==='MeterValues' ||
               error instanceof OcppLifecycleRejectedError) &&
@@ -731,10 +742,7 @@ export class OcppGatewayService implements OnModuleDestroy {
               await this.devices.recordTransaction(identity,frame.action,frame.messageId,
                 frame.payload,false,{callError:{code,
                   description:'Request could not be processed'},
-                  diagnosticReason:error instanceof UnmatchedTransactionEvidenceError?
-                    'TRANSACTION_EVIDENCE_UNMATCHED':
-                    error instanceof InvalidMeterEvidenceError?
-                      'INVALID_METER_EVIDENCE':'LIFECYCLE_REJECTED'},'REJECTED');
+                  diagnosticReason},'REJECTED');
             }catch(auditError){
               if(auditError instanceof StaleOcppConnectionError){
                 ws.close(1012,'Charger lease lost');
@@ -753,19 +761,23 @@ export class OcppGatewayService implements OnModuleDestroy {
               error.message!=='Invalid status timestamp'?{
                 diagnosticReason:'EVSE_CONNECTOR_UNMAPPED',
                 ...diagnosticPort(frame.payload)}:{}),
-            ...(error instanceof UnmatchedTransactionEvidenceError?{
-              diagnosticReason:'TRANSACTION_EVIDENCE_UNMATCHED'}:{}),
+            ...(stop16?{...diagnosticStopBoundary(frame.payload),...diagnosticDatabaseCodes(error),
+              diagnosticReason}:error instanceof UnmatchedTransactionEvidenceError?{diagnosticReason}:{}),
             errorType:error instanceof Error?error.name:'UnknownError'};
           if(code==='InternalError')this.logger.error(detail);
           else this.logger.warn(detail);
-          response = JSON.stringify([4, frame.messageId, code, 'Request could not be processed', {}]);
+          response = JSON.stringify([4, frame.messageId, code,
+            error instanceof DatabaseCapacityError?'Database busy':'Request could not be processed', {}]);
+          retryableStop=stop16&&code==='InternalError';
           if (code === 'InternalError' && ['SecurityEventNotification', 'NotifyEvent', 'NotifyReport'].includes(frame.action)) {
             // The station may replay an unconfirmed event after storage recovers.
             this.send(ws, response);
             return;
           }
         }
-        seen.set(frame.messageId, { fingerprint, response });
+        // A transient StopTransaction failure must allow the exact original CALL
+        // to retry on this socket. Still reject a different body under the same ID.
+        seen.set(frame.messageId, retryableStop?{fingerprint}:{fingerprint,response});
         if (seen.size > 1_000) seen.delete(seen.keys().next().value!);
         if((booted || resuming) && response.startsWith('[3,'))
           await noteProtocolActivity(epoch,frame.action==='Heartbeat');

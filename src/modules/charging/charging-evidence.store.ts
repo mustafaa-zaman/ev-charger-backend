@@ -8,7 +8,12 @@ import { fenceOcppEvidence, lockDeviceLifecycle } from '../ocpp/device-lifecycle
 import { completeScheduledControls } from '../ocpp/ocpp-scheduled-control.js';
 import type { VerifiedTelemetrySample } from '../ocpp/transaction-evidence.js';
 
-export class UnmatchedChargingEvidenceError extends Error {}
+export class UnmatchedChargingEvidenceError extends Error {
+  constructor(message:string,readonly reasonCode?:
+    'METER_REGISTER_DECREASED'|'METER_TIMESTAMP_OUT_OF_ORDER'|'STOP_BEFORE_START') {
+    super(message);
+  }
+}
 
 // Internal hardware evidence persistence. Must be called only from a trusted,
 // authenticated OCPP adapter or the explicitly selected synthetic simulator.
@@ -121,11 +126,12 @@ export class ChargingEvidenceStore {
         select: { measured_at: true, value: true },
         orderBy: [{ measured_at: 'desc' }, { id: 'desc' }],
       });
-      if (meter !== undefined && (meter.lt(0) ||
-          (prev && (meter.lt(prev.value) ||
-            (evidence.meterMeasuredAt ?? evidence.occurredAt) < prev.measured_at)) ||
-          (session.start_meter_wh && meter.lt(session.start_meter_wh)))) {
-        throw new UnmatchedChargingEvidenceError('Stale or decreasing energy reading');
+      if (meter !== undefined) {
+        if (prev && (evidence.meterMeasuredAt ?? evidence.occurredAt) < prev.measured_at)
+          throw new UnmatchedChargingEvidenceError('Stale energy reading','METER_TIMESTAMP_OUT_OF_ORDER');
+        if (meter.lt(0) || (prev && meter.lt(prev.value)) ||
+            (session.start_meter_wh && meter.lt(session.start_meter_wh)))
+          throw new UnmatchedChargingEvidenceError('Decreasing energy reading','METER_REGISTER_DECREASED');
       }
       // A valid OCPP transaction end does not necessarily contain a meter.
       // Physically complete the session but keep its billing evidence NULL
@@ -154,7 +160,8 @@ export class ChargingEvidenceStore {
         }
         if (session.started_at) {
           const duration = evidence.occurredAt.getTime() - session.started_at.getTime();
-          if (duration < 0) throw new UnmatchedChargingEvidenceError('End predates start');
+          if (duration < 0)
+            throw new UnmatchedChargingEvidenceError('End predates start','STOP_BEFORE_START');
           updates.duration_seconds = BigInt(Math.floor(duration / 1000));
         }
       } else if (evidence.type === 'PHYSICAL_FAILURE' && evidence.physicalOutcomeConfirmed) {
