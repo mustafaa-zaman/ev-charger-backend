@@ -8,6 +8,16 @@ import { boundarySampleWithinEvent, MAX_METER_CLOCK_SKEW_MS, type PhysicalMeterS
   type VerifiedTelemetrySample } from './transaction-evidence.js';
 
 export class UnmatchedTransactionEvidenceError extends Error {}
+const invalidTokenResponse = {idTokenInfo:{status:'Invalid'}} as const;
+
+type Unmatched201Outcome = boolean|'INVALID_TOKEN';
+
+function unmatched201Outcome(row:{processing_status:string;payload:unknown}):Unmatched201Outcome {
+  if(row.processing_status==='PENDING')return true;
+  const stored=row.payload as {response?:{idTokenInfo?:{status?:string}}};
+  return row.processing_status==='REJECTED'&&stored.response?.idTokenInfo?.status==='Invalid'
+    ?'INVALID_TOKEN':false;
+}
 
 export interface MeterEvidenceBatch {
   protocolTransactionId: string;
@@ -59,9 +69,10 @@ export class OcppTransactionRepository {
   }
 
   /** Persist authenticated but unowned 2.0.1 evidence until Started establishes
-   * the pre-authorized session. A wrong port on an existing transaction is not staged. */
+   * the session. An unknown cached token on a meterless pre-session update
+   * gets an explicit refusal. A wrong port on an existing transaction fails. */
   async stageUnmatched201(identity:ChargerIdentity,messageId:string,raw:unknown,
-    transactionId:string):Promise<boolean>{
+    transactionId:string):Promise<Unmatched201Outcome>{
     const seqNo=(raw as {seqNo?:unknown})?.seqNo;
     if(!Number.isSafeInteger(seqNo) || (seqNo as number)<0)
       throw new UnmatchedTransactionEvidenceError('Invalid pending sequence');
@@ -74,7 +85,9 @@ export class OcppTransactionRepository {
       if(owned)return false;
       await tx.$queryRaw`SELECT 1 FROM (SELECT pg_advisory_xact_lock(
         hashtextextended(${identity.organizationId+':'+identity.id+':pending201:'+transactionId+':'+seqNo},0))) AS locked`;
-      const audit=sanitizedOcppAudit(raw,identity.id) as {fingerprint:string;canonicalFingerprint:string};
+      const audit=sanitizedOcppAudit(raw,identity.id) as {
+        fingerprint:string;canonicalFingerprint:string;credential?:{tokenHash:string};
+      };
       const sequenceRows=await tx.chargerEvent.findMany({where:{
         organization_id:identity.organizationId,charging_device_id:identity.id,
         action:'TransactionEvent',direction:'IN',
@@ -88,7 +101,7 @@ export class OcppTransactionRepository {
         if(previous.canonicalFingerprint!==audit.canonicalFingerprint &&
             previous.fingerprint!==audit.fingerprint)
           throw new UnmatchedTransactionEvidenceError('Pending sequence payload conflict');
-        return sequenceRows[0]!.processing_status==='PENDING';
+        return unmatched201Outcome(sequenceRows[0]!);
       }
       const prior=await tx.chargerEvent.findFirst({where:{
         organization_id:identity.organizationId,charging_device_id:identity.id,
@@ -99,15 +112,32 @@ export class OcppTransactionRepository {
         if(original.canonicalFingerprint!==audit.canonicalFingerprint &&
             original.fingerprint!==audit.fingerprint)
           throw new UnmatchedTransactionEvidenceError('Pending event replay conflict');
-        return prior.processing_status==='PENDING';
+        return unmatched201Outcome(prior);
       }
+      const frame=raw as {eventType?:string;triggerReason?:string;meterValue?:unknown[];
+        transactionInfo?:{chargingState?:string}};
+      const chargingState=frame.transactionInfo?.chargingState;
+      const tokenHash=audit.credential?.tokenHash;
+      const preSessionAuthorization=tokenHash&&frame.eventType==='Updated'&&
+        frame.triggerReason==='Authorized'&&!frame.meterValue?.length&&
+        (chargingState===undefined||chargingState==='EVConnected');
+      // A known token on this charger could belong to evidence that arrived
+      // out of order. Keep that evidence pending until its physical match.
+      const candidate=preSessionAuthorization&&await tx.chargingAuthorization.findFirst({where:{
+        charging_device_id:identity.id,organization_id:identity.organizationId,
+        charging_token:{token_uid_hash:tokenHash},
+      },select:{id:true}});
+      const invalidToken=!!preSessionAuthorization&&!candidate;
       await tx.chargerEvent.create({data:{
         organization_id:identity.organizationId,charging_device_id:identity.id,
         protocol_version:identity.version,action:'TransactionEvent',message_id:messageId,
-        direction:'IN',payload:audit,received_at:new Date(),processing_status:'PENDING',
-        error:'WAITING_FOR_VERIFIED_STARTED',
+        direction:'IN',received_at:new Date(),
+        payload:invalidToken?{...audit,response:invalidTokenResponse}:audit,
+        processing_status:invalidToken?'REJECTED':'PENDING',
+        ...(invalidToken?{processed_at:new Date()}:{}),
+        error:invalidToken?'INVALID_CACHED_TOKEN':'WAITING_FOR_VERIFIED_STARTED',
       }});
-      return true;
+      return invalidToken?'INVALID_TOKEN':true;
     });
   }
 

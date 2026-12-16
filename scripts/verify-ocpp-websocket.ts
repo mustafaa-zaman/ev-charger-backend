@@ -2511,6 +2511,36 @@ try {
   assert.deepEqual((await exchange(v201,[2,'authorize-good-201','Authorize',{
     idToken:{idToken:authorizedToken,type:'Central'},
   }]))[2],{idTokenInfo:{status:'Accepted'}});
+  const cacheToken=`unknown-cache-${fixture}`;
+  const cachedAuthorization={
+    eventType:'Updated',timestamp:new Date().toISOString(),triggerReason:'Authorized',seqNo:0,
+    transactionInfo:{transactionId:'fixture-cached-invalid',chargingState:'EVConnected'},
+    evse:{id:3,connectorId:1},idToken:{idToken:cacheToken,type:'ISO14443'},
+  };
+  for(const messageId of ['oca-cache-invalid','oca-cache-invalid-replay']){
+    assert.deepEqual(await exchange(v201,[2,messageId,'TransactionEvent',cachedAuthorization]),
+      [3,messageId,{idTokenInfo:{status:'Invalid'}}]);
+  }
+  const cacheAudit=await owner.query(`SELECT payload,processing_status,error FROM charger_events
+    WHERE charging_device_id=$1 AND action='TransactionEvent'
+    AND payload #>> '{frame,transactionInfo,transactionId}'='fixture-cached-invalid'`,[device201]);
+  assert.equal(cacheAudit.rowCount,1);
+  assert.equal(cacheAudit.rows[0].processing_status,'REJECTED');
+  assert.equal(cacheAudit.rows[0].error,'INVALID_CACHED_TOKEN');
+  assert.doesNotMatch(JSON.stringify(cacheAudit.rows[0].payload),new RegExp(cacheToken));
+  const knownCachedAuthorization={...cachedAuthorization,
+    transactionInfo:{...cachedAuthorization.transactionInfo,transactionId:'fixture-cached-known'},
+    idToken:{idToken:extra201Tokens[0]!,type:'Central'}};
+  assert.deepEqual(await exchange(v201,[2,'fixture-cache-known','TransactionEvent',knownCachedAuthorization]),
+    [3,'fixture-cache-known',{}]);
+  assert.equal((await owner.query(`SELECT processing_status FROM charger_events
+    WHERE charging_device_id=$1 AND message_id='fixture-cache-known'`,[device201])).rows[0].processing_status,'PENDING');
+  assert.equal((await owner.query(`SELECT status FROM charging_sessions WHERE id=$1`,
+    [extra201Sessions[0]])).rows[0].status,'START_REQUESTED');
+  assert.equal((await owner.query(`SELECT count(*)::int AS count FROM charging_sessions
+    WHERE charging_device_id=$1 AND protocol_transaction_id IN ('fixture-cached-invalid','fixture-cached-known')`,
+    [device201])).rows[0].count,0);
+  console.log('PASS TC_C_20_CSMS rejects and safely replays an unknown cached token before a session');
   for(const index of [1,5]){
     assert.deepEqual((await exchange(v201,[2,`authorize-evse-${index+3}-201`,'Authorize',{
       idToken:{idToken:extra201Tokens[index]!,type:'Central'},

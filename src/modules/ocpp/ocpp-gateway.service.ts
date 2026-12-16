@@ -664,10 +664,11 @@ export class OcppGatewayService implements OnModuleDestroy {
               } catch(error) {
                 if(evidence.eventType==='Started' ||
                     !(error instanceof UnmatchedTransactionEvidenceError ||
-                      error instanceof OcppLifecycleRejectedError) ||
-                    !await this.transactions.stageUnmatched201(identity,frame.messageId,
-                      frame.payload,evidence.transactionId))throw error;
-                transactionResponse={};
+                      error instanceof OcppLifecycleRejectedError))throw error;
+                const unmatched=await this.transactions.stageUnmatched201(identity,frame.messageId,
+                  frame.payload,evidence.transactionId);
+                if(!unmatched)throw error;
+                transactionResponse=unmatched==='INVALID_TOKEN'?{idTokenInfo:{status:'Invalid'}}:{};
               }
               await this.sequences.record(identity.id,evidence.transactionId,
                 evidence.sequenceNumber,frame.payload,epoch);
