@@ -34,7 +34,10 @@ type Prepared={ action:string; encryptedWire:EncryptionEnvelope; fingerprint:str
   requestId:number; credentialId?:string; oldCredentialId?:string; operatorReconciled?:boolean;
   canSchedule?:boolean; controlPort?:number; controlConnector?:number; scheduledControl?:boolean;
   activeImmediateReset?:boolean; observeTransaction?:boolean; firmwareScheduledAt?:string;
-  stopRecoverySessionId?:string; stopRecoveryPort?:number|null };
+  stopRecoverySessionId?:string; stopRecoveryPort?:number|null;
+  diagnosticProbe?:{operationId:string;expiresAt:string};
+  diagnosticProbeEpoch?:string;
+  diagnosticDestination?:{digest:string;expiresAt:string|null} };
 type Result={status:string;result?:Prisma.InputJsonValue};
 type OperatorRow=Prisma.ChargerCommandGetPayload<object>;
 const observation=z.strictObject({observedAt:z.iso.datetime({offset:true}),
@@ -47,6 +50,21 @@ const safeStatus=(value:unknown)=>typeof value==='string'&&/^[A-Za-z]{1,40}$/.te
 const safeValue=(input:unknown)=>typeof input==='string'&&/^(?:\d{1,6}|(?:Energy\.Active\.Import\.Register|Power\.Active\.Import|Voltage|Current\.Import|SoC)(?:,(?:Energy\.Active\.Import\.Register|Power\.Active\.Import|Voltage|Current\.Import|SoC))*)$/.test(input)
   ?input:undefined;
 const safeBoolean=(input:unknown)=>input==='true'||input==='false'?input:undefined;
+const fileTransferProtocols=(input:unknown)=>typeof input==='string'&&
+  /^(?:FTP|FTPS|HTTP|HTTPS)(?:\s*,\s*(?:FTP|FTPS|HTTP|HTTPS))*$/.test(input)
+  ?input.split(',').map(x=>x.trim()).join(','):undefined;
+
+function signedNeonExpiry(location:string):string|null {
+  const url=new URL(location);
+  const query=url.searchParams, signed=query.get('X-Amz-Date')??'';
+  const match=/^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/.exec(signed);
+  const ttl=query.get('X-Amz-Expires')??'';
+  if(!/\.storage\.[a-z0-9.-]+\.neon\.tech$/.test(url.hostname)||
+    query.get('X-Amz-Algorithm')!=='AWS4-HMAC-SHA256'||!match||!/^\d{1,6}$/.test(ttl)||
+    +ttl<1||+ttl>604800||!/^[a-f0-9]{64}$/.test(query.get('X-Amz-Signature')??''))return null;
+  const at=Date.parse(`${match[1]}-${match[2]}-${match[3]}T${match[4]}:${match[5]}:${match[6]}Z`);
+  return Number.isFinite(at)?new Date(at+1000*+ttl).toISOString():null;
+}
 
 function publicCertificateHash(value:unknown){
   const h=value as {hashAlgorithm?:string;issuerNameHash?:string;issuerKeyHash?:string;serialNumber?:string};
@@ -106,10 +124,25 @@ export class OcppOperatorService {
         throw new ApiException('OCPP_RESET_CAPABILITY_REQUIRED','Active Immediate Reset requires a verified charger capability',409);
       const canSchedule=reset&&version==='2.0.1'&&(reset.mode==='OnIdle'||activeImmediateReset)
         ||kind==='AVAILABILITY'&&parseOperatorInput(kind,input).state==='Inoperative';
-      const observeTransaction=kind==='TRIGGER'&&version==='2.0.1'&&
-        parseOperatorInput(kind,input).message==='TransactionEvent';
+      const trigger=kind==='TRIGGER'?parseOperatorInput(kind,input):undefined;
+      const observeTransaction=version==='2.0.1'&&trigger?.message==='TransactionEvent';
       const requestId=randomInt(1,2_147_483_648);
       const prepared=operatorRequest(kind,version,deviceId,input,requestId);
+      let diagnosticProbe:Prepared['diagnosticProbe'];
+      if(trigger?.diagnosticOperationId&&trigger.destinationId){
+        const previous=await this.openDiagnostic(tx,deviceId,trigger.diagnosticOperationId);
+        const artifact=approvedOperatorArtifact(deviceId,trigger.destinationId);
+        if(!previous||!artifact.location)throw this.diagnosticObservationUnavailable();
+        const data=previous.command_payload as Prepared;
+        const digest=this.destinationDigest(artifact.location);
+        if(data.fingerprint!==canonicalOcppFingerprint({kind:'DIAGNOSTICS',input:{destinationId:trigger.destinationId}})||
+          (data.diagnosticDestination&&data.diagnosticDestination.digest!==digest))
+          throw this.diagnosticObservationUnavailable();
+        const expiresAt=data.diagnosticDestination
+          ?data.diagnosticDestination.expiresAt:signedNeonExpiry(artifact.location);
+        if(!expiresAt)throw this.diagnosticObservationUnavailable();
+        diagnosticProbe={operationId:previous.id,expiresAt};
+      }
       const recoveryPort=version==='1.6J'?stopObservationPort('OPERATOR_'+kind,prepared.action,prepared.wire):undefined;
       const [recovery]=recoveryPort!==undefined?await tx.$queryRaw<Array<{id:string;started_at:Date}>>`
         SELECT s.id,s.started_at FROM charging_sessions s WHERE s.charging_device_id=${deviceId}::uuid
@@ -118,6 +151,7 @@ export class OcppOperatorService {
       const [earlier]=await tx.$queryRaw<Array<{busy:boolean}>>`
         SELECT EXISTS (SELECT 1 FROM charger_commands c
           WHERE c.charging_device_id=${deviceId}::uuid AND left(c.command_type,9)='OPERATOR_'
+            AND c.id IS DISTINCT FROM ${diagnosticProbe?.operationId??null}::uuid
             AND (c.status IN ('PENDING','SENDING') OR (${operatorRecoveryHold})
               OR (c.command_type IN ('OPERATOR_LOG','OPERATOR_DIAGNOSTICS')
                 AND c.status IN ('ACKNOWLEDGED','UNKNOWN') AND c.sent_at IS NOT NULL AND c.completed_at IS NULL
@@ -142,6 +176,15 @@ export class OcppOperatorService {
         ...(canSchedule?{canSchedule,controlPort:kind==='AVAILABILITY'?parseOperatorInput(kind,input).port:0}:{})};
       if(activeImmediateReset)envelope.activeImmediateReset=true;
       if(observeTransaction)envelope.observeTransaction=true;
+      if(diagnosticProbe)envelope.diagnosticProbe=diagnosticProbe;
+      if(kind==='DIAGNOSTICS'){
+        const artifact=approvedOperatorArtifact(deviceId,parseOperatorInput(kind,input).destinationId);
+        const location=artifact.location!;
+        const expiresAt=artifact.expiresAt??signedNeonExpiry(location);
+        if(expiresAt&&Date.parse(expiresAt)<=+now)
+          throw new ApiException('INVALID_OCPP_OPERATOR_REQUEST','The approved diagnostic directory has expired',400);
+        envelope.diagnosticDestination={digest:this.destinationDigest(location),expiresAt};
+      }
       if(recovery){
         envelope.stopRecoverySessionId=recovery.id;
         envelope.stopRecoveryPort=recoveryPort;
@@ -412,6 +455,60 @@ export class OcppOperatorService {
   private recoveryEvidenceRequired(){return new ApiException('OCPP_OPERATOR_RECOVERY_UNVERIFIED',
     'A verified reconnect and fresh available status are required for recovery',409);}
 
+  private diagnosticObservationUnavailable(){
+    return new ApiException('OCPP_DIAGNOSTIC_RECOVERY_UNVERIFIED',
+      'A matching unresolved diagnostic and verified destination expiry are required',409);
+  }
+
+  private destinationDigest(location:string){
+    return createHash('sha256').update(location).digest('hex');
+  }
+
+  private openDiagnostic(tx:Tx,deviceId:string,operationId:string){
+    return tx.chargerCommand.findFirst({where:{id:operationId,charging_device_id:deviceId,
+      protocol_version:'1.6J',command_type:'OPERATOR_DIAGNOSTICS',status:'ACKNOWLEDGED',
+      sent_at:{not:null},completed_at:null,requested_at:{gt:new Date(Date.now()-86_400_000)}}});
+  }
+
+  private async reconcileDiagnosticIdle(tx:Tx,probe:OperatorRow){
+    const {diagnosticProbe,diagnosticProbeEpoch}=probe.command_payload as Prepared;
+    if(!diagnosticProbe||!diagnosticProbeEpoch||!probe.requested_by_user_id||
+      !probe.sent_at||!probe.expires_at||probe.status!=='ACKNOWLEDGED')return;
+    const connection=this.admission.connection(probe.charging_device_id);
+    if(connection?.epoch.toString()!==diagnosticProbeEpoch)return;
+    try{await fenceOcppEvidence(tx,probe.charging_device_id,connection.epoch);}
+    catch(error){if(error instanceof StaleOcppConnectionError)return;throw error;}
+    const [credential]=await tx.$queryRaw<Array<{valid:boolean}>>`
+      SELECT EXISTS (SELECT 1 FROM charger_credentials k
+        WHERE k.id=${connection.credentialId}::uuid AND k.charging_device_id=${probe.charging_device_id}::uuid
+          AND k.credential_type='BASIC_AUTH' AND k.revoked_at IS NULL
+          AND (k.valid_from IS NULL OR k.valid_from<=clock_timestamp())
+          AND (k.valid_until IS NULL OR k.valid_until>clock_timestamp())) AS valid`;
+    if(!credential?.valid)return;
+    const target=await this.openDiagnostic(tx,probe.charging_device_id,diagnosticProbe.operationId);
+    if(!target||target.organization_id!==probe.organization_id)return;
+    const idle=await tx.chargerEvent.findFirst({where:{charging_device_id:probe.charging_device_id,
+      organization_id:probe.organization_id,action:'OperatorCommandProgress',
+      received_at:{gte:new Date(Math.max(+probe.sent_at,Date.parse(diagnosticProbe.expiresAt))),lte:probe.expires_at},
+      AND:[{payload:{path:['operationId'],equals:target.id}},
+        {payload:{path:['diagnosticProbeId'],equals:probe.id}},
+        {payload:{path:['status'],equals:'Idle'}}]},orderBy:{received_at:'desc'}});
+    if(!idle)return;
+    const later=await tx.chargerEvent.findFirst({where:{charging_device_id:probe.charging_device_id,
+      action:'OperatorCommandProgress',received_at:{gt:idle.received_at},
+      payload:{path:['operationId'],equals:target.id}},select:{id:true}});
+    if(later)return;
+    const at=new Date();
+    const proof={status:'Inconclusive',reason:'EXPIRED_DIAGNOSTIC_DESTINATION_AND_AUTHENTICATED_IDLE',
+      diagnosticProbeId:probe.id,diagnosticStatusEventId:idle.id,destinationExpiredAt:diagnosticProbe.expiresAt};
+    await tx.chargerCommand.update({where:{id:target.id},data:{status:'UNKNOWN',completed_at:at,
+      error_code:'OPERATOR_DIAGNOSTICS_INCONCLUSIVE'}});
+    await this.event(tx,target,'OperatorCommandReconciled',proof);
+    await tx.auditLog.create({data:{actor_user_id:probe.requested_by_user_id,organization_id:target.organization_id,
+      resource_type:'CHARGING_DEVICE',resource_id:target.charging_device_id,
+      action:'ADMIN_OCPP_DIAGNOSTICS_RECONCILED',after_data:{operationId:target.id,...proof},occurred_at:at}});
+  }
+
   private async resolveAlerts(tx:Tx,operationId:string,reason:string){
     const alerts=await tx.$queryRaw<Array<{id:string}>>`
       SELECT a.id FROM outbox_events a WHERE a.aggregate_type='CHARGER_COMMAND'
@@ -472,6 +569,9 @@ export class OcppOperatorService {
         acknowledged_at:!errorCode?now:undefined,
         command_payload:{action:data.action,fingerprint:data.fingerprint,requestId:data.requestId,
           ...(currentData.operatorReconciled?{operatorReconciled:true}:{}),
+          ...(data.diagnosticDestination?{diagnosticDestination:data.diagnosticDestination}:{}),
+          ...(data.diagnosticProbe&&currentData.diagnosticProbeEpoch
+            ?{diagnosticProbe:data.diagnosticProbe,diagnosticProbeEpoch:currentData.diagnosticProbeEpoch}:{}),
           ...(data.firmwareScheduledAt?{firmwareScheduledAt:data.firmwareScheduledAt}:{}),
           ...(scheduled?{scheduledControl:true,controlPort:currentData.controlPort!,
             ...(currentData.activeImmediateReset?{activeImmediateReset:true}:{}),
@@ -480,6 +580,10 @@ export class OcppOperatorService {
         completed_at:current.completed_at??(!errorCode&&(!accepted||(!longRunning.has(row.command_type)&&!scheduled))?now:undefined)}});
       await this.event(tx,row,'OperatorCommandResult',{status:result.status,
         ...(result.result!==undefined?{result:result.result}:{})});
+      if(status==='ACKNOWLEDGED'&&data.diagnosticProbe){
+        const probe=await tx.chargerCommand.findUnique({where:{id:row.id}});
+        if(probe)await this.reconcileDiagnosticIdle(tx,probe);
+      }
       if(status==='UNKNOWN'&&(scheduled||['OPERATOR_ROTATE','OPERATOR_FIRMWARE'].includes(row.command_type)))
         await tx.outboxEvent.create({data:{aggregate_type:'CHARGER_COMMAND',aggregate_id:row.id,
           event_type:'OCPP_COMMAND_RECONCILIATION_REQUIRED',payload:{commandId:row.id,reason:result.status},
@@ -496,6 +600,10 @@ export class OcppOperatorService {
       await lockDeviceLifecycle(tx,d);
       await fenceOcppEvidence(tx,d,epoch);
       const data=row.command_payload as Prepared;
+      if(data.diagnosticDestination?.expiresAt&&Date.parse(data.diagnosticDestination.expiresAt)<=Date.now())return false;
+      if(data.diagnosticProbe&&(!await this.openDiagnostic(tx,d,data.diagnosticProbe.operationId)||
+        row.protocol_version!=='1.6J'||row.command_type!=='OPERATOR_TRIGGER'||data.action!=='TriggerMessage'||
+        wire.requestedMessage!=='DiagnosticsStatusNotification'||wire.connectorId!==undefined))return false;
       if(data.activeImmediateReset&&(wire.type!=='Immediate'||row.protocol_version!=='2.0.1'||
         !await this.immediateResetSupported(tx,d)))
         return false;
@@ -516,10 +624,11 @@ export class OcppOperatorService {
       if(data.oldCredentialId&&data.oldCredentialId!==credentialId)return false;
       const schedule=data.canSchedule&&await tx.chargingSession.findFirst({where:{
         charging_device_id:d,status:'CHARGING'},select:{id:true}});
+      const markers={...(schedule?{scheduledControl:true}:{}),
+        ...(data.diagnosticProbe?{diagnosticProbeEpoch:epoch.toString()}:{})};
       const changed=await tx.$executeRaw`
         UPDATE charger_commands c SET sent_at=clock_timestamp(),updated_at=clock_timestamp(),
-          command_payload=CASE WHEN ${!!schedule} THEN c.command_payload || '{"scheduledControl":true}'::jsonb
-            ELSE c.command_payload END
+          command_payload=c.command_payload || ${JSON.stringify(markers)}::jsonb
         FROM charging_devices d, stations s, organizations o, charger_credentials k
         WHERE c.id=${row.id}::uuid AND c.status='SENDING' AND c.sent_at IS NULL
           AND c.expires_at>clock_timestamp() AND c.charging_device_id=d.id
@@ -596,7 +705,19 @@ export class OcppOperatorService {
       if(await tx.chargerEvent.findFirst({where:{charging_device_id:identity.id,
         action:'OperatorCommandProgress',message_id:messageId,payload:{path:['operationId'],equals:row.id}},
         select:{id:true}}))return;
-      await this.event(tx,row,'OperatorCommandProgress',{status:clean},messageId);
+      // Compare diagnostic progress to the database-stamped socket send on the same clock.
+      const receipt=type==='OPERATOR_DIAGNOSTICS'
+        ?(await tx.$queryRaw<Array<{at:Date}>>`SELECT clock_timestamp() AS at`)[0]!.at:undefined;
+      const probe=type==='OPERATOR_DIAGNOSTICS'&&clean==='Idle'&&identity.connectionEpoch!==undefined
+        ?await tx.chargerCommand.findFirst({where:{charging_device_id:identity.id,
+          organization_id:identity.organizationId,protocol_version:'1.6J',command_type:'OPERATOR_TRIGGER',
+          status:{in:['SENDING','ACKNOWLEDGED']},sent_at:{gte:row.sent_at!},expires_at:{gte:receipt},
+          AND:[{command_payload:{path:['diagnosticProbe','operationId'],equals:row.id}},
+            {command_payload:{path:['diagnosticProbeEpoch'],equals:identity.connectionEpoch.toString()}}]},
+        orderBy:{sent_at:'desc'}}):null;
+      await this.event(tx,row,'OperatorCommandProgress',{status:clean,...(probe?{diagnosticProbeId:probe.id}:{})},messageId,
+        receipt);
+      if(probe)await this.reconcileDiagnosticIdle(tx,probe);
       if(terminalReports.has(clean)){
         const success=['Installed','DownloadedAndInstalled','Uploaded'].includes(clean);
         await tx.chargerCommand.updateMany({where:{id:row.id,completed_at:null,
@@ -612,11 +733,12 @@ export class OcppOperatorService {
     });
   }
 
-  private event(tx:Tx,row:OperatorRow,action:string,payload:Prisma.InputJsonObject,messageId?:string){
+  private event(tx:Tx,row:OperatorRow,action:string,payload:Prisma.InputJsonObject,
+    messageId?:string,receivedAt=new Date()){
     return tx.chargerEvent.create({data:{charging_device_id:row.charging_device_id,
       organization_id:row.organization_id,protocol_version:row.protocol_version,action,
       direction:'IN',message_id:messageId,payload:{operationId:row.id,...payload},
-      received_at:new Date(),processed_at:new Date(),processing_status:'PROCESSED'}});
+      received_at:receivedAt,processed_at:new Date(),processing_status:'PROCESSED'}});
   }
 
   private sanitizedResult(row:OperatorRow,wire:Record<string,unknown>,reply:Record<string,unknown>):Result {
@@ -626,7 +748,8 @@ export class OcppOperatorService {
       if(oldKeys){
         const entries=reply.configurationKey as Array<{key:string;value?:string;readonly:boolean}>|undefined;
         return {status:'Accepted',result:(entries??[]).filter(x=>oldKeys.includes(x.key)).map(x=>{
-          const value=isLegacyOfflinePolicyVariable(x.key)?safeBoolean(x.value):safeValue(x.value);
+          const value=x.key==='SupportedFileTransferProtocols'?fileTransferProtocols(x.value):
+            isLegacyOfflinePolicyVariable(x.key)?safeBoolean(x.value):safeValue(x.value);
           return {key:x.key,readOnly:x.readonly,...(value===undefined?{}:{value})};
         })};
       }

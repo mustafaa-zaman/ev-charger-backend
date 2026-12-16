@@ -12,8 +12,9 @@ const stationVariable=z.enum(['HeartbeatInterval','ConnectionTimeOut','MeterValu
   'ClockAlignedDataInterval','MeterValuesSampledData','StopTxnSampledData']);
 const offlinePolicyVariable=z.enum(['LocalAuthorizeOffline','LocalPreAuthorize','AllowOfflineTxForUnknownId']);
 const commonReadVariable=z.enum([...stationVariable.options,...offlinePolicyVariable.options]);
-const legacyRetryVariable=z.enum(['TransactionMessageAttempts','TransactionMessageRetryInterval']);
-const readableStationVariable=z.enum([...commonReadVariable.options,...legacyRetryVariable.options]);
+const legacyRecoveryVariable=z.enum(['TransactionMessageAttempts','TransactionMessageRetryInterval',
+  'SupportedFileTransferProtocols']);
+const readableStationVariable=z.enum([...commonReadVariable.options,...legacyRecoveryVariable.options]);
 export const isLegacyOfflinePolicyVariable=(key:string)=>offlinePolicyVariable.safeParse(key).success;
 const certType=z.enum(['CentralSystemRootCertificate','CSMSRootCertificate','ManufacturerRootCertificate','V2GRootCertificate']);
 const hash=z.strictObject({ hashAlgorithm:z.enum(['SHA256','SHA384','SHA512']),
@@ -60,9 +61,14 @@ const requestSchemas={
     .refine(b=>!b.confirmActiveReset||b.mode==='Immediate','Active reset confirmation requires Immediate'),
   UNLOCK:z.strictObject({connectorId:index.min(1),evseId:index.min(1).optional()}),
   TRIGGER:z.strictObject({message:z.enum(['BootNotification','Heartbeat','StatusNotification','MeterValues',
-    'FirmwareStatusNotification','LogStatusNotification','SignChargePointCertificate',
-    'SignChargingStationCertificate','TransactionEvent']),port:index.optional(),connectorId:index.min(1).optional()})
-    .refine(b=>b.connectorId===undefined||!!b.port,'Connector scope requires an EVSE'),
+    'FirmwareStatusNotification','DiagnosticsStatusNotification','LogStatusNotification','SignChargePointCertificate',
+    'SignChargingStationCertificate','TransactionEvent']),port:index.optional(),connectorId:index.min(1).optional(),
+    diagnosticOperationId:z.uuid().optional(),destinationId:id.optional()})
+    .refine(b=>b.connectorId===undefined||!!b.port,'Connector scope requires an EVSE')
+    .refine(b=>b.message==='DiagnosticsStatusNotification'
+      ?!!b.diagnosticOperationId&&!!b.destinationId&&b.port===undefined&&b.connectorId===undefined
+      :b.diagnosticOperationId===undefined&&b.destinationId===undefined,
+    'A diagnostic status observation requires the prior operation and its approved destination'),
   CLEAR_CACHE:z.strictObject({}),
   LOCAL_LIST_VERSION:z.strictObject({}),
   PROFILE_SET:profile,
@@ -86,7 +92,9 @@ export const stopObservationTypes=['OPERATOR_CONFIG_READ','OPERATOR_TRIGGER','OP
 /** Return the connector scope of a standard read-only 1.6J recovery request. */
 export function stopObservationPort(type:string,action:string,wire:Record<string,unknown>):number|null|undefined {
   if(type==='OPERATOR_CONFIG_READ'&&action==='GetConfiguration'&&Array.isArray(wire.key)&&
-      wire.key.length>0&&wire.key.every(key=>legacyRetryVariable.safeParse(key).success))return null;
+      wire.key.length>0&&wire.key.every(key=>legacyRecoveryVariable.safeParse(key).success))return null;
+  if(type==='OPERATOR_TRIGGER'&&action==='TriggerMessage'&&
+    wire.requestedMessage==='DiagnosticsStatusNotification'&&wire.connectorId===undefined)return null;
   if(type==='OPERATOR_TRIGGER'&&action==='TriggerMessage'&&
       (wire.requestedMessage==='MeterValues'||wire.requestedMessage==='StatusNotification')&&
       typeof wire.connectorId==='number'&&Number.isSafeInteger(wire.connectorId)&&wire.connectorId>0)
@@ -128,6 +136,7 @@ function safeHttps(value:string):boolean {
 }
 const artifact=z.strictObject({
   deviceId:z.uuid(),location:z.string().max(512).refine(safeHttps).optional(),
+  expiresAt:date.optional(),
   signingCertificate:z.string().max(5500).optional(),
   signature:z.string().regex(/^[A-Za-z0-9+/]+={0,2}$/).max(800).optional(),
   certificate:z.string().max(5500).optional(),
@@ -198,7 +207,8 @@ export function operatorRequest(kind:OperatorKind, version:OcppVersion, deviceId
     }
     case 'DIAGNOSTICS':{
       const b=parseOperatorInput(kind,input),a=approvedOperatorArtifact(deviceId,b.destinationId);
-      if(!legacy||!a.location)fail('An approved OCPP 1.6 diagnostic upload destination is required');
+      if(!legacy||!a.location||!new URL(a.location).pathname.endsWith('/'))
+        fail('An approved OCPP 1.6 diagnostic upload directory is required');
       return build('GetDiagnostics',{location:a.location});
     }
     case 'CERT_INSTALL':
@@ -224,7 +234,7 @@ export function operatorRequest(kind:OperatorKind, version:OcppVersion, deviceId
       return legacy?build('GetConfiguration',{key:b.keys}):build('GetVariables',{
         getVariableData:b.keys.map(key=>{
           const common=commonReadVariable.safeParse(key);
-          if(!common.success)fail('OCPP 1.6 retry settings are not OCPP 2.0.1 variables');
+          if(!common.success)fail('OCPP 1.6 recovery settings are not OCPP 2.0.1 variables');
           const [c,v]=modelVariables[common.data];return {component:{name:c},variable:{name:v}};
         })});
     }
@@ -252,6 +262,7 @@ export function operatorRequest(kind:OperatorKind, version:OcppVersion, deviceId
     }
     case 'TRIGGER':{
       const b=parseOperatorInput(kind,input);
+      if(!legacy&&b.message==='DiagnosticsStatusNotification')fail('This diagnostic status observation requires OCPP 1.6J');
       if(legacy&&(b.connectorId!==undefined||['SignChargingStationCertificate','TransactionEvent'].includes(b.message)))
         fail('The requested trigger or scope requires OCPP 2.0.1');
       const requestedMessage=!legacy&&b.message==='SignChargePointCertificate'?'SignChargingStationCertificate':b.message;

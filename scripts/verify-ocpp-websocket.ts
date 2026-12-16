@@ -155,6 +155,8 @@ process.env.OCPP_OPERATOR_ARTIFACTS=JSON.stringify(Object.fromEntries(Object.ent
       signingCertificate:b.leaf,signature:b.signature}],
     [`log-${version.replaceAll('.','')}`,{deviceId:b.id,location:'https://logs.example.test/upload?ticket=private-fixture-url'}],
     [`diagnostics-${version.replaceAll('.','')}`,{deviceId:b.id,location:'https://logs.example.test/private-fixture-url/'}],
+    [`expired-diagnostics-${version.replaceAll('.','')}`,{deviceId:b.id,
+      location:'https://logs.example.test/expired-fixture-url/',expiresAt:'2099-01-01T00:00:00Z'}],
     [`cert-${version.replaceAll('.','')}`,{deviceId:b.id,certificateChain:b.leaf+b.root}],
     [`root-${version.replaceAll('.','')}`,{deviceId:b.id,certificate:b.root}],
   ])));
@@ -1128,18 +1130,26 @@ try {
           ['CONFIG_READ',{keys:['TransactionMessageAttempts','TransactionMessageRetryInterval']},'GetConfiguration',
             {configurationKey:[{key:'TransactionMessageAttempts',readonly:false,value:'3'},
               {key:'TransactionMessageRetryInterval',readonly:false,value:'10'}]}],
+          ['CONFIG_READ',{keys:['SupportedFileTransferProtocols']},'GetConfiguration',
+            {configurationKey:[{key:'SupportedFileTransferProtocols',readonly:true,value:'FTPS, HTTPS'}]}],
           ['TRIGGER',{message:'MeterValues',port:2},'TriggerMessage',{status:'Accepted'}],
           ['TRIGGER',{message:'StatusNotification',port:2},'TriggerMessage',{status:'Accepted'}],
         ] as const){
           const job=await operator.enqueue(adminId,registered.id,kind,
-            `recovery-read-${kind}-${'message' in input?input.message:'settings'}`,input);
+            `recovery-read-${kind}-${'message' in input?input.message:input.keys[0]}`,input);
           const outbound=once(dynamic,'message');
           const dispatched=app.get(OcppCommandOutbox).drainLocalPending(1);
           const frame=JSON.parse((await outbound)[0].toString()) as unknown[];
           assert.equal(frame[2],action);
           dynamic.send(JSON.stringify([3,frame[1],reply]));
           assert.equal(await dispatched,1);
-          assert.equal((await operator.status(adminId,registered.id,job.operationId)).status,'ACKNOWLEDGED');
+          const outcome=await operator.status(adminId,registered.id,job.operationId);
+          assert.equal(outcome.status,'ACKNOWLEDGED');
+          if('keys' in input&&input.keys[0]==='SupportedFileTransferProtocols'){
+            assert.deepEqual(frame[3],{key:['SupportedFileTransferProtocols']});
+            assert.ok(outcome.events.some(event=>(event.data as {result?:{value?:string}[]})
+              .result?.[0]?.value==='FTPS,HTTPS'));
+          }
         }
         assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
           [started.sessionId])).rows[0].status,'STOP_REQUESTED');
@@ -2052,6 +2062,39 @@ try {
     assert.ok(logStatus.completedAt);
     assert.equal(JSON.stringify(logStatus).includes('private-fixture-url'),false);
     if(version==='1.6J'){
+      const expiredDestination=`expired-diagnostics-${suffix}`;
+      const expired=await issue('DIAGNOSTICS',{destinationId:expiredDestination},'expired-diagnostics',
+        {fileName:'expired-fixture.log'});
+      const target=expired.queued.operationId;
+      const statusInquiry={message:'DiagnosticsStatusNotification',diagnosticOperationId:target,
+        destinationId:expiredDestination};
+      assert.equal((await exchange(ws,[2,'unsolicited-idle','DiagnosticsStatusNotification',{status:'Idle'}]))[0],3);
+      assert.equal((await ops.status(adminId,unit.id,target)).completedAt,null);
+      await assert.rejects(ops.enqueue(adminId,unit.id,'TRIGGER','wrong-diagnostic-destination',
+        {...statusInquiry,destinationId:`diagnostics-${suffix}`}),{code:'OCPP_DIAGNOSTIC_RECOVERY_UNVERIFIED'});
+      await issue('TRIGGER',statusInquiry,'rejected-diagnostic-observation',{status:'Rejected'},
+        async()=>{await exchange(ws,[2,'rejected-observation-idle','DiagnosticsStatusNotification',{status:'Idle'}]);});
+      assert.equal((await ops.status(adminId,unit.id,target)).completedAt,null);
+      await issue('TRIGGER',statusInquiry,'uploading-diagnostic-observation',{status:'Accepted'},
+        async()=>{await exchange(ws,[2,'active-diagnostic-upload','DiagnosticsStatusNotification',{status:'Uploading'}]);});
+      assert.equal((await ops.status(adminId,unit.id,target)).completedAt,null);
+      await issue('TRIGGER',statusInquiry,'unexpired-diagnostic-observation',{status:'Accepted'},
+        async()=>{await exchange(ws,[2,'before-expiry-idle','DiagnosticsStatusNotification',{status:'Idle'}]);});
+      assert.equal((await ops.status(adminId,unit.id,target)).completedAt,null);
+      await owner.query(`UPDATE charger_commands SET command_payload=jsonb_set(command_payload,
+        '{diagnosticDestination,expiresAt}','"2000-01-01T00:00:00Z"') WHERE id=$1`,[target]);
+      const probe=await issue('TRIGGER',statusInquiry,'idle-diagnostic-observation',{status:'Accepted'});
+      assert.deepEqual(probe.frame.slice(2),['TriggerMessage',{requestedMessage:'DiagnosticsStatusNotification'}]);
+      assert.equal((await ops.status(adminId,unit.id,target)).completedAt,null);
+      assert.equal((await exchange(ws,[2,'fresh-idle','DiagnosticsStatusNotification',{status:'Idle'}]))[0],3);
+      const retired=await ops.status(adminId,unit.id,target);
+      assert.ok(retired.completedAt);
+      assert.equal(retired.status,'UNKNOWN');
+      assert.equal(retired.errorCode,'OPERATOR_DIAGNOSTICS_INCONCLUSIVE');
+      assert.ok(retired.events.some(e=>(e.data as {status?:string;diagnosticProbeId?:string}).status==='Inconclusive'&&
+        (e.data as {diagnosticProbeId?:string}).diagnosticProbeId===probe.queued.operationId));
+      assert.doesNotMatch(JSON.stringify(retired),/expired-fixture-url|expired-fixture.log/);
+      console.log('PASS OCPP 1.6J authenticated diagnostic Idle reconciles only the expired matching attempt');
       const destinationId=`diagnostics-${suffix}`;
       const failedDiagnostics=await issue('DIAGNOSTICS',{destinationId},'private-diagnostics-failed',
         {fileName:'diagnostics-fixture.log'});
@@ -2061,6 +2104,9 @@ try {
       const acknowledged=await ops.status(adminId,unit.id,failedDiagnosticsId);
       assert.equal(acknowledged.status,'ACKNOWLEDGED');
       assert.equal(acknowledged.completedAt,null);
+      await assert.rejects(ops.enqueue(adminId,unit.id,'TRIGGER','unknown-destination-expiry',
+        {message:'DiagnosticsStatusNotification',diagnosticOperationId:failedDiagnosticsId,destinationId}),
+      {code:'OCPP_DIAGNOSTIC_RECOVERY_UNVERIFIED'});
       await assert.rejects(ops.enqueue(adminId,unit.id,'DIAGNOSTICS','retry-before-terminal',{destinationId}),
         {code:'OCPP_OPERATOR_PENDING'});
       assert.equal((await exchange(ws,[2,'diagnostics-upload-failed','DiagnosticsStatusNotification',

@@ -146,7 +146,7 @@ process.env.OCPP_OPERATOR_ARTIFACTS=JSON.stringify({
   signed:{deviceId:operatorDevice,certificateChain:leaf+root},
   firmware:{deviceId:operatorDevice,location:'https://firmware.example.test/certified.bin',
     signingCertificate:leaf,signature},
-  logs:{deviceId:operatorDevice,location:'https://logs.example.test/upload?ticket=fixture-private-ticket'},
+  logs:{deviceId:operatorDevice,location:'https://logs.example.test/upload/?ticket=fixture-private-ticket'},
 });
 process.env.OCPP_COMMAND_KEY_BASE64=randomBytes(32).toString('base64');
 const { AppModule } = await import('../dist/app.module.js');
