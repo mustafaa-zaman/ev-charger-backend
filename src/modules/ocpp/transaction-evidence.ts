@@ -49,7 +49,7 @@ export interface TransactionEvent201Evidence {
 }
 
 /** Only explicit cumulative transaction-boundary registers can price a session. */
-export function transactionBoundary201(samples: PhysicalMeterSample[],
+function explicitTransactionBoundary(samples: PhysicalMeterSample[],
   eventType: 'Started' | 'Ended',eventAt?:Date): PhysicalMeterSample | undefined {
   const context = eventType === 'Started' ? 'Transaction.Begin' : 'Transaction.End';
   const matching = samples.filter(sample => sample.context === context);
@@ -63,6 +63,23 @@ export function transactionBoundary201(samples: PhysicalMeterSample[],
     throw new InvalidMeterEvidenceError('Conflicting transaction boundary registers');
   }
   return first;
+}
+
+export function transactionBoundary201(samples:PhysicalMeterSample[],
+  eventType:'Started'|'Ended',eventAt?:Date):PhysicalMeterSample|undefined {
+  return explicitTransactionBoundary(samples,eventType,eventAt);
+}
+
+/** OCPP 1.6's integer Wh field can carry the whole-Wh part of a more
+ * precise boundary supplied in transactionData. Never round a sample to
+ * manufacture a matching boundary. */
+export function preciseBoundary16(samples:PhysicalMeterSample[],eventType:'Started'|'Ended',
+  eventAt:Date,wholeWh:string):PhysicalMeterSample|undefined {
+  const precise=explicitTransactionBoundary(samples,eventType,eventAt);
+  if(!precise)return undefined;
+  if(!precise.meterWh.floor().eq(wholeWh))
+    throw new InvalidMeterEvidenceError('Embedded boundary conflicts with OCPP 1.6 whole Wh');
+  return precise;
 }
 
 function reportedAt(value: string): Date {

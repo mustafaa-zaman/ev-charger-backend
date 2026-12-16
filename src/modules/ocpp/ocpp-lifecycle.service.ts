@@ -9,7 +9,7 @@ import type { ChargerEvidence, ChargingPort } from '../charging/contract.js';
 import type { ChargerIdentity } from './ocpp.types.js';
 import { boundarySamplesChronological, InvalidMeterEvidenceError,
   MAX_METER_CLOCK_SKEW_MS, normalizeMeterValues16, normalizeTransactionEvent201,
-  transactionBoundary201 } from './transaction-evidence.js';
+  preciseBoundary16, transactionBoundary201 } from './transaction-evidence.js';
 import { OcppTransactionRepository } from './ocpp-transaction.repository.js';
 import { canonicalOcppFingerprint } from './ocpp-audit.js';
 
@@ -364,7 +364,7 @@ export class OcppLifecycleService {
     idTag?: string; reason?: string; transactionData?: unknown[];
   }): Promise<{idTagInfo?:{status:'Accepted'|'Invalid'}}> {
     const endedAt = timestamp(payload.timestamp);
-    const meterWh = safeMeter(payload.meterStop);
+    const reportedStopWh = safeMeter(payload.meterStop);
     if (!Number.isSafeInteger(payload.transactionId) || payload.transactionId < 1) {
       throw new OcppLifecycleRejectedError('Invalid transaction ID');
     }
@@ -378,37 +378,58 @@ export class OcppLifecycleService {
     const stoppingTokenAccepted = payload.idTag === undefined ? undefined :
       session.charging_token.token_uid_hash ===
       createHash('sha256').update(payload.idTag).digest('hex');
+    const startedAt=session.started_at;
+    const connector=payload.transactionData?.length?await this.prisma.withPlatformTransaction(tx=>
+      tx.connector.findUnique({where:{id:session.connector_id},select:{connector_number:true}})):null;
+    if(payload.transactionData?.length&&!connector)
+      throw new OcppLifecycleRejectedError('Stop transaction connector not found');
+    const embedded=connector?normalizeMeterValues16({
+      connectorId:connector.connector_number,transactionId:payload.transactionId,
+      meterValue:payload.transactionData as Parameters<typeof normalizeMeterValues16>[0]['meterValue'],
+    }).samples:[];
+    if(embedded.length && (!startedAt || session.start_meter_wh===null))
+      throw new OcppLifecycleRejectedError('Stop transaction has no physical start meter');
+    const preciseStart=embedded.length?preciseBoundary16(embedded,'Started',startedAt!,
+      session.start_meter_wh!.floor().toString()):undefined;
+    const preciseEnd=preciseBoundary16(embedded,'Ended',endedAt,reportedStopWh);
+    const meterWh=preciseEnd?.meterWh.toString()??reportedStopWh;
+    const preciseMeter16=preciseStart||preciseEnd?{
+      ...(preciseStart?{startWh:preciseStart.meterWh.toString(),startAt:preciseStart.reportedAt.toISOString()}:{}),
+      ...(preciseEnd?{endAt:preciseEnd.reportedAt.toISOString()}:{}),
+    }:undefined;
+    if(preciseStart&&preciseEnd&&(preciseStart.reportedAt>preciseEnd.reportedAt ||
+        (preciseStart.location!==undefined&&preciseEnd.location!==undefined&&
+          preciseStart.location!==preciseEnd.location)))
+      throw new OcppLifecycleRejectedError('Embedded transaction boundaries conflict');
+    if(embedded.some(sample=>sample.reportedAt<startedAt! || sample.reportedAt>endedAt ||
+        sample.meterWh.gt(meterWh) || (preciseStart && sample.meterWh.lt(preciseStart.meterWh))))
+      throw new OcppLifecycleRejectedError('Stop transaction data conflicts with boundary');
     if (session.status === 'COMPLETED') {
-      const completed = await this.prisma.withPlatformTransaction(tx => tx.chargingSession.findUnique({
-        where:{id:session.id},select:{stopped_at:true,end_meter_wh:true},
-      }));
+      const {completed,original}=await this.prisma.withPlatformTransaction(async tx=>{
+        const completed=await tx.chargingSession.findUnique({
+          where:{id:session.id},select:{stopped_at:true,start_meter_wh:true,end_meter_wh:true},
+        });
+        const recorded=preciseMeter16?await tx.chargingSessionEvent.findFirst({where:{
+          charging_session_id:session.id,event_type:'TRANSACTION_ENDED',source:'OCPP_1_6J',
+        },select:{event_data:true}}):null;
+        const original=(recorded?.event_data as {preciseMeter16?:typeof preciseMeter16}|undefined)?.preciseMeter16;
+        return {completed,original};
+      });
       if (!completed?.stopped_at || completed.stopped_at.getTime() !== endedAt.getTime() ||
-          completed.end_meter_wh?.toString() !== meterWh) {
+          completed.end_meter_wh?.toString() !== meterWh ||
+          (preciseStart && !completed.start_meter_wh?.eq(preciseStart.meterWh)) ||
+          (original && (original.startAt!==preciseMeter16?.startAt || original.endAt!==preciseMeter16?.endAt))) {
         throw new OcppLifecycleRejectedError('Conflicting completed transaction evidence');
       }
       await this.devices?.recordTransaction(identity,'StopTransaction',messageId,payload);
       return stoppingTokenAccepted === undefined ? {} :
         {idTagInfo:{status:stoppingTokenAccepted?'Accepted':'Invalid'}};
     }
-    if(payload.transactionData?.length){
-      const connector=await this.prisma.withPlatformTransaction(tx=>tx.connector.findUnique({
-        where:{id:session.connector_id},select:{connector_number:true},
-      }));
-      const physical=await this.prisma.withPlatformTransaction(tx=>tx.chargingSession.findUnique({
-        where:{id:session.id},select:{started_at:true},
-      }));
-      if(!connector || !physical?.started_at)
-        throw new OcppLifecycleRejectedError('Stop transaction has no physical start');
-      const normalized=normalizeMeterValues16({connectorId:connector.connector_number,
-        transactionId:payload.transactionId,
-        meterValue:payload.transactionData as Parameters<typeof normalizeMeterValues16>[0]['meterValue']});
-      if(normalized.samples.some(sample=>sample.reportedAt<physical.started_at! ||
-          sample.reportedAt>endedAt || sample.meterWh.gt(meterWh)))
-        throw new OcppLifecycleRejectedError('Stop transaction data conflicts with boundary');
-      if(normalized.samples.length)await this.transactions.recordMeterEvidence(identity,messageId,
+    if(connector&&embedded.length){
+      await this.transactions.recordMeterEvidence(identity,messageId,
         'StopTransaction',payload,{
           protocolTransactionId:String(payload.transactionId),
-          connectorNumber:connector.connector_number,samples:normalized.samples,
+          connectorNumber:connector.connector_number,samples:embedded,
         });
     }
     await this.evidence.ingest({
@@ -417,6 +438,8 @@ export class OcppLifecycleService {
       sessionId: session.id, port: portOf(session), occurredAt: endedAt,
       source: 'OCPP_1_6J', type: 'TRANSACTION_ENDED',
       protocolTransactionId: String(payload.transactionId), meterWh,
+      ...(preciseEnd?{meterMeasuredAt:preciseEnd.reportedAt}:{}),
+      ...(preciseMeter16?{preciseMeter16}:{}),
       requestFingerprint:createHash('sha256').update(JSON.stringify(payload)).digest('hex'),
       ...(payload.reason ? {reason:payload.reason}:{}),
     });

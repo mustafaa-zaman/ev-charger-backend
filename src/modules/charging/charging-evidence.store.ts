@@ -120,6 +120,17 @@ export class ChargingEvidenceStore {
         { type: 'PHYSICAL_FAILURE', physicalOutcomeConfirmed: evidence.physicalOutcomeConfirmed } :
         { type: evidence.type };
       const decision = decideChargingTransition(session.status as ChargingStatus, input);
+      const precision=evidence.type==='TRANSACTION_ENDED'&&evidence.source==='OCPP_1_6J'?
+        evidence.preciseMeter16:undefined;
+      const preciseStart=precision?.startWh!==undefined?this.parseWh(precision.startWh):undefined;
+      if(preciseStart && (session.start_meter_wh===null ||
+          !preciseStart.floor().eq(session.start_meter_wh) || await tx.meterValue.findFirst({
+            where:{charging_session_id:session.id,measurand:'Energy.Active.Import.Register',
+              raw_event_id:{not:null},value:{lt:preciseStart}},select:{id:true},
+          })))
+        throw new UnmatchedChargingEvidenceError('Embedded opening register conflicts with recorded evidence',
+          'METER_REGISTER_DECREASED');
+      const opening=preciseStart??session.start_meter_wh;
       const prev = await tx.meterValue.findFirst({
         where: { charging_session_id: session.id,
           measurand: 'Energy.Active.Import.Register' },
@@ -127,17 +138,25 @@ export class ChargingEvidenceStore {
         orderBy: [{ measured_at: 'desc' }, { id: 'desc' }],
       });
       if (meter !== undefined) {
-        if (prev && (evidence.meterMeasuredAt ?? evidence.occurredAt) < prev.measured_at)
-          throw new UnmatchedChargingEvidenceError('Stale energy reading','METER_TIMESTAMP_OUT_OF_ORDER');
+        const measuredAt=evidence.meterMeasuredAt??evidence.occurredAt;
+        if (prev && measuredAt < prev.measured_at) {
+          // Buffered exact closing evidence may arrive after unchanged register
+          // samples. A different later reading still contradicts the boundary.
+          const contradicts=precision?.endAt&&prev.value.eq(meter)?await tx.meterValue.findFirst({
+            where:{charging_session_id:session.id,measurand:'Energy.Active.Import.Register',
+              measured_at:{gt:measuredAt},value:{not:meter}},select:{id:true},
+          }):true;
+          if(contradicts)
+            throw new UnmatchedChargingEvidenceError('Stale energy reading','METER_TIMESTAMP_OUT_OF_ORDER');
+        }
         if (meter.lt(0) || (prev && meter.lt(prev.value)) ||
-            (session.start_meter_wh && meter.lt(session.start_meter_wh)))
+            (opening && meter.lt(opening)))
           throw new UnmatchedChargingEvidenceError('Decreasing energy reading','METER_REGISTER_DECREASED');
       }
       // A valid OCPP transaction end does not necessarily contain a meter.
       // Physically complete the session but keep its billing evidence NULL
       // until a verified final register can be reconciled.
-      const energyDifference=session.start_meter_wh !== null && meter !== undefined ?
-        meter.minus(session.start_meter_wh) : undefined;
+      const energyDifference=opening !== null && meter !== undefined ? meter.minus(opening) : undefined;
       const billableMeter=energyDifference!==undefined &&
         energyDifference.gte(0) && energyDifference.decimalPlaces()<=3;
       const updates: Prisma.ChargingSessionUpdateInput = { status: decision.status };
@@ -148,6 +167,7 @@ export class ChargingEvidenceStore {
       } else if (evidence.type === 'TRANSACTION_ENDED') {
         updates.stopped_at = evidence.occurredAt;
         updates.completed_at = evidence.occurredAt;
+        if(preciseStart)updates.start_meter_wh=preciseStart.toString();
         // The charger-supplied Ended register is verified even when the
         // opening register is missing; persist it, but NEVER bill until
         // both boundaries are established from physical evidence.
@@ -221,6 +241,7 @@ export class ChargingEvidenceStore {
         new_status: decision.status,
         event_data: { eventKey: evidence.eventKey, type: evidence.type,
           protocolTransactionId: transactionId ?? null, meterWh: meter?.toString() ?? null,
+          ...(precision?{preciseMeter16:precision}:{}),
           requestFingerprint: evidence.requestFingerprint ?? null,
           sequenceNumber:evidence.sequenceNumber ?? null,
           protocolResponse:evidence.protocolResponse ?? null,

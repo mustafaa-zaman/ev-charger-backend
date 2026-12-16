@@ -69,6 +69,8 @@ export type ChargerEvidence =
       type: 'TRANSACTION_ENDED';
       protocolTransactionId: string;
       meterWh?: string;
+      /** Authenticated and correlated OCPP 1.6 transactionData boundaries. */
+      preciseMeter16?: { startWh?: string; startAt?: string; endAt?: string };
       reason?: string;
     })
   | (ChargerEvidenceBase & {

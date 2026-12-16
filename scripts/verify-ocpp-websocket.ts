@@ -956,10 +956,10 @@ try {
     assert.equal((acceptedAuth[2] as {idTagInfo?:{status:string};
       idTokenInfo?:{status:string}}).idTagInfo?.status ??
       (acceptedAuth[2] as {idTokenInfo:{status:string}}).idTokenInfo.status,'Accepted');
+    const recoveredStartAt=new Date().toISOString();
     const recoveredStart=version==='1.6J'
       ? await exchange(dynamic,[2,`delayed-start-${version}`,'StartTransaction',{
-        connectorId:delayedPort,idTag:delayedToken,meterStart:0,
-        timestamp:new Date().toISOString()}])
+        connectorId:delayedPort,idTag:delayedToken,meterStart:458,timestamp:recoveredStartAt}])
       : await exchange(dynamic,[2,`delayed-start-${version}`,'TransactionEvent',{
         eventType:'Started',timestamp:new Date().toISOString(),
         offline:true,triggerReason:'RemoteStart',seqNo:0,
@@ -996,10 +996,50 @@ try {
     assert.equal(configQueriesSeen.get(dynamic)??0,0);
     const recoveryProtocolTransaction=version==='1.6J'
       ? (recoveredStart[2] as {transactionId:number}).transactionId:undefined;
+    async function recoverFractionalStop16(){
+      const sampleAt=new Date();
+      const endSampleAt=new Date(sampleAt.getTime()+1).toISOString();
+      const endedAt=new Date(sampleAt.getTime()+2).toISOString();
+      function sample(timestamp:string,value:string,context:string){
+        return {timestamp,sampledValue:[{value,context,unit:'Wh'}]};
+      }
+      for(const [id,at] of [['before',sampleAt.toISOString()],['after',new Date(sampleAt.getTime()+3).toISOString()]] as const){
+        assert.equal((await exchange(dynamic,[2,`fractional-meter-${id}`,'MeterValues',{
+          connectorId:delayedPort,transactionId:recoveryProtocolTransaction,
+          meterValue:[sample(at,'458.1','Sample.Periodic')],
+        }]))[0],3);
+      }
+      const startSample=sample(recoveredStartAt,'458.025','Transaction.Begin');
+      const stopPayload={transactionId:recoveryProtocolTransaction,meterStop:458,timestamp:endedAt,
+        transactionData:[startSample,sample(endSampleAt,'458.1','Transaction.End')]};
+      const lower={...stopPayload,transactionData:[startSample,sample(endSampleAt,'458.09','Transaction.End')]};
+      assert.equal((await exchange(dynamic,[2,'lower-fractional-stop','StopTransaction',lower]))[2],
+        'PropertyConstraintViolation');
+      assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
+        [delayed.sessionId])).rows[0].status,'STOP_REQUESTED');
+      const reply=await exchange(dynamic,[2,'delayed-end-1.6J','StopTransaction',stopPayload]);
+      assert.equal(reply[0],3);
+      const replay=await exchange(dynamic,[2,'delayed-end-frac-replay','StopTransaction',stopPayload]);
+      assert.equal(replay[0],3);
+      assert.equal((await exchange(dynamic,[2,'delayed-end-frac-conflict','StopTransaction',{
+        ...stopPayload,transactionData:[startSample,sample(endSampleAt,'458.2','Transaction.End')],
+      }]))[2],'PropertyConstraintViolation');
+      assert.equal((await exchange(dynamic,[2,'delayed-end-time-conflict','StopTransaction',{
+        ...stopPayload,transactionData:[startSample,sample(endedAt,'458.1','Transaction.End')],
+      }]))[2],'PropertyConstraintViolation');
+      const {rows:[meters]}=await owner.query(`SELECT start_meter_wh::text AS opening,
+        end_meter_wh::text AS closing,energy_kwh::text AS energy FROM charging_sessions WHERE id=$1`,[delayed.sessionId]);
+      assert.deepEqual(meters,{opening:'458.025000',closing:'458.100000',energy:'0.000075'});
+      const accrual=app.get((await import('../dist/modules/charging/charging-invoice-accrual.service.js')).ChargingInvoiceAccrualService);
+      const invoice=await accrual.accrue(delayed.sessionId);
+      assert.deepEqual(await accrual.accrue(delayed.sessionId),invoice);
+      assert.equal((await owner.query('SELECT count(*)::int AS n FROM invoices WHERE charging_session_id=$1',
+        [delayed.sessionId])).rows[0].n,1);
+      console.log('PASS 1.6J buffered integer stop with precise 458.1 Wh boundary, replay and one invoice');
+      return reply;
+    }
     const recoveredEnd=version==='1.6J'
-      ? await exchange(dynamic,[2,`delayed-end-${version}`,'StopTransaction',{
-        transactionId:recoveryProtocolTransaction,meterStop:500,
-        timestamp:new Date().toISOString()}])
+      ? await recoverFractionalStop16()
       : await exchange(dynamic,[2,`delayed-end-${version}`,'TransactionEvent',{
         eventType:'Ended',timestamp:new Date().toISOString(),triggerReason:'EVDeparted',
         seqNo:1,transactionInfo:{transactionId:`d-${fixture}`},
