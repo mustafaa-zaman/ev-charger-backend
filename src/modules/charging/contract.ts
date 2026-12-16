@@ -71,7 +71,7 @@ export type ChargerEvidence =
       meterWh?: string;
       /** Authenticated and correlated OCPP 1.6 transactionData boundaries. */
       preciseMeter16?: { startWh?: string; startAt?: string; endAt?: string };
-      /** Whole-Wh OCPP 1.6 StopTransaction without embedded meter data. */
+      /** Whole-Wh OCPP 1.6 StopTransaction without an explicit closing register. */
       integerMeterStop16?: true;
       reason?: string;
     })

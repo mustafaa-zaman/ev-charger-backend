@@ -392,24 +392,28 @@ export class OcppLifecycleService {
     const preciseStart=embedded.length?preciseBoundary16(embedded,'Started',startedAt!,
       session.start_meter_wh!.floor().toString()):undefined;
     const preciseEnd=preciseBoundary16(embedded,'Ended',endedAt,reportedStopWh);
+    const integerStop=!preciseEnd;
     const meterWh=preciseEnd?.meterWh.toString()??reportedStopWh;
-    const preciseMeter16=preciseStart||preciseEnd?{
+    // With no explicit closing sample, price the two OCPP integer registers.
+    // Keep an embedded opening or periodic sample as evidence, not a substitute register.
+    const preciseMeter16=preciseEnd?{
       ...(preciseStart?{startWh:preciseStart.meterWh.toString(),startAt:preciseStart.reportedAt.toISOString()}:{}),
-      ...(preciseEnd?{endAt:preciseEnd.reportedAt.toISOString()}:{}),
+      endAt:preciseEnd.reportedAt.toISOString(),
     }:undefined;
     if(preciseStart&&preciseEnd&&(preciseStart.reportedAt>preciseEnd.reportedAt ||
         (preciseStart.location!==undefined&&preciseEnd.location!==undefined&&
           preciseStart.location!==preciseEnd.location)))
       throw new OcppLifecycleRejectedError('Embedded transaction boundaries conflict');
     if(embedded.some(sample=>sample.reportedAt<startedAt! || sample.reportedAt>endedAt ||
-        sample.meterWh.gt(meterWh) || (preciseStart && sample.meterWh.lt(preciseStart.meterWh))))
+        (integerStop?sample.meterWh.floor():sample.meterWh).gt(meterWh) ||
+        (preciseStart && sample.meterWh.lt(preciseStart.meterWh))))
       throw new OcppLifecycleRejectedError('Stop transaction data conflicts with boundary');
     if (session.status === 'COMPLETED') {
       const {completed,original}=await this.prisma.withPlatformTransaction(async tx=>{
         const completed=await tx.chargingSession.findUnique({
           where:{id:session.id},select:{stopped_at:true,start_meter_wh:true,end_meter_wh:true},
         });
-        const recorded=preciseMeter16?await tx.chargingSessionEvent.findFirst({where:{
+        const recorded=preciseStart||preciseEnd?await tx.chargingSessionEvent.findFirst({where:{
           charging_session_id:session.id,event_type:'TRANSACTION_ENDED',source:'OCPP_1_6J',
         },select:{event_data:true}}):null;
         const original=(recorded?.event_data as {preciseMeter16?:typeof preciseMeter16}|undefined)?.preciseMeter16;
@@ -417,8 +421,10 @@ export class OcppLifecycleService {
       });
       if (!completed?.stopped_at || completed.stopped_at.getTime() !== endedAt.getTime() ||
           completed.end_meter_wh?.toString() !== meterWh ||
-          (preciseStart && !completed.start_meter_wh?.eq(preciseStart.meterWh)) ||
-          (original && (original.startAt!==preciseMeter16?.startAt || original.endAt!==preciseMeter16?.endAt))) {
+          (preciseStart && (preciseEnd || original?.startAt) &&
+            !completed.start_meter_wh?.eq(preciseStart.meterWh)) ||
+          (original && (original.startAt!==preciseStart?.reportedAt.toISOString() ||
+            original.endAt!==preciseEnd?.reportedAt.toISOString()))) {
         throw new OcppLifecycleRejectedError('Conflicting completed transaction evidence');
       }
       await this.devices?.recordTransaction(identity,'StopTransaction',messageId,payload);
@@ -438,7 +444,7 @@ export class OcppLifecycleService {
       sessionId: session.id, port: portOf(session), occurredAt: endedAt,
       source: 'OCPP_1_6J', type: 'TRANSACTION_ENDED',
       protocolTransactionId: String(payload.transactionId), meterWh,
-      ...(!payload.transactionData?.length?{integerMeterStop16:true as const}:{}),
+      ...(integerStop?{integerMeterStop16:true as const}:{}),
       ...(preciseEnd?{meterMeasuredAt:preciseEnd.reportedAt}:{}),
       ...(preciseMeter16?{preciseMeter16}:{}),
       requestFingerprint:createHash('sha256').update(JSON.stringify(payload)).digest('hex'),

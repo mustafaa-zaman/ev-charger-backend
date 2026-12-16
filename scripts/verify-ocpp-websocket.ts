@@ -1169,12 +1169,15 @@ try {
             sampledValue:[{value,unit:'Wh',context}]}],
         }]))[0],3);
       }
-      const stopPayload={transactionId:txId,meterStop:1499,timestamp:at(30),reason:'Remote'};
+      const stopEnvelope={transactionId:txId,meterStop:1499,timestamp:at(30),reason:'Remote'};
+      const periodic=(offset:number,value:string)=>({timestamp:at(offset),
+        sampledValue:[{value,unit:'Wh',context:'Sample.Periodic'}]});
+      const stopPayload={...stopEnvelope,transactionData:[periodic(15,'1499.08'),periodic(25,'1499.1')]};
       const badStops=[
-        {id:'lower-integer-stop',body:{...stopPayload,meterStop:1498,timestamp:at(50),idTag:'fixture-private-tag'},
+        {id:'lower-integer-stop',body:{...stopEnvelope,meterStop:1498,timestamp:at(50),idTag:'fixture-private-tag'},
           reason:'METER_REGISTER_DECREASED'},
-        {id:'out-of-order-stop',body:{...stopPayload,timestamp:at(5)},reason:'METER_TIMESTAMP_OUT_OF_ORDER'},
-        {id:'later-unmatched-register',body:{...stopPayload,meterStop:1500},reason:'METER_TIMESTAMP_OUT_OF_ORDER'},
+        {id:'out-of-order-stop',body:{...stopEnvelope,timestamp:at(5)},reason:'METER_TIMESTAMP_OUT_OF_ORDER'},
+        {id:'later-unmatched-register',body:{...stopEnvelope,meterStop:1500},reason:'METER_TIMESTAMP_OUT_OF_ORDER'},
       ];
       for(const {id,body,reason} of badStops){
         assert.equal((await exchange(dynamic,[2,id,'StopTransaction',body]))[2],'PropertyConstraintViolation');
@@ -1184,8 +1187,18 @@ try {
         assert.deepEqual(audit,{processing_status:'REJECTED',reason,
           idtag:'idTag' in body?'[REDACTED]':null});
       }
+      for(const [messageId,transactionData] of [
+        ['embedded-above-whole-wh',[periodic(15,'1500.1')]],
+        ['embedded-counter-decrease',[periodic(15,'1499.04')]],
+        ['embedded-after-stop',[periodic(31,'1499.1')]],
+      ] as const){
+        assert.equal((await exchange(dynamic,[2,messageId,'StopTransaction',
+          {...stopEnvelope,transactionData}]))[2],'PropertyConstraintViolation');
+      }
       assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
         [started.sessionId])).rows[0].status,'STOP_REQUESTED');
+      assert.equal((await owner.query('SELECT count(*)::int AS n FROM invoices WHERE charging_session_id=$1',
+        [started.sessionId])).rows[0].n,0);
       const store=app.get(ChargingEvidenceStore);
       const ingest=store.ingest;
       const frame=[2,'fresh-physical-stop-16','StopTransaction',stopPayload];
@@ -1224,6 +1237,8 @@ try {
       const accepted=await exchange(dynamic,frame);
       assert.equal(accepted[0],3);
       assert.deepEqual(await exchange(dynamic,frame),accepted);
+      assert.equal((await exchange(dynamic,[2,'fresh-integer-stop-replay-without-samples',
+        'StopTransaction',stopEnvelope]))[0],3);
       assert.equal((await owner.query(`SELECT count(*)::int AS n FROM charging_session_events
         WHERE charging_session_id=$1 AND event_type='TRANSACTION_ENDED'`,[started.sessionId])).rows[0].n,1);
       const {ChargingInvoiceAccrualService}=await import('../dist/modules/charging/charging-invoice-accrual.service.js');
@@ -1235,7 +1250,10 @@ try {
       const boundary=(await owner.query(`SELECT end_meter_wh::text AS meter,energy_kwh::text AS energy
         FROM charging_sessions WHERE id=$1`,[started.sessionId])).rows[0];
       assert.deepEqual(boundary,{meter:'1499.000000',energy:'1.499000'});
-      console.log('PASS 1.6J buffered integer-only stop, reconnect, replay and one invoice');
+      assert.equal((await owner.query(`SELECT count(*)::int AS n FROM meter_values
+        WHERE charging_session_id=$1 AND measurand='Energy.Active.Import.Register'
+          AND value=1499.08 AND context='Sample.Periodic'`,[started.sessionId])).rows[0].n,1);
+      console.log('PASS 1.6J whole-Wh stop with embedded fractional periodic evidence, replay and one invoice');
       return accepted;
     }
     const ended=version==='1.6J'
@@ -2697,7 +2715,7 @@ try {
         context:'Sample.Periodic'},
       {value:'7',measurand:'Power.Active.Import',unit:'kW'},
       {value:JSON.stringify(fixtureSignedMeter(200,1450,signedRange16.started_at,stopAt16)),format:'SignedData',context:'Transaction.End'},
-    ]}],
+    ]},{timestamp:beginAt16,sampledValue:[{value:'200.125',unit:'Wh',context:'Transaction.Begin'}]}],
   };
   const interrupted16 = once(resumed16,'close');
   resumed16.terminate();
@@ -2714,12 +2732,14 @@ try {
   assert.equal((await owner.query(`SELECT payload #>> '{signedMeterBinding,status}' AS status
     FROM charger_events WHERE charging_device_id=$1 AND message_id='stop-authorized-16'`,[device16]))
     .rows[0].status,'TRANSACTION_REGISTER_VERIFIED');
-  const ended16 = (await owner.query('SELECT status,energy_kwh::text AS energy FROM charging_sessions WHERE id=$1',
+  const ended16 = (await owner.query(`SELECT status,energy_kwh::text AS energy,
+    start_meter_wh::text AS opening FROM charging_sessions WHERE id=$1`,
     [session16])).rows[0];
   assert.equal(ended16.status,'COMPLETED');
+  assert.equal(ended16.opening,'200.000000');
   assert.equal(Number(ended16.energy),1.25);
   assert.equal((await owner.query(`SELECT count(*)::int AS count FROM meter_values
-    WHERE charging_session_id=$1`,[session16])).rows[0].count,3);
+    WHERE charging_session_id=$1`,[session16])).rows[0].count,4);
   assert.equal((await exchange(resumed16,[2,'stop-repeated-16','StopTransaction',
     stopPayload16]))[0],3);
   assert.equal((await exchange(resumed16,[2,'stop-conflict-16','StopTransaction',
