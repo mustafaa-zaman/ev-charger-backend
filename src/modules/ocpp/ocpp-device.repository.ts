@@ -29,6 +29,20 @@ export interface InventoryReportPart {
 }
 export const INVENTORY_REPORT_TIMEOUT_MS = 60_000;
 export const MAX_INVENTORY_PARTS = 128;
+interface MonitoringEventReport {
+  generatedAt: string;
+  seqNo: number;
+  tbc?: boolean;
+  eventData: Array<{
+    eventId: number;
+    timestamp: string;
+    actualValue: string;
+    component: { name: string; evse?: { id: number; connectorId?: number } };
+    variable: { name: string };
+  }>;
+}
+const AVAILABILITY_COMPONENTS = new Set(['ChargingStation', 'EVSE', 'Connector']);
+const AVAILABILITY_VALUES = new Set(['Available', 'Occupied', 'Reserved', 'Unavailable', 'Faulted']);
 const SECURITY_EVENT_TYPES = new Set([
   'FirmwareUpdated', 'FailedToAuthenticateAtCentralSystem', 'CentralSystemFailedToAuthenticate',
   'FailedToAuthenticateAtCsms', 'CsmsFailedToAuthenticate', 'SettingSystemTime',
@@ -581,6 +595,25 @@ export class OcppDeviceRepository {
         await tx.evse.update({where:{id:connector.evse_id},data:{status:projected}});
         await completeScheduledControls(tx,identity.id);
       }
+    });
+  }
+
+  /** Device-model notifications are diagnostic. StatusNotification remains the physical state input. */
+  async recordMonitoringEvents(identity: ChargerIdentity, messageId: string,
+    payload: MonitoringEventReport): Promise<void> {
+    const availability = payload.eventData.slice(0, 64)
+      .filter(e => e.variable.name === 'AvailabilityState' &&
+        AVAILABILITY_COMPONENTS.has(e.component.name) && AVAILABILITY_VALUES.has(e.actualValue))
+      .map(e => ({eventId:e.eventId, timestamp:e.timestamp, component:e.component.name,
+        evseId:e.component.evse?.id ?? null, connectorId:e.component.evse?.connectorId ?? null,
+        reportedState:e.actualValue}));
+    const event = this.event(identity, 'NotifyEvent', diagnosticId(messageId)!, {
+      generatedAt:payload.generatedAt, sequence:payload.seqNo, continued:payload.tbc === true,
+      eventCount:payload.eventData.length, availability,
+    });
+    await this.prisma.withPlatformTransaction(async tx => {
+      await fenceOcppEvidence(tx, identity.id, identity.connectionEpoch);
+      await tx.chargerEvent.create({data:event});
     });
   }
 

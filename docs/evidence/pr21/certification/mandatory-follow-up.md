@@ -52,6 +52,12 @@ Local/offline authorization remains restricted to previously approved transactio
 
 Outstanding qualification groups include manual FullInventory (`TC_B_13_CSMS`, C-50.2), Reset per EVSE (`TC_B_25_CSMS`–`TC_B_27_CSMS`, C-13), MeterValues triggers (`TC_F_11_CSMS` and `TC_F_12_CSMS`, C-29.1), and local/offline authorization (including `TC_C_08_CSMS`, `TC_C_20_CSMS` and `TC_C_39_CSMS`). Customer information cases `TC_N_27_CSMS`–`TC_N_32_CSMS` need an approved privacy policy. Certificate deletion cases `TC_M_20_CSMS` and `TC_M_21_CSMS` need an isolated test station and a lab-approved certificate chain. The signed-meter cases `TC_E_11_CSMS`, `TC_J_04_CSMS` and `TC_J_11_CSMS` still require lab evidence. C-29.2 has internal simulator coverage for `TC_F_13_CSMS` and `TC_F_14_CSMS`. These are evidence-backed PICS inputs, with the final profile declaration pending lab scope and official runs.
 
+### December 16 follow-up
+
+The approved production account completed Email OTP and its authenticated profile reported an active Super Admin role. OTP request, verification, and profile returned HTTP 202, 200, and 200. At 15:05 PKT, STOSHI-TEST had a live connection, but its last connector report was from 14:12 PKT, before the current connection began at 14:31 PKT. The charger status endpoint returned `UNKNOWN` for the connector, and the reservation-slots endpoint returned zero slots. One existing active QR record was present. Its raw payload and confirmed onsite test load remained outstanding, leaving physical Start, Stop, and end-to-end timing unmeasured.
+
+The simulator covers idle UnlockConnector, ClearCache accepted and rejected outcomes, Heartbeat and MeterValues triggers, StatusNotification and NotImplemented responses, and idle ChangeAvailability at station, EVSE and connector scope. OCPP 2.0.1 `NotifyEvent` stores a bounded diagnostic summary under the authenticated connection lease. Only `StatusNotification` updates connector state. The local case evidence informs C-11 (idle unlock) and C-29.5 (status triggers). C-29.1 still needs the all-EVSE case `TC_F_12_CSMS`; the official test narrative omits `evseId`, while the official request schema requires it. Resolve that discrepancy with the lab before declaring full coverage. The remaining case statuses and firmware deferrals are tracked in the [CSMS case matrix](csms-case-matrix.csv).
+
 ## Follow-up to reviewed SHA `14857389c5d0f64aae46d2f6b17e31d4975b53d5`
 
 | File | Purpose |

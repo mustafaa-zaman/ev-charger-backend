@@ -540,6 +540,11 @@ export class OcppGatewayService implements OnModuleDestroy {
               this.schemas.validate(identity.version, frame.action, 'Response', payload);
               response = JSON.stringify([3, frame.messageId, payload]);
             }
+          } else if (protocolReady && frame.action === 'NotifyEvent' && identity.version === '2.0.1') {
+            await this.devices.recordMonitoringEvents(identity, frame.messageId,
+              frame.payload as Parameters<OcppDeviceRepository['recordMonitoringEvents']>[2]);
+            this.schemas.validate(identity.version, frame.action, 'Response', {});
+            response = JSON.stringify([3, frame.messageId, {}]);
           } else if (frame.action === 'NotifyReport' && identity.version === '2.0.1') {
             response = booted && await inventory?.receive(frame.messageId,frame.payload as InventoryReportPart)
               ? JSON.stringify([3, frame.messageId, {}])
@@ -753,7 +758,7 @@ export class OcppGatewayService implements OnModuleDestroy {
           if(code==='InternalError')this.logger.error(detail);
           else this.logger.warn(detail);
           response = JSON.stringify([4, frame.messageId, code, 'Request could not be processed', {}]);
-          if (code === 'InternalError' && ['SecurityEventNotification', 'NotifyReport'].includes(frame.action)) {
+          if (code === 'InternalError' && ['SecurityEventNotification', 'NotifyEvent', 'NotifyReport'].includes(frame.action)) {
             // The station may replay an unconfirmed event after storage recovers.
             this.send(ws, response);
             return;

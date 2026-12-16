@@ -1660,6 +1660,11 @@ try {
       'availability-test',{status:'Accepted'});
     assert.equal(availability[2],'ChangeAvailability');
     if(version==='1.6J'){
+      const failedUnlock=await issue('UNLOCK',{connectorId:1},'oca-unlock-failure',{status:'UnlockFailed'});
+      assert.deepEqual(failedUnlock.frame.slice(2),['UnlockConnector',{connectorId:1}]);
+      const failedUnlockStatus=await ops.status(adminId,unit.id,failedUnlock.queued.operationId);
+      assert.equal(failedUnlockStatus.status,'REJECTED');
+      assert.ok(failedUnlockStatus.events.some(e=>(e.data as {status?:string}).status==='UnlockFailed'));
       const {frame}=await issue('PROFILE_SET',{connectorId:0,chargingProfileId:12,stackLevel:0,
         chargingProfilePurpose:'ChargePointMaxProfile',chargingProfileKind:'Absolute',
         startSchedule:new Date().toISOString(),chargingRateUnit:'A',duration:360,
@@ -1867,6 +1872,83 @@ try {
       assert.ok(attempted[0]===4||(attempted[2] as {idTokenInfo?:{status:string}}).idTokenInfo?.status==='Invalid');
       assert.equal((await owner.query('SELECT count(*)::int AS n FROM charging_sessions WHERE protocol_transaction_id=$1',
         [txId])).rows[0].n,0);
+    }
+    if(version==='2.0.1'){
+      const unlocked=await issue('UNLOCK',{evseId:1,connectorId:1},'oca-unlock-idle',{status:'Unlocked'});
+      assert.deepEqual(unlocked.frame.slice(2),['UnlockConnector',{evseId:1,connectorId:1}]);
+      assert.equal((await ops.status(adminId,unit.id,unlocked.queued.operationId)).status,'ACKNOWLEDGED');
+      for(const outcome of ['Accepted','Rejected'] as const){
+        const cleared=await issue('CLEAR_CACHE',{},`oca-clear-cache-${outcome}`,{status:outcome});
+        assert.deepEqual(cleared.frame.slice(2),['ClearCache',{}]);
+        assert.equal((await ops.status(adminId,unit.id,cleared.queued.operationId)).status,
+          outcome==='Accepted'?'ACKNOWLEDGED':'REJECTED');
+      }
+      const heartbeatTrigger=await issue('TRIGGER',{message:'Heartbeat'},'oca-trigger-heartbeat',{status:'Accepted'});
+      assert.deepEqual(heartbeatTrigger.frame.slice(2),['TriggerMessage',{requestedMessage:'Heartbeat'}]);
+      const pulse=await exchange(ws,[2,'oca-trigger-heartbeat-reply','Heartbeat',{}]);
+      assert.equal(pulse[0],3);
+      assert.ok(Number.isFinite(Date.parse((pulse[2] as {currentTime:string}).currentTime)));
+      const unsupported=await issue('TRIGGER',{message:'Heartbeat'},'oca-trigger-unsupported',{status:'NotImplemented'});
+      const unsupportedStatus=await ops.status(adminId,unit.id,unsupported.queued.operationId);
+      assert.equal(unsupportedStatus.status,'REJECTED');
+      assert.ok(unsupportedStatus.events.some(e=>(e.data as {status?:string}).status==='NotImplemented'));
+      const meterTrigger=await issue('TRIGGER',{message:'MeterValues',port:1},'oca-trigger-meter',{status:'Accepted'});
+      assert.deepEqual(meterTrigger.frame.slice(2),['TriggerMessage',{requestedMessage:'MeterValues',evse:{id:1}}]);
+      const measuredAt=(await fixtureReceiptTime()).toISOString();
+      assert.deepEqual(await exchange(ws,[2,'oca-trigger-meter-reading','MeterValues',{evseId:1,
+        meterValue:[{timestamp:measuredAt,sampledValue:[{value:100,context:'Trigger'}]}],
+      }]),[3,'oca-trigger-meter-reading',{}]);
+      assert.equal((await owner.query('SELECT count(*)::int AS n FROM meter_values WHERE charging_device_id=$1',
+        [unit.id])).rows[0].n,0);
+
+      const notifyAvailability=async(messageId:string,state:string)=>{
+        const timestamp=(await fixtureReceiptTime()).toISOString();
+        const answer=await exchange(ws,[2,messageId,'NotifyEvent',{generatedAt:timestamp,seqNo:0,eventData:[
+          {eventId:1,timestamp,trigger:'Delta',eventNotificationType:'HardWiredNotification',actualValue:state,
+            component:{name:'Connector',evse:{id:1,connectorId:1}},variable:{name:'AvailabilityState'}},
+          {eventId:2,timestamp,trigger:'Delta',eventNotificationType:'CustomMonitor',actualValue:'opaque-vendor-text',
+            component:{name:'VendorSpecific'},variable:{name:'OpaqueValue'}},
+        ]}]);
+        assert.deepEqual(answer,[3,messageId,{}]);
+        const auditMessageId='sha256:'+createHash('sha256').update(messageId).digest('hex').slice(0,16);
+        const entry=(await owner.query(`SELECT payload FROM charger_events
+          WHERE charging_device_id=$1 AND action='NotifyEvent' AND message_id=$2`,[unit.id,auditMessageId])).rows[0]?.payload;
+        assert.equal(entry?.eventCount,2);
+        assert.deepEqual(entry?.availability,[{eventId:1,timestamp,component:'Connector',evseId:1,connectorId:1,
+          reportedState:state}]);
+        assert.doesNotMatch(JSON.stringify(entry),/opaque-vendor-text/);
+      };
+      const connectorStatus=async(id:string)=>(await owner.query('SELECT current_status FROM connectors WHERE id=$1',[id]))
+        .rows[0]?.current_status;
+      for(const state of ['Available','Occupied'] as const){
+        const triggered=await issue('TRIGGER',{message:'StatusNotification',port:1},`oca-trigger-${state}`,{status:'Accepted'});
+        assert.deepEqual(triggered.frame.slice(2),['TriggerMessage',{requestedMessage:'StatusNotification',evse:{id:1}}]);
+        await portStatus(`oca-status-${state}`,state);
+        await notifyAvailability(`oca-event-${state}`,state);
+        assert.equal(await connectorStatus(operatorConnector.id),state==='Available'?'AVAILABLE':'UNKNOWN');
+      }
+      await portStatus('oca-clear-occupied','Available');
+      await portStatus('oca-initial-sibling','Available',1,2);
+      await portStatus('oca-initial-spare','Available',2);
+      for(const scope of [0,1,2] as const){
+        const port=scope===0?0:1, connectorId=scope===2?1:undefined;
+        for(const state of ['Inoperative','Operative'] as const){
+          const changed=await issue('AVAILABILITY',{port,connectorId,state},`oca-idle-${scope}-${state}`,{status:'Accepted'});
+          assert.deepEqual(changed.frame.slice(2),['ChangeAvailability',{operationalStatus:state,
+            ...(port?{evse:{id:port,...(connectorId?{connectorId}:{})}}:{})}]);
+          const next=state==='Operative'?'Available':'Unavailable';
+          const before=state==='Operative'?'UNAVAILABLE':'AVAILABLE';
+          await notifyAvailability(`oca-idle-event-${scope}-${state}`,next);
+          assert.equal(await connectorStatus(operatorConnector.id),before);
+          await portStatus(`oca-idle-port-${scope}-${state}`,next);
+          if(scope!==2)await portStatus(`oca-idle-sibling-${scope}-${state}`,next,1,2);
+          if(scope===0)await portStatus(`oca-idle-spare-${scope}-${state}`,next,2);
+          assert.equal(await connectorStatus(operatorConnector.id),next.toUpperCase());
+          assert.equal(await connectorStatus(sibling!.id),scope===2?'AVAILABLE':next.toUpperCase());
+          assert.equal(await connectorStatus(spareConnector.id),scope===0?next.toUpperCase():'AVAILABLE');
+        }
+      }
+      console.log('PASS 2.0.1 CSMS cache outcomes, scoped triggers and reported availability at station, EVSE and connector scope');
     }
     const scheduledCases:Array<{kind:'AVAILABILITY'|'RESET';scope:number;connectorId?:number;
       immediate?:boolean;lostAck?:boolean}>=version==='1.6J'
