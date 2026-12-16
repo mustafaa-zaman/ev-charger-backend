@@ -1659,6 +1659,12 @@ try {
     const peer=operatorFixtures[version==='1.6J'?'2.0.1':'1.6J']!;
     const badCsr=await exchange(ws,[2,'other-station-csr','SignCertificate',{csr:peer.csr}]);
     assert.deepEqual(badCsr[2],{status:'Rejected'});
+    const altered=Buffer.from(fixtureDevice.csr.replace(/-----[^-]+-----|\s/g,''),'base64');
+    altered[altered.length-1]=altered[altered.length-1]!^1;
+    const alteredCsr='-----BEGIN CERTIFICATE REQUEST-----\n'+altered.toString('base64')+
+      '\n-----END CERTIFICATE REQUEST-----\n';
+    assert.deepEqual((await exchange(ws,[2,'tampered-station-csr','SignCertificate',{
+      csr:alteredCsr}]))[2],{status:'Rejected'});
     const goodCsr=await exchange(ws,[2,'own-station-csr','SignCertificate',{csr:fixtureDevice.csr}]);
     assert.deepEqual(goodCsr[2],{status:'Accepted'});
     const request=await ops.certificateRequest(adminId,unit.id);

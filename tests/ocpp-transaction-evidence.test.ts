@@ -202,10 +202,11 @@ test('OCMF verification requires the meter serial and binds the signed register 
   const session={connectorId,tokenHash:createHash('sha256').update('session-credential').digest('hex'),
     startedAt:new Date(opened),stoppedAt:new Date(closed),startWh:'100',stopWh:'250'};
   const meterFrame=(serial:Record<string,string>,value:number,token='session-credential',stopAt=closed,
-    secondRegister?:string)=>{
+    secondRegister?:string,exactEnd?:string)=>{
     const payload=JSON.stringify({...serial,PG:'T13',IS:true,ID:token,IT:'CENTRAL',
       RD:[{TX:'B',RV:100,RI:'1-b:1.8.0',RU:'Wh',ST:'G',TM:tm(opened)},
-        {TX:'E',RV:value,TM:tm(stopAt),...(secondRegister?{RI:secondRegister}:{})}]});
+        {TX:'E',RV:value,TM:tm(stopAt),...(secondRegister?{RI:secondRegister}:{})}]})
+      .replace(`"TX":"E","RV":${value}`,`"TX":"E","RV":${exactEnd??value}`);
     const signature=sign('sha256',Buffer.from(payload),privateKey).toString('hex');
     const signedMeterValue={encodingMethod:'OCMF',signingMethod:'',publicKey:'',
       signedMeterData:Buffer.from(`OCMF|${payload}|${JSON.stringify({SD:signature})}`).toString('base64')};
@@ -225,4 +226,7 @@ test('OCMF verification requires the meter serial and binds the signed register 
     '2026-12-10T12:21:00.000Z'),deviceId,trust,session),'REGISTER_OR_TRANSACTION_MISMATCH');
   assert.equal(signedMeterTransactionBinding(meterFrame({MS:'fixture-01'},250,'session-credential',
     closed,'1-b:2.8.0'),deviceId,trust,session),'SIGNED_BOUNDARIES_UNVERIFIED');
+  const rounded=meterFrame({MS:'fixture-01'},250,'session-credential',closed,undefined,'250.000000000000000001');
+  assert.equal(signedMeterSignatureResults(rounded,deviceId,trust)[0]?.status,'SIGNATURE_VERIFIED');
+  assert.equal(signedMeterTransactionBinding(rounded,deviceId,trust,session),'SIGNED_BOUNDARIES_UNVERIFIED');
 });

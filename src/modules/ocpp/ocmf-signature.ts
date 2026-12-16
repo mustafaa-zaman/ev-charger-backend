@@ -9,6 +9,7 @@ const methods: ReadonlyMap<string,string> = new Map([
 ]);
 const defaultMethod = 'ECDSA-secp256r1-SHA256';
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+const signedDecimal=Symbol('signed OCMF decimal');
 type Trust = ReadonlyMap<string, {key:KeyObject;connectorId?:string}>;
 type Result = 'SIGNATURE_VERIFIED'|'INVALID_SIGNATURE'|'INVALID_ENVELOPE'|
   'METER_KEY_NOT_TRUSTED'|'UNSUPPORTED_FORMAT'|'UNSUPPORTED_METHOD'|'CARRIED_KEY_MISMATCH';
@@ -82,7 +83,10 @@ function verifyEnvelope(value: unknown,deviceId:string,trust:Trust,
     const separator = decoded.lastIndexOf('|');
     if (!decoded.startsWith('OCMF|') || separator<=5) return 'INVALID_ENVELOPE';
     const payload = decoded.slice(5,separator);
-    const meter = object(JSON.parse(payload));
+    // OCMF registers are signed decimal tokens. JavaScript Number rounding
+    // must not turn a mismatched signed register into an exact match.
+    const meter = object(JSON.parse(payload,(key,value:unknown,source?:{source?:string})=>
+      key==='RV'&&typeof value==='number'?{[signedDecimal]:source?.source}:value));
     const {SA,SE,SM,SD} = object(JSON.parse(decoded.slice(separator+1)));
     const serial = meter.MS;
     if (typeof serial!=='string' || !serial || serial.length>128 ||
@@ -156,8 +160,12 @@ export function signedMeterTransactionBinding(raw:unknown,deviceId:string,trust:
       for(const rawReading of payload.RD as unknown[]){
         const r=object(rawReading);
         ri=r.RI??ri;ru=r.RU??ru;quality=r.ST??quality;state=r.TX??state;errorFlags=r.EF??errorFlags;
+        const decimal=(r.RV as {[signedDecimal]?:string}|undefined)?.[signedDecimal];
         if(ri!==register||(ru!=='Wh'&&ru!=='kWh')||quality!=='G'||errorFlags&&errorFlags!==''||
-            (state!=='B'&&state!=='E')||typeof r.RV!=='number'||!Number.isFinite(r.RV)||typeof r.TM!=='string')continue;
+            (state!=='B'&&state!=='E')||!decimal||typeof r.TM!=='string')continue;
+        // Test the storage precision before arithmetic can round a long token.
+        const fraction=decimal.split('.')[1]?.replace(/0+$/,'')??'';
+        if(fraction.length>(ru==='Wh'?6:9))continue;
         // Accept synchronized or relative-but-synchronized meter clock
         // samples with an explicit offset and the original OCMF precision.
         const time=/^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}),(\d{3})([+-]\d{2})(\d{2}) [RS]$/.exec(r.TM);
@@ -165,7 +173,7 @@ export function signedMeterTransactionBinding(raw:unknown,deviceId:string,trust:
         const at=Date.parse(time[1]+'.'+time[2]+time[3]+':'+time[4]);
         if(!Number.isFinite(at))continue;
         authenticated.push({serial:payload.MS as string,register,page:BigInt(payload.PG.slice(1)),state,at,
-          wh:energyWh(String(r.RV),ru).toString()});
+          wh:energyWh(decimal,ru).toString()});
       }
     });
     if(outcome==='SIGNATURE_VERIFIED')readings.push(...authenticated);

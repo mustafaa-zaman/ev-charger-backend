@@ -80,7 +80,7 @@ export class OcppOperatorService {
         return {operationId:previous.id,status:previous.status};
       }
       const d=await tx.chargingDevice.findUnique({where:{id:deviceId},select:{
-        organization_id:true,commissioned_at:true,security_profile:true,protocol_version:true,
+        organization_id:true,commissioned_at:true,security_profile:true,protocol_version:true,charge_point_identity:true,
         station:{select:{status:true,organization:{select:{status:true}}}},
       }});
       if(!d?.commissioned_at||d.security_profile!==2||d.station.status!=='ACTIVE'||
@@ -115,8 +115,8 @@ export class OcppOperatorService {
           action:'OperatorCertificateRequest',received_at:{gt:new Date(Date.now()-86_400_000)}},select:{payload:true}});
         const data=req?.payload as {publicKeyDigest?:string;certificateType?:string}|undefined;
         const artifact=approvedOperatorArtifact(deviceId,b.artifactId);
-        if(!data?.publicKeyDigest||!artifact.certificateChain||
-            !stationCertificateMatches(artifact.certificateChain,data.publicKeyDigest))
+        if(!data?.publicKeyDigest||!artifact.certificateChain||!d.charge_point_identity||
+            !stationCertificateMatches(artifact.certificateChain,data.publicKeyDigest,d.charge_point_identity))
           throw new ApiException('OCPP_CERTIFICATE_REQUEST_MISMATCH',
             'An approved certificate chain matching the pending device request is required',409);
         prepared.wire={certificateChain:artifact.certificateChain,

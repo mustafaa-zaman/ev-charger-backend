@@ -21,8 +21,11 @@ export async function verifyStationCsr(pem:string,identity:string):Promise<strin
     });
     binary.once('error',()=>resolve(null));
     binary.once('close',code=>{
-      // Some OpenSSL versions exit successfully even when verification fails.
-      if(code!==0||!/^(?:Certificate request self-signature verify OK|verify OK)\s*$/m.test(verification))
+      // LibreSSL and OpenSSL place the proof-of-possession verdict on different
+      // streams. An exit code alone does not establish a valid CSR signature.
+      const verdicts=(output+'\n'+verification).split(/\r?\n/);
+      if(code!==0||!verdicts.some(line=>line==='Certificate request self-signature verify OK'||line==='verify OK')||
+          verdicts.some(line=>/verify (?:fail|error)/i.test(line)))
         return resolve(null);
       const names=output.split('\n').find(line=>line.startsWith('subject='))?.slice(8)
         .split(/(?<!\\)[,+]/).map(value=>value.trim()).filter(value=>value.startsWith('CN='));
@@ -40,14 +43,16 @@ export async function verifyStationCsr(pem:string,identity:string):Promise<strin
   });
 }
 
-export function stationCertificateMatches(chain:string,publicKeyDigest:string):boolean {
+export function stationCertificateMatches(chain:string,publicKeyDigest:string,identity:string):boolean {
   try{
     const parts=chain.match(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g)??[];
     if(parts.length<2||parts.length>6||chain.replace(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g,'').trim())
       return false;
     const certs=parts.map(pem=>new X509Certificate(pem));
     const leaf=certs[0]!;
-    return !leaf.ca&&createHash('sha256').update(leaf.publicKey.export({type:'spki',format:'der'}))
+    const commonNames=leaf.subject.split('\n').filter(name=>name.startsWith('CN='));
+    return !leaf.ca&&commonNames.length===1&&commonNames[0]==='CN='+identity&&
+      createHash('sha256').update(leaf.publicKey.export({type:'spki',format:'der'}))
       .digest('hex')===publicKeyDigest&&certs.every((cert,i)=>{
         if(Date.parse(cert.validFrom)>Date.now()||Date.parse(cert.validTo)<=Date.now())return false;
         const issuer=certs[i+1];

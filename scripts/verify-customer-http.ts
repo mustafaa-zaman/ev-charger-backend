@@ -1583,6 +1583,9 @@ try {
   app.get(OcppAdmissionState).bind(operatorDevice,operatorCredential,1n);
   const publicKeyDigest=createHash('sha256').update(new X509Certificate(leaf).publicKey
     .export({format:'der',type:'spki'})).digest('hex');
+  const {stationCertificateMatches}=await import('../dist/modules/ocpp/ocpp-station-certificate.js');
+  assert.equal(stationCertificateMatches(leaf+root,publicKeyDigest,'operator-http-charger'),true);
+  assert.equal(stationCertificateMatches(leaf+root,publicKeyDigest,'another-charger'),false);
   await owner.query(`INSERT INTO charger_events(id,organization_id,charging_device_id,
     protocol_version,action,direction,payload,processing_status,received_at)
     VALUES($1,$2,$3,'1.6J','OperatorCertificateRequest','IN',$4,'PROCESSED',clock_timestamp())`,
