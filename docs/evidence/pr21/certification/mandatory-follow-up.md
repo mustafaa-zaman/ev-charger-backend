@@ -58,6 +58,32 @@ The approved production account completed Email OTP and its authenticated profil
 
 The simulator covers idle UnlockConnector, ClearCache accepted and rejected outcomes, Heartbeat and MeterValues triggers, StatusNotification and NotImplemented responses, and idle ChangeAvailability at station, EVSE and connector scope. OCPP 2.0.1 `NotifyEvent` stores a bounded diagnostic summary under the authenticated connection lease. Only `StatusNotification` updates connector state. The local case evidence informs C-11 (idle unlock) and C-29.5 (status triggers). C-29.1 still needs the all-EVSE case `TC_F_12_CSMS`; the official test narrative omits `evseId`, while the official request schema requires it. Resolve that discrepancy with the lab before declaring full coverage. The remaining case statuses and firmware deferrals are tracked in the [CSMS case matrix](csms-case-matrix.csv).
 
+### Non-firmware mandatory case follow-up
+
+This pass started with 22 rows classified as mandatory for a mandatory feature and missing workflow. The seven rows below now have local WebSocket case evidence. The other 15 retain their missing-workflow assessment. Official verdicts remain `NOT RUN`.
+
+| Case | Local evidence |
+|---|---|
+| 1.6J `TC_061_CSMS` | The existing Super Admin ClearCache operation sent an empty request and persisted the authenticated station's Accepted result. |
+| 1.6J `TC_042_2_CSMS` | The Super Admin local-authorization version operation sent GetLocalListVersion and returned zero from the empty-list response. The same read is supported in 2.0.1. It uses the existing outbox and performs no local list update. |
+| 2.0.1 `TC_M_01_CSMS`, `TC_M_02_CSMS`, `TC_M_05_CSMS` | The simulator acknowledged installation of a fixture CSMS root and manufacturer root and returned Failed for a separate CSMS-root request. The API returned the attributed results without certificate contents. |
+| 2.0.1 `TC_M_20_CSMS`, `TC_M_21_CSMS` | The simulator returned a certificate hash through GetInstalledCertificateIds. The next DeleteCertificate carried that exact hash and persisted Accepted for SHA256, SHA384 and SHA512 and Failed for a separate SHA256 run. All trust changes were confined to simulated station responses and the disposable database. |
+
+| Remaining case IDs | Qualification input |
+|---|---|
+| `TC_043_3_CSMS`, `TC_043_4_CSMS`, `TC_043_5_CSMS` | Approve which credentials a device may use for local admission, how list versions and revocation are managed, and how reservations and tenant access stay enforced while disconnected. |
+| `TC_C_08_CSMS`, `TC_C_20_CSMS` | Qualify the pre-session Cached IdToken exchange at the test book's ParkingBayOccupancy start point. Current TransactionEvent authorization matches a persisted physical transaction. These cases use Updated before that correlation and need an approved source and scope for the cached identity. |
+| `TC_C_39_CSMS`, `TC_C_47_CSMS`–`TC_C_49_CSMS` | Define the tenant-scoped GroupId and Master Pass assignment and revocation policy, including which users may stop another user's verified transaction and on which devices. |
+| `TC_N_27_CSMS`–`TC_N_32_CSMS` | Define how verified customer identities map to charger-held records and who may read or clear them. The workflow needs policy for correlation, access, removal and retention of free-text device reports. |
+
+For formal qualification use the official protected CSMS PICS 3.0.8 (1.6J) and 3.0.6 (2.0.1). Record the final answers for Security Profile 2 together with the exact candidate SHA. Export the applicable list from the completed workbooks and import it in OCTT PICS mode. Use a dedicated station and customer, a synthetic database, and test-only certificate material for the install and delete cases. Run the selected cases and retain the OCTT Certification Log Package for the lab. The product declarations and tool session are outstanding. Confirm with the lab how the deferred firmware cases affect the selected profiles. [OCA PICS and OCTT Toolbox](https://toolbox.octt.openchargealliance.org/) · [OCA certification procedure](https://openchargealliance.org/certification-program/) · [Official OCPP specification and test cases](https://openchargealliance.org/my-oca/ocpp/)
+
+### Physical charger follow-up
+
+The existing production release `f8941b581f568168d39b2a14938e512353e97f7d` accepted 44 heartbeats between the 14:31:21 PKT reconnect and the 15:16 PKT database read. The live lease had renewed. The last connector report was received at 14:12:37 PKT. No connector report was persisted on the current connection, and the deployed Swagger document contains no TriggerMessage operation.
+
+The existing Super Admin API issued a separate connector-scoped test QR (HTTP 201). Customer QR resolution returned HTTP 200 in 2.071 seconds and matched the physical connector, with `canStart=false` and `CHARGER_OR_SLOT_UNAVAILABLE`. Reservation slots returned zero. The test QR was revoked through the existing API and the original QR was preserved. No charging command or new physical transaction was issued in that check.
+
 ## Follow-up to reviewed SHA `14857389c5d0f64aae46d2f6b17e31d4975b53d5`
 
 | File | Purpose |

@@ -58,6 +58,7 @@ const requestSchemas={
     'SignChargingStationCertificate','TransactionEvent']),port:index.optional(),connectorId:index.min(1).optional()})
     .refine(b=>b.connectorId===undefined||!!b.port,'Connector scope requires an EVSE'),
   CLEAR_CACHE:z.strictObject({}),
+  LOCAL_LIST_VERSION:z.strictObject({}),
   PROFILE_SET:profile,
   PROFILE_TX:z.strictObject({sessionId:z.uuid(),profile}),
   PROFILE_CLEAR:z.union([z.strictObject({chargingProfileId:profileId}),z.strictObject({all:z.literal(true)})]),
@@ -73,7 +74,7 @@ export function operatorBodySchema(kind:OperatorKind|'PROFILE_NEXT_START'){
 export const operatorTypes=Object.keys(requestSchemas).map(kind=>'OPERATOR_'+kind);
 export const isOperatorType=(type:string)=>operatorTypes.includes(type);
 export const disruptiveOperatorTypes=operatorTypes.filter(x=>!['OPERATOR_CERT_LIST','OPERATOR_CONFIG_READ',
-  'OPERATOR_COMPOSITE','OPERATOR_LOG','OPERATOR_TRIGGER'].includes(x));
+  'OPERATOR_COMPOSITE','OPERATOR_LOG','OPERATOR_TRIGGER','OPERATOR_LOCAL_LIST_VERSION'].includes(x));
 
 function safeHttps(value:string):boolean {
   try {
@@ -208,6 +209,7 @@ export function operatorRequest(kind:OperatorKind, version:OcppVersion, deviceId
           {evse:{id:b.port,...(b.connectorId?{connectorId:b.connectorId}:{})}}:{})});
     }
     case 'CLEAR_CACHE':parseOperatorInput(kind,input);return build('ClearCache',{});
+    case 'LOCAL_LIST_VERSION':parseOperatorInput(kind,input);return build('GetLocalListVersion',{});
     case 'PROFILE_SET':
     case 'PROFILE_TX':{
       if(!legacy)fail('This profile operation requires OCPP 1.6J');

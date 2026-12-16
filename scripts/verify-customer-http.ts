@@ -1607,6 +1607,7 @@ try {
     ['unlock','UNLOCK',{connectorId:1}],
     ['trigger','TRIGGER',{message:'Heartbeat'}],
     ['clear-cache','CLEAR_CACHE',{}],
+    ['local-authorization/version','LOCAL_LIST_VERSION',{}],
     ['charging-profiles/set','PROFILE_SET',{connectorId:0,chargingProfileId:11,stackLevel:0,
       chargingProfilePurpose:'ChargePointMaxProfile',chargingProfileKind:'Absolute',
       startSchedule:new Date().toISOString(),chargingRateUnit:'W',duration:600,periods:[{startPeriod:0,limit:1600}]}],

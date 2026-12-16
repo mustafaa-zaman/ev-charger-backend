@@ -628,6 +628,12 @@ export class OcppOperatorService {
         return {status};
       }
     }
+    if(row.command_type==='OPERATOR_LOCAL_LIST_VERSION'){
+      const version=reply[row.protocol_version==='1.6J'?'listVersion':'versionNumber'];
+      if(typeof version!=='number'||!Number.isSafeInteger(version)||version < -1)
+        throw new Error('Invalid local authorization list version');
+      return {status:'Accepted',result:{version}};
+    }
     const status=safeStatus(reply.status)??'Rejected';
     if(row.command_type==='OPERATOR_CERT_LIST'){
       const chain=(reply.certificateHashDataChain??[]) as Array<{certificateType:string;

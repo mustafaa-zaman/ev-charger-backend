@@ -155,6 +155,7 @@ process.env.OCPP_OPERATOR_ARTIFACTS=JSON.stringify(Object.fromEntries(Object.ent
       signingCertificate:b.leaf,signature:b.signature}],
     [`log-${version.replaceAll('.','')}`,{deviceId:b.id,location:'https://logs.example.test/upload?ticket=private-fixture-url'}],
     [`cert-${version.replaceAll('.','')}`,{deviceId:b.id,certificateChain:b.leaf+b.root}],
+    [`root-${version.replaceAll('.','')}`,{deviceId:b.id,certificate:b.root}],
   ])));
 const { AppModule } = await import('../dist/app.module.js');
 const { OcppGatewayService } = await import('../dist/modules/ocpp/ocpp-gateway.service.js');
@@ -1435,6 +1436,17 @@ try {
           await owner.query("UPDATE charger_credentials SET revoked_at=NULL WHERE id=$1",[credential.id]);
       }
       await owner.query("UPDATE charging_sessions SET status='FAILED' WHERE id=$1",[blocked.sessionId]);
+      if(change==='suspension'||change==='credential-revocation'){
+        // Maintenance may close the socket while its organization or credential is inactive.
+        if(dynamic.readyState!==WebSocket.CLOSED){
+          const closed=once(dynamic,'close');
+          dynamic.terminate();
+          await closed;
+        }
+        dynamic=await opened(connect(identity,protocol,registered.password));
+        assert.equal((await exchange(dynamic,[2,`final-${change}-reauth-${version}`,'Heartbeat',{}]))[0],3);
+        await refreshAvailable(`final-${change}-available-${version}`);
+      }
       console.log(`PASS ${version} start checks ${change} at the final socket boundary`);
     }
     // Hold the serialized socket with one unanswered CALL. The next start is
@@ -1659,7 +1671,19 @@ try {
     const {frame:availability}=await issue('AVAILABILITY',{port:1,state:'Inoperative'},
       'availability-test',{status:'Accepted'});
     assert.equal(availability[2],'ChangeAvailability');
+    const localListVersion=await issue('LOCAL_LIST_VERSION',{},'oca-empty-local-list',
+      version==='1.6J'?{listVersion:0}:{versionNumber:0});
+    assert.deepEqual(localListVersion.frame.slice(2),['GetLocalListVersion',{}]);
+    const localListResult=await ops.status(adminId,unit.id,localListVersion.queued.operationId);
+    assert.equal(localListResult.status,'ACKNOWLEDGED');
+    assert.ok(localListResult.events.some(e=>(e.data as {result?:{version:number}}).result?.version===0));
     if(version==='1.6J'){
+      const clearedCache=await issue('CLEAR_CACHE',{},'oca-16-clear-cache',{status:'Accepted'});
+      assert.deepEqual(clearedCache.frame.slice(2),['ClearCache',{}]);
+      const cacheResult=await ops.status(adminId,unit.id,clearedCache.queued.operationId);
+      assert.equal(cacheResult.status,'ACKNOWLEDGED');
+      assert.ok(cacheResult.completedAt);
+      console.log('PASS TC_061_CSMS and TC_042_2_CSMS clear cache and empty local list version');
       const failedUnlock=await issue('UNLOCK',{connectorId:1},'oca-unlock-failure',{status:'UnlockFailed'});
       assert.deepEqual(failedUnlock.frame.slice(2),['UnlockConnector',{connectorId:1}]);
       const failedUnlockStatus=await ops.status(adminId,unit.id,failedUnlock.queued.operationId);
@@ -1700,6 +1724,52 @@ try {
       'certificate-delivery',{status:'Accepted'});
     assert.equal(signed.frame[2],'CertificateSigned');
     if(version==='2.0.1'){
+      const installRoot=async(certificateType:'CSMSRootCertificate'|'ManufacturerRootCertificate',
+        response:'Accepted'|'Failed',key:string)=>{
+        const installed=await issue('CERT_INSTALL',{artifactId:`root-${suffix}`,certificateType},key,{status:response});
+        assert.deepEqual(installed.frame.slice(2),['InstallCertificate',{certificateType,certificate:fixtureDevice.root}]);
+        const result=await ops.status(adminId,unit.id,installed.queued.operationId);
+        assert.equal(result.status,response==='Accepted'?'ACKNOWLEDGED':'REJECTED');
+        assert.ok(result.completedAt);
+        assert.ok(result.events.some(e=>(e.data as {status?:string}).status===response));
+        assert.doesNotMatch(JSON.stringify(result),/BEGIN CERTIFICATE/);
+      };
+      await installRoot('CSMSRootCertificate','Accepted','oca-csms-root-install');
+      await installRoot('ManufacturerRootCertificate','Accepted','oca-manufacturer-root-install');
+      await installRoot('CSMSRootCertificate','Failed','oca-csms-root-failed');
+      const certificateRemovals=[
+        {hashAlgorithm:'SHA256',reply:'Accepted'},
+        {hashAlgorithm:'SHA384',reply:'Accepted'},
+        {hashAlgorithm:'SHA512',reply:'Accepted'},
+        {hashAlgorithm:'SHA256',reply:'Failed'},
+      ] as const;
+      for(const {hashAlgorithm,reply} of certificateRemovals){
+        const key=`${hashAlgorithm}-${reply}`;
+        await installRoot('CSMSRootCertificate','Accepted',`oca-root-install-${key}`);
+        const fixtureHash={
+          hashAlgorithm,issuerNameHash:createHash(hashAlgorithm).update('fixture-issuer').digest('hex'),
+          issuerKeyHash:createHash(hashAlgorithm).update('fixture-key').digest('hex'),
+          serialNumber:'10',
+        };
+        const listed=await issue('CERT_LIST',{certificateType:'CSMSRootCertificate'},`oca-root-list-${key}`,{
+          status:'Accepted',certificateHashDataChain:[{
+            certificateType:'CSMSRootCertificate',certificateHashData:fixtureHash,
+          }],
+        });
+        assert.deepEqual(listed.frame.slice(2),['GetInstalledCertificateIds',{certificateType:['CSMSRootCertificate']}]);
+        const inventoryResult=await ops.status(adminId,unit.id,listed.queued.operationId);
+        const item=inventoryResult.events.flatMap(e=>(e.data as {
+          result?:Array<{certificateType:string;certificateHashData:typeof fixtureHash}>
+        }).result??[]).find(entry=>entry.certificateType==='CSMSRootCertificate');
+        assert.deepEqual(item?.certificateHashData,fixtureHash);
+        const deleted=await issue('CERT_DELETE',item!.certificateHashData,`oca-root-delete-${key}`,{status:reply});
+        assert.deepEqual(deleted.frame.slice(2),['DeleteCertificate',{certificateHashData:fixtureHash}]);
+        const result=await ops.status(adminId,unit.id,deleted.queued.operationId);
+        assert.equal(result.status,reply==='Accepted'?'ACKNOWLEDGED':'REJECTED');
+        assert.ok(result.completedAt);
+        assert.ok(result.events.some(e=>(e.data as {status?:string}).status===reply));
+      }
+      console.log('PASS TC_M_01/02/05/20/21_CSMS install and delete certificate outcomes');
       const chain={hashAlgorithm:'SHA256',issuerNameHash:'a'.repeat(64),issuerKeyHash:'b'.repeat(64),serialNumber:'10'};
       const manufacturer=await issue('CERT_LIST',{certificateType:'ManufacturerRootCertificate'},'manufacturer-root',{
         status:'Accepted',certificateHashDataChain:[{certificateType:'ManufacturerRootCertificate',certificateHashData:chain}],

@@ -162,6 +162,14 @@ export class AdminOcppController {
     return this.operator.enqueue(r.auth!.userId,id,'CLEAR_CACHE',key,body??{});
   }
 
+  @Post('local-authorization/version')
+  @ApiHeader({name:'Idempotency-Key',required:true})
+  @bodySchema('LOCAL_LIST_VERSION')
+  localListVersion(@Req() r:AuthenticatedRequest,@Param('id',ParseUUIDPipe) id:string,
+    @Headers('idempotency-key') key:string|undefined,@Body() body:unknown){
+    return this.operator.enqueue(r.auth!.userId,id,'LOCAL_LIST_VERSION',key,body??{});
+  }
+
   @Post('charging-profiles/set')
   @ApiHeader({name:'Idempotency-Key',required:true})
   @bodySchema('PROFILE_SET')
