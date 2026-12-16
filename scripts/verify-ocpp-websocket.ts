@@ -208,6 +208,14 @@ async function opened(ws: WebSocket): Promise<WebSocket> {
       return;
     }
     if(action!=='GetConfiguration' && action!=='GetVariables')return;
+    const request=incoming[3] as {key?:string[];
+      getVariableData?:Array<{component:{name:string};variable:{name:string}}>};
+    const timeoutVariable=request.getVariableData?.[0];
+    const discovery=action==='GetConfiguration'
+      ?request.key?.length===1&&request.key[0]==='ConnectionTimeOut'
+      :request.getVariableData?.length===1&&timeoutVariable?.component.name==='TxCtrlr'&&
+        timeoutVariable.variable.name==='EVConnectionTimeout';
+    if(!discovery)return;
     configQueriesSeen.set(ws,(configQueriesSeen.get(ws)??0)+1);
     const response=action==='GetConfiguration'?
       {configurationKey:[{key:'ConnectionTimeOut',readonly:true,value:'45'}]}:
@@ -835,6 +843,31 @@ try {
       WHERE id=$1`,[delayed.commandId]);
     assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
       [delayed.sessionId])).rows[0].status,'START_REQUESTED');
+    if(version==='2.0.1'){
+      const delayedReplay={
+        eventType:'Started',offline:true,timestamp:(await fixtureReceiptTime()).toISOString(),
+        triggerReason:'RemoteStart',seqNo:0,evse:{id:3,connectorId:1},
+        transactionInfo:{transactionId:`offline-before-dispatch-${fixture}`,
+          remoteStartId:delayedCall[3].remoteStartId},idToken:delayedCall[3].idToken,
+      };
+      await owner.query(`UPDATE charger_commands SET sent_at=$2
+        WHERE id=$1`,[delayed.commandId,new Date(Date.parse(delayedReplay.timestamp)+1_000)]);
+      assert.equal((await exchange(dynamic,[2,'offline-before-dispatch','TransactionEvent',
+        delayedReplay]))[2],'PropertyConstraintViolation');
+      await owner.query(`UPDATE charger_commands SET sent_at=clock_timestamp()
+        WHERE id=$1`,[delayed.commandId]);
+      for(const token of [{idToken:recoveryToken,type:'Central'},undefined]){
+        const txId=`offline-unsent-${token?'token':'port'}-${fixture}`;
+        assert.equal((await exchange(dynamic,[2,txId,'TransactionEvent',{
+          eventType:'Started',offline:true,timestamp:(await fixtureReceiptTime()).toISOString(),
+          triggerReason:'CablePluggedIn',seqNo:0,evse:{id:2,connectorId:1},
+          transactionInfo:{transactionId:txId},idToken:token,
+        }]))[2],'PropertyConstraintViolation');
+      }
+      assert.equal((await owner.query(`SELECT count(*)::int AS n FROM charging_sessions
+        WHERE id IN ($1,$2) AND status='START_REQUESTED' AND protocol_transaction_id IS NULL`,
+      [recoverySession,delayed.sessionId])).rows[0].n,2);
+    }
     await app.get(AdminActionsService).organizationStatus(adminId,organization,'SUSPENDED');
     await owner.query(`UPDATE charger_commands SET status='SENDING',sent_at=NULL,
       expires_at=now()+interval '30 seconds' WHERE id=$1`,[recoveryCommand]);
@@ -929,7 +962,7 @@ try {
         timestamp:new Date().toISOString()}])
       : await exchange(dynamic,[2,`delayed-start-${version}`,'TransactionEvent',{
         eventType:'Started',timestamp:new Date().toISOString(),
-        triggerReason:'RemoteStart',seqNo:0,
+        offline:true,triggerReason:'RemoteStart',seqNo:0,
         transactionInfo:{transactionId:`d-${fixture}`,
           remoteStartId:delayedCall[3].remoteStartId},
         evse:{id:3,connectorId:1},idToken:delayedCall[3].idToken,
@@ -1668,6 +1701,28 @@ try {
       assert.equal(await dispatch,true);
       return {frame,queued};
     };
+    const offlineKeys=['LocalAuthorizeOffline','LocalPreAuthorize','AllowOfflineTxForUnknownId'];
+    const offlineVariables=['LocalAuthorizeOffline','LocalPreAuthorize','OfflineTxForUnknownIdEnabled']
+      .map(name=>({component:{name:'AuthCtrlr'},variable:{name}}));
+    for(const key of offlineKeys){
+      await assert.rejects(ops.enqueue(adminId,unit.id,'CONFIG_WRITE',`forbidden-auth-setting-${key}`,
+        {key,value:1}),{code:'INVALID_OCPP_OPERATOR_REQUEST'});
+    }
+    const values=['false','true','fixture-untrusted-config-text'];
+    const policyRead=await issue('CONFIG_READ',{keys:offlineKeys},'offline-policy-read',
+      version==='1.6J'?{configurationKey:offlineKeys.map((key,i)=>({
+        key,readonly:false,value:values[i],
+      }))}:{getVariableResult:offlineVariables.map((selection,i)=>({
+        ...selection,attributeStatus:'Accepted',attributeValue:values[i],
+      }))});
+    assert.deepEqual(policyRead.frame.slice(2),version==='1.6J'
+      ?['GetConfiguration',{key:offlineKeys}]:['GetVariables',{getVariableData:offlineVariables}]);
+    const policyResult=await ops.status(adminId,unit.id,policyRead.queued.operationId);
+    const reported=policyResult.events.find(event=>(event.data as {result?:unknown}).result)?.data;
+    assert.deepEqual((reported as {result:Array<{value?:string}>}).result.map(entry=>entry.value),
+      ['false','true',undefined]);
+    assert.doesNotMatch(JSON.stringify(policyResult),/fixture-untrusted-config-text/);
+    console.log(`PASS ${version} offline authorization diagnostics are read-only and sanitize device values`);
     const {frame:availability}=await issue('AVAILABILITY',{port:1,state:'Inoperative'},
       'availability-test',{status:'Accepted'});
     assert.equal(availability[2],'ChangeAvailability');

@@ -9,6 +9,9 @@ const index=z.number().int().min(0).max(65535);
 const date=z.iso.datetime({offset:true});
 const stationVariable=z.enum(['HeartbeatInterval','ConnectionTimeOut','MeterValueSampleInterval',
   'ClockAlignedDataInterval','MeterValuesSampledData','StopTxnSampledData']);
+const offlinePolicyVariable=z.enum(['LocalAuthorizeOffline','LocalPreAuthorize','AllowOfflineTxForUnknownId']);
+const readableStationVariable=z.enum([...stationVariable.options,...offlinePolicyVariable.options]);
+export const isLegacyOfflinePolicyVariable=(key:string)=>offlinePolicyVariable.safeParse(key).success;
 const certType=z.enum(['CentralSystemRootCertificate','CSMSRootCertificate','ManufacturerRootCertificate','V2GRootCertificate']);
 const hash=z.strictObject({ hashAlgorithm:z.enum(['SHA256','SHA384','SHA512']),
   issuerNameHash:z.string().regex(/^[0-9a-f]+$/i).max(128),
@@ -46,7 +49,7 @@ const requestSchemas={
     oldestTimestamp:date.optional(),latestTimestamp:date.optional()}).refine(x=>
     !x.oldestTimestamp||!x.latestTimestamp||Date.parse(x.oldestTimestamp)<=Date.parse(x.latestTimestamp)),
   DIAGNOSTICS:z.strictObject({destinationId:id}),
-  CONFIG_READ:z.strictObject({keys:z.array(stationVariable).min(1).max(6)}),
+  CONFIG_READ:z.strictObject({keys:z.array(readableStationVariable).min(1).max(6)}),
   CONFIG_WRITE:z.strictObject({key:stationVariable,value:z.number().int().min(1).max(86400)}),
   AVAILABILITY:z.strictObject({port:index,connectorId:index.min(1).optional(),state:z.enum(['Operative','Inoperative'])})
     .refine(b=>b.connectorId===undefined||b.port>0,'Connector scope requires an EVSE'),
@@ -112,13 +115,16 @@ function checkedCertificate(pem:string,ca:boolean):string {
   } catch {fail('Approved certificate is not valid for this operation');}
   return pem;
 }
-const modelVariables:Record<z.infer<typeof stationVariable>,[string,string]> = {
+const modelVariables:Record<z.infer<typeof readableStationVariable>,[string,string]> = {
   HeartbeatInterval:['OCPPCommCtrlr','HeartbeatInterval'],
   ConnectionTimeOut:['TxCtrlr','EVConnectionTimeout'],
   MeterValueSampleInterval:['SampledDataCtrlr','TxUpdatedInterval'],
   ClockAlignedDataInterval:['AlignedDataCtrlr','Interval'],
   MeterValuesSampledData:['SampledDataCtrlr','TxUpdatedMeasurands'],
   StopTxnSampledData:['SampledDataCtrlr','TxEndedMeasurands'],
+  LocalAuthorizeOffline:['AuthCtrlr','LocalAuthorizeOffline'],
+  LocalPreAuthorize:['AuthCtrlr','LocalPreAuthorize'],
+  AllowOfflineTxForUnknownId:['AuthCtrlr','OfflineTxForUnknownIdEnabled'],
 };
 export function parseOperatorInput<K extends OperatorKind>(kind:K,input:unknown):z.output<(typeof requestSchemas)[K]> {
   const result=requestSchemas[kind].safeParse(input);

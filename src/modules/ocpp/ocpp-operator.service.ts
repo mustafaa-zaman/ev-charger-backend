@@ -9,7 +9,7 @@ import { canonicalOcppFingerprint } from './ocpp-audit.js';
 import { hashChargerPassword, MAX_ACTIVE_CHARGER_CREDENTIALS } from './charger-password.js';
 import { encryptCommandValue, decryptToken, type EncryptionEnvelope } from './ocpp-command-encryption.js';
 import { fenceOcppEvidence, lockDeviceLifecycle, StaleOcppConnectionError } from './device-lifecycle-lock.js';
-import { approvedOperatorArtifact, operatorRequest, parseOperatorInput,
+import { approvedOperatorArtifact, isLegacyOfflinePolicyVariable, operatorRequest, parseOperatorInput,
   nextStartProfile, type OperatorKind } from './ocpp-operator-commands.js';
 import { validOcpp16TransactionId } from './ocpp16-transaction-id.js';
 import { stationCertificateMatches, verifyStationCsr } from './ocpp-station-certificate.js';
@@ -45,6 +45,7 @@ export const reconcileCredentialInput=observation.extend({verifiedCredentialRoll
 const safeStatus=(value:unknown)=>typeof value==='string'&&/^[A-Za-z]{1,40}$/.test(value)?value:undefined;
 const safeValue=(input:unknown)=>typeof input==='string'&&/^(?:\d{1,6}|(?:Energy\.Active\.Import\.Register|Power\.Active\.Import|Voltage|Current\.Import|SoC)(?:,(?:Energy\.Active\.Import\.Register|Power\.Active\.Import|Voltage|Current\.Import|SoC))*)$/.test(input)
   ?input:undefined;
+const safeBoolean=(input:unknown)=>input==='true'||input==='false'?input:undefined;
 
 function publicCertificateHash(value:unknown){
   const h=value as {hashAlgorithm?:string;issuerNameHash?:string;issuerKeyHash?:string;serialNumber?:string};
@@ -605,16 +606,22 @@ export class OcppOperatorService {
       const oldKeys=wire.key as string[]|undefined;
       if(oldKeys){
         const entries=reply.configurationKey as Array<{key:string;value?:string;readonly:boolean}>|undefined;
-        return {status:'Accepted',result:(entries??[]).filter(x=>oldKeys.includes(x.key)).map(x=>({
-          key:x.key,readOnly:x.readonly,...(safeValue(x.value)!==undefined?{value:safeValue(x.value)!}:{}),
-        }))};
+        return {status:'Accepted',result:(entries??[]).filter(x=>oldKeys.includes(x.key)).map(x=>{
+          const value=isLegacyOfflinePolicyVariable(x.key)?safeBoolean(x.value):safeValue(x.value);
+          return {key:x.key,readOnly:x.readonly,...(value===undefined?{}:{value})};
+        })};
       }
       const wanted=wire.getVariableData as Array<{component:{name:string};variable:{name:string}}>;
       const values=reply.getVariableResult as Array<{component:{name:string};variable:{name:string};
         attributeStatus:string;attributeValue?:string}>;
       return {status:'Accepted',result:values.filter(x=>wanted.some(w=>w.component.name===x.component.name&&
-        w.variable.name===x.variable.name)).map(x=>({component:x.component.name,variable:x.variable.name,
-          status:x.attributeStatus,...(safeValue(x.attributeValue)!==undefined?{value:safeValue(x.attributeValue)!}:{})}))};
+        w.variable.name===x.variable.name)).map(x=>{
+          const value=x.component.name==='AuthCtrlr'
+            ?x.attributeStatus==='Accepted'?safeBoolean(x.attributeValue):undefined
+            :safeValue(x.attributeValue);
+          return {component:x.component.name,variable:x.variable.name,status:x.attributeStatus,
+            ...(value===undefined?{}:{value})};
+        })};
     }
     if(row.command_type==='OPERATOR_ROTATE'||row.command_type==='OPERATOR_CONFIG_WRITE'){
       if(row.protocol_version==='2.0.1'){

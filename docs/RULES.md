@@ -32,6 +32,8 @@
 4. Lock or fence active EVSE operations; deduplicate commands and accepted evidence. A disconnect, timeout or delayed message must not create a duplicate session or unsupported availability claim.
 5. Preserve timestamped meter readings with units and raw source references. Validate plausibility, continuity and duplicates; flag anomalies for reconciliation without rewriting evidence.
 6. Availability is based on connector status plus device freshness. Disconnected/stale equipment is UNKNOWN. Only advertise reservations, remote start/stop and metering actually supported by the device.
+7. Every new charging session requires live backend authorization for the customer and exact charging port under the applicable reservation, funding and billing rules. Keep offline starts disabled. Treat local RFID and cached credentials as identity evidence subject to the same online checks. After reconnect, accept delayed evidence only for a verified, previously authorized transaction under the existing recovery rules.
+8. Keep GroupId delegation and Master Pass disabled until their permissions and revocation rules are approved. Charger-held customer information requires tenant and subject verification, restricted access and an approved retention policy.
 
 ## Map, reservation and pricing
 

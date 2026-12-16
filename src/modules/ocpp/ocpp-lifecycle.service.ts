@@ -94,19 +94,22 @@ export class OcppLifecycleService {
     tokenHash?: string;
     remoteStartId?: number;
     requireDispatchedStart?: boolean;
+    dispatchedBy?: Date;
     states: string[];
   }): Promise<SessionMatch[]> {
+    const startCommand=options.requireDispatchedStart||options.remoteStartId!==undefined
+      ?{...dispatchedStart,
+        ...(options.dispatchedBy?{sent_at:{lte:options.dispatchedBy}}:{}),
+        ...(options.remoteStartId!==undefined?{
+          command_payload:{path:['remoteStartId'],equals:options.remoteStartId},
+        }:{}),
+      }:undefined;
     return this.prisma.withPlatformTransaction((tx) => tx.chargingSession.findMany({
       where: {
         charging_device_id: identity.id, organization_id: identity.organizationId,
         status: { in: options.states },
         ...(options.tokenHash ? { charging_token: { token_uid_hash: options.tokenHash } } : {}),
-        ...(options.requireDispatchedStart ?
-          { charger_commands: { some: dispatchedStart } } : {}),
-        ...(options.remoteStartId !== undefined ? { charger_commands: { some: {
-          ...dispatchedStart,
-          command_payload: { path: ['remoteStartId'], equals: options.remoteStartId },
-        } } } : {}),
+        ...(startCommand ? { charger_commands: { some: startCommand } } : {}),
         ...(options.protocolTransactionId !== undefined ?
           { protocol_transaction_id: options.protocolTransactionId } : {}),
         ...(options.connectorNumber !== undefined ? {
@@ -468,6 +471,7 @@ export class OcppLifecycleService {
   async event201(identity: ChargerIdentity, messageId: string, payload:
     Parameters<typeof normalizeTransactionEvent201>[0] & {
       idToken?: { idToken: string; type: string };
+      offline?: boolean;
     }, fromPending=false, protectedAudit?:{
       canonicalFingerprint:string;tokenHash?:string;tokenType?:string;
     }): Promise<{idTokenInfo?:{status:'Accepted'|'Invalid'}}> {
@@ -492,10 +496,15 @@ export class OcppLifecycleService {
     if(replay)return replay;
     let session: SessionMatch;
     if (normalized.eventType === 'Started') {
+      // A queued start may recover a command the backend already dispatched.
+      // Never bind a charger-local start to an undispatched session by port alone.
+      if(payload.offline===true && normalized.remoteStartId===undefined && !payload.idToken)
+        throw new OcppLifecycleRejectedError('Offline start lacks authorization correlation');
       let candidates = await this.matches(identity, {
         states:['START_REQUESTED'],
         connectorNumber: normalized.connectorNumber,
         evseNumericId: normalized.evseNumericId,
+        ...(payload.offline===true?{requireDispatchedStart:true,dispatchedBy:startedOrEndedAt}:{}),
         ...(normalized.remoteStartId !== undefined ? {remoteStartId:normalized.remoteStartId}:{}),
         ...(payload.idToken && normalized.remoteStartId===undefined ?
           {tokenHash:createHash('sha256').update(payload.idToken.idToken).digest('hex')}:{}),
@@ -510,6 +519,7 @@ export class OcppLifecycleService {
           ...(payload.idToken?{tokenHash:createHash('sha256')
             .update(payload.idToken.idToken).digest('hex')}:{}),
           requireDispatchedStart:true,
+          ...(payload.offline===true?{dispatchedBy:startedOrEndedAt}:{}),
         });
       session = this.one(candidates);
       const late=['CANCELLED','FAILED'].includes(session.status);
