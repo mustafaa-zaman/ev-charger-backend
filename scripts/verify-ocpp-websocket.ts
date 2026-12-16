@@ -154,6 +154,7 @@ process.env.OCPP_OPERATOR_ARTIFACTS=JSON.stringify(Object.fromEntries(Object.ent
     [`fw-${version.replaceAll('.','')}`,{deviceId:b.id,location:'https://firmware.example.test/approved.bin',
       signingCertificate:b.leaf,signature:b.signature}],
     [`log-${version.replaceAll('.','')}`,{deviceId:b.id,location:'https://logs.example.test/upload?ticket=private-fixture-url'}],
+    [`diagnostics-${version.replaceAll('.','')}`,{deviceId:b.id,location:'https://logs.example.test/private-fixture-url/'}],
     [`cert-${version.replaceAll('.','')}`,{deviceId:b.id,certificateChain:b.leaf+b.root}],
     [`root-${version.replaceAll('.','')}`,{deviceId:b.id,certificate:b.root}],
   ])));
@@ -2050,7 +2051,35 @@ try {
     const logStatus=await ops.status(adminId,unit.id,log.queued.operationId);
     assert.ok(logStatus.completedAt);
     assert.equal(JSON.stringify(logStatus).includes('private-fixture-url'),false);
-    if(version==='2.0.1'){
+    if(version==='1.6J'){
+      const destinationId=`diagnostics-${suffix}`;
+      const failedDiagnostics=await issue('DIAGNOSTICS',{destinationId},'private-diagnostics-failed',
+        {fileName:'diagnostics-fixture.log'});
+      assert.equal(failedDiagnostics.frame[2],'GetDiagnostics');
+      assert.equal(failedDiagnostics.frame[3].location,'https://logs.example.test/private-fixture-url/');
+      const failedDiagnosticsId=failedDiagnostics.queued.operationId;
+      const acknowledged=await ops.status(adminId,unit.id,failedDiagnosticsId);
+      assert.equal(acknowledged.status,'ACKNOWLEDGED');
+      assert.equal(acknowledged.completedAt,null);
+      await assert.rejects(ops.enqueue(adminId,unit.id,'DIAGNOSTICS','retry-before-terminal',{destinationId}),
+        {code:'OCPP_OPERATOR_PENDING'});
+      assert.equal((await exchange(ws,[2,'diagnostics-upload-failed','DiagnosticsStatusNotification',
+        {status:'UploadFailed'}]))[0],3);
+      const failedStatus=await ops.status(adminId,unit.id,failedDiagnosticsId);
+      assert.ok(failedStatus.completedAt,'UploadFailed must close the acknowledged diagnostic operation');
+      assert.equal(failedStatus.errorCode,'OPERATOR_DEVICE_REPORTED_FAILURE');
+      assert.ok(failedStatus.events.some(e=>(e.data as {status?:string}).status==='UploadFailed'));
+      assert.doesNotMatch(JSON.stringify(failedStatus),/private-fixture-url|diagnostics-fixture.log/);
+
+      const retry=await issue('DIAGNOSTICS',{destinationId},'private-diagnostics-retry',
+        {fileName:'diagnostics-retry.log'});
+      assert.equal((await exchange(ws,[2,'diagnostics-uploaded','DiagnosticsStatusNotification',
+        {status:'Uploaded'}]))[0],3);
+      const retriedStatus=await ops.status(adminId,unit.id,retry.queued.operationId);
+      assert.ok(retriedStatus.completedAt);
+      assert.equal(retriedStatus.errorCode,null);
+      console.log('PASS OCPP 1.6J diagnostic upload failure closes the operation and admits one retry');
+    }else{
       const diagnostics=await issue('LOG',{destinationId:`log-${suffix}`,logType:'DiagnosticsLog'},
         'private-diagnostics',{status:'Accepted',filename:'diagnostics-fixture.log'});
       assert.equal(diagnostics.frame[3].logType,'DiagnosticsLog');

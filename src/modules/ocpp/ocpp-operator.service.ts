@@ -27,7 +27,7 @@ const longRunning=new Set(['OPERATOR_FIRMWARE','OPERATOR_LOG','OPERATOR_DIAGNOST
 const operationExpiryMs=60_000;
 const terminalReports=new Set(['Installed','DownloadedAndInstalled','InstallationFailed','DownloadFailed',
   'InvalidSignature','InstallVerificationFailed','InstallationVerificationFailed','InstallRebootFailed',
-  'Uploaded','UploadFailure','BadMessage','PermissionDenied','NotSupportedOperation']);
+  'Uploaded','UploadFailed','UploadFailure','BadMessage','PermissionDenied','NotSupportedOperation']);
 const acceptedStates=new Set(['Accepted','RebootRequired','Scheduled','Unlocked','AcceptedCanceled','AcceptedWithWarning']);
 type Tx=Prisma.TransactionClient;
 type Prepared={ action:string; encryptedWire:EncryptionEnvelope; fingerprint:string;
