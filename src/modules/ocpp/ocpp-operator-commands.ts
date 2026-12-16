@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { Prisma } from '../../generated/prisma/client.js';
 import { env } from '../../config/env.js';
 import { ApiException } from '../../common/api-exception.js';
-import type { OcppVersion } from './schema-validator.js';
+import { OcppPayloadError, OcppSchemaValidator, type OcppVersion } from './schema-validator.js';
 
 const id=z.string().regex(/^[A-Za-z0-9_-]{1,64}$/);
 const index=z.number().int().min(0).max(65535);
@@ -307,7 +307,20 @@ export function nextStartProfile(input:unknown){
       b.data.connectorId===0)fail('A connector-scoped TxProfile is required for the next authorized start');
   const {connectorId,chargingProfileId,stackLevel,chargingProfilePurpose,chargingProfileKind,validFrom,validTo,
     startSchedule,chargingRateUnit,duration,periods}=b.data;
-  return {connectorId, profile:{chargingProfileId,stackLevel,chargingProfilePurpose,chargingProfileKind,
+  const result={connectorId, profile:{chargingProfileId,stackLevel,chargingProfilePurpose,chargingProfileKind,
     ...(validFrom?{validFrom}:{}),...(validTo?{validTo}:{}),chargingSchedule:{duration,
       ...(startSchedule?{startSchedule}:{}),chargingRateUnit,chargingSchedulePeriod:periods}}};
+  assertRemoteStartProfile16(connectorId,result.profile);
+  return result;
+}
+
+const startProfileSchema=new OcppSchemaValidator();
+export function assertRemoteStartProfile16(connectorId:number,chargingProfile:unknown):void{
+  try{
+    startProfileSchema.validate('1.6J','RemoteStartTransaction','Request',{
+      idTag:'validated-profile',connectorId,chargingProfile});
+  }catch(error){
+    if(error instanceof OcppPayloadError)fail('Profile is not valid for an OCPP 1.6 remote start');
+    throw error;
+  }
 }

@@ -70,11 +70,18 @@ function response(r: { id: string; station_id: string; evse_id: string; status: 
     currency: r.currency, createdAt: r.created_at };
 }
 
+const slotFormatters=new Map<string,Intl.DateTimeFormat>();
 export function slotClock(at:Date,timeZone:string){
-  const fields=Object.fromEntries(new Intl.DateTimeFormat('en-US',{
-    timeZone,year:'numeric',month:'2-digit',day:'2-digit',
-    weekday:'short',hour:'2-digit',minute:'2-digit',hourCycle:'h23',
-  }).formatToParts(at).map(p=>[p.type,p.value]));
+  let formatter=slotFormatters.get(timeZone);
+  if(!formatter){
+    formatter=new Intl.DateTimeFormat('en-US',{
+      timeZone,year:'numeric',month:'2-digit',day:'2-digit',
+      weekday:'short',hour:'2-digit',minute:'2-digit',hourCycle:'h23',
+    });
+    if(slotFormatters.size>=64)slotFormatters.delete(slotFormatters.keys().next().value!);
+    slotFormatters.set(timeZone,formatter);
+  }
+  const fields=Object.fromEntries(formatter.formatToParts(at).map(p=>[p.type,p.value]));
   return {day:fields.year+'-'+fields.month+'-'+fields.day,
     weekday:['Mon','Tue','Wed','Thu','Fri','Sat','Sun'].indexOf(fields.weekday)+1,
     minute:Number(fields.hour)*60+Number(fields.minute)};

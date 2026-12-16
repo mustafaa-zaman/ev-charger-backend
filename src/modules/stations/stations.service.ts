@@ -17,7 +17,7 @@ function summary(s: { id: string; name: string; city: string; country_code: stri
     latitude: s.latitude, longitude: s.longitude, distanceMeters };
 }
 const visible = { is_public: true, status: 'ACTIVE' } as const;
-const FRESH_MS = 5 * 60_000;
+const FRESH_MS = 3 * 60_000;
 @Injectable()
 export class StationsService {
   constructor(@Inject(PrismaService) private readonly prisma: PrismaService,
@@ -37,7 +37,7 @@ export class StationsService {
           ${query.minPowerKw !== undefined ? Prisma.sql`AND c.max_power_kw>=${query.minPowerKw}` : Prisma.empty}
           AND c.last_status_at<=now()+interval '1 minute'
           AND ${currentConnectorStatusEvidence}
-          AND d.connection_status='CONNECTED' AND d.last_heartbeat_at>=now()-interval '5 minutes'
+          AND d.connection_status='CONNECTED' AND d.last_heartbeat_at>=now()-interval '3 minutes'
           AND NOT EXISTS (SELECT 1 FROM charging_sessions active_session
             WHERE active_session.evse_id=e.id AND active_session.status IN
               ('PENDING','START_REQUESTED','CHARGING','STOP_REQUESTED'))

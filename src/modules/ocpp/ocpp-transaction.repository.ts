@@ -469,9 +469,6 @@ export class OcppTransactionRepository {
       }
       const ordered = [...evidence.samples].sort((a, b) => a.reportedAt.getTime() - b.reportedAt.getTime());
       let previousBatch: PhysicalMeterSample | undefined;
-      const rawReadings=(raw as {meterValue?:Array<{
-        timestamp:string;sampledValue:Array<{context?:string;measurand?:string}>
-      }>}).meterValue??[];
       for (const sample of ordered) {
         if(sample.reportedAt.getTime()>Date.now()+MAX_METER_CLOCK_SKEW_MS)
           throw new UnmatchedTransactionEvidenceError('Future-dated meter sample');
@@ -479,9 +476,7 @@ export class OcppTransactionRepository {
           // A late frame cannot be interpreted as a closing register just
           // because it happens to be the latest reading. Only explicit
           // transaction boundary evidence can recover an invoice.
-          const context=rawReadings.find(v=>new Date(v.timestamp).getTime()===sample.reportedAt.getTime())
-            ?.sampledValue.find(v=>(v.measurand??'Energy.Active.Import.Register')===
-              'Energy.Active.Import.Register')?.context;
+          const context=sample.context;
           if(!['Transaction.Begin','Transaction.End'].includes(context??'') ||
             !current.started_at || !current.stopped_at ||
             !boundarySampleWithinEvent(sample.reportedAt,
@@ -526,10 +521,7 @@ export class OcppTransactionRepository {
           evse_id: current.evse_id, connector_id: connectorId,
           measured_at: sample.reportedAt, measurand: 'Energy.Active.Import.Register',
           value: sample.meterWh.toString(), unit: 'Wh', source_protocol: identity.version,
-          context: sample.context ?? rawReadings.find(v=>
-            new Date(v.timestamp).getTime()===sample.reportedAt.getTime())
-            ?.sampledValue.find(v=>(v.measurand??'Energy.Active.Import.Register')===
-              'Energy.Active.Import.Register')?.context ?? null,
+          context: sample.context ?? null,
           phase: sample.phase ?? null,
           source_message_key: `${action}:${messageId}:${i}`, raw_event_id: event.id,
         } });

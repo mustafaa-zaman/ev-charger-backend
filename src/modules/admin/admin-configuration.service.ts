@@ -224,9 +224,11 @@ export class AdminConfigurationService {
         'Finish or reconcile hardware-backed reservations before changing credentials',409);
   }
   private activeCredentialCount(tx:Prisma.TransactionClient,id:string,now:Date){
+    // A staged device-side rotation occupies a future active slot. Reserving
+    // it here prevents a parallel Super Admin provision from exceeding the
+    // gateway's active credential limit when the staged key is activated.
     return tx.chargerCredential.count({where:{charging_device_id:id,
       credential_type:'BASIC_AUTH',revoked_at:null,
-      OR:[{valid_from:null},{valid_from:{lte:now}}],
       AND:[{OR:[{valid_until:null},{valid_until:{gt:now}}]}]}});
   }
   async provisionCredential(actor:string,id:string,b:AdminChargerCredentialDto){

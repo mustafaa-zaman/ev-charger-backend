@@ -232,10 +232,12 @@ export class ChargingEvidenceStore {
         }});
       }
       if (evidence.type==='TRANSACTION_ENDED' && !billableMeter) {
+        const reason=energyDifference!==undefined && energyDifference.decimalPlaces()>3
+          ?'UNSUPPORTED_METER_PRECISION':evidence.disputedMeter16??'INCOMPLETE_FINAL_METER_EVIDENCE';
         await tx.outboxEvent.create({data:{
           aggregate_type:'CHARGING_SESSION',aggregate_id:session.id,
           event_type:'CHARGING_METER_RECONCILIATION_REQUIRED',
-          payload:{sessionId:session.id,reason:evidence.disputedMeter16??'INCOMPLETE_FINAL_METER_EVIDENCE'},
+          payload:{sessionId:session.id,reason},
           occurred_at:new Date(),
         }});
       }

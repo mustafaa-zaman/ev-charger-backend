@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
+import { performance } from 'node:perf_hooks';
 import { OcppCommandNotSentError, OcppCommandPreconditionError, OcppCommandRouter,
   type OcppCommandTrace } from './ocpp-command-router.js';
 import { diagnosticAction, diagnosticCode, diagnosticId, diagnosticPort,
@@ -41,6 +42,10 @@ const PROTOCOL_ACTIVITY_WRITE_INTERVAL_MS = 30_000;
 const RECONNECT_ACTIONS = new Set([
   'Heartbeat', 'StatusNotification', 'Authorize', 'StartTransaction',
   'StopTransaction', 'MeterValues', 'TransactionEvent',
+]);
+const RECONNECT_PROGRESS_ACTIONS = new Set([
+  'FirmwareStatusNotification', 'SignedFirmwareStatusNotification',
+  'LogStatusNotification', 'DiagnosticsStatusNotification',
 ]);
 type AuthenticatedCharger = ChargerIdentity & {
   credentialId:string;chargePointIdentity:string;hadPriorConnection:boolean
@@ -371,12 +376,20 @@ export class OcppGatewayService implements OnModuleDestroy {
         await this.leases.release(identity.id, owned);
         return;
       }
+      await this.operator.confirmRotation(identity,identity.credentialId,owned);
+      // Rotation can wait on the device lifecycle lock while another socket
+      // acquires a newer lease. Publish all connection consumers only after
+      // that wait, and never let the older callback replace its successor.
+      if (this.leases.localEpoch(identity.id) !== owned || ws.readyState !== WebSocket.OPEN) {
+        await this.leases.release(identity.id, owned);
+        if (ws.readyState === WebSocket.OPEN) ws.close(1012, 'Replaced by newer epoch');
+        return;
+      }
       const previous = this.connections.get(identity.id);
       this.connections.set(identity.id, ws);
       this.connectionEpochs.set(identity.id, owned);
       this.connectionCredentials.set(identity.id,identity.credentialId);
       this.admission.bind(identity.id,identity.credentialId,owned);
-      await this.operator.confirmRotation(identity,identity.credentialId,owned);
       this.commands.connected(identity.id, identity.version, ws);
       this.logger.log({message:previous&&previous!==ws||identity.hadPriorConnection?
         'OCPP charger reconnected':
@@ -420,6 +433,7 @@ export class OcppGatewayService implements OnModuleDestroy {
     let chain = connectWrite;
     let queuedFrames = 0;
     ws.on('message', (data: RawData, isBinary: boolean) => {
+      const receivedAt=performance.now();
       if (queuedFrames >= MAX_QUEUED_INBOUND_FRAMES) {
         ws.close(1013, 'Protocol queue busy');
         return;
@@ -492,7 +506,11 @@ export class OcppGatewayService implements OnModuleDestroy {
           if (frame.action === 'BootNotification') canResume = false;
           this.schemas.validate(identity.version, frame.action, 'Request', frame.payload);
           resuming = !booted && canResume && RECONNECT_ACTIONS.has(frame.action);
-          const protocolReady = booted || resuming;
+          // An authenticated status report for an existing operation must be
+          // durable after reconnect, but it cannot establish outbound readiness.
+          const progressAllowed = !booted && canResume &&
+            RECONNECT_PROGRESS_ACTIONS.has(frame.action);
+          const protocolReady = booted || resuming || progressAllowed;
           if (frame.action === 'BootNotification') {
             await this.devices.recordBoot(identity, frame.messageId, frame.payload);
             booted = true;
@@ -530,7 +548,7 @@ export class OcppGatewayService implements OnModuleDestroy {
             } else {
               const evidence = identity.version === '1.6J'
                 ? normalizeStatus16(frame.payload) : normalizeStatus201(frame.payload);
-              await this.devices.recordStatus(identity, frame.messageId, frame.payload, evidence);
+              await this.devices.recordStatus(identity, frame.messageId, frame.payload, evidence,receivedAt);
               if(evidence.status==='FAULTED'||evidence.errorCode){
                 this.logger.warn({message:'OCPP connector fault reported',...charger,
                   ocppMessageId:diagnosticId(frame.messageId),
@@ -768,15 +786,18 @@ export class OcppGatewayService implements OnModuleDestroy {
           else this.logger.warn(detail);
           response = JSON.stringify([4, frame.messageId, code,
             error instanceof DatabaseCapacityError?'Database busy':'Request could not be processed', {}]);
-          retryableStop=stop16&&code==='InternalError';
+          retryableStop=code==='InternalError'&&(stop16||
+            identity.version==='2.0.1'&&frame.action==='TransactionEvent'&&
+            (frame.payload as {eventType?:unknown}).eventType==='Ended');
           if (code === 'InternalError' && ['SecurityEventNotification', 'NotifyEvent', 'NotifyReport'].includes(frame.action)) {
             // The station may replay an unconfirmed event after storage recovers.
             this.send(ws, response);
             return;
           }
         }
-        // A transient StopTransaction failure must allow the exact original CALL
-        // to retry on this socket. Still reject a different body under the same ID.
+        // A transient terminal-evidence failure must allow the exact original
+        // CALL to retry. Durable transaction and sequence checks make replay
+        // idempotent; a changed body under the same ID remains forbidden.
         seen.set(frame.messageId, retryableStop?{fingerprint}:{fingerprint,response});
         if (seen.size > 1_000) seen.delete(seen.keys().next().value!);
         if((booted || resuming) && response.startsWith('[3,'))

@@ -565,11 +565,13 @@ export class OcppLifecycleService {
       // Never bind a charger-local start to an undispatched session by port alone.
       if(payload.offline===true && normalized.remoteStartId===undefined && !payload.idToken)
         throw new OcppLifecycleRejectedError('Offline start lacks authorization correlation');
+      const needsDispatch=payload.offline===true ||
+        normalized.remoteStartId===undefined && !payload.idToken;
       let candidates = await this.matches(identity, {
         states:['START_REQUESTED'],
         connectorNumber: normalized.connectorNumber,
         evseNumericId: normalized.evseNumericId,
-        ...(payload.offline===true?{requireDispatchedStart:true,dispatchedBy:startedOrEndedAt}:{}),
+        ...(needsDispatch?{requireDispatchedStart:true,dispatchedBy:startedOrEndedAt}:{}),
         ...(normalized.remoteStartId !== undefined ? {remoteStartId:normalized.remoteStartId}:{}),
         ...(payload.idToken && normalized.remoteStartId===undefined ?
           {tokenHash:createHash('sha256').update(payload.idToken.idToken).digest('hex')}:{}),

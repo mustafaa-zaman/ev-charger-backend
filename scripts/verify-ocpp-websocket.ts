@@ -4,6 +4,7 @@ import 'reflect-metadata';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { createHash, generateKeyPairSync, randomBytes, randomUUID, sign } from 'node:crypto';
+import { performance } from 'node:perf_hooks';
 import pg from 'pg';
 import WebSocket from 'ws';
 import { Test } from '@nestjs/testing';
@@ -162,6 +163,7 @@ process.env.OCPP_OPERATOR_ARTIFACTS=JSON.stringify(Object.fromEntries(Object.ent
   ])));
 const { AppModule } = await import('../dist/app.module.js');
 const { OcppGatewayService } = await import('../dist/modules/ocpp/ocpp-gateway.service.js');
+const { OcppLifecycleService } = await import('../dist/modules/ocpp/ocpp-lifecycle.service.js');
 const { ChargingReconciliationService } =
   await import('../dist/modules/charging/charging-reconciliation.service.js');
 const { OcppAdmissionState } = await import('../dist/modules/ocpp/ocpp-admission-state.js');
@@ -337,6 +339,7 @@ try {
     standard:'IEC_62196_T2',powerType:'AC_3_PHASE'});
   await config.commissionCharger(adminId,unaffected.id);
   await config.capability(adminId,unaffected.id,{capabilityKey:'remoteStart',isSupported:true});
+  await config.capability(adminId,unaffected.id,{capabilityKey:'remoteStop',isSupported:true});
   const unaffectedQr=await config.issueQr(adminId,{stationId:unaffectedStation,
     evseId:unaffectedEvse.id,connectorId:unaffectedPort.id});
   const authorizationKey=Buffer.from('31003a807fc028ff112233445566778899aabbcc','hex');
@@ -473,16 +476,29 @@ try {
         status(2,'Available',new Date().toISOString())]))[0],3);
     };
     const stamp=(offset:number)=>new Date(Date.now()+offset).toISOString();
+    const firstStatusAt=stamp(0);
     assert.equal((await exchange(dynamic,[2,`fresh-available-${version}`,'StatusNotification',
-      status(1,'Available',stamp(0))]))[0],3);
+      status(1,'Available',firstStatusAt)]))[0],3);
     assert.equal((await owner.query('SELECT status FROM evses WHERE id=$1',
       [freshEvse.id])).rows[0].status,'AVAILABLE');
+    assert.equal((await exchange(dynamic,[2,`fresh-tied-fault-${version}`,'StatusNotification',
+      status(1,'Faulted',firstStatusAt)]))[0],3);
+    assert.equal((await owner.query('SELECT status FROM evses WHERE id=$1',
+      [freshEvse.id])).rows[0].status,'FAULTED');
+    assert.equal((await exchange(dynamic,[2,`fresh-tied-available-${version}`,'StatusNotification',
+      status(1,'Available',firstStatusAt)]))[0],3);
+    assert.equal((await owner.query('SELECT status FROM evses WHERE id=$1',
+      [freshEvse.id])).rows[0].status,'FAULTED');
+    assert.equal((await exchange(dynamic,[2,`fresh-fault-recovered-${version}`,'StatusNotification',
+      status(1,'Available',stamp(1))]))[0],3);
     // Advance only evidence timestamps in the disposable database: a charger
     // can remain idle without another event-driven StatusNotification.
     await config.capability(adminId,registered.id,{capabilityKey:'triggerMessage',
       isSupported:version==='1.6J'});
     await config.capability(adminId,registered.id,{capabilityKey:'remoteStart',
       isSupported:true});
+    await config.capability(adminId,registered.id,{capabilityKey:'remoteStop',
+      isSupported:false});
     await owner.query(`UPDATE charging_devices SET last_connected_at=now()-interval '7 minutes'
       WHERE id=$1`,[registered.id]);
     const idleStatusAt=new Date(Date.now()-6*60_000);
@@ -496,6 +512,12 @@ try {
     const idleQr=await config.issueQr(adminId,{stationId:station,
       evseId:freshEvse.id,connectorId:freshConnector.id});
     process.env.OCPP_COMMAND_WORKER_ENABLED='true';
+    assert.equal((await app.get(ChargingService).resolveQr(customer,idleQr.code)).canStart,false);
+    await assert.rejects(app.get(OcppCustomerStartService).requestStart(customer,{
+      connectorId:freshConnector.id,idempotencyKey:`missing-stop-${version.replaceAll('.','')}`}),
+    {code:'REMOTE_START_UNAVAILABLE'});
+    await config.capability(adminId,registered.id,{capabilityKey:'remoteStop',
+      isSupported:true});
     assert.equal((await app.get(ChargingService).resolveQr(customer,idleQr.code)).canStart,true);
     assert.equal((await app.get(StationsService).availability(station)).available>=1,true);
     const idleQuery=new StationListQueryDto();
@@ -577,11 +599,16 @@ try {
     }
     const qr=await app.get(ChargingService).resolveQr(customer,issued.code);
     assert.equal(qr.canStart,true,`${version} QR: ${qr.reasonCode}`);
-    if(version==='1.6J')await app.get(OcppOperatorService).stageStartProfile(adminId,registered.id,'next-start-fixture',{
-      connectorId:2,chargingProfileId:25,stackLevel:0,chargingProfilePurpose:'TxProfile',
-      chargingProfileKind:'Relative',chargingRateUnit:'A',duration:600,
-      periods:[{startPeriod:0,limit:16}],
-    });
+    if(version==='1.6J'){
+      const profile={connectorId:2,chargingProfileId:25,stackLevel:0,
+        chargingProfilePurpose:'TxProfile' as const,chargingProfileKind:'Relative' as const,
+        chargingRateUnit:'A' as const,duration:600,periods:[{startPeriod:0,limit:16}]};
+      await assert.rejects(app.get(OcppOperatorService).stageStartProfile(adminId,registered.id,
+        'invalid-next-profile',{...profile,periods:[{startPeriod:0,limit:16.25}]}),
+      {code:'INVALID_OCPP_OPERATOR_REQUEST'});
+      await app.get(OcppOperatorService).stageStartProfile(adminId,registered.id,
+        'next-start-fixture',profile);
+    }
     const started=await app.get(OcppCustomerStartService).requestStart(customer,{
       connectorId:secondConnector.id,idempotencyKey:`fresh-start-${version.replaceAll('.','')}`});
     assert.deepEqual(await app.get(OcppCustomerStartService).requestStart(customer,{
@@ -1319,6 +1346,24 @@ try {
       await reconciler.recoverMissingMeters();
       assert.deepEqual((await owner.query(`SELECT status,end_meter_wh,energy_kwh FROM charging_sessions WHERE id=$1`,
         [next.sessionId])).rows[0],{status:'COMPLETED',end_meter_wh:null,energy_kwh:null});
+      const disputedSnapshot=await (app.get(ChargingService) as unknown as {
+        liveSnapshot(userId:string,sessionId:string):Promise<{
+          latestMeter:unknown;metrics:{consumedEnergyKwh:string|null;estimatedCost:string|null}
+        }>;
+      }).liveSnapshot(customer,next.sessionId);
+      assert.ok(disputedSnapshot.latestMeter,'legacy latest energy register remains available');
+      assert.equal(disputedSnapshot.metrics.consumedEnergyKwh,null);
+      assert.equal(disputedSnapshot.metrics.estimatedCost,null);
+      const mislabeledBoundary={timestamp:stopTimestamp,sampledValue:[
+        {value:'458.1',unit:'Wh',phase:'L1',context:'Transaction.End'},
+        {value:'458.1',unit:'Wh'},
+      ]};
+      assert.equal((await exchange(dynamic,[2,'meter-review-sibling-context','MeterValues',{
+        connectorId:2,transactionId:txId,meterValue:[mislabeledBoundary],
+      }]))[0],4);
+      assert.equal(await reconciler.recoverMissingMeters(),0);
+      assert.equal((await owner.query(`SELECT count(*)::int AS n FROM invoices
+        WHERE charging_session_id=$1`,[next.sessionId])).rows[0].n,0);
       assert.equal((await exchange(dynamic,[2,'meter-review-final','MeterValues',{
         connectorId:2,transactionId:txId,meterValue:[meter(stopTimestamp,'458.2','Transaction.End')],
       }]))[0],3);
@@ -1352,20 +1397,36 @@ try {
     // Shorten only this disposable command's snapshotted charger timeout.
     // Preserve its real dispatch and connection timing, then wait for expiry.
     await owner.query(`UPDATE charger_commands SET command_payload=jsonb_set(
-      command_payload,'{connectionTimeoutSeconds}','1'::jsonb)
+      command_payload,'{connectionTimeoutSeconds}','2'::jsonb)
       WHERE id=$1`,[timedStart.commandId]);
     await owner.query(`UPDATE charging_devices SET vendor_configuration=jsonb_set(
-      vendor_configuration,'{ocppConnectionTimeout,seconds}','1'::jsonb)
+      vendor_configuration,'{ocppConnectionTimeout,seconds}','2'::jsonb)
       WHERE id=$1`,[registered.id]);
     const timedAcknowledgedAt=(await owner.query(`SELECT acknowledged_at
       FROM charger_commands WHERE id=$1`,
     [timedStart.commandId])).rows[0].acknowledged_at as Date;
+    const queuedTick=performance.now();
     await new Promise(resolve=>setTimeout(resolve,
-      Math.max(0,timedAcknowledgedAt.getTime()+1_000-Date.now()+100)));
+      Math.max(0,timedAcknowledgedAt.getTime()+2_000-Date.now()+100)));
     await owner.query(`INSERT INTO outbox_events(id,aggregate_type,aggregate_id,
       event_type,payload,occurred_at) VALUES($1,'CHARGING_SESSION',$2,
       'CHARGING_RECONCILIATION_REQUIRED','{}',$3)`,
     [randomUUID(),timedStart.sessionId,new Date()]);
+    const leaseEpoch=BigInt((await owner.query(`SELECT epoch::text FROM ocpp_connection_leases
+      WHERE charging_device_id=$1`,[registered.id])).rows[0].epoch);
+    const delayedStatusAt=new Date();
+    await app.get(OcppDeviceRepository).recordStatus({id:registered.id,organizationId:organization,
+      version,protocol:version==='1.6J'?'ocpp1.6':'ocpp2.0.1',connectionEpoch:leaseEpoch},
+    `timeout-queued-available-${version}`,status(2,'Available',delayedStatusAt.toISOString()),{
+      connectorNumber:2,evseNumericId:version==='2.0.1'?1:undefined,
+      status:'AVAILABLE',errorCode:null,info:null,reportedAt:delayedStatusAt,
+    },queuedTick);
+    assert.equal(await app.get(OcppPendingStartService).recoverTimedOut(),0,
+      'a frame received before deadline must not become post-deadline evidence while queued');
+    assert.ok((await owner.query(`SELECT received_at FROM charger_events
+      WHERE charging_device_id=$1 AND message_id=$2`,
+    [registered.id,`timeout-queued-available-${version}`])).rows[0].received_at.getTime()<
+    timedAcknowledgedAt.getTime()+2_000);
     assert.equal((await exchange(dynamic,[2,`timeout-available-${version}`,
       'StatusNotification',status(2,'Available',new Date().toISOString())]))[0],3);
     const changeRecoveryEpoch = async (epoch: string | null) => owner.query(`
@@ -1889,6 +1950,8 @@ try {
     const operatorConnector=await config.addConnector(adminId,unit.id,{evseId:evse.id,connectorNumber:1,
       standard:'IEC_62196_T2',powerType:'AC_3_PHASE'});
     await config.commissionCharger(adminId,unit.id);
+    await config.capability(adminId,unit.id,{capabilityKey:'remoteStart',isSupported:true});
+    await config.capability(adminId,unit.id,{capabilityKey:'remoteStop',isSupported:true});
     let ws=await opened(connect(name,protocol,unit.password));
     const bootFrame=version==='1.6J'?[2,'operator-boot','BootNotification',
       {chargePointVendor:'Test',chargePointModel:'Test',firmwareVersion:'safe-1.0'}]:
@@ -1937,9 +2000,23 @@ try {
       ['false','true',undefined]);
     assert.doesNotMatch(JSON.stringify(policyResult),/fixture-untrusted-config-text/);
     console.log(`PASS ${version} offline authorization diagnostics are read-only and sanitize device values`);
-    const {frame:availability}=await issue('AVAILABILITY',{port:1,state:'Inoperative'},
+    const {frame:availability,queued:availabilityQueued}=await issue('AVAILABILITY',{port:1,state:'Inoperative'},
       'availability-test',{status:'Accepted'});
     assert.equal(availability[2],'ChangeAvailability');
+    assert.equal((await ops.status(adminId,unit.id,availabilityQueued.operationId)).completedAt,null);
+    assert.equal(await app.get(PrismaService).withPlatformTransaction(tx=>
+      app.get(OcppAdmissionState).activeForNewWork(tx,unit.id)),false);
+    const unavailableAt=(await fixtureReceiptTime()).toISOString();
+    assert.equal((await exchange(ws,[2,`operator-idle-unavailable-${version}`,'StatusNotification',
+      version==='1.6J'?{connectorId:1,status:'Unavailable',errorCode:'NoError',timestamp:unavailableAt}:
+        {evseId:1,connectorId:1,connectorStatus:'Unavailable',timestamp:unavailableAt}]))[0],3);
+    assert.ok((await ops.status(adminId,unit.id,availabilityQueued.operationId)).completedAt);
+    await issue('AVAILABILITY',{port:1,state:'Operative'},
+      'availability-restore-test',{status:'Accepted'});
+    const availableAt=(await fixtureReceiptTime()).toISOString();
+    assert.equal((await exchange(ws,[2,`operator-idle-available-${version}`,'StatusNotification',
+      version==='1.6J'?{connectorId:1,status:'Available',errorCode:'NoError',timestamp:availableAt}:
+        {evseId:1,connectorId:1,connectorStatus:'Available',timestamp:availableAt}]))[0],3);
     const localListVersion=await issue('LOCAL_LIST_VERSION',{},'oca-empty-local-list',
       version==='1.6J'?{listVersion:0}:{versionNumber:0});
     assert.deepEqual(localListVersion.frame.slice(2),['GetLocalListVersion',{}]);
@@ -1973,6 +2050,22 @@ try {
         .some(e=>(e.data as {result?:{periods?:Array<{limit:number}>}}).result?.periods?.[0]?.limit===16));
       const cleared=await issue('PROFILE_CLEAR',{chargingProfileId:12},'profile-clear',{status:'Accepted'});
       assert.deepEqual(cleared.frame.slice(2),['ClearChargingProfile',{id:12}]);
+    }else{
+      const scheduleStart=(await fixtureReceiptTime()).toISOString();
+      const schedule={evseId:1,scheduleStart,duration:300,chargingRateUnit:'A',
+        chargingSchedulePeriod:[{startPeriod:0,limit:16,numberPhases:1,phaseToUse:1}]};
+      const composite=await issue('COMPOSITE',{connectorId:1,duration:300,chargingRateUnit:'A'},
+        'composite-201-valid',{status:'Accepted',schedule});
+      const compositeResult=await ops.status(adminId,unit.id,composite.queued.operationId);
+      assert.ok(compositeResult.events.some(e=>{
+        const value=(e.data as {result?:{evseId?:number;scheduleStart?:string;
+          periods?:Array<{phaseToUse?:number}>}}).result;
+        return value?.evseId===1&&value.scheduleStart===scheduleStart&&
+          value.periods?.[0]?.phaseToUse===1;
+      }));
+      const wrong=await issue('COMPOSITE',{connectorId:1,duration:300,chargingRateUnit:'A'},
+        'composite-201-wrong-evse',{status:'Accepted',schedule:{...schedule,evseId:2}});
+      assert.equal((await ops.status(adminId,unit.id,wrong.queued.operationId)).status,'REJECTED');
     }
     await config.capability(adminId,unit.id,{capabilityKey:'certificateSigning',isSupported:true});
     const peer=operatorFixtures[version==='1.6J'?'2.0.1':'1.6J']!;
@@ -2317,6 +2410,15 @@ try {
       const unsupportedStatus=await ops.status(adminId,unit.id,unsupported.queued.operationId);
       assert.equal(unsupportedStatus.status,'REJECTED');
       assert.ok(unsupportedStatus.events.some(e=>(e.data as {status?:string}).status==='NotImplemented'));
+      const unsupportedCallError=await issue('TRIGGER',{message:'Heartbeat'},
+        'oca-trigger-callerror',undefined,async frame=>{
+          ws.send(JSON.stringify([4,frame[1],'NotSupported','Unsupported by station',{}]));
+        });
+      const rejectedCallError=await ops.status(adminId,unit.id,
+        unsupportedCallError.queued.operationId);
+      assert.equal(rejectedCallError.status,'REJECTED');
+      assert.equal(rejectedCallError.errorCode,'OPERATOR_UNSUPPORTED');
+      assert.ok(rejectedCallError.completedAt);
       const meterTrigger=await issue('TRIGGER',{message:'MeterValues',port:1},'oca-trigger-meter',{status:'Accepted'});
       assert.deepEqual(meterTrigger.frame.slice(2),['TriggerMessage',{requestedMessage:'MeterValues',evse:{id:1}}]);
       const measuredAt=(await fixtureReceiptTime()).toISOString();
@@ -2527,6 +2629,21 @@ try {
         }]))[0],3);
       }
       console.log('PASS 1.6J idle Hard and Soft Reset with authenticated reboot and controller/connector status');
+      const currentCredential=app.get(OcppAdmissionState).connection(unit.id)?.credentialId;
+      assert.ok(currentCredential);
+      const rebootRotation=await issue('ROTATE',{},'rotation-reboot-required',
+        {status:'RebootRequired'});
+      const rebootPending=await ops.status(adminId,unit.id,rebootRotation.queued.operationId);
+      assert.equal(rebootPending.status,'UNKNOWN');
+      assert.equal(rebootPending.errorCode,'CREDENTIAL_REBOOT_REQUIRED');
+      assert.equal((await owner.query(`SELECT revoked_at FROM charger_credentials WHERE id=$1`,
+        [currentCredential])).rows[0].revoked_at,null);
+      let reserved=(await owner.query(`SELECT count(*)::int AS n FROM charger_credentials
+        WHERE charging_device_id=$1 AND revoked_at IS NULL
+          AND (valid_until IS NULL OR valid_until>now())`,[unit.id])).rows[0].n as number;
+      while(reserved++<8)await config.provisionCredential(adminId,unit.id,{});
+      await assert.rejects(config.provisionCredential(adminId,unit.id,{}),
+        {code:'CHARGER_CREDENTIAL_LIMIT'});
     }
     ws.terminate();
     process.env.OCPP_COMMAND_WORKER_ENABLED='false';
@@ -3224,7 +3341,7 @@ try {
     {meterIndex:0,sampleIndex:2,status:'CARRIED_KEY_MISMATCH'},
   ]);
   assert.equal(signedAudit.rows[0].token,null);
-  assert.equal(signedAudit.rows[0].binding,'TRANSACTION_REGISTER_VERIFIED');
+  assert.equal(signedAudit.rows[0].binding,'SIGNED_BOUNDARIES_UNVERIFIED');
   assert.equal((await owner.query(`SELECT count(*)::int AS n FROM charging_session_events
     WHERE charging_session_id=$1 AND event_type='TRANSACTION_ENDED'`,[session201])).rows[0].n,1);
   assert.equal((await owner.query('SELECT status FROM reservations WHERE id=$1',
@@ -3238,6 +3355,19 @@ try {
     VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,'START_REQUESTED','APP')`,
     [meterlessSession,organization,customer,station,device201,extraEvse201,
       extraConnector201,tokenId,auth201]);
+  assert.equal((await exchange(v201,[2,'optional-unsent-start-201','TransactionEvent',{
+    eventType:'Started',timestamp:new Date().toISOString(),
+    triggerReason:'CablePluggedIn',seqNo:0,
+    transactionInfo:{transactionId:'tx-optional-unsent-201'},
+  }]))[0],4);
+  assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
+    [meterlessSession])).rows[0].status,'START_REQUESTED');
+  await owner.query(`INSERT INTO charger_commands(id,organization_id,charging_device_id,
+    charging_session_id,command_type,protocol_version,command_payload,status,
+    idempotency_key,requested_at,expires_at,sent_at) VALUES($1,$2,$3,$4,'REMOTE_START',
+    '2.0.1','{}','ACKNOWLEDGED',$5,now()-interval '5 seconds',
+    now()+interval '1 minute',now()-interval '2 seconds')`,
+  [randomUUID(),organization,device201,meterlessSession,`optional-start-proof-${fixture}`]);
   const optionalStart=await exchange(v201,[2,'optional-start-201','TransactionEvent',{
     eventType:'Started',timestamp:new Date().toISOString(),
     triggerReason:'CablePluggedIn',seqNo:0,
@@ -3246,11 +3376,24 @@ try {
   assert.equal(optionalStart[0],3);
   assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
     [meterlessSession])).rows[0].status,'CHARGING');
-  const optionalEnd=await exchange(v201,[2,'optional-end-201','TransactionEvent',{
+  const optionalEndPayload={
     eventType:'Ended',timestamp:new Date(Date.now()+1000).toISOString(),
     triggerReason:'EVDeparted',seqNo:1,
     transactionInfo:{transactionId:'tx-optional-201'},
-  }]);
+  };
+  const lifecycleForRetry=app.get(OcppLifecycleService);
+  const originalEvent201=lifecycleForRetry.event201.bind(lifecycleForRetry);
+  let failedOnce=false;
+  lifecycleForRetry.event201=async(...args:Parameters<typeof originalEvent201>)=>{
+    if(!failedOnce){failedOnce=true;throw new Error('Disposable pre-commit storage failure');}
+    return originalEvent201(...args);
+  };
+  try{
+    assert.equal((await exchange(v201,[2,'optional-end-201','TransactionEvent',
+      optionalEndPayload]))[2],'InternalError');
+  }finally{lifecycleForRetry.event201=originalEvent201;}
+  const optionalEnd=await exchange(v201,[2,'optional-end-201','TransactionEvent',
+    optionalEndPayload]);
   assert.equal(optionalEnd[0],3);
   const meterless=await owner.query(`SELECT status,start_meter_wh,end_meter_wh
     FROM charging_sessions WHERE id=$1`,[meterlessSession]);

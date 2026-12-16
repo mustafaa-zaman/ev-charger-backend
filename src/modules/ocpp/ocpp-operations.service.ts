@@ -22,6 +22,21 @@ export async function countOpenOcppCommands(tx:Prisma.TransactionClient) {
   return {pendingCommands:Number(row?.pending??0n),unknownCommands:Number(row?.unknown??0n)};
 }
 
+export async function countOpenReconciliationAlerts(tx:Prisma.TransactionClient) {
+  const [row]=await tx.$queryRaw<Array<{count:bigint;oldest:Date|null}>>`
+    SELECT count(*) AS count,min(o.occurred_at) AS oldest
+    FROM outbox_events o
+    WHERE o.published_at IS NULL AND o.event_type IN
+      ('OCPP_COMMAND_RECONCILIATION_REQUIRED','CHARGING_RECONCILIATION_REQUIRED',
+       'CHARGING_METER_RECONCILIATION_REQUIRED','OCPP_SEQUENCE_GAP_DETECTED')
+      AND NOT EXISTS (SELECT 1 FROM outbox_events resolved
+        WHERE resolved.aggregate_type=o.aggregate_type
+          AND resolved.aggregate_id=o.aggregate_id
+          AND resolved.event_type='CHARGING_RECONCILIATION_RESOLVED'
+          AND resolved.payload->>'alertId'=o.id::text)`;
+  return {count:Number(row?.count??0n),oldest:row?.oldest??null};
+}
+
 export interface OcppOperationsSnapshot {
   activeGatewayLeases: number;
   expiredGatewayLeases: number;
@@ -55,17 +70,7 @@ export class OcppOperationsService {
           FROM ocpp_connection_leases
         `;
       const commands=await countOpenOcppCommands(tx);
-      const reconciliations=await tx.$queryRaw<Array<{count:bigint;oldest:Date|null}>>`
-        SELECT count(*) AS count,min(o.occurred_at) AS oldest
-        FROM outbox_events o
-        WHERE o.published_at IS NULL AND o.event_type IN
-          ('OCPP_COMMAND_RECONCILIATION_REQUIRED','CHARGING_RECONCILIATION_REQUIRED',
-           'CHARGING_METER_RECONCILIATION_REQUIRED','OCPP_SEQUENCE_GAP_DETECTED')
-          AND NOT EXISTS (SELECT 1 FROM outbox_events resolved
-            WHERE resolved.aggregate_type=o.aggregate_type
-              AND resolved.aggregate_id=o.aggregate_id
-              AND resolved.event_type='CHARGING_RECONCILIATION_RESOLVED'
-              AND resolved.payload->>'alertId'=o.id::text)`;
+      const reconciliations=await countOpenReconciliationAlerts(tx);
       const stalled=await tx.chargingSession.count({where: {
           status:{in:['START_REQUESTED','STOP_REQUESTED']},
           updated_at:{lt:new Date(Date.now()-180_000)},
@@ -84,9 +89,9 @@ export class OcppOperationsService {
         ...commands,
         oldestPendingChargingCommandAgeMs:lease[0]?.oldest_pending_charging_at ?
           Math.max(0,Date.now()-lease[0].oldest_pending_charging_at.getTime()) : null,
-        reconciliationBacklog: Number(reconciliations[0]?.count??0n),
-        oldestReconciliationPendingAgeSeconds:reconciliations[0]?.oldest ?
-          Math.max(0,Math.floor((Date.now()-reconciliations[0].oldest.getTime())/1000)) : null,
+        reconciliationBacklog: reconciliations.count,
+        oldestReconciliationPendingAgeSeconds:reconciliations.oldest ?
+          Math.max(0,Math.floor((Date.now()-reconciliations.oldest.getTime())/1000)) : null,
         stalledChargingSessions: stalled,
         completedUnbilledMeterSessions: missingMeters,
         completedUninvoicedSessions: uninvoiced,

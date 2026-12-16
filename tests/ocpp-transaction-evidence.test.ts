@@ -229,4 +229,24 @@ test('OCMF verification requires the meter serial and binds the signed register 
   const rounded=meterFrame({MS:'fixture-01'},250,'session-credential',closed,undefined,'250.000000000000000001');
   assert.equal(signedMeterSignatureResults(rounded,deviceId,trust)[0]?.status,'SIGNATURE_VERIFIED');
   assert.equal(signedMeterTransactionBinding(rounded,deviceId,trust,session),'SIGNED_BOUNDARIES_UNVERIFIED');
+  const signedRecord=(page:string,readings:object[])=>{
+    const payload=JSON.stringify({MS:'fixture-01',PG:page,IS:true,ID:'session-credential',RD:readings});
+    const signature=sign('sha256',Buffer.from(payload),privateKey).toString('hex');
+    return {encodingMethod:'OCMF',signingMethod:'',publicKey:'',
+      signedMeterData:Buffer.from(`OCMF|${payload}|${JSON.stringify({SD:signature})}`).toString('base64')};
+  };
+  const beginning={TX:'B',RV:100,RI:'1-b:1.8.0',RU:'Wh',ST:'G',TM:tm(opened)};
+  const ending={TX:'E',RV:250,TM:tm(closed)};
+  const frame=(...records:object[])=>({meterValue:[{sampledValue:records.map(signedMeterValue=>
+    ({signedMeterValue}))}]});
+  assert.equal(signedMeterTransactionBinding(frame(signedRecord('T13',[
+    beginning,{TX:'C',RV:175,TM:tm('2026-12-10T12:19:00.000Z')},ending,
+  ])),deviceId,trust,session),'TRANSACTION_REGISTER_VERIFIED');
+  assert.equal(signedMeterTransactionBinding(frame(signedRecord('T13',[
+    beginning,{TX:'C',RV:175,EF:'E',TM:tm('2026-12-10T12:19:00.000Z')},
+    {...ending,EF:''},
+  ])),deviceId,trust,session),'SIGNED_BOUNDARIES_UNVERIFIED');
+  assert.equal(signedMeterTransactionBinding(frame(
+    signedRecord('T13',[beginning]),signedRecord('T13',[ending]),
+  ),deviceId,trust,session),'SIGNED_BOUNDARIES_UNVERIFIED');
 });

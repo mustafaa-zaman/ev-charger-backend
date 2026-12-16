@@ -39,7 +39,8 @@ export async function completeScheduledControls(tx:Prisma.TransactionClient,devi
             ELSE ((CASE WHEN job.command_payload->>'activeImmediateReset'='true'
               THEN ${currentConnectorReceipt} ELSE ${currentAvailableConnectorReceipt} END)>=(SELECT
                 CASE WHEN b.payload->>'reason'=CASE WHEN job.command_payload->>'activeImmediateReset'='true'
-                  THEN 'RemoteReset' ELSE 'ScheduledReset' END THEN b.received_at END
+              THEN 'RemoteReset' ELSE 'ScheduledReset' END
+                OR d.protocol_version='1.6J' THEN b.received_at END
               FROM charger_events b
               JOIN ocpp_connection_leases l ON l.charging_device_id=d.id
               WHERE b.charging_device_id=d.id AND b.action='BootNotification' AND b.direction='IN'

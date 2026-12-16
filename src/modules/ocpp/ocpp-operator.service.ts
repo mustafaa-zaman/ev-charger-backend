@@ -13,7 +13,7 @@ import { approvedOperatorArtifact, canObserveStop16, isLegacyOfflinePolicyVariab
   parseOperatorInput, nextStartProfile, stopObservationPort, type OperatorKind } from './ocpp-operator-commands.js';
 import { validOcpp16TransactionId } from './ocpp16-transaction-id.js';
 import { stationCertificateMatches, verifyStationCsr } from './ocpp-station-certificate.js';
-import { OcppCommandNotSentError } from './ocpp-command-router.js';
+import { OcppCommandNotSentError, OcppRemoteCommandError } from './ocpp-command-router.js';
 import type { OcppGatewayService } from './ocpp-gateway.service.js';
 import { OcppPayloadError, OcppSchemaValidator, type OcppVersion } from './schema-validator.js';
 import type { ChargerIdentity } from './ocpp.types.js';
@@ -176,7 +176,10 @@ export class OcppOperatorService {
           Number(prepared.wire.connectorId));
       }
       const envelope:Omit<Prepared,'encryptedWire'>={action:prepared.action,requestId,fingerprint,
-        ...(canSchedule?{canSchedule,controlPort:kind==='AVAILABILITY'?parseOperatorInput(kind,input).port:0}:{})};
+        ...(canSchedule?{canSchedule}:{}),
+        ...(kind==='AVAILABILITY'||kind==='RESET'?{
+          controlPort:kind==='AVAILABILITY'?parseOperatorInput('AVAILABILITY',input).port:0}:{}),
+      };
       if(activeImmediateReset)envelope.activeImmediateReset=true;
       if(observeTransaction)envelope.observeTransaction=true;
       if(diagnosticProbe)envelope.diagnosticProbe=diagnosticProbe;
@@ -528,6 +531,7 @@ export class OcppOperatorService {
     const data=row.command_payload as Prepared,deviceId=row.charging_device_id;
     let result:Result;
     let errorCode:string|undefined;
+    let conclusiveCallError=false;
     try {
       const wire=JSON.parse(decryptToken(data.encryptedWire,row.id+':'+deviceId)) as Record<string,unknown>;
       const reply=await gateway.sendCommand(deviceId,row.protocol_version as OcppVersion,data.action,wire,
@@ -539,7 +543,10 @@ export class OcppOperatorService {
       result=this.sanitizedResult(row,wire,reply);
     } catch(error){
       onResponse?.();
-      errorCode=error instanceof OcppCommandNotSentError?'OPERATOR_NOT_SENT':'OPERATOR_OUTCOME_UNKNOWN';
+      conclusiveCallError=error instanceof OcppRemoteCommandError &&
+        ['NotImplemented','NotSupported'].includes(error.ocppCode);
+      errorCode=error instanceof OcppCommandNotSentError?'OPERATOR_NOT_SENT':
+        conclusiveCallError?'OPERATOR_UNSUPPORTED':'OPERATOR_OUTCOME_UNKNOWN';
       result={status:errorCode};
     }
     await this.prisma.withPlatformTransaction(async tx=>{
@@ -551,25 +558,28 @@ export class OcppOperatorService {
       if(!current||(current.status!=='SENDING'&&!terminalReport))return;
       const accepted=acceptedStates.has(result.status)||
         (row.command_type==='OPERATOR_CERT_LIST'&&result.status==='NotFound');
+      const rebootRequired=row.command_type==='OPERATOR_ROTATE'&&result.status==='RebootRequired';
       const unsent=!current.sent_at||errorCode==='OPERATOR_NOT_SENT';
-      const status=terminalReport?'ACKNOWLEDGED':errorCode?(unsent?'REJECTED':'UNKNOWN'):
+      const status=terminalReport?'ACKNOWLEDGED':rebootRequired?'UNKNOWN':
+        errorCode?(unsent||conclusiveCallError?'REJECTED':'UNKNOWN'):
         accepted?'ACKNOWLEDGED':'REJECTED';
       const now=new Date();
       const currentData=current.command_payload as Prepared;
       const scheduled=currentData.scheduledControl===true;
       if(data.credentialId){
-        if(accepted){
+        if(accepted&&!rebootRequired){
           await tx.chargerCredential.updateMany({where:{id:data.oldCredentialId!,
             charging_device_id:deviceId,revoked_at:null},data:{revoked_at:now}});
-        }else if(unsent||!errorCode){
+        }else if(unsent||conclusiveCallError||!errorCode){
           await tx.chargerCredential.updateMany({where:{id:data.credentialId,
             charging_device_id:deviceId,revoked_at:null},data:{revoked_at:now}});
         }
       }
       await tx.chargerCommand.update({where:{id:row.id},data:{status,
-        error_code:terminalReport?current.error_code:errorCode?
-          (unsent?'OPERATOR_NOT_SENT':'OPERATOR_OUTCOME_UNKNOWN'):accepted?null:'OPERATOR_REJECTED',
-        acknowledged_at:!errorCode?now:undefined,
+        error_code:terminalReport?current.error_code:rebootRequired?'CREDENTIAL_REBOOT_REQUIRED':errorCode?
+          (unsent?'OPERATOR_NOT_SENT':conclusiveCallError?'OPERATOR_UNSUPPORTED':
+            'OPERATOR_OUTCOME_UNKNOWN'):accepted?null:'OPERATOR_REJECTED',
+        acknowledged_at:!errorCode||conclusiveCallError?now:undefined,
         command_payload:{action:data.action,fingerprint:data.fingerprint,requestId:data.requestId,
           ...(currentData.operatorReconciled?{operatorReconciled:true}:{}),
           ...(data.diagnosticDestination?{diagnosticDestination:data.diagnosticDestination}:{}),
@@ -580,7 +590,8 @@ export class OcppOperatorService {
             ...(currentData.activeImmediateReset?{activeImmediateReset:true}:{}),
             ...(currentData.controlConnector!==undefined?{controlConnector:currentData.controlConnector}:{})}:{}),
           ...(data.credentialId?{credentialId:data.credentialId,oldCredentialId:data.oldCredentialId!}:{})},
-        completed_at:current.completed_at??(!errorCode&&(!accepted||(!longRunning.has(row.command_type)&&!scheduled))?now:undefined)}});
+        completed_at:current.completed_at??((!errorCode||conclusiveCallError)&&!rebootRequired&&
+          (!accepted||(!longRunning.has(row.command_type)&&!scheduled))?now:undefined)}});
       await this.event(tx,row,'OperatorCommandResult',{status:result.status,
         ...(result.result!==undefined?{result:result.result}:{})});
       if(status==='ACKNOWLEDGED'&&data.diagnosticProbe){
@@ -625,8 +636,15 @@ export class OcppOperatorService {
       if(row.command_type==='OPERATOR_TRIGGER')
         await this.validatePort(tx,d,row.protocol_version as OcppVersion,'TRIGGER',wire);
       if(data.oldCredentialId&&data.oldCredentialId!==credentialId)return false;
-      const schedule=data.canSchedule&&await tx.chargingSession.findFirst({where:{
-        charging_device_id:d,status:'CHARGING'},select:{id:true}});
+      if(data.credentialId){
+        const reserved=await tx.chargerCredential.count({where:{charging_device_id:d,
+          credential_type:'BASIC_AUTH',revoked_at:null,
+          OR:[{valid_until:null},{valid_until:{gt:new Date()}}]}});
+        if(reserved>MAX_ACTIVE_CHARGER_CREDENTIALS)return false;
+      }
+      const schedule=row.command_type==='OPERATOR_RESET'||
+        row.command_type==='OPERATOR_AVAILABILITY'&&
+          (wire.type==='Inoperative'||wire.operationalStatus==='Inoperative');
       const markers={...(schedule?{scheduledControl:true}:{}),
         ...(data.diagnosticProbe?{diagnosticProbeEpoch:epoch.toString()}:{})};
       const changed=await tx.$executeRaw`
@@ -803,13 +821,22 @@ export class OcppOperatorService {
     }
     if(row.command_type==='OPERATOR_COMPOSITE'){
       const shape=(reply.chargingSchedule??reply.schedule) as {duration?:number;chargingRateUnit?:string;
-        chargingSchedulePeriod?:Array<{startPeriod:number;limit:number;numberPhases?:number}>}|undefined;
+        evseId?:number;scheduleStart?:string;
+        chargingSchedulePeriod?:Array<{startPeriod:number;limit:number;numberPhases?:number;
+          phaseToUse?:number}>}|undefined;
+      if(status==='Accepted'&&row.protocol_version==='2.0.1'&&
+          (!shape||shape.evseId!==wire.evseId||!shape.scheduleStart))
+        return {status:'ResponseMismatch'};
+      const scheduleStart=shape?.scheduleStart??
+        (typeof reply.scheduleStart==='string'?reply.scheduleStart:undefined);
       return {status,...(shape?{result:{
+        ...(shape.evseId!==undefined?{evseId:shape.evseId}:{}),
         ...(shape.duration!==undefined?{duration:shape.duration}:{}),
         ...(shape.chargingRateUnit!==undefined?{chargingRateUnit:shape.chargingRateUnit}:{}),
-        ...(typeof reply.scheduleStart==='string'?{scheduleStart:reply.scheduleStart}:{}),
+        ...(scheduleStart?{scheduleStart}:{}),
         periods:(shape.chargingSchedulePeriod??[]).map(p=>({startPeriod:p.startPeriod,limit:p.limit,
-          ...(p.numberPhases!==undefined?{numberPhases:p.numberPhases}:{})})),
+          ...(p.numberPhases!==undefined?{numberPhases:p.numberPhases}:{}),
+          ...(p.phaseToUse!==undefined?{phaseToUse:p.phaseToUse}:{})})),
       }}:{})};
     }
     return {status};

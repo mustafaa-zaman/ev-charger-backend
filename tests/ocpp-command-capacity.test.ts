@@ -22,6 +22,107 @@ function fakeSocket(): WebSocket {
   } as unknown as WebSocket;
 }
 
+for(const version of ['1.6J','2.0.1'] as const){
+  test(`${version} delayed reconnect confirmation cannot route Stop to an older socket`,async()=>{
+    let nextEpoch=0n;
+    let currentEpoch=0n;
+    let releaseRotation:()=>void=()=>{};
+    const rotationHeld=new Promise<void>(resolve=>{releaseRotation=resolve;});
+    const sent=new Map<number,string[]>();
+    const sockets=Array.from({length:3},(_,index)=>{
+      sent.set(index,[]);
+      return new class extends EventEmitter {
+        readyState:number=WebSocket.OPEN;
+        send(raw:string,done?:(error?:Error)=>void){sent.get(index)!.push(raw);done?.();}
+        close(code:number){this.readyState=WebSocket.CLOSED;this.emit('close',code);}
+        ping(){}
+      }() as unknown as WebSocket;
+    });
+    const leases={acquire:async()=>{currentEpoch=++nextEpoch;return currentEpoch;},
+      localEpoch:()=>currentEpoch,hasLocalLease:()=>true,
+      renewAuthorized:async()=>({authorized:true,owned:true}),release:async()=>true};
+    const devices={connectionAuthorized:async()=>true,hasAcceptedBoot:async()=>true,
+      markStopDispatch:async()=>true};
+    const gateway=new OcppGatewayService(devices as never,undefined as never,
+      undefined as never,leases as never,undefined as never,{bind(){},unbind(){}} as never,
+      {confirmRotation:async(_identity:unknown,_credential:string,epoch:bigint)=>{
+        if(epoch===2n)await rotationHeld;
+      }} as never);
+    const internal=gateway as unknown as {
+      connected(identity:Record<string,unknown>,socket:WebSocket):void;
+      connections:Map<string,WebSocket>;commands:OcppCommandRouter;
+    };
+    const connect=(socket:WebSocket)=>internal.connected({id:'charger',organizationId:'org',
+      credentialId:'credential',chargePointIdentity:'fixture',hadPriorConnection:true,version,
+      protocol:version==='1.6J'?'ocpp1.6':'ocpp2.0.1'},socket);
+    const tick=()=>new Promise(resolve=>setImmediate(resolve));
+    try{
+      connect(sockets[0]!);
+      await tick();
+      internal.commands.bootAccepted('charger',sockets[0]!);
+      connect(sockets[1]!);
+      await tick();
+      const stopAction=version==='1.6J'?'RemoteStopTransaction':'RequestStopTransaction';
+      const stopPayload=version==='1.6J'?{transactionId:42}: {transactionId:'tx-42'};
+      await assert.rejects(gateway.sendCommand('charger',version,stopAction,
+        stopPayload,1_000,{commandId:'stop-id',sessionId:'session-id'}),
+      OcppCommandNotSentError);
+      assert.deepEqual(sent.get(0),[]);
+      connect(sockets[2]!);
+      await tick();
+      assert.equal(internal.connections.get('charger'),sockets[2]);
+      releaseRotation();
+      await tick();
+      assert.equal(internal.connections.get('charger'),sockets[2]);
+      assert.equal(internal.commands.ready('charger',version),false);
+      internal.commands.bootAccepted('charger',sockets[2]!);
+      assert.equal(internal.commands.ready('charger',version),true);
+      assert.deepEqual(sent.get(1),[]);
+    }finally{
+      releaseRotation();
+      for(const socket of sockets)if(socket.readyState===WebSocket.OPEN)socket.close(1000);
+      await gateway.onModuleDestroy();
+    }
+  });
+
+  test(`${version} authenticated reconnect persists progress without opening outbound commands`,async()=>{
+    const progress:string[]=[];
+    const socket=new class extends EventEmitter {
+      readyState:number=WebSocket.OPEN;
+      send(raw:string){this.emit('reply',JSON.parse(raw));}
+      close(code:number){this.readyState=WebSocket.CLOSED;this.emit('close',code);}
+      ping(){}
+    }() as unknown as WebSocket;
+    const gateway=new OcppGatewayService({connectionAuthorized:async()=>true,
+      hasAcceptedBoot:async()=>true} as never,undefined as never,undefined as never,
+    {acquire:async()=>1n,localEpoch:()=>1n,hasLocalLease:()=>true,
+      renewAuthorized:async()=>({authorized:true,owned:true}),release:async()=>true} as never,
+    undefined as never,{bind(){},unbind(){}} as never,
+    {confirmRotation:async()=>{},recordProgress:async(_identity:unknown,_id:string,
+      action:string)=>{progress.push(action);}} as never);
+    const internal=gateway as unknown as {
+      connected(identity:Record<string,unknown>,socket:WebSocket):void;
+    };
+    try{
+      internal.connected({id:'charger',organizationId:'org',credentialId:'credential',
+        chargePointIdentity:'fixture',hadPriorConnection:true,version,
+        protocol:version==='1.6J'?'ocpp1.6':'ocpp2.0.1'},socket);
+      await new Promise(resolve=>setImmediate(resolve));
+      const action=version==='1.6J'?'DiagnosticsStatusNotification':'LogStatusNotification';
+      const payload=version==='1.6J'?{status:'Uploaded'}:{status:'Uploaded',requestId:1};
+      const reply=once(socket as unknown as EventEmitter,'reply');
+      (socket as unknown as EventEmitter).emit('message',
+        Buffer.from(JSON.stringify([2,'progress',action,payload])),false);
+      assert.equal((await reply)[0][0],3);
+      assert.deepEqual(progress,[action]);
+      assert.equal(gateway.isLocalChargerReady('charger',version),false);
+    }finally{
+      if(socket.readyState===WebSocket.OPEN)socket.close(1000);
+      await gateway.onModuleDestroy();
+    }
+  });
+}
+
 test('readiness distinguishes admission and checkout pressure from database failure',async()=>{
   let failure:Error|undefined;
   const health=new HealthController({async checkDatabase(){

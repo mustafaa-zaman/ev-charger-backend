@@ -14,6 +14,7 @@ import { OcppAdmissionState } from './ocpp-admission-state.js';
 import { connectorStartEligible } from './connector-start-eligibility.js';
 import { connectionTimeoutEvidence } from './pending-start-timeout.js';
 import { OcppCommandWorker } from './ocpp-command-worker.service.js';
+import { assertRemoteStartProfile16 } from './ocpp-operator-commands.js';
 
 /**
  * Deferred charging: capture an immutable tariff when creating the session,
@@ -89,7 +90,8 @@ export class OcppCustomerStartService {
         protocol_version:string;commissioned_at:Date|null;security_profile:number|null;
         connection_status:string;last_heartbeat_at:Date|null;last_connected_at:Date|null;
         vendor_configuration:Prisma.JsonValue;station_status:string;organization_status:string;
-        public_visible:boolean;closed:boolean;start_supported:boolean;evse_busy:boolean;
+        public_visible:boolean;closed:boolean;start_supported:boolean;stop_supported:boolean;
+        evse_busy:boolean;
       }>>`
         SELECT d.protocol_version,d.commissioned_at,d.security_profile,d.connection_status,
           d.last_heartbeat_at,d.last_connected_at,d.vendor_configuration,
@@ -100,6 +102,9 @@ export class OcppCustomerStartService {
           EXISTS (SELECT 1 FROM charger_capabilities cp WHERE cp.charging_device_id=d.id
             AND cp.capability_key='remoteStart' AND cp.is_supported AND cp.verified_at IS NOT NULL)
             AS start_supported,
+          EXISTS (SELECT 1 FROM charger_capabilities cp WHERE cp.charging_device_id=d.id
+            AND cp.capability_key='remoteStop' AND cp.is_supported AND cp.verified_at IS NOT NULL)
+            AS stop_supported,
           EXISTS (SELECT 1 FROM charging_sessions cs WHERE cs.evse_id=${connector.evse_id}::uuid
             AND cs.status IN ('PENDING','START_REQUESTED','CHARGING','STOP_REQUESTED')) AS evse_busy
         FROM charging_devices d
@@ -127,9 +132,9 @@ export class OcppCustomerStartService {
       if (device.closed) {
         throw new ApiException('STATION_CLOSED','Station is temporarily closed',409);
       }
-      if (!device.start_supported) {
+      if (!device.start_supported || !device.stop_supported) {
         throw new ApiException('REMOTE_START_UNAVAILABLE',
-          'Remote start requires verified charger capability',503);
+          'Remote start and stop require verified charger capabilities',503);
       }
       if (device.evse_busy) throw new ApiException('EVSE_BUSY','EVSE is already reserved for active charging',409);
       if (input.vehicleId) {
@@ -261,6 +266,14 @@ export class OcppCustomerStartService {
       const chargingProfile=version==='1.6J'?(device.vendor_configuration as {
         ocppNextStartProfiles?:Record<string,Prisma.InputJsonObject>
       }).ocppNextStartProfiles?.[profileKey]:undefined;
+      if(chargingProfile){
+        try{assertRemoteStartProfile16(connector.connector_number,chargingProfile);}
+        catch(error){
+          if(error instanceof ApiException)throw new ApiException('CHARGER_PROFILE_INVALID',
+            'The staged charging profile is not valid for this charger',503);
+          throw error;
+        }
+      }
       if(chargingProfile)await tx.$executeRaw`
         UPDATE charging_devices SET vendor_configuration=vendor_configuration #- ARRAY['ocppNextStartProfiles',${profileKey}::text]
         WHERE id=${connector.charging_device_id}::uuid`;

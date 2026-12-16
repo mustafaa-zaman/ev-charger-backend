@@ -6,7 +6,7 @@ import { PrismaService } from '../../database/prisma.service.js';
 import type { AdminListQueryDto } from './admin.dto.js';
 import { organizationBillingSettings } from '../charging/billing-settings.js';
 import { effectiveReservationPolicy } from '../reservations/reservations.service.js';
-import { countOpenOcppCommands } from '../ocpp/ocpp-operations.service.js';
+import { countOpenOcppCommands, countOpenReconciliationAlerts } from '../ocpp/ocpp-operations.service.js';
 
 type Tx = Prisma.TransactionClient;
 type InventoryStatus = { requestId: number; requestedAt: string; completedAt: string|null;
@@ -224,16 +224,8 @@ export class AdminReadService {
         FROM ocpp_connection_leases
       `;
       const commands=await countOpenOcppCommands(tx);
-      const backlog=await tx.$queryRaw<Array<{total:bigint}>>`
-        SELECT count(*) AS total FROM outbox_events o
-        WHERE o.event_type IN ('OCPP_COMMAND_RECONCILIATION_REQUIRED',
-          'CHARGING_RECONCILIATION_REQUIRED') AND o.published_at IS NULL
-          AND NOT EXISTS (SELECT 1 FROM outbox_events resolved
-            WHERE resolved.aggregate_type=o.aggregate_type
-              AND resolved.aggregate_id=o.aggregate_id
-              AND resolved.event_type='CHARGING_RECONCILIATION_RESOLVED'
-              AND resolved.payload->>'alertId'=o.id::text)`;
-      const reconciliationBacklog=Number(backlog[0]?.total??0n);
+      const backlog=await countOpenReconciliationAlerts(tx);
+      const reconciliationBacklog=backlog.count;
       const activeSessions=await tx.chargingSession.count({where:{
         status:{in:['CHARGING','STOP_REQUESTED']}}});
       return {activeGatewayLeases:Number(rows[0]?.active ?? 0n),

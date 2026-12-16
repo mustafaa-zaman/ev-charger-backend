@@ -142,7 +142,8 @@ export function signedMeterSignatureResults(raw:unknown,deviceId:string,trust:Tr
 
 export type SignedMeterSession = {connectorId:string;tokenHash:string|null;
   startedAt:Date;stoppedAt:Date;startWh:string;stopWh:string};
-type Reading={serial:string;register:string;page:bigint;state:'B'|'E';at:number;wh:string};
+type Reading={serial:string;register:string;page:bigint;state:string;at:number;wh:string;
+  record:string};
 const register='1-b:1.8.0';
 
 /** Bind only authenticated import-register boundaries from the same certified
@@ -150,8 +151,11 @@ const register='1-b:1.8.0';
 export function signedMeterTransactionBinding(raw:unknown,deviceId:string,trust:Trust,session:SignedMeterSession) {
   if(!session.tokenHash)return 'TRANSACTION_IDENTITY_UNVERIFIED';
   const readings:Reading[]=[];
+  let invalidRegister=false;
+  let invalidEnvelope=false;
   for(const {envelope} of envelopes(raw)){
     const authenticated:Reading[]=[];
+    const record=createHash('sha256').update(JSON.stringify(envelope)).digest('hex');
     const outcome=verifyEnvelope(envelope,deviceId,trust,(payload,connectorId)=>{
       if(connectorId!==session.connectorId || payload.IS!==true || typeof payload.ID!=='string' ||
           createHash('sha256').update(payload.ID).digest('hex')!==session.tokenHash ||
@@ -160,26 +164,38 @@ export function signedMeterTransactionBinding(raw:unknown,deviceId:string,trust:
       for(const rawReading of payload.RD as unknown[]){
         const r=object(rawReading);
         ri=r.RI??ri;ru=r.RU??ru;quality=r.ST??quality;state=r.TX??state;errorFlags=r.EF??errorFlags;
+        if(ri!==register)continue;
         const decimal=(r.RV as {[signedDecimal]?:string}|undefined)?.[signedDecimal];
-        if(ri!==register||(ru!=='Wh'&&ru!=='kWh')||quality!=='G'||errorFlags&&errorFlags!==''||
-            (state!=='B'&&state!=='E')||!decimal||typeof r.TM!=='string')continue;
+        if((ru!=='Wh'&&ru!=='kWh')||quality!=='G'||errorFlags&&errorFlags!==''||
+            typeof state!=='string'||!decimal||typeof r.TM!=='string'){
+          invalidRegister=true;continue;
+        }
         // Test the storage precision before arithmetic can round a long token.
         const fraction=decimal.split('.')[1]?.replace(/0+$/,'')??'';
-        if(fraction.length>(ru==='Wh'?6:9))continue;
+        if(fraction.length>(ru==='Wh'?6:9)){
+          invalidRegister=true;continue;
+        }
         // Accept synchronized or relative-but-synchronized meter clock
         // samples with an explicit offset and the original OCMF precision.
         const time=/^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}),(\d{3})([+-]\d{2})(\d{2}) [RS]$/.exec(r.TM);
-        if(!time)continue;
+        if(!time){invalidRegister=true;continue;}
         const at=Date.parse(time[1]+'.'+time[2]+time[3]+':'+time[4]);
-        if(!Number.isFinite(at))continue;
+        if(!Number.isFinite(at)){invalidRegister=true;continue;}
         authenticated.push({serial:payload.MS as string,register,page:BigInt(payload.PG.slice(1)),state,at,
-          wh:energyWh(decimal,ru).toString()});
+          wh:energyWh(decimal,ru).toString(),record});
       }
     });
     if(outcome==='SIGNATURE_VERIFIED')readings.push(...authenticated);
+    else invalidEnvelope=true;
   }
+  if(invalidRegister||invalidEnvelope)return 'SIGNED_BOUNDARIES_UNVERIFIED';
   const unique=readings.filter((reading,i)=>readings.findIndex(x=>x.serial===reading.serial&&
-    x.state===reading.state&&x.page===reading.page&&x.at===reading.at&&x.wh===reading.wh)===i);
+    x.state===reading.state&&x.page===reading.page&&x.at===reading.at&&x.wh===reading.wh&&
+    x.record===reading.record)===i);
+  // Pagination identifies one signed data set. Distinct authenticated records
+  // cannot be stitched into one transaction by reusing the same page number.
+  if(new Set(unique.map(r=>r.page.toString()+':'+r.record)).size!==
+      new Set(unique.map(r=>r.page.toString())).size)return 'SIGNED_BOUNDARIES_UNVERIFIED';
   const start=unique.filter(r=>r.state==='B'),end=unique.filter(r=>r.state==='E');
   if(start.length!==1||end.length!==1)return 'SIGNED_BOUNDARIES_UNVERIFIED';
   const [b,e]=[start[0]!,end[0]!];
@@ -187,9 +203,16 @@ export function signedMeterTransactionBinding(raw:unknown,deviceId:string,trust:
   // signature may follow the physical stop. Preserve order and bound skew.
   if(b.serial!==e.serial||b.register!==e.register||e.at<b.at||
       (e.page!==b.page&&e.page!==b.page+1n)||
+      (e.page===b.page&&e.record!==b.record)||
       Math.abs(b.at-session.startedAt.getTime())>30_000||
       Math.abs(e.at-session.stoppedAt.getTime())>30_000||
       b.wh!==session.startWh||e.wh!==session.stopWh)
+    return 'REGISTER_OR_TRANSACTION_MISMATCH';
+  const inRange=unique.filter(r=>r.page>=b.page&&r.page<=e.page)
+    .sort((x,y)=>x.page<y.page?-1:x.page>y.page?1:0);
+  if(inRange.some((reading,index)=>reading.at<b.at||reading.at>e.at||
+      index>0 &&
+      energyWh(reading.wh).lt(energyWh(inRange[index-1]!.wh))))
     return 'REGISTER_OR_TRANSACTION_MISMATCH';
   return 'TRANSACTION_REGISTER_VERIFIED';
 }

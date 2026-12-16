@@ -1,4 +1,5 @@
 import { Injectable } from '@nestjs/common';
+import { performance } from 'node:perf_hooks';
 import { Prisma } from '../../generated/prisma/client.js';
 import { PrismaService } from '../../database/prisma.service.js';
 import type { ChargerIdentity } from './ocpp.types.js';
@@ -308,6 +309,10 @@ export class OcppDeviceRepository {
       };
       if(action==='RemoteStartTransaction'||action==='RequestStartTransaction'){
         if(command.command_type!=='REMOTE_START'||!command.charging_session_id)return false;
+        const stopCapability=await tx.chargerCapability.findFirst({where:{
+          charging_device_id:deviceId,capability_key:'remoteStop',is_supported:true,
+          verified_at:{not:null}},select:{id:true}});
+        if(!stopCapability)return false;
         const session=await tx.chargingSession.findUnique({
           where:{id:command.charging_session_id},select:{
             user_id:true,organization_id:true,station_id:true,charging_device_id:true,
@@ -536,22 +541,28 @@ export class OcppDeviceRepository {
   }
 
   async recordStatus(identity: ChargerIdentity, messageId: string, raw: unknown,
-    evidence: StatusEvidence): Promise<void> {
+    evidence: StatusEvidence,receivedAtTick=performance.now()): Promise<void> {
     await this.prisma.withPlatformTransaction(async (tx) => {
       await lockDeviceLifecycle(tx,identity.id);
       await fenceOcppEvidence(tx,identity.id,identity.connectionEpoch);
+      const [clock]=await tx.$queryRaw<Array<{at:Date}>>`SELECT clock_timestamp() AS at`;
+      // Translate the transport's monotonic arrival into a conservative
+      // database-clock receipt. Waiting for the lifecycle lock cannot turn a
+      // pre-deadline frame into evidence of a post-deadline physical state.
+      const elapsed=Math.max(0,performance.now()-receivedAtTick);
+      const receivedAt=new Date(clock!.at.getTime()-elapsed);
       if (evidence.connectorNumber === 0) {
         if (identity.version !== '1.6J' ||
             !['AVAILABLE','UNAVAILABLE','FAULTED'].includes(evidence.status))
           throw new InvalidStatusEvidenceError('Invalid controller status');
         const controllerRaw=raw as {info?:string;vendorErrorCode?:string};
-        await tx.chargerEvent.create({data:this.event(identity,'ControllerStatus',messageId,{
+        await tx.chargerEvent.create({data:{...this.event(identity,'ControllerStatus',messageId,{
           connectorId:0,status:evidence.status,errorCode:evidence.errorCode,
           reportedAt:evidence.reportedAt.toISOString(),
           ...(controllerRaw.vendorErrorCode?{
             vendorErrorFingerprint:diagnosticId(controllerRaw.vendorErrorCode)}:{}),
           ...(controllerRaw.info?{infoFingerprint:diagnosticId(controllerRaw.info)}:{}),
-        })});
+        }),received_at:receivedAt}});
         return;
       }
       const matching = await tx.connector.findMany({ where: {
@@ -571,15 +582,22 @@ export class OcppDeviceRepository {
       const sameTimeFinish=!!current?.last_status_at &&
         evidence.reportedAt.getTime()===current.last_status_at.getTime() &&
         current.current_status==='FINISHING' && evidence.status==='AVAILABLE' && !later;
+      // When a device reuses one timestamp for conflicting statuses, retain
+      // the more restrictive fault evidence until a genuinely newer report.
+      const sameTimeSafety=!!current?.last_status_at &&
+        evidence.reportedAt.getTime()===current.last_status_at.getTime() &&
+        (evidence.status==='FAULTED' && current.current_status!=='FAULTED' ||
+          evidence.status==='UNAVAILABLE' &&
+          !['FAULTED','UNAVAILABLE'].includes(current.current_status));
       const newer=!current?.last_status_at || evidence.reportedAt>current.last_status_at ||
-        sameTimeFinish;
+        sameTimeFinish || sameTimeSafety;
       const reported=raw as {status?:string;connectorStatus?:string};
-      await tx.chargerEvent.create({ data: this.event(identity, 'StatusNotification', messageId,{
+      await tx.chargerEvent.create({ data: {...this.event(identity, 'StatusNotification', messageId,{
         connectorId:evidence.connectorNumber,
         ...(evidence.evseNumericId?{evseId:evidence.evseNumericId}:{}),
         status:evidence.status,reportedStatus:reported.status??reported.connectorStatus,
         errorCode:evidence.errorCode,reportedAt:evidence.reportedAt.toISOString(),
-      }) });
+      }),received_at:receivedAt} });
       const epochMarker = identity.connectionEpoch === undefined ? null :
         OCPP_STATUS_EPOCH_PREFIX + identity.connectionEpoch;
       await tx.$executeRaw`
@@ -587,7 +605,7 @@ export class OcppDeviceRepository {
           (id,organization_id,connector_id,status,error_code,info,source,recorded_at,created_at)
         VALUES (gen_random_uuid(),${connector.organization_id}::uuid,${connector.id}::uuid,
           ${evidence.status},${evidence.errorCode},${epochMarker},${newer ? 'OCPP' : 'OCPP_STALE'},
-          ${evidence.reportedAt},clock_timestamp())`;
+          ${evidence.reportedAt},${receivedAt})`;
       if (newer) {
         await tx.connector.update({ where: { id: connector.id },
           data: { current_status: evidence.status, last_status_at: evidence.reportedAt } });

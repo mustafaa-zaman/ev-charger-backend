@@ -123,7 +123,7 @@ try {
     assert.equal(await rejected.reconcileRejected(),0); // older rejection cannot unwind newer retry.
     const { OcppCommandOutbox: StopOutbox } =
       await import('../dist/modules/ocpp/ocpp-command-outbox.service.js');
-    const stopOutbox=new StopOutbox(prisma,{} as never);
+    const stopOutbox=new StopOutbox(prisma,{} as never,{} as never);
     await owner.query("UPDATE charger_commands SET expires_at=now()-interval '1 second' WHERE id=$1",
       [retry.commandId]);
     assert.equal(await stopOutbox.reconcileExpired(),1);
@@ -716,18 +716,18 @@ try {
     });
     const endRaw=meterRaw(gapEnd,1250,'Transaction.End');
     await meterRepo.recordMeterEvidence(gapIdentity,'late-end-201','TransactionEvent',
-      endRaw,{protocolTransactionId:gapTx,samples:[{reportedAt:gapEnd,meterWh:new Prisma.Decimal(1250)}]});
+      endRaw,{protocolTransactionId:gapTx,samples:[{reportedAt:gapEnd,meterWh:new Prisma.Decimal(1250),context:'Transaction.End'}]});
     assert.equal(await rejected.recoverMissingMeters(),0);
     assert.equal((await owner.query('SELECT count(*)::int AS count FROM invoices WHERE charging_session_id=$1',
       [gapSession])).rows[0].count,0);
     const badRaw=meterRaw(gapStart,200,'Sample.Periodic');
     await assert.rejects(meterRepo.recordMeterEvidence(
       gapIdentity,'unverified-boundary-201','TransactionEvent',badRaw,{
-        protocolTransactionId:gapTx,samples:[{reportedAt:gapStart,meterWh:new Prisma.Decimal(200)}],
+        protocolTransactionId:gapTx,samples:[{reportedAt:gapStart,meterWh:new Prisma.Decimal(200),context:'Sample.Periodic'}],
       }),/boundary evidence/);
     const beginRaw=meterRaw(gapStart,100,'Transaction.Begin');
     await meterRepo.recordMeterEvidence(gapIdentity,'late-begin-201','TransactionEvent',
-      beginRaw,{protocolTransactionId:gapTx,samples:[{reportedAt:gapStart,meterWh:new Prisma.Decimal(100)}]});
+      beginRaw,{protocolTransactionId:gapTx,samples:[{reportedAt:gapStart,meterWh:new Prisma.Decimal(100),context:'Transaction.Begin'}]});
     assert.equal(await rejected.recoverMissingMeters(),1);
     assert.equal(await rejected.recoverMissingMeters(),0);
     assert.equal((await operations.snapshot()).completedUnbilledMeterSessions,0);
@@ -818,7 +818,7 @@ try {
     ] as const){
       await meterRepo.recordMeterEvidence(gapIdentity,key,'TransactionEvent',
         fairMeter(at,wh,context),{protocolTransactionId:fairTx,
-          samples:[{reportedAt:at,meterWh:new Prisma.Decimal(wh)}]});
+          samples:[{reportedAt:at,meterWh:new Prisma.Decimal(wh),context}]});
     }
     const meterRace=await Promise.all([
       rejected.recoverMissingMeters(40),
@@ -1272,6 +1272,29 @@ try {
         [sessionId])).rows[0].n,0);
     }
     console.log('PASS historical whole-Wh billing, buffered zero-energy fixture and idempotent invoices');
+    const precisionSession=randomUUID(),precisionTx='precision-hold-201';
+    const precisionStart=new Date(Date.now()-5000),precisionEnd=new Date(Date.now()-1000);
+    await owner.query(`INSERT INTO charging_sessions(
+      id,organization_id,user_id,station_id,charging_device_id,evse_id,connector_id,
+      authorization_id,status,start_source,protocol_transaction_id,started_at,start_meter_wh)
+      VALUES($1,$2,$3,$4,$5,$6,$7,$8,'STOP_REQUESTED','APP',$9,$10,100)`,
+    [precisionSession,ids.org,ids.user,ids.station,ids.device,gapEvse,gapConnector,gapAuth,
+      precisionTx,precisionStart]);
+    await store.ingest({eventKey:'precision-end-201',source:'OCPP_2_0_1',
+      type:'TRANSACTION_ENDED',port:gapPort,sessionId:precisionSession,
+      protocolTransactionId:precisionTx,occurredAt:precisionEnd,meterWh:'100.0001'});
+    const precision=await owner.query(`SELECT status,start_meter_wh::text AS opening,
+      end_meter_wh::text AS closing,energy_kwh::text AS energy
+      FROM charging_sessions WHERE id=$1`,[precisionSession]);
+    assert.deepEqual(precision.rows[0],{status:'COMPLETED',opening:'100.000000',
+      closing:'100.000100',energy:null});
+    assert.equal((await owner.query(`SELECT payload->>'reason' AS reason FROM outbox_events
+      WHERE aggregate_id=$1 AND event_type='CHARGING_METER_RECONCILIATION_REQUIRED'`,
+    [precisionSession])).rows[0].reason,'UNSUPPORTED_METER_PRECISION');
+    assert.equal(await rejected.recoverMissingMeters(),0);
+    assert.equal((await owner.query(`SELECT count(*)::int AS count FROM invoices
+      WHERE charging_session_id=$1`,[precisionSession])).rows[0].count,0);
+    console.log('PASS precision-only completed meter hold remains visible and cannot bill automatically');
 
   } finally {
     await prisma.onApplicationShutdown();
