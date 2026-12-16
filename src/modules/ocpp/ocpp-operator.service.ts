@@ -2,12 +2,13 @@ import { createHash, randomBytes, randomInt, randomUUID } from 'node:crypto';
 import { Injectable } from '@nestjs/common';
 import { ApiException } from '../../common/api-exception.js';
 import { Prisma } from '../../generated/prisma/client.js';
+import { z } from 'zod';
 import { PrismaService } from '../../database/prisma.service.js';
-import { OcppAdmissionState } from './ocpp-admission-state.js';
+import { OcppAdmissionState, operatorRecoveryHold } from './ocpp-admission-state.js';
 import { canonicalOcppFingerprint } from './ocpp-audit.js';
 import { hashChargerPassword, MAX_ACTIVE_CHARGER_CREDENTIALS } from './charger-password.js';
 import { encryptCommandValue, decryptToken, type EncryptionEnvelope } from './ocpp-command-encryption.js';
-import { fenceOcppEvidence, lockDeviceLifecycle } from './device-lifecycle-lock.js';
+import { fenceOcppEvidence, lockDeviceLifecycle, StaleOcppConnectionError } from './device-lifecycle-lock.js';
 import { approvedOperatorArtifact, operatorRequest, parseOperatorInput,
   nextStartProfile, type OperatorKind } from './ocpp-operator-commands.js';
 import { validOcpp16TransactionId } from './ocpp16-transaction-id.js';
@@ -16,6 +17,8 @@ import { OcppCommandNotSentError } from './ocpp-command-router.js';
 import type { OcppGatewayService } from './ocpp-gateway.service.js';
 import { OcppPayloadError, OcppSchemaValidator, type OcppVersion } from './schema-validator.js';
 import type { ChargerIdentity } from './ocpp.types.js';
+import { currentAvailableConnectorReceipt } from './connector-start-eligibility.js';
+import { completeScheduledControls, unsafeScheduledControlSessions } from './ocpp-scheduled-control.js';
 
 const schema=new OcppSchemaValidator();
 const activeSessions=['PENDING','START_REQUESTED','CHARGING','STOP_REQUESTED'];
@@ -28,9 +31,15 @@ const terminalReports=new Set(['Installed','DownloadedAndInstalled','Installatio
 const acceptedStates=new Set(['Accepted','RebootRequired','Scheduled','Unlocked','AcceptedCanceled','AcceptedWithWarning']);
 type Tx=Prisma.TransactionClient;
 type Prepared={ action:string; encryptedWire:EncryptionEnvelope; fingerprint:string;
-  requestId:number; credentialId?:string; oldCredentialId?:string };
+  requestId:number; credentialId?:string; oldCredentialId?:string; operatorReconciled?:boolean;
+  canSchedule?:boolean; controlPort?:number; controlConnector?:number; scheduledControl?:boolean; firmwareScheduledAt?:string };
 type Result={status:string;result?:Prisma.InputJsonValue};
 type OperatorRow=Prisma.ChargerCommandGetPayload<object>;
+const observation=z.strictObject({observedAt:z.iso.datetime({offset:true}),
+  evidenceReference:z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.:/-]{5,99}$/)});
+export const reconcileFirmwareInput=observation.extend({
+  firmwareVersion:z.string().trim().min(1).max(50),verifiedNoPendingUpdate:z.literal(true)});
+export const reconcileCredentialInput=observation.extend({verifiedCredentialRollback:z.literal(true)});
 
 const safeStatus=(value:unknown)=>typeof value==='string'&&/^[A-Za-z]{1,40}$/.test(value)?value:undefined;
 const safeValue=(input:unknown)=>typeof input==='string'&&/^(?:\d{1,6}|(?:Energy\.Active\.Import\.Register|Power\.Active\.Import|Voltage|Current\.Import|SoC)(?:,(?:Energy\.Active\.Import\.Register|Power\.Active\.Import|Voltage|Current\.Import|SoC))*)$/.test(input)
@@ -48,10 +57,12 @@ function publicCertificateHash(value:unknown){
 export class OcppOperatorService {
   constructor(private readonly prisma:PrismaService,private readonly admission:OcppAdmissionState){}
 
-  private async assertIdle(tx:Tx,deviceId:string) {
+  private async assertIdle(tx:Tx,deviceId:string,canSchedule=false) {
     const [blocked]=await tx.$queryRaw<Array<{busy:boolean}>>`
-      SELECT EXISTS (SELECT 1 FROM charging_sessions WHERE charging_device_id=${deviceId}::uuid
-          AND status IN (${Prisma.join(activeSessions)}))
+      SELECT (${canSchedule
+        ?unsafeScheduledControlSessions(Prisma.sql`${deviceId}::uuid`)
+        :Prisma.sql`EXISTS (SELECT 1 FROM charging_sessions WHERE charging_device_id=${deviceId}::uuid
+          AND status IN (${Prisma.join(activeSessions)}))`})
         OR EXISTS (SELECT 1 FROM reservations WHERE charging_device_id=${deviceId}::uuid
           AND status IN (${Prisma.join(activeBookings)}))
         OR EXISTS (SELECT 1 FROM charger_events WHERE charging_device_id=${deviceId}::uuid
@@ -67,8 +78,7 @@ export class OcppOperatorService {
       throw new ApiException('INVALID_IDEMPOTENCY_KEY','Provide an Idempotency-Key of 8–80 characters',400);
     const idempotencyKey='OPERATOR:'+key;
     const fingerprint=canonicalOcppFingerprint({kind,input});
-    const secret=kind==='ROTATE'?randomBytes(20).toString('hex'):undefined;
-    const hash=secret?await hashChargerPassword(secret):undefined;
+    const secret=kind==='ROTATE'?randomBytes(20):undefined;
     return this.prisma.withVerifiedPlatformTransaction(actor,async tx=>{
       await lockDeviceLifecycle(tx,deviceId);
       const previous=await tx.chargerCommand.findUnique({where:{
@@ -86,15 +96,18 @@ export class OcppOperatorService {
       if(!d?.commissioned_at||d.security_profile!==2||d.station.status!=='ACTIVE'||
           d.station.organization.status!=='ACTIVE'||!['1.6J','2.0.1'].includes(d.protocol_version))
         throw new ApiException('OCPP_CHARGER_NOT_READY','Commissioned profile-2 charger required',409);
-      if(kind!=='PROFILE_TX')await this.assertIdle(tx,deviceId);
-      const busy=await tx.chargerCommand.findFirst({where:{
-        charging_device_id:deviceId,command_type:{startsWith:'OPERATOR_'},
-        OR:[{status:{in:['PENDING','SENDING']}},{command_type:'OPERATOR_ROTATE',status:'UNKNOWN',sent_at:{not:null}},
-          {command_type:{in:[...longRunning]},status:{in:['ACKNOWLEDGED','UNKNOWN']},
-            completed_at:null,sent_at:{not:null},requested_at:{gt:new Date(Date.now()-86_400_000)}}],
-      },select:{id:true}});
-      if(busy)throw new ApiException('OCPP_OPERATOR_PENDING','An earlier operator command needs resolution',409);
       const version=d.protocol_version as OcppVersion;
+      const canSchedule=kind==='RESET'&&version==='2.0.1'&&parseOperatorInput(kind,input).mode==='OnIdle'
+        ||kind==='AVAILABILITY'&&parseOperatorInput(kind,input).state==='Inoperative';
+      if(kind!=='PROFILE_TX')await this.assertIdle(tx,deviceId,canSchedule);
+      const [earlier]=await tx.$queryRaw<Array<{busy:boolean}>>`
+        SELECT EXISTS (SELECT 1 FROM charger_commands c
+          WHERE c.charging_device_id=${deviceId}::uuid AND left(c.command_type,9)='OPERATOR_'
+            AND (c.status IN ('PENDING','SENDING') OR (${operatorRecoveryHold})
+              OR (c.command_type IN ('OPERATOR_LOG','OPERATOR_DIAGNOSTICS')
+                AND c.status IN ('ACKNOWLEDGED','UNKNOWN') AND c.sent_at IS NOT NULL AND c.completed_at IS NULL
+                AND c.requested_at>statement_timestamp()-interval '24 hours'))) AS busy`;
+      if(earlier?.busy)throw new ApiException('OCPP_OPERATOR_PENDING','An earlier operator command needs resolution',409);
       const requestId=randomInt(1,2_147_483_648);
       if(longRunning.has('OPERATOR_'+kind)&&await tx.chargerCommand.findFirst({where:{
         charging_device_id:deviceId,command_type:'OPERATOR_'+kind,
@@ -108,7 +121,16 @@ export class OcppOperatorService {
         profile.transactionId=await this.profileTransaction(tx,deviceId,transactionSession,
           Number(prepared.wire.connectorId));
       }
-      const envelope:Omit<Prepared,'encryptedWire'>={action:prepared.action,requestId,fingerprint};
+      const envelope:Omit<Prepared,'encryptedWire'>={action:prepared.action,requestId,fingerprint,
+        ...(canSchedule?{canSchedule,controlPort:kind==='AVAILABILITY'?parseOperatorInput(kind,input).port:0}:{})};
+      if(kind==='AVAILABILITY'){
+        const port=parseOperatorInput(kind,input);
+        if(port.connectorId!==undefined)envelope.controlConnector=port.connectorId;
+      }
+      if(kind==='FIRMWARE'){
+        const schedule=parseOperatorInput(kind,input);
+        envelope.firmwareScheduledAt=schedule.installAt??schedule.retrieveAt;
+      }
       if(kind==='CERT_SIGNED'){
         const b=parseOperatorInput(kind,input);
         const req=await tx.chargerEvent.findFirst({where:{id:b.requestId,charging_device_id:deviceId,
@@ -123,7 +145,7 @@ export class OcppOperatorService {
           ...(version==='2.0.1'?{certificateType:data.certificateType??'ChargingStationCertificate'}:{})};
       }
       await this.validatePort(tx,deviceId,version,kind,prepared.wire);
-      if(secret&&hash){
+      if(secret){
         const owner=this.admission.connection(deviceId);
         await this.admission.assertActiveForNewWork(tx,deviceId);
         if(!owner)throw new ApiException('OCPP_CHARGER_NOT_READY','Active charger connection required',409);
@@ -131,12 +153,14 @@ export class OcppOperatorService {
           credential_type:'BASIC_AUTH',revoked_at:null,OR:[{valid_until:null},{valid_until:{gt:now}}]}});
         if(credentialCount>=MAX_ACTIVE_CHARGER_CREDENTIALS)
           throw new ApiException('CHARGER_CREDENTIAL_LIMIT','Revoke an unused credential before rotating',409);
+        const hex=secret.toString('hex');
+        const hash=await hashChargerPassword(version==='1.6J'?secret:hex);
         const staged=await tx.chargerCredential.create({data:{charging_device_id:deviceId,
           credential_type:'BASIC_AUTH',secret_reference:hash,valid_from:new Date('9999-01-01T00:00:00Z')}});
         envelope.credentialId=staged.id;
         envelope.oldCredentialId=owner.credentialId;
-        prepared.wire=version==='1.6J'?{key:'AuthorizationKey',value:secret}:{setVariableData:[{
-          attributeType:'Actual',attributeValue:secret,component:{name:'SecurityCtrlr'},
+        prepared.wire=version==='1.6J'?{key:'AuthorizationKey',value:hex}:{setVariableData:[{
+          attributeType:'Actual',attributeValue:hex,component:{name:'SecurityCtrlr'},
           variable:{name:'BasicAuthPassword'},
         }]};
       }
@@ -246,8 +270,9 @@ export class OcppOperatorService {
 
   private async validatePort(tx:Tx,deviceId:string,version:OcppVersion,kind:OperatorKind,
     wire:Record<string,unknown>) {
-    const connector=wire.connectorId, evseId=wire.evseId??(wire.evse as {id?:number})?.id;
-    if(typeof connector==='number' && connector>0 && (version==='1.6J'||kind==='UNLOCK')){
+    const evse=wire.evse as {id?:number;connectorId?:number}|undefined;
+    const connector=wire.connectorId??evse?.connectorId, evseId=wire.evseId??evse?.id;
+    if(typeof connector==='number' && connector>0 && (version==='1.6J'||kind==='UNLOCK'||kind==='AVAILABILITY')){
       if(!await tx.connector.findFirst({where:{charging_device_id:deviceId,connector_number:connector,
         ...(version==='2.0.1'?{evse:{evse_numeric_id:Number(evseId)}}:{})},select:{id:true}}))
         throw new ApiException('OCPP_PORT_NOT_FOUND','Configured connector required',404);
@@ -263,13 +288,116 @@ export class OcppOperatorService {
         requested_at:true,sent_at:true,completed_at:true}});
       if(!row)throw new ApiException('OCPP_OPERATION_NOT_FOUND','Charger operation not found',404);
       const events=await tx.chargerEvent.findMany({where:{charging_device_id:deviceId,
-        action:{in:['OperatorCommandResult','OperatorCommandProgress']},
+        action:{in:['OperatorCommandResult','OperatorCommandProgress','OperatorCommandReconciled']},
         payload:{path:['operationId'],equals:operationId}},orderBy:{received_at:'desc'},take:25,
         select:{received_at:true,payload:true}});
       return {operationId:row.id,operation:row.command_type,status:row.status,errorCode:row.error_code,
         requestedAt:row.requested_at,sentAt:row.sent_at,completedAt:row.completed_at,
         events:events.map(x=>({receivedAt:x.received_at,data:x.payload}))};
     });
+  }
+
+  async reconcile(actor:string,deviceId:string,operationId:string,kind:'FIRMWARE'|'ROTATE',input:unknown){
+    const parsed=(kind==='FIRMWARE'?reconcileFirmwareInput:reconcileCredentialInput).safeParse(input);
+    if(!parsed.success)throw new ApiException('INVALID_OCPP_OPERATOR_REQUEST','Verified observation and reference required',400);
+    const observedAt=new Date(parsed.data.observedAt);
+    const version='firmwareVersion' in parsed.data?String(parsed.data.firmwareVersion):null;
+    const evidence={observedAt:parsed.data.observedAt,
+      referenceFingerprint:createHash('sha256').update(parsed.data.evidenceReference).digest('hex'),
+      ...(version!==null?{firmwareVersion:version}:{})};
+    const evidenceFingerprint=canonicalOcppFingerprint(evidence);
+    return this.prisma.withVerifiedPlatformTransaction(actor,async tx=>{
+      await lockDeviceLifecycle(tx,deviceId);
+      await tx.$queryRaw`SELECT id FROM charger_commands WHERE id=${operationId}::uuid
+        AND charging_device_id=${deviceId}::uuid FOR UPDATE`;
+      const row=await tx.chargerCommand.findFirst({where:{id:operationId,charging_device_id:deviceId,
+        command_type:'OPERATOR_'+kind}});
+      if(!row)throw new ApiException('OCPP_OPERATION_NOT_FOUND','Charger operation not found',404);
+      const data=row.command_payload as Prepared;
+      if(data.operatorReconciled){
+        const prior=await tx.chargerEvent.findFirst({where:{charging_device_id:deviceId,
+          action:'OperatorCommandReconciled',payload:{path:['operationId'],equals:operationId}},select:{payload:true}});
+        if((prior?.payload as {evidenceFingerprint?:string}|undefined)?.evidenceFingerprint!==evidenceFingerprint)
+          throw new ApiException('OCPP_OPERATION_ALREADY_RECONCILED','The operation already has a recovery record',409);
+        return {operationId,reconciled:true};
+      }
+      const eligible=row.sent_at&&(kind==='ROTATE'?row.status==='UNKNOWN'&&row.completed_at===null:
+        ['ACKNOWLEDGED','UNKNOWN'].includes(row.status)&&
+        (row.completed_at===null||row.error_code==='OPERATOR_DEVICE_REPORTED_FAILURE'));
+      if(!eligible)throw new ApiException('OCPP_OPERATION_NOT_UNRESOLVED','Only unresolved sent operations can be reconciled',409);
+      if(kind==='FIRMWARE'&&!row.completed_at&&data.firmwareScheduledAt&&observedAt.getTime()<Date.parse(data.firmwareScheduledAt))
+        throw this.recoveryEvidenceRequired();
+      const newer=await tx.chargerCommand.findFirst({where:{charging_device_id:deviceId,command_type:row.command_type,sent_at:{not:null},
+        OR:[{requested_at:{gt:row.requested_at}},{requested_at:row.requested_at,id:{gt:row.id}}]},select:{id:true}});
+      if(newer)throw new ApiException('OCPP_OPERATION_SUPERSEDED','Reconcile the current operation',409);
+      await this.assertIdle(tx,deviceId);
+      const connection=this.admission.connection(deviceId);
+      if(!connection)throw this.recoveryEvidenceRequired();
+      try { await fenceOcppEvidence(tx,deviceId,connection.epoch); }
+      catch(error){
+        if(error instanceof StaleOcppConnectionError)throw this.recoveryEvidenceRequired();
+        throw error;
+      }
+      const [proof]=await tx.$queryRaw<Array<{ready:boolean}>>`
+        SELECT EXISTS (SELECT 1 FROM charging_devices d JOIN charger_credentials k
+          ON k.charging_device_id=d.id AND k.id=${connection.credentialId}::uuid
+          JOIN charger_commands job ON job.charging_device_id=d.id AND job.id=${row.id}::uuid
+          WHERE d.id=${deviceId}::uuid AND d.commissioned_at IS NOT NULL AND d.security_profile=2
+            AND k.credential_type='BASIC_AUTH' AND k.revoked_at IS NULL
+            AND (k.valid_from IS NULL OR k.valid_from<=clock_timestamp())
+            AND (k.valid_until IS NULL OR k.valid_until>clock_timestamp())
+            AND d.connection_status='CONNECTED' AND d.last_connected_at>job.sent_at
+            AND ${observedAt}::timestamptz BETWEEN job.sent_at AND clock_timestamp()
+            AND EXISTS (SELECT 1 FROM connectors c WHERE c.charging_device_id=d.id)
+            AND NOT EXISTS (SELECT 1 FROM connectors c JOIN evses e ON e.id=c.evse_id
+              WHERE c.charging_device_id=d.id AND (c.current_status<>'AVAILABLE' OR e.status<>'AVAILABLE'
+                OR (${currentAvailableConnectorReceipt}>=${observedAt}::timestamptz) IS NOT TRUE))
+            AND (${kind}<>'FIRMWARE' OR (SELECT
+                  COALESCE(b.payload #>> '{chargingStation,firmwareVersion}',b.payload->>'firmwareVersion')=${version}
+                FROM charger_events b
+              WHERE b.charging_device_id=d.id AND b.action='BootNotification' AND b.direction='IN'
+                AND b.processing_status='PROCESSED' AND b.received_at>=d.last_connected_at
+                AND b.payload->>'connectionEpoch'=${connection.epoch.toString()}
+              ORDER BY b.received_at DESC,b.id DESC LIMIT 1) IS TRUE)
+            AND (d.protocol_version<>'1.6J' OR COALESCE((SELECT (e.payload->>'status'='AVAILABLE') IS TRUE
+              FROM charger_events e WHERE e.charging_device_id=d.id AND e.action='ControllerStatus'
+              AND e.direction='IN' ORDER BY (e.payload->>'reportedAt')::timestamptz DESC, e.received_at DESC LIMIT 1),true))
+        ) AS ready`;
+      if(!proof?.ready||this.admission.connection(deviceId)!==connection)throw this.recoveryEvidenceRequired();
+      if(kind==='ROTATE'){
+        // A reconnect using the staged credential is handled independently.
+        // Keeping the old key requires a verified rollback on the device.
+        if(connection.credentialId!==data.oldCredentialId||!data.credentialId)
+          throw this.recoveryEvidenceRequired();
+        await tx.chargerCredential.updateMany({where:{id:data.credentialId,charging_device_id:deviceId,
+          revoked_at:null},data:{revoked_at:new Date()}});
+      }
+      await tx.chargerCommand.update({where:{id:row.id},data:{completed_at:row.completed_at??new Date(),
+        command_payload:{action:data.action,fingerprint:data.fingerprint,requestId:data.requestId,operatorReconciled:true,
+          ...(data.credentialId?{credentialId:data.credentialId,oldCredentialId:data.oldCredentialId!}:{})}}});
+      const verification=kind==='FIRMWARE'?{verifiedNoPendingUpdate:true}:{verifiedCredentialRollback:true};
+      await this.event(tx,row,'OperatorCommandReconciled',{...evidence,...verification,evidenceFingerprint});
+      await this.resolveAlerts(tx,row.id,'OPERATOR_VERIFIED_RECOVERY');
+      await tx.auditLog.create({data:{actor_user_id:actor,organization_id:row.organization_id,
+        resource_type:'CHARGING_DEVICE',resource_id:deviceId,action:'ADMIN_OCPP_'+kind+'_RECONCILED',
+        after_data:{...evidence,...verification,operationId},occurred_at:new Date()}});
+      return {operationId,reconciled:true};
+    });
+  }
+
+  private recoveryEvidenceRequired(){return new ApiException('OCPP_OPERATOR_RECOVERY_UNVERIFIED',
+    'A verified reconnect and fresh available status are required for recovery',409);}
+
+  private async resolveAlerts(tx:Tx,operationId:string,reason:string){
+    const alerts=await tx.$queryRaw<Array<{id:string}>>`
+      SELECT a.id FROM outbox_events a WHERE a.aggregate_type='CHARGER_COMMAND'
+        AND a.aggregate_id=${operationId}::uuid AND a.event_type='OCPP_COMMAND_RECONCILIATION_REQUIRED'
+        AND NOT EXISTS (SELECT 1 FROM outbox_events r
+          WHERE r.aggregate_type=a.aggregate_type AND r.aggregate_id=a.aggregate_id
+            AND r.event_type='CHARGING_RECONCILIATION_RESOLVED' AND r.payload->>'alertId'=a.id::text)`;
+    for(const alert of alerts)await tx.outboxEvent.create({data:{aggregate_type:'CHARGER_COMMAND',
+      aggregate_id:operationId,event_type:'CHARGING_RECONCILIATION_RESOLVED',
+      payload:{alertId:alert.id,reason},occurred_at:new Date()}});
   }
 
   async dispatch(row:OperatorRow,gateway:OcppGatewayService,onResponse?:()=>void):Promise<boolean>{
@@ -279,7 +407,7 @@ export class OcppOperatorService {
     try {
       const wire=JSON.parse(decryptToken(data.encryptedWire,row.id+':'+deviceId)) as Record<string,unknown>;
       const reply=await gateway.sendCommand(deviceId,row.protocol_version as OcppVersion,data.action,wire,
-        row.command_type==='OPERATOR_PROFILE_TX'?1_000:8_000,{
+        row.command_type==='OPERATOR_PROFILE_TX'||data.canSchedule?1_000:8_000,{
         commandId:row.id,dispatchDeadlineMs:row.expires_at?.getTime(),
         operatorFence:(credential,epoch)=>this.markSent(row,credential,epoch,wire),
       });
@@ -292,12 +420,18 @@ export class OcppOperatorService {
     }
     await this.prisma.withPlatformTransaction(async tx=>{
       await lockDeviceLifecycle(tx,deviceId);
-      const current=await tx.chargerCommand.findUnique({where:{id:row.id},select:{status:true,sent_at:true}});
-      if(current?.status!=='SENDING')return;
+      const current=await tx.chargerCommand.findUnique({where:{id:row.id},select:{status:true,sent_at:true,
+        completed_at:true,error_code:true,acknowledged_at:true,command_payload:true}});
+      const terminalReport=longRunning.has(row.command_type)&&current?.status==='ACKNOWLEDGED'&&
+        current.completed_at!==null&&current.acknowledged_at===null;
+      if(!current||(current.status!=='SENDING'&&!terminalReport))return;
       const accepted=acceptedStates.has(result.status);
       const unsent=!current.sent_at||errorCode==='OPERATOR_NOT_SENT';
-      const status=errorCode?(unsent?'REJECTED':'UNKNOWN'):accepted?'ACKNOWLEDGED':'REJECTED';
+      const status=terminalReport?'ACKNOWLEDGED':errorCode?(unsent?'REJECTED':'UNKNOWN'):
+        accepted?'ACKNOWLEDGED':'REJECTED';
       const now=new Date();
+      const currentData=current.command_payload as Prepared;
+      const scheduled=currentData.scheduledControl===true;
       if(data.credentialId){
         if(accepted){
           await tx.chargerCredential.updateMany({where:{id:data.oldCredentialId!,
@@ -307,16 +441,24 @@ export class OcppOperatorService {
             charging_device_id:deviceId,revoked_at:null},data:{revoked_at:now}});
         }
       }
-      const preserveReport=await tx.chargerCommand.findUnique({where:{id:row.id},
-        select:{completed_at:true}});
       await tx.chargerCommand.update({where:{id:row.id},data:{status,
-        error_code:errorCode?(unsent?'OPERATOR_NOT_SENT':'OPERATOR_OUTCOME_UNKNOWN'):accepted?null:'OPERATOR_REJECTED',
+        error_code:terminalReport?current.error_code:errorCode?
+          (unsent?'OPERATOR_NOT_SENT':'OPERATOR_OUTCOME_UNKNOWN'):accepted?null:'OPERATOR_REJECTED',
         acknowledged_at:!errorCode?now:undefined,
         command_payload:{action:data.action,fingerprint:data.fingerprint,requestId:data.requestId,
+          ...(currentData.operatorReconciled?{operatorReconciled:true}:{}),
+          ...(data.firmwareScheduledAt?{firmwareScheduledAt:data.firmwareScheduledAt}:{}),
+          ...(scheduled?{scheduledControl:true,controlPort:currentData.controlPort!,
+            ...(currentData.controlConnector!==undefined?{controlConnector:currentData.controlConnector}:{})}:{}),
           ...(data.credentialId?{credentialId:data.credentialId,oldCredentialId:data.oldCredentialId!}:{})},
-        completed_at:preserveReport?.completed_at??(!errorCode&&(!accepted||!longRunning.has(row.command_type))?now:undefined)}});
+        completed_at:current.completed_at??(!errorCode&&(!accepted||(!longRunning.has(row.command_type)&&!scheduled))?now:undefined)}});
       await this.event(tx,row,'OperatorCommandResult',{status:result.status,
         ...(result.result!==undefined?{result:result.result}:{})});
+      if(status==='UNKNOWN'&&['OPERATOR_ROTATE','OPERATOR_FIRMWARE'].includes(row.command_type))
+        await tx.outboxEvent.create({data:{aggregate_type:'CHARGER_COMMAND',aggregate_id:row.id,
+          event_type:'OCPP_COMMAND_RECONCILIATION_REQUIRED',payload:{commandId:row.id,reason:result.status},
+          occurred_at:now}});
+      if(scheduled)await completeScheduledControls(tx,deviceId);
     });
     return true;
   }
@@ -327,14 +469,20 @@ export class OcppOperatorService {
       const d=row.charging_device_id;
       await lockDeviceLifecycle(tx,d);
       await fenceOcppEvidence(tx,d,epoch);
+      const data=row.command_payload as Prepared;
       if(row.command_type==='OPERATOR_PROFILE_TX'){
         const target=await this.profileTransaction(tx,d,row.charging_session_id!,Number(wire.connectorId));
         if(target!==(wire.csChargingProfiles as {transactionId?:number}).transactionId)return false;
-      }else await this.assertIdle(tx,d);
-      const data=row.command_payload as Prepared;
+      }else await this.assertIdle(tx,d,data.canSchedule);
+      if(row.command_type==='OPERATOR_AVAILABILITY')
+        await this.validatePort(tx,d,row.protocol_version as OcppVersion,'AVAILABILITY',wire);
       if(data.oldCredentialId&&data.oldCredentialId!==credentialId)return false;
+      const schedule=data.canSchedule&&await tx.chargingSession.findFirst({where:{
+        charging_device_id:d,status:'CHARGING'},select:{id:true}});
       const changed=await tx.$executeRaw`
-        UPDATE charger_commands c SET sent_at=clock_timestamp(),updated_at=clock_timestamp()
+        UPDATE charger_commands c SET sent_at=clock_timestamp(),updated_at=clock_timestamp(),
+          command_payload=CASE WHEN ${!!schedule} THEN c.command_payload || '{"scheduledControl":true}'::jsonb
+            ELSE c.command_payload END
         FROM charging_devices d, stations s, organizations o, charger_credentials k
         WHERE c.id=${row.id}::uuid AND c.status='SENDING' AND c.sent_at IS NULL
           AND c.expires_at>clock_timestamp() AND c.charging_device_id=d.id
@@ -358,24 +506,32 @@ export class OcppOperatorService {
   async confirmRotation(identity:ChargerIdentity,credentialId:string,epoch:bigint){
     return this.prisma.withPlatformTransaction(async tx=>{
       const row=await tx.chargerCommand.findFirst({where:{charging_device_id:identity.id,
-        command_type:'OPERATOR_ROTATE',status:{in:['SENDING','UNKNOWN','ACKNOWLEDGED']},sent_at:{not:null},
+        command_type:'OPERATOR_ROTATE',sent_at:{not:null},
+        OR:[{status:{in:['SENDING','ACKNOWLEDGED']}},{status:'UNKNOWN',completed_at:null}],
         command_payload:{path:['credentialId'],equals:credentialId},
       },orderBy:{requested_at:'desc'}});
       if(!row)return;
       await lockDeviceLifecycle(tx,identity.id);
       await fenceOcppEvidence(tx,identity.id,epoch);
+      const [credential]=await tx.$queryRaw<Array<{valid:boolean}>>`
+        SELECT EXISTS (SELECT 1 FROM charger_credentials WHERE id=${credentialId}::uuid
+          AND charging_device_id=${identity.id}::uuid AND credential_type='BASIC_AUTH' AND revoked_at IS NULL
+          AND (valid_from IS NULL OR valid_from<=clock_timestamp())
+          AND (valid_until IS NULL OR valid_until>clock_timestamp())) AS valid`;
+      if(!credential?.valid)return;
       const data=row.command_payload as Prepared;
       const proof=await tx.chargerEvent.findFirst({where:{action:'OperatorCommandProgress',
         charging_device_id:identity.id,AND:[{payload:{path:['operationId'],equals:row.id}},
           {payload:{path:['status'],equals:'CredentialReconnectVerified'}}]},select:{id:true}});
       if(proof)return;
       const accepted=await tx.chargerCommand.updateMany({where:{id:row.id,
-        status:{in:['SENDING','UNKNOWN','ACKNOWLEDGED']}},
+        OR:[{status:{in:['SENDING','ACKNOWLEDGED']}},{status:'UNKNOWN',completed_at:null}]},
         data:{status:'ACKNOWLEDGED',completed_at:new Date(),error_code:null}});
       if(!accepted.count)return;
       await tx.chargerCredential.updateMany({where:{id:data.oldCredentialId!,charging_device_id:identity.id,
         revoked_at:null},data:{revoked_at:new Date()}});
       await this.event(tx,row,'OperatorCommandProgress',{status:'CredentialReconnectVerified'});
+      await this.resolveAlerts(tx,row.id,'CREDENTIAL_RECONNECT_VERIFIED');
     });
   }
 
@@ -399,9 +555,18 @@ export class OcppOperatorService {
         action:'OperatorCommandProgress',message_id:messageId,payload:{path:['operationId'],equals:row.id}},
         select:{id:true}}))return;
       await this.event(tx,row,'OperatorCommandProgress',{status:clean},messageId);
-      if(terminalReports.has(clean))
-        await tx.chargerCommand.update({where:{id:row.id},data:{completed_at:new Date(),
-          ...(!['Installed','DownloadedAndInstalled','Uploaded'].includes(clean)?{error_code:'OPERATOR_DEVICE_REPORTED_FAILURE'}:{})}});
+      if(terminalReports.has(clean)){
+        const success=['Installed','DownloadedAndInstalled','Uploaded'].includes(clean);
+        await tx.chargerCommand.updateMany({where:{id:row.id,completed_at:null,
+          status:{in:['SENDING','ACKNOWLEDGED','UNKNOWN']}},data:{
+          status:'ACKNOWLEDGED',completed_at:new Date(),error_code:success?null:'OPERATOR_DEVICE_REPORTED_FAILURE',
+        }});
+        if(success)await this.resolveAlerts(tx,row.id,'OPERATOR_DEVICE_REPORTED_SUCCESS');
+        else if(type==='OPERATOR_FIRMWARE'&&row.status!=='UNKNOWN')
+          await tx.outboxEvent.create({data:{aggregate_type:'CHARGER_COMMAND',aggregate_id:row.id,
+            event_type:'OCPP_COMMAND_RECONCILIATION_REQUIRED',
+            payload:{commandId:row.id,reason:'OPERATOR_DEVICE_REPORTED_FAILURE'},occurred_at:new Date()}});
+      }
     });
   }
 

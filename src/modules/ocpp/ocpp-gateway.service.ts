@@ -918,12 +918,14 @@ export class OcppGatewayService implements OnModuleDestroy {
     await new Promise<void>((resolve) => this.wss.close(() => resolve()));
   }
 }
-function parseBasic(header?: string): { username: string; password: string } | null {
+function parseBasic(header?: string): { username: string; password: Buffer } | null {
   if (!header || header.length > 1_024 || !/^Basic /i.test(header)) return null;
   const encoded = header.slice(6);
   if (!/^[A-Za-z0-9+/]+={0,2}$/.test(encoded)) return null;
-  const value = Buffer.from(encoded, 'base64').toString('utf8');
-  const colon = value.indexOf(':');
+  const value = Buffer.from(encoded, 'base64');
+  const colon = value.indexOf(0x3a);
   if (colon < 1 || colon === value.length - 1) return null;
-  return { username: value.slice(0, colon), password: value.slice(colon + 1) };
+  // OCPP 1.6 AuthorizationKey carries hex on the OCPP wire. HTTP Basic
+  // carries its decoded bytes, which need not be valid UTF-8.
+  return { username: value.subarray(0, colon).toString('utf8'), password: value.subarray(colon + 1) };
 }

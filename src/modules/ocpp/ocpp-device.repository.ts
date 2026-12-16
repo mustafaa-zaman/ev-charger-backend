@@ -13,6 +13,7 @@ import { projectedEvseStatus } from './evse-status-projection.js';
 import { connectorHardwareEvidenceSafe, connectorStartEligible, OCPP_STATUS_EPOCH_PREFIX } from
   './connector-start-eligibility.js';
 import { connectionTimeoutMatches } from './pending-start-timeout.js';
+import { completeScheduledControls } from './ocpp-scheduled-control.js';
 
 const ACTIVE_EVIDENCE_GRACE_MS=24*60*60*1000;
 export interface InventoryReportPart {
@@ -469,7 +470,10 @@ export class OcppDeviceRepository {
   async recordBoot(identity: ChargerIdentity, messageId: string, payload: unknown): Promise<void> {
     await this.prisma.withPlatformTransaction(async (tx) => {
       await fenceOcppEvidence(tx,identity.id,identity.connectionEpoch);
-      await tx.chargerEvent.create({ data: this.event(identity, 'BootNotification', messageId, payload) });
+      const [receipt]=await tx.$queryRaw<Array<{at:Date}>>`SELECT clock_timestamp() AS at`;
+      await tx.chargerEvent.create({data:{...this.event(identity,'BootNotification',messageId,{
+        ...payload as Record<string,unknown>,connectionEpoch:identity.connectionEpoch?.toString(),
+      }),received_at:receipt!.at}});
     });
   }
 
@@ -575,6 +579,7 @@ export class OcppDeviceRepository {
           data: { current_status: evidence.status, last_status_at: evidence.reportedAt } });
         const projected=await projectedEvseStatus(tx,connector.evse_id);
         await tx.evse.update({where:{id:connector.evse_id},data:{status:projected}});
+        await completeScheduledControls(tx,identity.id);
       }
     });
   }

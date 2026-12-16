@@ -19,6 +19,23 @@ QR and Start use the same unresolved cancellation lookup and check the active cr
 
 Primary implementation references cover typed message endpoints, CSR processing, request-correlated firmware and log outcomes and Smart Charging. Use the OCA specifications when station behavior differs from a reference. The disposable fixture uses a test CA, signed sample data and synthetic upload destinations. Official OCTT execution still requires a licensed tool session and the applicable lab profile. [CitrineOS](https://github.com/citrineos/citrineos-core) · [OCA specifications](https://openchargealliance.org/my-oca/ocpp/) · [SAFE OCMF](https://github.com/SAFE-eV/OCMF-Open-Charge-Metering-Format/blob/master/OCMF-en.md)
 
+## Recovery and scheduled controls
+
+- **1.6J credential rotation** sends a 40-character hexadecimal `AuthorizationKey` in ChangeConfiguration and verifies the 20 decoded password bytes in HTTP Basic. Existing provisioned passwords and 2.0.1 BasicAuthPassword remain valid in their original representation.
+- **Firmware status** correlates the device and request ID. A terminal device failure received before the command ACK retains its error code, completion time and event. An ACK records receipt independently. A failed or uncertain firmware job holds new work while it awaits verified recovery.
+- **Manual recovery** uses `POST {operationId}/reconcile-firmware` or `POST {operationId}/reconcile-credential`. Both require a Super Admin, an ISO 8601 `observedAt` with timezone and an incident `evidenceReference`, which is hashed in the audit. Firmware requires the independently observed `firmwareVersion` and `verifiedNoPendingUpdate: true` after checking the station for queued installs and downloads. Credential recovery requires `verifiedCredentialRollback: true` after confirming the original credential is persisted on the station. The server verifies a current authenticated lease, a reconnect after the send and fresh Available reports received after the observation for every port. Firmware additionally requires a matching version in the latest accepted BootNotification on that lease. Credential rollback requires a reconnect using the original credential and retires the candidate. A successful candidate reconnect proves rotation through the existing credential path. The original result, alerts and timestamps remain in history. Recovery adds linked evidence and never issues another command.
+- **Active availability and Reset** allow ChangeAvailability Inoperative during verified physical charging in both versions, and OCPP 2.0.1 Reset OnIdle. Prospective starts, unresolved physical evidence and existing protected reservations still block dispatch. A Scheduled reply leaves the charge and billing paths intact and holds new admission pending physical completion and current hardware status. The 2.0.1 reset requires a ScheduledReset boot and fresh Available status for the configured ports. The policy rejects Immediate, Hard and Soft resets while charging.
+
+| OCA case | Local scenario and official disposition |
+|---|---|
+| 1.6J TC_073_CSMS and 2.0.1 TC_A_09_CSMS / TC_A_10_CSMS | Simulated device-side update, rejection and authenticated reconnect. The 1.6J reconnect uses decoded bytes and rejects the hex text for the newly rotated credential. Official verdict pending. |
+| 1.6J TC_075_1_CSMS and 2.0.1 signed update cases | Correlated terminal firmware failure before the CALLRESULT, followed by guarded operator recovery in WebSocket and HTTP regressions. Official verdict pending. |
+| 2.0.1 TC_B_21_CSMS, TC_G_11_CSMS, TC_G_14_CSMS and TC_G_17_CSMS | Local coverage of OnIdle and EVSE, station and connector Inoperative during a physical transaction, including post-stop evidence. Connector scope uses `port` as the EVSE number and optional `connectorId`. Official verdict pending. |
+| 2.0.1 TC_B_22_CSMS | The official case sends Immediate during EnergyTransferStarted. Current operator policy rejects that request. This is an open certification gap. |
+| 1.6J TC_013_CSMS and TC_014_CSMS | The simulator exercises idle Hard and Soft reset with authenticated boot, controller status and connector status. Active-transaction Hard and Soft scenarios in the test book target the charging station. The backend rejects both types while charging. Official verdict pending. |
+
+See the case book and the versioned OCPP specifications for charger responses and lab case selection. [OCA 1.6J OCTT case book](https://openchargealliance.org/wp-content/uploads/2026/03/CompliancyTestTool-TestCaseDocument.pdf) · [OCA OCPP specifications](https://openchargealliance.org/my-oca/ocpp/)
+
 ## Follow-up to reviewed SHA `14857389c5d0f64aae46d2f6b17e31d4975b53d5`
 
 | File | Purpose |

@@ -3,6 +3,16 @@ import { Prisma } from '../../generated/prisma/client.js';
 import { ApiException } from '../../common/api-exception.js';
 import { disruptiveOperatorTypes } from './ocpp-operator-commands.js';
 
+/** Unresolved operator outcomes that must hold new work. Uses command alias c. */
+export const operatorRecoveryHold=Prisma.sql`
+  c.sent_at IS NOT NULL AND c.command_payload->>'operatorReconciled' IS DISTINCT FROM 'true'
+    AND ((c.command_type='OPERATOR_FIRMWARE' AND c.status IN ('ACKNOWLEDGED','UNKNOWN')
+      AND (c.completed_at IS NULL OR c.error_code='OPERATOR_DEVICE_REPORTED_FAILURE'))
+      OR (c.command_type='OPERATOR_ROTATE' AND c.status='UNKNOWN')
+      OR (c.command_type IN ('OPERATOR_RESET','OPERATOR_AVAILABILITY')
+        AND c.status IN ('ACKNOWLEDGED','UNKNOWN') AND c.completed_at IS NULL
+        AND c.command_payload->>'scheduledControl'='true'))`;
+
 /** Credential of the socket owned by this application instance. */
 @Injectable()
 export class OcppAdmissionState {
@@ -32,8 +42,7 @@ export class OcppAdmissionState {
           AND l.epoch=${epoch} AND l.expires_at>clock_timestamp())
         AND NOT EXISTS(SELECT 1 FROM charger_commands c WHERE c.charging_device_id=${deviceId}::uuid
           AND ((c.command_type IN (${Prisma.join(disruptiveOperatorTypes)}) AND c.status='SENDING')
-            OR (c.command_type='OPERATOR_FIRMWARE' AND c.status IN ('ACKNOWLEDGED','UNKNOWN')
-              AND c.completed_at IS NULL AND c.sent_at IS NOT NULL))) AS active`;
+            OR (${operatorRecoveryHold}))) AS active`;
     return row?.active===true && this.connections.get(deviceId)===connection;
   }
 

@@ -3,7 +3,7 @@ import { ApiBearerAuth, ApiBody, ApiHeader, ApiTags } from '@nestjs/swagger';
 import { ApiStandardResponse } from '../../common/api-response.js';
 import type { AuthenticatedRequest } from '../auth/access.guard.js';
 import { operatorBodySchema, type OperatorKind } from '../ocpp/ocpp-operator-commands.js';
-import { OcppOperatorService } from '../ocpp/ocpp-operator.service.js';
+import { OcppOperatorService, reconcileCredentialInput, reconcileFirmwareInput } from '../ocpp/ocpp-operator.service.js';
 import { AdminAccessGuard } from './admin-access.guard.js';
 
 const bodySchema=(kind:OperatorKind|'PROFILE_NEXT_START')=>
@@ -26,6 +26,20 @@ export class AdminOcppController {
   @Get('certificate-requests/latest')
   certificateRequest(@Req() r:AuthenticatedRequest,@Param('id',ParseUUIDPipe) id:string){
     return this.operator.certificateRequest(r.auth!.userId,id);
+  }
+
+  @Post(':operationId/reconcile-firmware')
+  @ApiBody({schema:reconcileFirmwareInput.toJSONSchema()} as Parameters<typeof ApiBody>[0])
+  reconcileFirmware(@Req() r:AuthenticatedRequest,@Param('id',ParseUUIDPipe) id:string,
+    @Param('operationId',ParseUUIDPipe) operationId:string,@Body() body:unknown){
+    return this.operator.reconcile(r.auth!.userId,id,operationId,'FIRMWARE',body);
+  }
+
+  @Post(':operationId/reconcile-credential')
+  @ApiBody({schema:reconcileCredentialInput.toJSONSchema()} as Parameters<typeof ApiBody>[0])
+  reconcileCredential(@Req() r:AuthenticatedRequest,@Param('id',ParseUUIDPipe) id:string,
+    @Param('operationId',ParseUUIDPipe) operationId:string,@Body() body:unknown){
+    return this.operator.reconcile(r.auth!.userId,id,operationId,'ROTATE',body);
   }
 
   @Post('certificates/deliver-signed')

@@ -8,6 +8,8 @@ export async function countOpenOcppCommands(tx:Prisma.TransactionClient) {
            count(*) FILTER (WHERE c.status='UNKNOWN') AS unknown
     FROM charger_commands c
     WHERE c.status IN ('PENDING','UNKNOWN')
+      AND NOT (c.status='UNKNOWN' AND c.command_type IN ('OPERATOR_FIRMWARE','OPERATOR_ROTATE')
+        AND c.command_payload->>'operatorReconciled' IS NOT DISTINCT FROM 'true')
       AND NOT (c.status='UNKNOWN' AND c.command_type='REMOTE_STOP'
         AND c.error_code IS NOT DISTINCT FROM 'EXPIRED_BEFORE_SEND'
         AND c.sent_at IS NULL AND c.acknowledged_at IS NULL AND c.completed_at IS NULL

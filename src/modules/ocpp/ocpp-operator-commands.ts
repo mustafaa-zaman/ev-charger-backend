@@ -47,7 +47,8 @@ const requestSchemas={
   DIAGNOSTICS:z.strictObject({destinationId:id}),
   CONFIG_READ:z.strictObject({keys:z.array(stationVariable).min(1).max(6)}),
   CONFIG_WRITE:z.strictObject({key:stationVariable,value:z.number().int().min(1).max(86400)}),
-  AVAILABILITY:z.strictObject({port:index,state:z.enum(['Operative','Inoperative'])}),
+  AVAILABILITY:z.strictObject({port:index,connectorId:index.min(1).optional(),state:z.enum(['Operative','Inoperative'])})
+    .refine(b=>b.connectorId===undefined||b.port>0,'Connector scope requires an EVSE'),
   RESET:z.strictObject({mode:z.enum(['Soft','Hard','Immediate','OnIdle'])}),
   UNLOCK:z.strictObject({connectorId:index.min(1),evseId:index.min(1).optional()}),
   TRIGGER:z.strictObject({message:z.enum(['BootNotification','Heartbeat','StatusNotification','MeterValues',
@@ -175,8 +176,10 @@ export function operatorRequest(kind:OperatorKind, version:OcppVersion, deviceId
     }
     case 'AVAILABILITY':{
       const b=parseOperatorInput(kind,input);
+      if(legacy&&b.connectorId!==undefined)fail('Use port for the OCPP 1.6J connector number');
       return legacy?build('ChangeAvailability',{connectorId:b.port,type:b.state}):
-        build('ChangeAvailability',{operationalStatus:b.state,...(b.port?{evse:{id:b.port}}:{})});
+        build('ChangeAvailability',{operationalStatus:b.state,
+          ...(b.port?{evse:{id:b.port,...(b.connectorId?{connectorId:b.connectorId}:{})}}:{})});
     }
     case 'RESET':{
       const {mode}=parseOperatorInput(kind,input);

@@ -13,6 +13,7 @@ import { commandKey, decryptToken, encryptToken, type EncryptionEnvelope } from 
 import { withDatabaseWorkload } from '../../database/database-admission.js';
 import { OcppOperatorService } from './ocpp-operator.service.js';
 import { isOperatorType, operatorTypes } from './ocpp-operator-commands.js';
+import { unsafeScheduledControlSessions } from './ocpp-scheduled-control.js';
 
 export { decryptToken, encryptToken } from './ocpp-command-encryption.js';
 export { UnsafeOcppCommandError } from './ocpp-command-encryption.js';
@@ -298,8 +299,13 @@ export class OcppCommandOutbox {
             OR (c.command_type IN (${Prisma.join(operatorTypes)})
               AND st.status='ACTIVE' AND org.status='ACTIVE'
               AND ((c.command_type='OPERATOR_PROFILE_TX' AND s.status='CHARGING')
-                OR (c.command_type<>'OPERATOR_PROFILE_TX' AND NOT EXISTS (SELECT 1 FROM charging_sessions active
-                WHERE active.charging_device_id=d.id AND active.status IN ('PENDING','START_REQUESTED','CHARGING','STOP_REQUESTED'))
+                OR (c.command_type<>'OPERATOR_PROFILE_TX' AND
+                  CASE WHEN c.command_type IN ('OPERATOR_RESET','OPERATOR_AVAILABILITY')
+                      AND c.command_payload->>'canSchedule'='true'
+                    THEN NOT ${unsafeScheduledControlSessions(Prisma.sql`d.id`)}
+                    ELSE NOT EXISTS (SELECT 1 FROM charging_sessions active
+                      WHERE active.charging_device_id=d.id AND active.status IN ('PENDING','START_REQUESTED','CHARGING','STOP_REQUESTED'))
+                  END
               AND NOT EXISTS (SELECT 1 FROM reservations active
                 WHERE active.charging_device_id=d.id AND active.status IN ('PENDING','CONFIRMED','ACTIVE')))))
           )

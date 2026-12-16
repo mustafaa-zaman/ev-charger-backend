@@ -28,6 +28,10 @@ export const currentAvailableConnectorReceipt = Prisma.sql`
   (SELECT receipt.created_at FROM (${latestConnectorStatusReceipt}) receipt
     WHERE receipt.is_current AND receipt.status='AVAILABLE')`;
 
+export const currentUnavailableConnectorReceipt = Prisma.sql`
+  (SELECT receipt.created_at FROM (${latestConnectorStatusReceipt}) receipt
+    WHERE receipt.is_current AND receipt.status='UNAVAILABLE')`;
+
 type Port = { id:string; charging_device_id:string;
   evse_id?:string;
   current_status:string; last_status_at:Date|null;

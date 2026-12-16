@@ -1647,6 +1647,65 @@ try {
       // The WebSocket suite verifies dispatch; release this synthetic queue entry for the next HTTP case.
       await owner.query("UPDATE charger_commands SET status='REJECTED' WHERE id=$1",[operationId]);
     }
+    const recoveryClock=(await owner.query(`SELECT date_trunc('milliseconds',clock_timestamp()) AS at`)).rows[0].at as Date;
+    const observedAt=new Date(recoveryClock.getTime()-2000).toISOString();
+    await owner.query(`UPDATE charging_devices SET last_connected_at=$2 WHERE id=$1`,
+      [operatorDevice,new Date(recoveryClock.getTime()-3000)]);
+    const recoveryConnector=(await owner.query(`UPDATE connectors SET last_status_at=$2 WHERE evse_id=$1 RETURNING id`,
+      [operatorEvse,recoveryClock])).rows[0].id;
+    await owner.query(`INSERT INTO connector_status_history(id,organization_id,connector_id,status,source,info,recorded_at,created_at)
+      VALUES($1,$2,$3,'AVAILABLE','OCPP','ocpp-epoch:1',$4,$4)`,[id(),org,recoveryConnector,recoveryClock]);
+    await owner.query(`INSERT INTO charger_events(id,organization_id,charging_device_id,protocol_version,action,direction,
+      payload,processing_status,received_at) VALUES($1,$2,$3,'1.6J','BootNotification','IN',$4,'PROCESSED',$5)`,
+      [id(),org,operatorDevice,{firmwareVersion:'fixture-1',connectionEpoch:'1'},recoveryClock]);
+    for(const [suffix,kind] of [['firmware','FIRMWARE'],['credential','ROTATE']] as const){
+      const operationId=id(),staged=id(),alert=id();
+      if(kind==='ROTATE')await owner.query(`INSERT INTO charger_credentials(id,charging_device_id,credential_type,secret_reference)
+        VALUES($1,$2,'BASIC_AUTH',$3)`,[staged,operatorDevice,await hashChargerPassword('staged-http-fixture')]);
+      const payload={action:kind==='ROTATE'?'ChangeConfiguration':'SignedUpdateFirmware',requestId:1,
+        fingerprint:fixtureHash,...(kind==='ROTATE'?{credentialId:staged,oldCredentialId:operatorCredential}:{})};
+      await owner.query(`INSERT INTO charger_commands(id,organization_id,charging_device_id,protocol_version,command_type,
+        command_payload,status,idempotency_key,requested_at,sent_at,error_code)
+        VALUES($1,$2,$3,'1.6J',$4,$5,'UNKNOWN',$6,$7,$7,'OPERATOR_OUTCOME_UNKNOWN')`,
+        [operationId,org,operatorDevice,'OPERATOR_'+kind,payload,operationId,new Date(recoveryClock.getTime()-4000)]);
+      await owner.query(`INSERT INTO outbox_events(id,aggregate_type,aggregate_id,event_type,payload,occurred_at)
+        VALUES($1,'CHARGER_COMMAND',$2,'OCPP_COMMAND_RECONCILIATION_REQUIRED','{}',now())`,[alert,operationId]);
+      const body={observedAt,evidenceReference:'qa-operator-incident',...(kind==='FIRMWARE'
+        ?{firmwareVersion:'fixture-1',verifiedNoPendingUpdate:true}:{verifiedCredentialRollback:true})};
+      const route=`POST /api/v1/admin/chargers/{id}/operations/{operationId}/reconcile-${suffix}`;
+      const send=(value:object,token=adminToken,device=operatorDevice,operation=operationId)=>app.inject({method:'POST',
+        url:`/api/v1/admin/chargers/${device}/operations/${operation}/reconcile-${suffix}`,payload:value,
+        headers:{authorization:`Bearer ${token}`}});
+      const before=await databaseDigest();
+      assert.equal((await send(body,t1)).statusCode,403,route);
+      assert.equal((await send(body,adminToken,d1)).statusCode,404,route);
+      assert.equal((await send(body,adminToken,operatorDevice,'invalid')).statusCode,400,route);
+      assert.equal((await send({...body,credential:'disallowed'})).statusCode,400,route);
+      assert.equal((await send({...body,observedAt:'2000-01-01T00:00:00Z'})).statusCode,409,route);
+      assert.deepEqual(await databaseDigest(),before,route);
+      const accepted=await send(body);
+      assert.equal(accepted.statusCode,201,accepted.body);
+      assert.deepEqual(accepted.json().data,{operationId,reconciled:true});
+      await assertAdminAudit('ADMIN_OCPP_'+kind+'_RECONCILED',operatorDevice);
+      const rows=(await owner.query(`SELECT status,error_code,completed_at,command_payload FROM charger_commands
+        WHERE id=$1`,[operationId])).rows;
+      assert.equal(rows[0].status,'UNKNOWN');
+      assert.equal(rows[0].error_code,'OPERATOR_OUTCOME_UNKNOWN');
+      assert.ok(rows[0].completed_at);
+      assert.equal(rows[0].command_payload.operatorReconciled,true);
+      assert.equal((await owner.query(`SELECT count(*)::int AS n FROM outbox_events
+        WHERE aggregate_id=$1 AND event_type='CHARGING_RECONCILIATION_RESOLVED' AND payload->>'alertId'=$2`,
+        [operationId,alert])).rows[0].n,1);
+      if(kind==='ROTATE')assert.equal((await owner.query(`SELECT count(*)::int AS n FROM charger_credentials
+        WHERE id=$1 AND revoked_at IS NOT NULL`,[staged])).rows[0].n,1);
+      const after=await databaseDigest();
+      assert.deepEqual((await send(body)).json().data,{operationId,reconciled:true});
+      assert.deepEqual(await databaseDigest(),after,route);
+      authorizedProof.set(route,'Verified recovery written once with attributed audit and linked alert resolution');
+      negativeProof.set(route,'Invalid input, stale observation, wrong device and customer role denied without writes');
+      routeProof.set(route,'Only the matching operation and current authenticated evidence can release the hold');
+      operatorMutations.add(route);
+    }
     const profile={connectorId:1,chargingProfileId:12,stackLevel:0,chargingProfilePurpose:'TxProfile',
       chargingProfileKind:'Relative',chargingRateUnit:'W',duration:600,periods:[{startPeriod:0,limit:1000}]};
     const sendProfile=(suffix:string,body:object,token=adminToken)=>app.inject({method:'POST',

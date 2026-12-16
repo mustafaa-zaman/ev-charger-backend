@@ -9,7 +9,7 @@ import WebSocket from 'ws';
 import { Test } from '@nestjs/testing';
 import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
 import { makeStationCertificates } from './ocpp-certificate-fixture.js';
-import { hashChargerPassword } from '../src/modules/ocpp/charger-password.js';
+import { hashChargerPassword, verifyChargerPassword } from '../src/modules/ocpp/charger-password.js';
 
 if (!/^ev_charger_ocpp_verify(?:_[a-z0-9]+)?$/.test(process.env.DB_VERIFY_DATABASE ?? '')) {
   throw new Error('Use the disposable OCPP verification database');
@@ -189,8 +189,9 @@ let appClosed = false;
 const configQueriesSeen=new WeakMap<WebSocket,number>();
 const inventoryRequestsSeen=new WeakMap<WebSocket,{requestId:number;reportBase:string}>();
 
-function connect(name: string, protocol: string, secret = fixtureSecret) {
-  const authorization = 'Basic ' + Buffer.from(`${name}:${secret}`).toString('base64');
+function connect(name: string, protocol: string, secret: string|Buffer = fixtureSecret) {
+  const bytes=typeof secret==='string'?Buffer.from(secret):secret;
+  const authorization = 'Basic ' + Buffer.concat([Buffer.from(name+':'),bytes]).toString('base64');
   const ws = new WebSocket(`${url}/ocpp/${name}`, protocol, { headers: { authorization } });
   return ws;
 }
@@ -326,6 +327,11 @@ try {
   await config.capability(adminId,unaffected.id,{capabilityKey:'remoteStart',isSupported:true});
   const unaffectedQr=await config.issueQr(adminId,{stationId:unaffectedStation,
     evseId:unaffectedEvse.id,connectorId:unaffectedPort.id});
+  const authorizationKey=Buffer.from('31003a807fc028ff112233445566778899aabbcc','hex');
+  const authorizationHash=await hashChargerPassword(authorizationKey);
+  assert.equal(await verifyChargerPassword(authorizationKey,authorizationHash),true);
+  assert.equal(await verifyChargerPassword(authorizationKey.toString('hex'),authorizationHash),false);
+  assert.equal(await verifyChargerPassword(Buffer.from(fixtureSecret),await hashChargerPassword(fixtureSecret)),true);
   for(const [version,protocol] of [['1.6J','ocpp1.6'],['2.0.1','ocpp2.0.1']] as const){
     const identity=`dynamic-${version.replaceAll('.','')}-${fixture}`;
     const registered=await config.provisionCharger(adminId,{stationId:station,identity,
@@ -1621,17 +1627,20 @@ try {
     const credential=await config.provisionCredential(adminId,fixtureDevice.id,{});
     const unit={id:fixtureDevice.id,password:credential.password};
     const evse=await config.addEvse(adminId,unit.id,{evseUid:name,numericId:1});
-    await config.addConnector(adminId,unit.id,{evseId:evse.id,connectorNumber:1,
+    const operatorConnector=await config.addConnector(adminId,unit.id,{evseId:evse.id,connectorNumber:1,
       standard:'IEC_62196_T2',powerType:'AC_3_PHASE'});
     await config.commissionCharger(adminId,unit.id);
     let ws=await opened(connect(name,protocol,unit.password));
-    const bootFrame=version==='1.6J'?[2,'operator-boot','BootNotification',{chargePointVendor:'Test',chargePointModel:'Test'}]:
-      [2,'operator-boot','BootNotification',{reason:'PowerUp',chargingStation:{model:'Test',vendorName:'Test'}}];
+    const bootFrame=version==='1.6J'?[2,'operator-boot','BootNotification',
+      {chargePointVendor:'Test',chargePointModel:'Test',firmwareVersion:'safe-1.0'}]:
+      [2,'operator-boot','BootNotification',{reason:'PowerUp',
+        chargingStation:{model:'Test',vendorName:'Test',firmwareVersion:'safe-1.0'}}];
     assert.equal((await exchange(ws,bootFrame))[0],3);
     await new Promise(resolve=>setTimeout(resolve,100));
     const ops=app.get(OcppOperatorService),outbox=app.get(OcppCommandOutbox);
     process.env.OCPP_COMMAND_WORKER_ENABLED='true';
-    const issue=async(kind:Parameters<typeof ops.enqueue>[2],body:unknown,key:string,reply:Record<string,unknown>)=>{
+    const issue=async(kind:Parameters<typeof ops.enqueue>[2],body:unknown,key:string,
+      reply:Record<string,unknown>,beforeAck?:(frame:[number,string,string,Record<string,unknown>],operationId:string)=>Promise<void>)=>{
       const queued=await ops.enqueue(adminId,unit.id,kind,key,body);
       assert.deepEqual(await ops.enqueue(adminId,unit.id,kind,key,body),queued);
       const receive=once(ws,'message',{signal:AbortSignal.timeout(5_000)});
@@ -1641,6 +1650,7 @@ try {
         throw new Error(`Operator ${kind} completed before the simulated charger received a CALL`);
       })]);
       const frame=JSON.parse(raw[0].toString()) as [number,string,string,Record<string,unknown>];
+      await beforeAck?.(frame,queued.operationId);
       ws.send(JSON.stringify([3,frame[1],reply]));
       assert.equal(await dispatch,true);
       return {frame,queued};
@@ -1677,6 +1687,13 @@ try {
       'firmware-fixture',{status:'Accepted'});
     assert.equal(fw.frame[2],version==='1.6J'?'SignedUpdateFirmware':'UpdateFirmware');
     const fwNotification=version==='1.6J'?'SignedFirmwareStatusNotification':'FirmwareStatusNotification';
+    const portStatus=async(id:string,state:'Available'|'Unavailable',port=1,connectorId=1)=>{
+      const timestamp=(await fixtureReceiptTime()).toISOString();
+      assert.equal((await exchange(ws,[2,id,'StatusNotification',version==='1.6J'
+        ?{connectorId:port,errorCode:'NoError',status:state,timestamp}
+        :{evseId:port,connectorId,connectorStatus:state,timestamp}]))[0],3);
+    };
+    const available=(id:string,port=1)=>portStatus(id,'Available',port);
     const firmwareRequestId=fw.frame[3].requestId as number;
     assert.equal((await exchange(ws,[2,'firmware-foreign-status',fwNotification,
       {requestId:firmwareRequestId+1,status:'Installed'}]))[0],3);
@@ -1684,6 +1701,41 @@ try {
     assert.equal((await exchange(ws,[2,'firmware-own-status',fwNotification,
       {requestId:firmwareRequestId,status:'Installed'}]))[0],3);
     assert.ok((await ops.status(adminId,unit.id,fw.queued.operationId)).completedAt);
+    let failedAt:Date|null=null;
+    const failed=await issue('FIRMWARE',{artifactId:`fw-${suffix}`,retrieveAt:new Date(Date.now()+4000).toISOString()},
+      'firmware-failed-before-ack',{status:'Accepted'},async(frame,operationId)=>{
+        assert.equal((await exchange(ws,[2,'firmware-before-ack',fwNotification,
+          {requestId:frame[3].requestId,status:'InstallationFailed'}]))[0],3);
+        const terminal=await ops.status(adminId,unit.id,operationId);
+        assert.equal(terminal.errorCode,'OPERATOR_DEVICE_REPORTED_FAILURE');
+        failedAt=terminal.completedAt;
+        assert.ok(failedAt);
+      });
+    const failedId=failed.queued.operationId;
+    const terminal=await ops.status(adminId,unit.id,failedId);
+    assert.equal(terminal.errorCode,'OPERATOR_DEVICE_REPORTED_FAILURE');
+    assert.deepEqual(terminal.completedAt,failedAt);
+    assert.equal(terminal.events.filter(e=>(e.data as {status?:string}).status==='Accepted').length,1);
+    const observedAt=(await fixtureReceiptTime()).toISOString();
+    const verification={observedAt,evidenceReference:'fixture-firmware-recovery',firmwareVersion:'safe-1.0',
+      verifiedNoPendingUpdate:true};
+    await assert.rejects(ops.reconcile(adminId,unit.id,failedId,'FIRMWARE',verification),
+      {code:'OCPP_OPERATOR_RECOVERY_UNVERIFIED'});
+    await assert.rejects(ops.enqueue(adminId,unit.id,'RESET','firmware-retry-blocked',
+      {mode:version==='1.6J'?'Soft':'OnIdle'}),{code:'OCPP_OPERATOR_PENDING'});
+    const rebooted=once(ws,'close');
+    ws.terminate();await rebooted;
+    ws=await opened(connect(name,protocol,unit.password));
+    assert.equal((await exchange(ws,bootFrame))[0],3);
+    await assert.rejects(ops.reconcile(adminId,unit.id,failedId,'FIRMWARE',verification),
+      {code:'OCPP_OPERATOR_RECOVERY_UNVERIFIED'});
+    await available('firmware-recovery-available');
+    await assert.rejects(ops.reconcile(adminId,unit.id,failedId,'FIRMWARE',{...verification,firmwareVersion:'wrong'}),
+      {code:'OCPP_OPERATOR_RECOVERY_UNVERIFIED'});
+    assert.deepEqual(await ops.reconcile(adminId,unit.id,failedId,'FIRMWARE',verification),{operationId:failedId,reconciled:true});
+    const recovered=await ops.status(adminId,unit.id,failedId);
+    assert.equal(recovered.errorCode,'OPERATOR_DEVICE_REPORTED_FAILURE');
+    assert.deepEqual(recovered.completedAt,failedAt);
     const log=await issue('LOG',{destinationId:`log-${suffix}`,logType:'SecurityLog'},'secure-log-fixture',
       {status:'Accepted',filename:'approved-upload.log'});
     assert.equal(log.frame[2],'GetLog');
@@ -1705,10 +1757,15 @@ try {
     const status=await ops.status(adminId,unit.id,rotated.queued.operationId);
     assert.equal(status.status,'ACKNOWLEDGED');
     assert.equal(JSON.stringify(status).includes(password),false);
+    const basicPassword=(value:string)=>version==='1.6J'?Buffer.from(value,'hex'):value;
     const closed=once(ws,'close');
     ws.terminate();await closed;
     await rejected(connect(name,protocol,unit.password),401);
-    ws=await opened(connect(name,protocol,password));
+    if(version==='1.6J'){
+      assert.match(password,/^[0-9a-f]{40}$/);
+      await rejected(connect(name,protocol,password),401);
+    }
+    ws=await opened(connect(name,protocol,basicPassword(password)));
     assert.equal((await exchange(ws,[2,'rotated-heart','Heartbeat',{}]))[0],3);
     const reconnect=await ops.status(adminId,unit.id,rotated.queued.operationId);
     assert.ok(reconnect.events.some(e=>(e.data as {status?:string}).status==='CredentialReconnectVerified'));
@@ -1721,10 +1778,133 @@ try {
     const gone=once(ws,'close');ws.terminate();await gone;
     assert.equal(await dispatched,true);
     assert.equal((await ops.status(adminId,unit.id,lost.operationId)).status,'UNKNOWN');
-    ws=await opened(connect(name,protocol,installed));
+    ws=await opened(connect(name,protocol,basicPassword(installed)));
     assert.equal((await exchange(ws,[2,'recovered-rotation-heart','Heartbeat',{}]))[0],3);
     assert.equal((await ops.status(adminId,unit.id,lost.operationId)).status,'ACKNOWLEDGED');
-    await rejected(connect(name,protocol,password),401);
+    await rejected(connect(name,protocol,basicPassword(password)),401);
+    const abandoned=await ops.enqueue(adminId,unit.id,'ROTATE','rotation-operator-rollback',{});
+    const rotationFrame=once(ws,'message',{signal:AbortSignal.timeout(5_000)});
+    const abandonedDispatch=outbox.dispatch(abandoned.operationId);
+    const abandonedWire=JSON.parse((await rotationFrame)[0].toString())[3] as typeof wire;
+    const abandonedPassword=version==='1.6J'?String(abandonedWire.value):
+      (abandonedWire.setVariableData as Array<{attributeValue:string}>)[0]!.attributeValue;
+    const abandonedSocket=once(ws,'close');ws.terminate();await abandonedSocket;
+    assert.equal(await abandonedDispatch,true);
+    assert.equal((await ops.status(adminId,unit.id,abandoned.operationId)).status,'UNKNOWN');
+    const rollback={observedAt:(await fixtureReceiptTime()).toISOString(),evidenceReference:'rotation-rollback-verified',
+      verifiedCredentialRollback:true};
+    ws=await opened(connect(name,protocol,basicPassword(installed)));
+    assert.equal((await exchange(ws,[2,'verified-rollback-heart','Heartbeat',{}]))[0],3);
+    await assert.rejects(ops.reconcile(adminId,unit.id,abandoned.operationId,'ROTATE',rollback),
+      {code:'OCPP_OPERATOR_RECOVERY_UNVERIFIED'});
+    await available('credential-recovery-available');
+    await ops.reconcile(adminId,unit.id,abandoned.operationId,'ROTATE',rollback);
+    const rollbackState=await ops.status(adminId,unit.id,abandoned.operationId);
+    assert.equal(rollbackState.status,'UNKNOWN');
+    assert.ok(rollbackState.completedAt);
+    await rejected(connect(name,protocol,basicPassword(abandonedPassword)),401);
+    await config.capability(adminId,unit.id,{capabilityKey:'remoteStart',isSupported:true});
+    const spareEvse=version==='1.6J'?evse:
+      await config.addEvse(adminId,unit.id,{evseUid:`${name}-spare`,numericId:2});
+    const spareConnector=await config.addConnector(adminId,unit.id,{evseId:spareEvse.id,
+      connectorNumber:version==='1.6J'?2:1,standard:'IEC_62196_T2',powerType:'AC_3_PHASE'});
+    await available('spare-initial-status',2);
+    const sibling=version==='2.0.1'?await config.addConnector(adminId,unit.id,{evseId:evse.id,
+      connectorNumber:2,standard:'IEC_62196_T2',powerType:'AC_3_PHASE'}):undefined;
+    if(sibling)await portStatus('sibling-initial-status','Available',1,2);
+    if(sibling)await assert.rejects(ops.enqueue(adminId,unit.id,'AVAILABILITY','missing-connector-scope',
+      {port:1,connectorId:99,state:'Inoperative'}),{code:'OCPP_PORT_NOT_FOUND'});
+    const scheduledCases:Array<{kind:'AVAILABILITY'|'RESET';scope:number;connectorId?:number}>=version==='1.6J'
+      ?[{kind:'AVAILABILITY',scope:0}]:[{kind:'AVAILABILITY',scope:1,connectorId:1},
+        {kind:'AVAILABILITY',scope:1},{kind:'AVAILABILITY',scope:0},{kind:'RESET',scope:0}];
+    for(const {kind,scope,connectorId} of scheduledCases){
+      const selected=`${kind.toLowerCase()}-${scope}-${connectorId??0}`;
+      const started=await app.get(OcppCustomerStartService).requestStart(customer,{
+        connectorId:operatorConnector.id,idempotencyKey:`control-start-${selected}`});
+      const startOutbound=once(ws,'message',{signal:AbortSignal.timeout(5_000)});
+      const dispatchStart=outbox.dispatch(started.commandId);
+      const call=JSON.parse((await startOutbound)[0].toString());
+      ws.send(JSON.stringify([3,call[1],{status:'Accepted'}]));
+      assert.equal(await dispatchStart,true);
+      const txId=`ctrl-${selected}-${fixture}`;
+      const physical=await exchange(ws,version==='1.6J'
+        ?[2,`start-${selected}`,'StartTransaction',{connectorId:1,idTag:call[3].idTag,meterStart:0,
+          timestamp:(await fixtureReceiptTime()).toISOString()}]
+        :[2,`start-${selected}`,'TransactionEvent',{eventType:'Started',triggerReason:'RemoteStart',
+          seqNo:0,timestamp:(await fixtureReceiptTime()).toISOString(),evse:{id:1,connectorId:1},
+          idToken:call[3].idToken,transactionInfo:{transactionId:txId,remoteStartId:call[3].remoteStartId},
+          meterValue:[{timestamp:(await fixtureReceiptTime()).toISOString(),
+            sampledValue:[{value:0,context:'Transaction.Begin'}]}]}]);
+      assert.equal(physical[0],3);
+      for(const mode of version==='1.6J'?['Hard','Soft']:['Immediate'])
+        await assert.rejects(ops.enqueue(adminId,unit.id,'RESET',`interrupt-${mode}`,{mode}),{code:'OCPP_CHARGER_BUSY'});
+      const body=kind==='RESET'?{mode:'OnIdle'}:{port:scope,state:'Inoperative',...(connectorId?{connectorId}:{})};
+      const control=await issue(kind,body,`scheduled-${selected}`,{status:'Scheduled'});
+      assert.deepEqual(control.frame.slice(2),kind==='RESET'?['Reset',{type:'OnIdle'}]:
+        version==='1.6J'?['ChangeAvailability',{connectorId:0,type:'Inoperative'}]:
+          ['ChangeAvailability',{operationalStatus:'Inoperative',
+            ...(scope?{evse:{id:scope,...(connectorId?{connectorId}:{})}}:{})}]);
+      if(kind==='AVAILABILITY'&&scope===0)await portStatus(`spare-unavailable-${selected}`,'Unavailable',2);
+      if(kind==='AVAILABILITY'&&sibling&&!connectorId)
+        await portStatus(`sibling-unavailable-${selected}`,'Unavailable',1,2);
+      assert.equal((await owner.query('SELECT current_status FROM connectors WHERE id=$1',
+        [spareConnector.id])).rows[0].current_status,kind==='AVAILABILITY'&&scope===0?'UNAVAILABLE':'AVAILABLE');
+      assert.equal((await ops.status(adminId,unit.id,control.queued.operationId)).completedAt,null);
+      assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
+        [started.sessionId])).rows[0].status,'CHARGING');
+      const endedAt=(await fixtureReceiptTime()).toISOString();
+      const ended=await exchange(ws,version==='1.6J'
+        ?[2,`end-${selected}`,'StopTransaction',{transactionId:(physical[2] as {transactionId:number}).transactionId,
+          timestamp:endedAt,meterStop:1000,reason:'Local'}]
+        :[2,`end-${selected}`,'TransactionEvent',{eventType:'Ended',triggerReason:'EVCommunicationLost',
+          seqNo:1,timestamp:endedAt,evse:{id:1,connectorId:1},transactionInfo:{transactionId:txId,
+            stoppedReason:'EVDisconnected'},meterValue:[{timestamp:endedAt,sampledValue:[{value:1000,context:'Transaction.End'}]}]}]);
+      assert.equal(ended[0],3);
+      assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
+        [started.sessionId])).rows[0].status,'COMPLETED');
+      assert.equal((await ops.status(adminId,unit.id,control.queued.operationId)).completedAt,null);
+      if(kind==='RESET'){
+        await available('available-before-reset');
+        assert.equal((await ops.status(adminId,unit.id,control.queued.operationId)).completedAt,null);
+        const resetSocket=once(ws,'close');ws.terminate();await resetSocket;
+        ws=await opened(connect(name,protocol,basicPassword(installed)));
+        assert.equal((await exchange(ws,[2,'scheduled-boot','BootNotification',{reason:'ScheduledReset',
+          chargingStation:{model:'Test',vendorName:'Test',firmwareVersion:'safe-1.0'}}]))[0],3);
+        await available('available-after-reset');
+        assert.equal((await ops.status(adminId,unit.id,control.queued.operationId)).completedAt,null);
+        await available('spare-available-after-reset',2);
+        if(sibling)await portStatus('sibling-available-after-reset','Available',1,2);
+      }else{
+        await portStatus(`down-after-stop-${selected}`,'Unavailable');
+        assert.equal((await owner.query('SELECT current_status FROM connectors WHERE id=$1',
+          [operatorConnector.id])).rows[0].current_status,'UNAVAILABLE');
+        if(sibling&&connectorId)assert.equal((await owner.query('SELECT current_status FROM connectors WHERE id=$1',
+          [sibling.id])).rows[0].current_status,'AVAILABLE');
+      }
+      assert.ok((await ops.status(adminId,unit.id,control.queued.operationId)).completedAt);
+      if(kind==='AVAILABILITY'){
+        await issue('AVAILABILITY',{...body,state:'Operative'},`restore-${selected}`,{status:'Accepted'});
+        await available(`available-${selected}`);
+        if(sibling&&!connectorId)await portStatus(`sibling-available-${selected}`,'Available',1,2);
+        if(scope===0)await available('spare-available-after-operative',2);
+      }
+      console.log(`PASS ${version} ${selected} scheduled during charging, held through physical stop and confirmed by charger evidence`);
+    }
+    if(version==='1.6J'){
+      for(const mode of ['Hard','Soft'] as const){
+        const idleReset=await issue('RESET',{mode},`idle-reset-${mode}`,{status:'Accepted'});
+        assert.deepEqual(idleReset.frame.slice(2),['Reset',{type:mode}]);
+        const offline=once(ws,'close');ws.terminate();await offline;
+        ws=await opened(connect(name,protocol,basicPassword(installed)));
+        assert.equal((await exchange(ws,bootFrame))[0],3);
+        await available(`idle-${mode}-connector`);
+        await available(`idle-${mode}-spare`,2);
+        assert.equal((await exchange(ws,[2,`idle-${mode}-controller`,'StatusNotification',{
+          connectorId:0,status:'Available',errorCode:'NoError',timestamp:(await fixtureReceiptTime()).toISOString(),
+        }]))[0],3);
+      }
+      console.log('PASS 1.6J idle Hard and Soft Reset with authenticated reboot and controller/connector status');
+    }
     ws.terminate();
     process.env.OCPP_COMMAND_WORKER_ENABLED='false';
     console.log(`PASS ${version} station CSR, signed firmware, private log correlation and credential rotation recovery`);
