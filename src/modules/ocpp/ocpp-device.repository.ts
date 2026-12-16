@@ -25,6 +25,8 @@ export interface InventoryReportPart {
     variableAttribute: Array<{ type?: string; mutability?: string; persistent?: boolean; constant?: boolean }>;
   }>;
 }
+export const INVENTORY_REPORT_TIMEOUT_MS = 60_000;
+export const MAX_INVENTORY_PARTS = 128;
 const SECURITY_EVENT_TYPES = new Set([
   'FirmwareUpdated', 'FailedToAuthenticateAtCentralSystem', 'CentralSystemFailedToAuthenticate',
   'FailedToAuthenticateAtCsms', 'CsmsFailedToAuthenticate', 'SettingSystemTime',
@@ -90,23 +92,57 @@ export class OcppDeviceRepository {
     }));
   }
 
-  async inventoryProbeAllowed(deviceId: string): Promise<boolean> {
+  async inventoryProbeState(deviceId: string): Promise<'READY'|'BUSY'|'DISABLED'> {
     return this.prisma.withPlatformTransaction(async tx => {
-      const [row] = await tx.$queryRaw<Array<{ eligible: boolean }>>`
+      const [row] = await tx.$queryRaw<Array<{ enabled: boolean; idle: boolean }>>`
         SELECT EXISTS (SELECT 1 FROM charger_capabilities
           WHERE charging_device_id=${deviceId}::uuid AND capability_key='fullInventoryOnBoot'
-            AND is_supported AND verified_at IS NOT NULL)
-          AND NOT EXISTS (SELECT 1 FROM charging_sessions
+            AND is_supported AND verified_at IS NOT NULL) AS enabled,
+          NOT EXISTS (SELECT 1 FROM charging_sessions
             WHERE charging_device_id=${deviceId}::uuid
               AND status IN ('START_REQUESTED','CHARGING','STOP_REQUESTED'))
           AND NOT EXISTS (SELECT 1 FROM charger_commands
-            WHERE charging_device_id=${deviceId}::uuid AND status IN ('PENDING','SENDING')) AS eligible`;
-      return row?.eligible === true;
+            WHERE charging_device_id=${deviceId}::uuid AND status IN ('PENDING','SENDING')) AS idle`;
+      return !row?.enabled ? 'DISABLED' : row.idle ? 'READY' : 'BUSY';
     });
   }
 
-  async recordInventoryPart(identity: ChargerIdentity, messageId: string,
-    part: InventoryReportPart): Promise<void> {
+  async beginInventoryReport(identity: ChargerIdentity, requestId: number) {
+    return this.prisma.withPlatformTransaction(async tx => {
+      await fenceOcppEvidence(tx, identity.id, identity.connectionEpoch);
+      // A crashed gateway cannot record an interruption. Close incomplete
+      // predecessor requests when a successor actually begins a report.
+      await tx.$executeRaw`
+        UPDATE charger_events SET processing_status='REJECTED',
+          error=CASE WHEN (payload->>'deadline')::timestamptz<=clock_timestamp()
+            THEN 'INVENTORY_TIMEOUT' ELSE 'INVENTORY_INTERRUPTED' END,
+          processed_at=clock_timestamp(),updated_at=clock_timestamp()
+        WHERE charging_device_id=${identity.id}::uuid AND direction='OUT'
+          AND action='GetBaseReport' AND processing_status='PENDING'`;
+      const [clock] = await tx.$queryRaw<Array<{ received: Date; deadline: Date }>>`
+        SELECT now AS received, now + (${INVENTORY_REPORT_TIMEOUT_MS}::integer * interval '1 millisecond') AS deadline
+        FROM (SELECT clock_timestamp() AS now) receipt`;
+      const request = await tx.chargerEvent.create({ data: {
+        ...this.event(identity, 'GetBaseReport', '', { requestId, reportBase: 'FullInventory',
+          connectionEpoch: identity.connectionEpoch?.toString(), deadline: clock!.deadline.toISOString() }),
+        message_id: null, direction: 'OUT', received_at: clock!.received,
+        processing_status: 'PENDING', processed_at: null,
+      }, select: { id: true } });
+      return { id: request.id, deadline: clock!.deadline };
+    });
+  }
+
+  async rejectInventoryReport(identity: ChargerIdentity, reportId: string,
+    reason: 'INVENTORY_TIMEOUT'|'INVENTORY_INTERRUPTED'|'INVENTORY_REJECTED'|'INVENTORY_UNAVAILABLE') {
+    return this.prisma.withPlatformTransaction(tx => tx.chargerEvent.updateMany({ where: {
+      id: reportId, charging_device_id: identity.id, action: 'GetBaseReport', direction: 'OUT',
+      processing_status: 'PENDING', payload: { path: ['connectionEpoch'],
+        equals: identity.connectionEpoch?.toString() ?? '' },
+    }, data: { processing_status: 'REJECTED', processed_at: new Date(), error: reason } }));
+  }
+
+  async recordInventoryPart(identity: ChargerIdentity, reportId: string, messageId: string,
+    part: InventoryReportPart): Promise<boolean> {
     // Inventory can include passwords, certificates, personal settings and arbitrary
     // vendor data. Keep the device model descriptors and omit attribute values.
     const items = part.reportData?.map(({ component, variable, variableAttribute }) => ({
@@ -120,13 +156,27 @@ export class OcppDeviceRepository {
         persistent: attribute.persistent, constant: attribute.constant,
       })),
     })) ?? [];
-    await this.prisma.withPlatformTransaction(async tx => {
+    return this.prisma.withPlatformTransaction(async tx => {
       await fenceOcppEvidence(tx, identity.id, identity.connectionEpoch);
+      const [request] = await tx.$queryRaw<Array<{ valid: boolean }>>`
+        WITH pending AS MATERIALIZED (
+          SELECT payload FROM charger_events
+          WHERE id=${reportId}::uuid AND charging_device_id=${identity.id}::uuid
+            AND direction='OUT' AND action='GetBaseReport' AND processing_status='PENDING'
+            AND payload->>'connectionEpoch'=${identity.connectionEpoch?.toString() ?? ''}
+            AND payload->>'requestId'=${String(part.requestId)}
+          FOR UPDATE
+        ) SELECT (payload->>'deadline')::timestamptz > clock_timestamp() AS valid FROM pending`;
+      if (!request?.valid) return false;
       await tx.chargerEvent.create({ data: this.event(identity, 'NotifyReport', diagnosticId(messageId)!, {
         reportBase: 'FullInventory', requestId: part.requestId, seqNo: part.seqNo,
         generatedAt: part.generatedAt, tbc: part.tbc === true,
-        connectionEpoch: identity.connectionEpoch?.toString(), items,
+        reportId, connectionEpoch: identity.connectionEpoch?.toString(), items,
       }) });
+      if (part.tbc !== true) await tx.chargerEvent.update({ where: { id: reportId }, data: {
+        processing_status: 'PROCESSED', processed_at: new Date(),
+      } });
+      return true;
     });
   }
 
@@ -556,7 +606,7 @@ export class OcppDeviceRepository {
   async recordTransaction(identity: ChargerIdentity, action:string,
     messageId:string, raw:unknown, fromPending=false,
     response:Record<string,unknown>={},status:'PROCESSED'|'REJECTED'='PROCESSED'):Promise<void> {
-    const protectedPayload={...(sanitizedOcppAudit(raw) as {
+    const protectedPayload={...(sanitizedOcppAudit(raw,identity.id) as {
       fingerprint:string;canonicalFingerprint:string}),response};
     await this.prisma.withPlatformTransaction(async tx=>{
       await fenceOcppEvidence(tx,identity.id,identity.connectionEpoch);

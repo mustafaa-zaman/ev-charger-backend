@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../../database/prisma.service.js';
 import type { Prisma } from '../../generated/prisma/client.js';
+import { lockLeaseGeneration } from './device-lifecycle-lock.js';
 
 const LEASE_SECONDS = 30;
 
@@ -22,8 +23,7 @@ export class OcppConnectionLeaseService {
     const rows = await this.prisma.withPlatformTransaction(async (tx) => {
       // Serialize generation allocation per device. A PostgreSQL transaction
       // ID does not reset when a released or reaped lease row is reinserted.
-      await tx.$queryRaw`SELECT 1 FROM (SELECT pg_advisory_xact_lock(
-        hashtextextended(${'ocpp-lease:'+deviceId},0))) AS locked`;
+      await lockLeaseGeneration(tx,deviceId);
       // Ownership and the device projection change atomically. An unexpired
       // connection on another node is never displaced on a second upgrade.
       const acquired = await tx.$queryRaw<Array<{ epoch: bigint }>>`

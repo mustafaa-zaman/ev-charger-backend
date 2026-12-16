@@ -3,7 +3,7 @@ import 'dotenv/config';
 import 'reflect-metadata';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { createHash, generateKeyPairSync, randomBytes, randomUUID, sign } from 'node:crypto';
 import pg from 'pg';
 import WebSocket from 'ws';
 import { Test } from '@nestjs/testing';
@@ -127,6 +127,20 @@ for(let i=3;i<=8;i++){
   [session,organization,customer,station,device201,evse,connector,token,authorization]);
 }
 process.env.DATABASE_URL = appUrl.toString();
+const meterKey = generateKeyPairSync('ec',{namedCurve:'prime256v1'});
+const publicKeySpkiBase64 = meterKey.publicKey.export({type:'spki',format:'der'}).toString('base64');
+const fixtureMeterSerial = 'fixture-certified-meter';
+process.env.OCPP_OCMF_TRUST = JSON.stringify([device16,device201].map(deviceId => ({
+  deviceId, meterSerial:fixtureMeterSerial, publicKeySpkiBase64,
+})));
+function fixtureSignedMeter(start:number,end:number,withPublicKey=false) {
+  const payload = JSON.stringify({FV:'1.0',MS:fixtureMeterSerial,PG:'T1',
+    RD:[{TX:'B',RV:start,RI:'1-b:1.8.0',RU:'Wh'}, {TX:'E',RV:end,RI:'1-b:1.8.0',RU:'Wh'}]});
+  const signature = sign('sha256',Buffer.from(payload),meterKey.privateKey).toString('hex');
+  const publicKey = withPublicKey ? Buffer.from(`oca:base64:asn1:${publicKeySpkiBase64}`).toString('base64') : '';
+  return {encodingMethod:'OCMF',signingMethod:'',publicKey,signedMeterData:Buffer.from(
+    `OCMF|${payload}|${JSON.stringify({SA:'ECDSA-secp256r1-SHA256',SD:signature})}`).toString('base64')};
+}
 const { AppModule } = await import('../dist/app.module.js');
 const { OcppGatewayService } = await import('../dist/modules/ocpp/ocpp-gateway.service.js');
 const { ChargingReconciliationService } =
@@ -134,6 +148,7 @@ const { ChargingReconciliationService } =
 const { OcppAdmissionState } = await import('../dist/modules/ocpp/ocpp-admission-state.js');
 const { PrismaService } = await import('../dist/database/prisma.service.js');
 const { AdminConfigurationService } = await import('../dist/modules/admin/admin-configuration.service.js');
+const { AdminReadService } = await import('../dist/modules/admin/admin-read.service.js');
 const { AdminActionsService } = await import('../dist/modules/admin/admin-actions.service.js');
 const { ChargingEvidenceStore } = await import('../dist/modules/charging/charging-evidence.store.js');
 const { connectorStartEligible } = await import('../dist/modules/ocpp/connector-start-eligibility.js');
@@ -348,12 +363,40 @@ try {
       const final={...part,seqNo:1,tbc:false,generatedAt:new Date().toISOString(),
         reportData:[{component:{name:'TxCtrlr'},variable:{name:'EVConnectionTimeout'},
           variableAttribute:[{type:'Actual',mutability:'ReadWrite',value:'45'}]}]};
-      assert.deepEqual(await exchange(dynamic,[2,'inventory-last','NotifyReport',final]),[3,'inventory-last',{}]);
+      // Expire the existing durable attempt while the authenticated socket is
+      // still open. The last part cannot turn an expired report into a snapshot.
+      await owner.query(`UPDATE charger_events SET payload=jsonb_set(payload,'{deadline}',
+        to_jsonb(clock_timestamp()-interval '1 second'))
+        WHERE charging_device_id=$1 AND action='GetBaseReport' AND processing_status='PENDING'`,
+      [registered.id]);
+      const reads=app.get(AdminReadService);
+      assert.equal((await reads.chargerStatus(adminId,registered.id)).fullInventory?.status,
+        'INVENTORY_TIMEOUT');
+      await assert.rejects(reads.chargerStatus(customer,registered.id),{code:'PLATFORM_ADMIN_REQUIRED'});
+      assert.equal((await exchange(dynamic,[2,'inventory-expired-last','NotifyReport',final]))[2],
+        'ProtocolError');
+      for(let attempt=0;attempt<100&&inventoryRequestsSeen.get(dynamic)?.requestId===request.requestId;attempt++)
+        await new Promise(resolve=>setTimeout(resolve,25));
+      const retry=inventoryRequestsSeen.get(dynamic);
+      assert.ok(retry && retry.requestId!==request.requestId);
+      assert.equal((await exchange(dynamic,[2,'inventory-expired-after-retry','NotifyReport',final]))[2],
+        'ProtocolError');
+      assert.equal((await exchange(dynamic,[2,'inventory-retry-out-of-order','NotifyReport',
+        {...final,requestId:retry.requestId}]))[2],'ProtocolError');
+      assert.deepEqual(await exchange(dynamic,[2,'inventory-retry-first','NotifyReport',
+        {...part,requestId:retry.requestId}]),[3,'inventory-retry-first',{}]);
+      assert.deepEqual(await exchange(dynamic,[2,'inventory-retry-last','NotifyReport',
+        {...final,requestId:retry.requestId}]),[3,'inventory-retry-last',{}]);
       const {rows:reports}=await owner.query(`SELECT payload FROM charger_events
-        WHERE charging_device_id=$1 AND action='NotifyReport' ORDER BY (payload->>'seqNo')::integer`,[registered.id]);
+        WHERE charging_device_id=$1 AND action='NotifyReport' AND payload->>'requestId'=$2
+        ORDER BY (payload->>'seqNo')::integer`,[registered.id,String(retry.requestId)]);
       assert.deepEqual(reports.map(row=>[row.payload.seqNo,row.payload.tbc]),[[0,true],[1,false]]);
       assert.deepEqual(reports[0].payload.items[0].attributes,[{type:'Actual',mutability:'WriteOnly'}]);
       assert.equal(reports[1].payload.items[0].variable.name,'EVConnectionTimeout');
+      const snapshot=await reads.chargerStatus(adminId,registered.id);
+      assert.equal(snapshot.fullInventory?.status,'COMPLETE');
+      assert.deepEqual(snapshot.fullInventory?.parts.map(part=>part.sequence),[0,1]);
+      assert.equal(JSON.stringify(snapshot.fullInventory).includes('fixture-sensitive-inventory-value'),false);
       await config.capability(adminId,registered.id,{capabilityKey:'fullInventoryOnBoot',isSupported:false});
     }
     const idleDisconnect=once(dynamic,'close');
@@ -1033,6 +1076,17 @@ try {
     [randomUUID(),timedStart.sessionId,new Date()]);
     assert.equal((await exchange(dynamic,[2,`timeout-available-${version}`,
       'StatusNotification',status(2,'Available',new Date().toISOString())]))[0],3);
+    const changeRecoveryEpoch = async (epoch: string | null) => owner.query(`
+      UPDATE connector_status_history h
+      SET info='ocpp-epoch:'||COALESCE($2::text,l.epoch::text)
+      FROM connectors c JOIN ocpp_connection_leases l ON l.charging_device_id=c.charging_device_id
+      WHERE c.id=$1 AND h.connector_id=c.id AND h.recorded_at=c.last_status_at
+        AND h.status='AVAILABLE' AND h.source='OCPP'`, [secondConnector.id, epoch]);
+    assert.equal((await changeRecoveryEpoch('0')).rowCount,1);
+    assert.equal(await app.get(OcppPendingStartService).recoverTimedOut(),0);
+    assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
+      [timedStart.sessionId])).rows[0].status,'START_REQUESTED');
+    assert.equal((await changeRecoveryEpoch(null)).rowCount,1);
     assert.equal(await app.get(OcppPendingStartService).recoverTimedOut(),1);
     assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
       [timedStart.sessionId])).rows[0].status,'FAILED');
@@ -1081,6 +1135,10 @@ try {
       observedAt),{code:'RECOVERY_NOT_VERIFIED'});
     assert.equal((await exchange(dynamic,[2,`operator-available-${version}`,
       'StatusNotification',status(2,'Available',new Date().toISOString())]))[0],3);
+    assert.equal((await changeRecoveryEpoch('0')).rowCount,1);
+    await assert.rejects(pending.operatorResolve(adminId,operatorStart.sessionId,
+      'fixture-charger-screen-no-transaction',observedAt),{code:'RECOVERY_NOT_VERIFIED'});
+    assert.equal((await changeRecoveryEpoch(null)).rowCount,1);
     assert.equal((await app.get(OcppPendingStartService).operatorResolve(
       adminId,operatorStart.sessionId,'fixture-charger-screen-no-transaction',
       observedAt)).status,'CANCELLED');
@@ -1745,6 +1803,7 @@ try {
       {value:'900',measurand:'Energy.Active.Import.Register',unit:'Wh',
         context:'Sample.Periodic'},
       {value:'7',measurand:'Power.Active.Import',unit:'kW'},
+      {value:JSON.stringify(fixtureSignedMeter(200,1450)),format:'SignedData',context:'Transaction.End'},
     ]}],
   };
   const interrupted16 = once(resumed16,'close');
@@ -1756,6 +1815,9 @@ try {
   const end16 = await exchange(resumed16,[2,'stop-authorized-16','StopTransaction',stopPayload16]);
   assert.equal(end16[0],3);
   assert.deepEqual(end16[2],{idTagInfo:{status:'Accepted'}});
+  assert.deepEqual((await owner.query(`SELECT payload->'signedMeterSignatures' AS signatures
+    FROM charger_events WHERE charging_device_id=$1 AND message_id='stop-authorized-16'`,[device16]))
+    .rows[0].signatures,[{meterIndex:0,sampleIndex:2,status:'SIGNATURE_VERIFIED'}]);
   const ended16 = (await owner.query('SELECT status,energy_kwh::text AS energy FROM charging_sessions WHERE id=$1',
     [session16])).rows[0];
   assert.equal(ended16.status,'COMPLETED');
@@ -2089,18 +2151,22 @@ try {
   v201.terminate();
   await interrupted201;
   v201 = await opened(connect(identity201,'ocpp2.0.1'));
-  const signedMeterValue = {
-    signedMeterData: Buffer.from('synthetic signed-meter envelope').toString('base64'),
-    signingMethod: 'FixtureSignature', encodingMethod: 'FixtureEnvelope',
-    publicKey: Buffer.from('synthetic meter key').toString('base64'),
-  };
+  const signedMeterValue = fixtureSignedMeter(100,1350,true);
+  const tamperedSignedMeter = {...signedMeterValue, signedMeterData:Buffer.from(
+    Buffer.from(signedMeterValue.signedMeterData,'base64').toString().replace('1350','1351')).toString('base64')};
+  const unrelatedSpki = generateKeyPairSync('ec',{namedCurve:'prime256v1'}).publicKey
+    .export({type:'spki',format:'der'}).toString('base64');
+  const spoofedMeterKey = {...signedMeterValue,
+    publicKey:Buffer.from(`oca:base64:asn1:${unrelatedSpki}`).toString('base64')};
   const endPayload201 = {
     eventType:'Ended',timestamp:new Date(Date.now()+1000).toISOString(),
     triggerReason:'EVDeparted',seqNo:3,
     transactionInfo:{transactionId:'tx-authorized-201',stoppedReason:'EVDisconnected'},
     evse:{id:2,connectorId:1},
     meterValue:[{timestamp:new Date(Date.now()+1000).toISOString(),
-      sampledValue:[{value:1350,context:'Transaction.End',signedMeterValue}]}],
+      sampledValue:[{value:1350,context:'Transaction.End',signedMeterValue},
+        {value:1350,context:'Transaction.End',phase:'L1',signedMeterValue:tamperedSignedMeter},
+        {value:1350,context:'Transaction.End',phase:'L2',signedMeterValue:spoofedMeterKey}]}],
   };
   const ended201 = await exchange(v201,[2,'end-authorized-201','TransactionEvent',endPayload201]);
   assert.equal(ended201[0],3);
@@ -2112,11 +2178,16 @@ try {
   assert.equal((await exchange(v201,[2,'end-replayed-201','TransactionEvent',endPayload201]))[0],3);
   const signedAudit=await owner.query(`SELECT payload #>
     '{frame,meterValue,0,sampledValue,0,signedMeterValue}' AS signed,
-    payload #>> '{frame,idToken,idToken}' AS token
+    payload #>> '{frame,idToken,idToken}' AS token,payload->'signedMeterSignatures' AS signatures
     FROM charger_events WHERE charging_device_id=$1 AND action='TransactionEvent'
       AND message_id='end-authorized-201' AND processing_status='PROCESSED'`,[device201]);
   assert.equal(signedAudit.rowCount,1);
   assert.deepEqual(signedAudit.rows[0].signed,signedMeterValue);
+  assert.deepEqual(signedAudit.rows[0].signatures,[
+    {meterIndex:0,sampleIndex:0,status:'SIGNATURE_VERIFIED'},
+    {meterIndex:0,sampleIndex:1,status:'INVALID_SIGNATURE'},
+    {meterIndex:0,sampleIndex:2,status:'CARRIED_KEY_MISMATCH'},
+  ]);
   assert.equal(signedAudit.rows[0].token,null);
   assert.equal((await owner.query(`SELECT count(*)::int AS n FROM charging_session_events
     WHERE charging_session_id=$1 AND event_type='TRANSACTION_ENDED'`,[session201])).rows[0].n,1);

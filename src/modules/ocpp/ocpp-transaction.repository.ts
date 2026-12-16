@@ -28,7 +28,7 @@ export class OcppTransactionRepository {
     await this.prisma.withPlatformTransaction(async tx=>{
       await lockDeviceLifecycle(tx,identity.id);
       await fenceOcppEvidence(tx,identity.id,identity.connectionEpoch);
-      const audit=sanitizedOcppAudit(raw) as Record<string,unknown>;
+      const audit=sanitizedOcppAudit(raw,identity.id) as Record<string,unknown>;
       const connector=await tx.connector.findUnique({where:{id:connectorId},
         select:{evse_id:true}});
       const prior=await tx.chargerEvent.findFirst({where:{
@@ -74,7 +74,7 @@ export class OcppTransactionRepository {
       if(owned)return false;
       await tx.$queryRaw`SELECT 1 FROM (SELECT pg_advisory_xact_lock(
         hashtextextended(${identity.organizationId+':'+identity.id+':pending201:'+transactionId+':'+seqNo},0))) AS locked`;
-      const audit=sanitizedOcppAudit(raw) as {fingerprint:string;canonicalFingerprint:string};
+      const audit=sanitizedOcppAudit(raw,identity.id) as {fingerprint:string;canonicalFingerprint:string};
       const sequenceRows=await tx.chargerEvent.findMany({where:{
         organization_id:identity.organizationId,charging_device_id:identity.id,
         action:'TransactionEvent',direction:'IN',
@@ -213,7 +213,7 @@ export class OcppTransactionRepository {
         charging_device_id:identity.id,action:'TransactionEvent',
         message_id:messageId,direction:'IN',
       },select:{id:true,payload:true,processing_status:true}});
-      const audit={...(sanitizedOcppAudit(raw) as {fingerprint:string}),response};
+      const audit={...(sanitizedOcppAudit(raw,identity.id) as {fingerprint:string}),response};
       if(previous){
         if(fromPending){
           if(previous.processing_status==='PENDING')await tx.chargerEvent.update({
@@ -299,7 +299,7 @@ export class OcppTransactionRepository {
         charging_device_id:identity.id,action:'MeterValues',
         message_id:messageId,direction:'IN',
       },select:{payload:true}});
-      const audit=sanitizedOcppAudit(raw);
+      const audit=sanitizedOcppAudit(raw,identity.id);
       if(previous){
         if((previous.payload as {fingerprint?:string}).fingerprint !==
             (audit as {fingerprint:string}).fingerprint) {
@@ -346,7 +346,7 @@ export class OcppTransactionRepository {
       const previous=await tx.chargerEvent.findFirst({where:{
         charging_device_id:identity.id,action:'MeterValues',
         message_id:messageId,direction:'IN'},select:{payload:true}});
-      const audit=sanitizedOcppAudit(raw) as Record<string,unknown>;
+      const audit=sanitizedOcppAudit(raw,identity.id) as Record<string,unknown>;
       if(previous){
         if((previous.payload as {fingerprint?:string}).fingerprint!==audit.fingerprint)
           throw new UnmatchedTransactionEvidenceError('Late telemetry replay conflict');
@@ -483,7 +483,7 @@ export class OcppTransactionRepository {
       }) : await tx.chargerEvent.create({ data: {
         organization_id: identity.organizationId, charging_device_id: identity.id,
         protocol_version: identity.version, action, message_id: messageId, direction: 'IN',
-        payload: {...(sanitizedOcppAudit(raw) as Record<string,unknown>),response} as Prisma.InputJsonValue,
+        payload: {...(sanitizedOcppAudit(raw,identity.id) as Record<string,unknown>),response} as Prisma.InputJsonValue,
         received_at: new Date(), processed_at: new Date(),
         processing_status: 'PROCESSED',
       } });

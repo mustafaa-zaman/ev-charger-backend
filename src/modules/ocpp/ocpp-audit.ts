@@ -1,5 +1,9 @@
 import { createHash } from 'node:crypto';
 import { Prisma } from '../../generated/prisma/client.js';
+import { env } from '../../config/env.js';
+import { loadOcmfTrust, signedMeterSignatureResults } from './ocmf-signature.js';
+
+const meterTrust=loadOcmfTrust(env.OCPP_OCMF_TRUST);
 
 function canonical(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(canonical);
@@ -16,7 +20,7 @@ export function canonicalOcppFingerprint(raw: unknown): string {
  * The integrity digest allows exact-message replay comparison without keeping
  * idTag/idToken in the protected audit JSON.
  */
-export function sanitizedOcppAudit(raw: unknown): Prisma.InputJsonValue {
+export function sanitizedOcppAudit(raw: unknown, meteringDeviceId?:string): Prisma.InputJsonValue {
   const digest=createHash('sha256').update(JSON.stringify(raw)).digest('hex');
   const redact=(value:unknown):unknown=>{
     if (Array.isArray(value)) return value.map(redact);
@@ -32,7 +36,9 @@ export function sanitizedOcppAudit(raw: unknown): Prisma.InputJsonValue {
     typeof (token as {type?:unknown}).type==='string' ?
     {tokenHash:createHash('sha256').update((token as {idToken:string}).idToken).digest('hex'),
       tokenType:(token as {type:string}).type} : undefined;
+  const signedMeterSignatures=meteringDeviceId?signedMeterSignatureResults(raw,meteringDeviceId,meterTrust):[];
   return {fingerprint:digest,canonicalFingerprint:canonicalOcppFingerprint(raw),
     ...(credential?{credential}:{}),
+    ...(signedMeterSignatures.length?{signedMeterSignatures}:{}),
     frame:redact(raw)} as Prisma.InputJsonValue;
 }

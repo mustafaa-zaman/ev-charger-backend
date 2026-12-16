@@ -63,8 +63,9 @@ test('recovery ordering does not hide a newer eligible candidate behind 40 stale
   });
   assert.equal(ordered[0]!.id,'new-eligible');
   const source=readFileSync(new URL('../src/modules/ocpp/ocpp-pending-start.service.ts',import.meta.url),'utf8');
-  assert.match(source,/ORDER BY CASE WHEN p\.current_status='AVAILABLE'/);
+  assert.match(source,/ORDER BY CASE WHEN c\.current_status='AVAILABLE'/);
   assert.match(source,/d\.vendor_configuration->'ocppConnectionTimeout'/);
+  assert.match(source,/\$\{currentAvailableConnectorReceipt\}>=cmd\.acknowledged_at/);
 });
 
 test('independent recovery failures leave subsequent work and heartbeat running',async()=>{

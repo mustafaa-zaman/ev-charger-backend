@@ -1,5 +1,38 @@
 # Mandatory CSMS follow-up
 
+## Follow-up to reviewed SHA `14857389c5d0f64aae46d2f6b17e31d4975b53d5`
+
+| File | Purpose |
+|---|---|
+| `connector-start-eligibility.ts`, `ocpp-pending-start.service.ts` | Recovery ranking and final decisions use the same current-epoch status receipt as hardware admission. Automatic recovery compares the exact database receipt against the acknowledged command deadline. Operator recovery also requires a receipt after the observation and any pending physical incident. The shared admission query reads the controller, incident and connector evidence in one database round trip. |
+| `device-lifecycle-lock.ts`, `ocpp-connection-lease.service.ts` | Recovery serializes against lease generation changes and share-locks the current lease row while establishing the physical outcome. |
+| `ocpp-inventory-collection.ts`, `ocpp-device.repository.ts`, `ocpp-gateway.service.ts` | Record a durable request, deadline and sanitized parts under the existing charger events model. Only contiguous parts for the current request and socket can complete a report. An incomplete or interrupted attempt remains visible. The idle charger can make one retry on the same socket with a new request ID. Reconnects can start a fresh collection. |
+| `admin-read.service.ts` | The existing Super Admin charger status response exposes `fullInventory` after a collection attempt. The projection distinguishes pending, timed-out, interrupted and completed attempts. It exposes descriptors and excludes attribute values and custom data. |
+| `ocmf-signature.ts`, `ocpp-audit.ts`, `ocpp-transaction.repository.ts`, `transaction-evidence.ts`, `env.ts`, `.env.example` | Validate OCMF ECDSA signatures against an independently provisioned meter key in `OCPP_OCMF_TRUST`. Bind the trust anchor to a device ID and meter serial. Store the verification result in the protected audit record. For OCPP 1.6J, keep `SignedData` envelopes out of numeric meter normalization. Existing numeric transaction boundaries and invoice rules continue to apply. |
+| `verify-ocpp-websocket.ts`, `connector-start-eligibility.test.ts`, `pending-start-timeout.test.ts` | Exercise stale epochs during recovery, missing inventory parts and retry, Super Admin access, signature verification and invalid signatures. Keep the existing lifecycle and authorization assertions. |
+
+`OCPP_OCMF_TRUST` accepts a JSON array of entries with `deviceId`, `meterSerial` and `publicKeySpkiBase64`. Source each public key from the certified meter or an independently verified inventory. A key carried by a charger can be checked against that anchor and never establishes trust. `SIGNATURE_VERIFIED` attests to the signed bytes. Transaction-level metrology still needs laboratory verification of signed start and end continuity, register binding, meter applicability and the signed-data formats of the target hardware. [OCA signed meter guidance](https://openchargealliance.org/wp-content/uploads/2025/05/signed_meter_values-v10-1.pdf) · [SAFE OCMF specification](https://github.com/SAFE-eV/OCMF-Open-Charge-Metering-Format/blob/master/OCMF-en.md)
+
+### Prisma transaction stall reproduction
+
+On the exact reviewed SHA with emulated PostgreSQL 16, a Start request entered its transaction and Prisma failed at the device-validation read with `P2028` after 5.936 s against the existing 5 s budget. The same PostgreSQL backend had already returned the RLS context query in 0.952 s, the user lookup in 0.589 s, the connector lookup in 0.872 s, the device advisory lock in 0.449 s, the locked connector read in 1.501 s and the idempotency lookup in 0.670 s. Those completed calls account for 5.033 s of client-observed PostgreSQL round trips. In a separate run with that emulated cluster still busy, even the native database took 3.588 s to establish a new driver checkout when the driver's queue was empty. The exact historical 15.217 s commit remains outside the recorded trace. The fresh reproduction establishes an environment-sensitive database round-trip bottleneck before command admission. The timeout and rollback semantics are retained.
+
+### Worker capacity investigation
+
+The reviewed five-slot, ten-connection workload offered 200 simultaneous starts with tracing enabled. Of 200 offers, 151 completed, and 49 were rejected by customer admission. Every admitted Start and Stop dispatched and completed. Start request-to-first-ranked-selection p95 was 12.452 s and Stop was 6.180 s. Ranked-selection-to-wire p95 was 0.282 s and 0.145 s, respectively. The driver checkout p95 rounded to 0 ms and peaked at 39 ms. The observed delay was in work queued before the dispatch rank and customer admission, with only one PostgreSQL lock waiter sampled. The eligibility query consolidation reduces round trips, but this benchmark still has a dispatch backlog.
+
+Without instrumentation, the same exact SHA completed 177/200 at five slots and 184/200 at twelve. Start p95 changed from 12.661 s to 10.920 s and Stop p95 changed from 6.492 s to 6.799 s. Customer HTTP 503s fell from 23 to 16. With Stop slower and both p95 targets missed, the default remains five slots.
+
+The candidate recorded 17 SQL calls in every traced final Start fence, down from 19 for 1.6J and 18 for 2.0.1. At five slots, the candidate completed 174/200 offers with tracing and 190/200 without it. The two Start p95s were 14.144 s and 13.824 s, and the Stop p95s were 7.321 s and 7.234 s. Each admitted Start and Stop dispatched. The incomplete offers were customer HTTP 503s. The shorter fence did not remove the burst backlog.
+
+The paced candidate run completed 30/30 lifecycles with Start and Stop p95 at 0.206 s and 0.066 s. All 30 SSE streams reached a terminal state. The p95 for 90 visible meter snapshots was 2.000 s from send, and 30 samples were coalesced or missed by periodic snapshots. The ACK-crash scenario covered both versions and recorded two proven-unsent and two uncertain commands, with zero duplicate frames, physical starts or invoices.
+
+### Remaining certification requirements
+
+Operator-triggered firmware, certificates, charger-side credentials, secure logs, configuration and control, Smart Charging and manual inventory require typed entry points and deployment trust inputs. The narrowly scoped API approval remains pending. The 320 official OCTT verdicts remain `NOT RUN`. The official protected PICS files still require a compatible Excel session, approved product declarations and the lab's applicable-case selection.
+
+## Earlier implementation and baseline comparison
+
 Reviewed baseline `a8a973178dfb54453cdbc8a6216b58eabfa4a6b3`. Candidate application inventory and connector verification SHA `4741cda7dd2c2e83cee64c637ea5ad52d59db4e3`. Both runs use synthetic fixtures. [PR #21](https://github.com/mustafaa-zaman/ev-charger-backend/pull/21)
 
 ## Internal behavior and exact case boundaries

@@ -9,6 +9,8 @@ import { effectiveReservationPolicy } from '../reservations/reservations.service
 import { countOpenOcppCommands } from '../ocpp/ocpp-operations.service.js';
 
 type Tx = Prisma.TransactionClient;
+type InventoryStatus = { requestId: number; requestedAt: string; completedAt: string|null;
+  status: string; parts: Array<{ sequence: number; generatedAt: string; items: Prisma.JsonValue }> };
 const page = (q: AdminListQueryDto) => ({ skip: (q.page - 1) * q.limit, take: q.limit });
 const order = (q: AdminListQueryDto): [{ created_at: 'asc' | 'desc' }, { id: 'asc' }] =>
   [{ created_at: q.sortOrder }, { id: 'asc' }];
@@ -370,8 +372,30 @@ export class AdminReadService {
             current_status: true, last_status_at: true } } } },
       } }), 'CHARGER_NOT_FOUND');
       const fresh = deviceStatus(r) === 'CONNECTED';
+      const [inventory] = await tx.$queryRaw<Array<{ inventory: InventoryStatus }>>`
+        WITH latest AS MATERIALIZED (
+          SELECT id,payload,received_at,processing_status,processed_at,error
+          FROM charger_events WHERE charging_device_id=${id}::uuid
+            AND action='GetBaseReport' AND direction='OUT' AND payload->>'reportBase'='FullInventory'
+          ORDER BY received_at DESC,id DESC LIMIT 1
+        ) SELECT jsonb_build_object('requestId',latest.payload->'requestId',
+          'requestedAt',latest.received_at,'completedAt',latest.processed_at,
+          'status',CASE WHEN latest.processing_status='PROCESSED' THEN 'COMPLETE'
+            WHEN latest.processing_status='REJECTED' THEN latest.error
+            WHEN (latest.payload->>'deadline')::timestamptz <= clock_timestamp() THEN 'INVENTORY_TIMEOUT'
+            WHEN NOT EXISTS (SELECT 1 FROM ocpp_connection_leases l
+              WHERE l.charging_device_id=${id}::uuid AND l.epoch::text=latest.payload->>'connectionEpoch'
+                AND l.expires_at > clock_timestamp()) THEN 'INVENTORY_INTERRUPTED'
+            ELSE 'PENDING' END,
+          'parts',COALESCE((SELECT jsonb_agg(jsonb_build_object('sequence',e.payload->'seqNo',
+            'generatedAt',e.payload->'generatedAt','items',e.payload->'items')
+            ORDER BY (e.payload->>'seqNo')::integer)
+            FROM charger_events e WHERE e.charging_device_id=${id}::uuid
+              AND e.action='NotifyReport' AND e.direction='IN' AND e.payload->>'reportId'=latest.id::text),
+            '[]'::jsonb)) AS inventory FROM latest`;
       return { id: r.id, connectionStatus: fresh ? 'CONNECTED' : 'UNKNOWN',
         lastHeartbeatAt: r.last_heartbeat_at, lastConnectedAt: r.last_connected_at,
+        ...(inventory ? { fullInventory: inventory.inventory } : {}),
         evses: r.evses.map((e) => ({ id: e.id, evseNumericId: e.evse_numeric_id,
           connectors: e.connectors.map((c) => ({ id: c.id, connectorNumber: c.connector_number,
             status: fresh && c.last_status_at && Date.now() - c.last_status_at.getTime() <= 5 * 60_000

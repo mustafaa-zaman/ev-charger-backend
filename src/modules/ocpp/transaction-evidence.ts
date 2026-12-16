@@ -99,6 +99,7 @@ export function energyWh(value: string, unit: string = 'Wh', multiplier = 0): Pr
 
 interface SampledValue {
   value: string | number;
+  format?: 'Raw'|'SignedData';
   measurand?: string;
   context?: string;
   phase?: string;
@@ -149,9 +150,12 @@ function normalizedSamples(item:{timestamp:string;sampledValue:SampledValue[]},
   version:'1.6J'|'2.0.1'):
   {energy?:PhysicalMeterSample;telemetry:VerifiedTelemetrySample[]} {
   const measuredAt=reportedAt(item.timestamp);
-  const energy=cumulativeReading(item.sampledValue,version);
+  // OCPP 1.6 SignedData is a JSON signature envelope. Its validation belongs
+  // to the audit path and should never be interpreted as a numeric reading.
+  const rawSamples=version==='1.6J' ? item.sampledValue.filter(sample=>sample.format!=='SignedData') : item.sampledValue;
+  const energy=cumulativeReading(rawSamples,version);
   const telemetry=[] as VerifiedTelemetrySample[];
-  for(const sample of item.sampledValue){
+  for(const sample of rawSamples){
     try{
       const reading=instantaneousReading(sample,version);
       if(reading)telemetry.push({reportedAt:measuredAt,...reading});
