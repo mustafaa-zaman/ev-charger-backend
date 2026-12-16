@@ -1,5 +1,6 @@
 import { X509Certificate } from 'node:crypto';
 import { z } from 'zod';
+import { Prisma } from '../../generated/prisma/client.js';
 import { env } from '../../config/env.js';
 import { ApiException } from '../../common/api-exception.js';
 import type { OcppVersion } from './schema-validator.js';
@@ -10,7 +11,9 @@ const date=z.iso.datetime({offset:true});
 const stationVariable=z.enum(['HeartbeatInterval','ConnectionTimeOut','MeterValueSampleInterval',
   'ClockAlignedDataInterval','MeterValuesSampledData','StopTxnSampledData']);
 const offlinePolicyVariable=z.enum(['LocalAuthorizeOffline','LocalPreAuthorize','AllowOfflineTxForUnknownId']);
-const readableStationVariable=z.enum([...stationVariable.options,...offlinePolicyVariable.options]);
+const commonReadVariable=z.enum([...stationVariable.options,...offlinePolicyVariable.options]);
+const legacyRetryVariable=z.enum(['TransactionMessageAttempts','TransactionMessageRetryInterval']);
+const readableStationVariable=z.enum([...commonReadVariable.options,...legacyRetryVariable.options]);
 export const isLegacyOfflinePolicyVariable=(key:string)=>offlinePolicyVariable.safeParse(key).success;
 const certType=z.enum(['CentralSystemRootCertificate','CSMSRootCertificate','ManufacturerRootCertificate','V2GRootCertificate']);
 const hash=z.strictObject({ hashAlgorithm:z.enum(['SHA256','SHA384','SHA512']),
@@ -78,6 +81,44 @@ export const operatorTypes=Object.keys(requestSchemas).map(kind=>'OPERATOR_'+kin
 export const isOperatorType=(type:string)=>operatorTypes.includes(type);
 export const disruptiveOperatorTypes=operatorTypes.filter(x=>!['OPERATOR_CERT_LIST','OPERATOR_CONFIG_READ',
   'OPERATOR_COMPOSITE','OPERATOR_LOG','OPERATOR_TRIGGER','OPERATOR_LOCAL_LIST_VERSION'].includes(x));
+export const stopObservationTypes=['OPERATOR_CONFIG_READ','OPERATOR_TRIGGER','OPERATOR_DIAGNOSTICS'] as const;
+
+/** Return the connector scope of a standard read-only 1.6J recovery request. */
+export function stopObservationPort(type:string,action:string,wire:Record<string,unknown>):number|null|undefined {
+  if(type==='OPERATOR_CONFIG_READ'&&action==='GetConfiguration'&&Array.isArray(wire.key)&&
+      wire.key.length>0&&wire.key.every(key=>legacyRetryVariable.safeParse(key).success))return null;
+  if(type==='OPERATOR_TRIGGER'&&action==='TriggerMessage'&&
+      (wire.requestedMessage==='MeterValues'||wire.requestedMessage==='StatusNotification')&&
+      typeof wire.connectorId==='number'&&Number.isSafeInteger(wire.connectorId)&&wire.connectorId>0)
+    return wire.connectorId;
+  if(type==='OPERATOR_DIAGNOSTICS'&&action==='GetDiagnostics'&&typeof wire.location==='string'&&
+      safeHttps(wire.location))return null;
+  return undefined;
+}
+
+/** Observe only one unresolved, acknowledged physical stop. The outbox scan
+ * and the send-time fence both recheck the recorded target. */
+export function canObserveStop16(device:Prisma.Sql,session:Prisma.Sql,port:Prisma.Sql){
+  return Prisma.sql`EXISTS (
+    SELECT 1 FROM charging_sessions recovered JOIN connectors p ON p.id=recovered.connector_id
+    WHERE recovered.charging_device_id=${device} AND recovered.id::text=${session}
+      AND recovered.status='STOP_REQUESTED' AND recovered.started_at IS NOT NULL
+      AND recovered.stopped_at IS NULL AND NULLIF(recovered.protocol_transaction_id,'') IS NOT NULL
+      AND ((${port})::text IS NULL OR p.connector_number::text=(${port})::text)
+      AND EXISTS (SELECT 1 FROM charger_commands stop WHERE stop.charging_device_id=recovered.charging_device_id
+        AND stop.organization_id=recovered.organization_id AND stop.charging_session_id=recovered.id
+        AND stop.command_type='REMOTE_STOP' AND stop.protocol_version='1.6J' AND stop.status='ACKNOWLEDGED'
+        AND stop.sent_at IS NOT NULL AND stop.acknowledged_at IS NOT NULL
+        AND stop.command_payload->>'protocolTransactionId'=recovered.protocol_transaction_id)
+      AND NOT EXISTS (SELECT 1 FROM charging_sessions other WHERE other.charging_device_id=recovered.charging_device_id
+        AND other.id<>recovered.id AND other.status IN ('PENDING','START_REQUESTED','CHARGING','STOP_REQUESTED'))
+      AND NOT EXISTS (SELECT 1 FROM charger_commands pending WHERE pending.charging_device_id=recovered.charging_device_id
+        AND pending.command_type IN ('REMOTE_START','REMOTE_STOP') AND pending.status IN ('PENDING','SENDING'))
+      AND NOT EXISTS (SELECT 1 FROM reservations booking WHERE booking.charging_device_id=recovered.charging_device_id
+        AND booking.status IN ('PENDING','CONFIRMED','ACTIVE'))
+      AND NOT EXISTS (SELECT 1 FROM charger_events e WHERE e.charging_device_id=recovered.charging_device_id
+        AND e.action='LateStartIncident' AND e.processing_status='PENDING'))`;
+}
 
 function safeHttps(value:string):boolean {
   try {
@@ -115,7 +156,7 @@ function checkedCertificate(pem:string,ca:boolean):string {
   } catch {fail('Approved certificate is not valid for this operation');}
   return pem;
 }
-const modelVariables:Record<z.infer<typeof readableStationVariable>,[string,string]> = {
+const modelVariables:Record<z.infer<typeof commonReadVariable>,[string,string]> = {
   HeartbeatInterval:['OCPPCommCtrlr','HeartbeatInterval'],
   ConnectionTimeOut:['TxCtrlr','EVConnectionTimeout'],
   MeterValueSampleInterval:['SampledDataCtrlr','TxUpdatedInterval'],
@@ -181,7 +222,11 @@ export function operatorRequest(kind:OperatorKind, version:OcppVersion, deviceId
     case 'CONFIG_READ':{
       const b=parseOperatorInput(kind,input);
       return legacy?build('GetConfiguration',{key:b.keys}):build('GetVariables',{
-        getVariableData:b.keys.map(key=>{const [c,v]=modelVariables[key];return {component:{name:c},variable:{name:v}};})});
+        getVariableData:b.keys.map(key=>{
+          const common=commonReadVariable.safeParse(key);
+          if(!common.success)fail('OCPP 1.6 retry settings are not OCPP 2.0.1 variables');
+          const [c,v]=modelVariables[common.data];return {component:{name:c},variable:{name:v}};
+        })});
     }
     case 'CONFIG_WRITE':{
       const b=parseOperatorInput(kind,input);

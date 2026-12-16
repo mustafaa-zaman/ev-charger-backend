@@ -12,7 +12,7 @@ import { env } from '../../config/env.js';
 import { commandKey, decryptToken, encryptToken, type EncryptionEnvelope } from './ocpp-command-encryption.js';
 import { withDatabaseWorkload } from '../../database/database-admission.js';
 import { OcppOperatorService } from './ocpp-operator.service.js';
-import { isOperatorType, operatorTypes } from './ocpp-operator-commands.js';
+import { canObserveStop16, isOperatorType, operatorTypes, stopObservationTypes } from './ocpp-operator-commands.js';
 import { unsafeScheduledControlSessions } from './ocpp-scheduled-control.js';
 
 export { decryptToken, encryptToken } from './ocpp-command-encryption.js';
@@ -300,7 +300,11 @@ export class OcppCommandOutbox {
               AND st.status='ACTIVE' AND org.status='ACTIVE'
               AND ((c.command_type='OPERATOR_PROFILE_TX' AND s.status='CHARGING')
                 OR (c.command_type<>'OPERATOR_PROFILE_TX' AND
-                  CASE WHEN c.command_type IN ('OPERATOR_RESET','OPERATOR_AVAILABILITY')
+                  CASE WHEN c.protocol_version='1.6J' AND c.command_type IN (${Prisma.join(stopObservationTypes)})
+                      AND c.command_payload ? 'stopRecoverySessionId'
+                    THEN ${canObserveStop16(Prisma.sql`d.id`,Prisma.sql`c.command_payload->>'stopRecoverySessionId'`,
+                      Prisma.sql`c.command_payload->>'stopRecoveryPort'`)}
+                    WHEN c.command_type IN ('OPERATOR_RESET','OPERATOR_AVAILABILITY')
                       AND c.command_payload->>'canSchedule'='true'
                     OR c.command_type='OPERATOR_TRIGGER' AND c.command_payload->>'observeTransaction'='true'
                     THEN NOT ${unsafeScheduledControlSessions(Prisma.sql`d.id`)}

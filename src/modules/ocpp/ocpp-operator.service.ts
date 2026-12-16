@@ -9,8 +9,8 @@ import { canonicalOcppFingerprint } from './ocpp-audit.js';
 import { hashChargerPassword, MAX_ACTIVE_CHARGER_CREDENTIALS } from './charger-password.js';
 import { encryptCommandValue, decryptToken, type EncryptionEnvelope } from './ocpp-command-encryption.js';
 import { fenceOcppEvidence, lockDeviceLifecycle, StaleOcppConnectionError } from './device-lifecycle-lock.js';
-import { approvedOperatorArtifact, isLegacyOfflinePolicyVariable, operatorRequest, parseOperatorInput,
-  nextStartProfile, type OperatorKind } from './ocpp-operator-commands.js';
+import { approvedOperatorArtifact, canObserveStop16, isLegacyOfflinePolicyVariable, operatorRequest,
+  parseOperatorInput, nextStartProfile, stopObservationPort, type OperatorKind } from './ocpp-operator-commands.js';
 import { validOcpp16TransactionId } from './ocpp16-transaction-id.js';
 import { stationCertificateMatches, verifyStationCsr } from './ocpp-station-certificate.js';
 import { OcppCommandNotSentError } from './ocpp-command-router.js';
@@ -33,7 +33,8 @@ type Tx=Prisma.TransactionClient;
 type Prepared={ action:string; encryptedWire:EncryptionEnvelope; fingerprint:string;
   requestId:number; credentialId?:string; oldCredentialId?:string; operatorReconciled?:boolean;
   canSchedule?:boolean; controlPort?:number; controlConnector?:number; scheduledControl?:boolean;
-  activeImmediateReset?:boolean; observeTransaction?:boolean; firmwareScheduledAt?:string };
+  activeImmediateReset?:boolean; observeTransaction?:boolean; firmwareScheduledAt?:string;
+  stopRecoverySessionId?:string; stopRecoveryPort?:number|null };
 type Result={status:string;result?:Prisma.InputJsonValue};
 type OperatorRow=Prisma.ChargerCommandGetPayload<object>;
 const observation=z.strictObject({observedAt:z.iso.datetime({offset:true}),
@@ -107,7 +108,13 @@ export class OcppOperatorService {
         ||kind==='AVAILABILITY'&&parseOperatorInput(kind,input).state==='Inoperative';
       const observeTransaction=kind==='TRIGGER'&&version==='2.0.1'&&
         parseOperatorInput(kind,input).message==='TransactionEvent';
-      if(kind!=='PROFILE_TX')await this.assertIdle(tx,deviceId,canSchedule||observeTransaction);
+      const requestId=randomInt(1,2_147_483_648);
+      const prepared=operatorRequest(kind,version,deviceId,input,requestId);
+      const recoveryPort=version==='1.6J'?stopObservationPort('OPERATOR_'+kind,prepared.action,prepared.wire):undefined;
+      const [recovery]=recoveryPort!==undefined?await tx.$queryRaw<Array<{id:string;started_at:Date}>>`
+        SELECT s.id,s.started_at FROM charging_sessions s WHERE s.charging_device_id=${deviceId}::uuid
+          AND ${canObserveStop16(Prisma.sql`s.charging_device_id`,Prisma.sql`s.id::text`,Prisma.sql`${recoveryPort}`)}`:[];
+      if(kind!=='PROFILE_TX'&&!recovery)await this.assertIdle(tx,deviceId,canSchedule||observeTransaction);
       const [earlier]=await tx.$queryRaw<Array<{busy:boolean}>>`
         SELECT EXISTS (SELECT 1 FROM charger_commands c
           WHERE c.charging_device_id=${deviceId}::uuid AND left(c.command_type,9)='OPERATOR_'
@@ -116,13 +123,15 @@ export class OcppOperatorService {
                 AND c.status IN ('ACKNOWLEDGED','UNKNOWN') AND c.sent_at IS NOT NULL AND c.completed_at IS NULL
                 AND c.requested_at>statement_timestamp()-interval '24 hours'))) AS busy`;
       if(earlier?.busy)throw new ApiException('OCPP_OPERATOR_PENDING','An earlier operator command needs resolution',409);
-      const requestId=randomInt(1,2_147_483_648);
       if(longRunning.has('OPERATOR_'+kind)&&await tx.chargerCommand.findFirst({where:{
         charging_device_id:deviceId,command_type:'OPERATOR_'+kind,
         command_payload:{path:['requestId'],equals:requestId}},select:{id:true}}))
         throw new ApiException('OCPP_OPERATION_ID_CONFLICT','Retry the operator request',503);
       const operationId=randomUUID(), now=new Date();
-      const prepared=operatorRequest(kind,version,deviceId,input,requestId);
+      if(recovery&&kind==='DIAGNOSTICS'){
+        prepared.wire.startTime=recovery.started_at.toISOString();
+        prepared.wire.stopTime=now.toISOString();
+      }
       const transactionSession=kind==='PROFILE_TX'?parseOperatorInput(kind,input).sessionId:undefined;
       if(transactionSession){
         const profile=prepared.wire.csChargingProfiles as Record<string,unknown>;
@@ -133,6 +142,10 @@ export class OcppOperatorService {
         ...(canSchedule?{canSchedule,controlPort:kind==='AVAILABILITY'?parseOperatorInput(kind,input).port:0}:{})};
       if(activeImmediateReset)envelope.activeImmediateReset=true;
       if(observeTransaction)envelope.observeTransaction=true;
+      if(recovery){
+        envelope.stopRecoverySessionId=recovery.id;
+        envelope.stopRecoveryPort=recoveryPort;
+      }
       if(kind==='AVAILABILITY'){
         const port=parseOperatorInput(kind,input);
         if(port.connectorId!==undefined)envelope.controlConnector=port.connectorId;
@@ -189,7 +202,7 @@ export class OcppOperatorService {
         event_type:'CHARGER_COMMAND_QUEUED',payload:{commandId:operationId},occurred_at:now}});
       await tx.auditLog.create({data:{actor_user_id:actor,organization_id:d.organization_id,
         resource_type:'CHARGING_DEVICE',resource_id:deviceId,action:'ADMIN_OCPP_'+kind,
-        after_data:{operationId},occurred_at:now}});
+        after_data:{operationId,...(recovery?{stopRecoverySessionId:recovery.id}:{})},occurred_at:now}});
       return {operationId,status:'PENDING'};
     });
   }
@@ -489,6 +502,12 @@ export class OcppOperatorService {
       if(row.command_type==='OPERATOR_PROFILE_TX'){
         const target=await this.profileTransaction(tx,d,row.charging_session_id!,Number(wire.connectorId));
         if(target!==(wire.csChargingProfiles as {transactionId?:number}).transactionId)return false;
+      }else if(data.stopRecoverySessionId){
+        const port=row.protocol_version==='1.6J'?stopObservationPort(row.command_type,data.action,wire):undefined;
+        if(port===undefined||port!==data.stopRecoveryPort)return false;
+        const [scope]=await tx.$queryRaw<Array<{eligible:boolean}>>`SELECT ${canObserveStop16(
+          Prisma.sql`${d}::uuid`,Prisma.sql`${data.stopRecoverySessionId}`,Prisma.sql`${port}`)} eligible`;
+        if(!scope?.eligible)return false;
       }else await this.assertIdle(tx,d,data.canSchedule||data.observeTransaction);
       if(row.command_type==='OPERATOR_AVAILABILITY')
         await this.validatePort(tx,d,row.protocol_version as OcppVersion,'AVAILABILITY',wire);

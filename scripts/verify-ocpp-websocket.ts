@@ -1108,6 +1108,45 @@ try {
       [olderCommands[0]])).rows[0].status,'PENDING');
     await owner.query("UPDATE charger_commands SET status='REJECTED' WHERE id=$1",[olderCommands[0]]);
     await owner.query("UPDATE reservations SET status='EXPIRED' WHERE id=$1",[futureBooking]);
+    if(version==='1.6J'){
+      const operator=app.get(OcppOperatorService);
+      const admin=app.get(AdminActionsService);
+      await admin.organizationStatus(adminId,organization,'ACTIVE');
+      try{
+        for(const [kind,input] of [
+          ['RESET',{mode:'Soft'}],['CONFIG_READ',{keys:['HeartbeatInterval']}],
+          ['TRIGGER',{message:'MeterValues',port:1}],
+        ] as const){
+          await assert.rejects(operator.enqueue(adminId,registered.id,kind,`recovery-denied-${kind}`,input),
+            {code:'OCPP_CHARGER_BUSY'});
+        }
+        await assert.rejects(operator.enqueue(adminId,registered.id,'DIAGNOSTICS','recovery-wrong-destination',{
+          destinationId:'log-16J',
+        }),{code:'INVALID_OCPP_OPERATOR_REQUEST'});
+        for(const [kind,input,action,reply] of [
+          ['CONFIG_READ',{keys:['TransactionMessageAttempts','TransactionMessageRetryInterval']},'GetConfiguration',
+            {configurationKey:[{key:'TransactionMessageAttempts',readonly:false,value:'3'},
+              {key:'TransactionMessageRetryInterval',readonly:false,value:'10'}]}],
+          ['TRIGGER',{message:'MeterValues',port:2},'TriggerMessage',{status:'Accepted'}],
+          ['TRIGGER',{message:'StatusNotification',port:2},'TriggerMessage',{status:'Accepted'}],
+        ] as const){
+          const job=await operator.enqueue(adminId,registered.id,kind,
+            `recovery-read-${kind}-${'message' in input?input.message:'settings'}`,input);
+          const outbound=once(dynamic,'message');
+          const dispatched=app.get(OcppCommandOutbox).drainLocalPending(1);
+          const frame=JSON.parse((await outbound)[0].toString()) as unknown[];
+          assert.equal(frame[2],action);
+          dynamic.send(JSON.stringify([3,frame[1],reply]));
+          assert.equal(await dispatched,1);
+          assert.equal((await operator.status(adminId,registered.id,job.operationId)).status,'ACKNOWLEDGED');
+        }
+        assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
+          [started.sessionId])).rows[0].status,'STOP_REQUESTED');
+        console.log('PASS 1.6J acknowledged-stop observations are fenced and non-disruptive');
+      }finally{
+        await admin.organizationStatus(adminId,organization,'SUSPENDED');
+      }
+    }
     async function stopAndReplay16(){
       const txId=Number(protocolTransactionId);
       const measuredAt=new Date();
