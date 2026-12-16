@@ -35,6 +35,16 @@ export const currentUnavailableConnectorReceipt = Prisma.sql`
 export const currentConnectorReceipt = Prisma.sql`
   (SELECT receipt.created_at FROM (${latestConnectorStatusReceipt}) receipt WHERE receipt.is_current)`;
 
+/** Conflicting controller reports at one charger timestamp remain unsafe,
+ * regardless of transport receipt order. A later healthy report clears them. */
+export const controllerHardwareReady = Prisma.sql`
+  COALESCE((SELECT bool_and((e.payload->>'status'='AVAILABLE') IS TRUE) FROM charger_events e
+    WHERE e.charging_device_id=d.id AND e.action='ControllerStatus' AND e.direction='IN'
+      AND (e.payload->>'reportedAt')::timestamptz=(
+        SELECT max((latest.payload->>'reportedAt')::timestamptz) FROM charger_events latest
+        WHERE latest.charging_device_id=d.id AND latest.action='ControllerStatus'
+          AND latest.direction='IN')),true)`;
+
 type Port = { id:string; charging_device_id:string;
   evse_id?:string;
   current_status:string; last_status_at:Date|null;
@@ -51,11 +61,7 @@ export async function connectorHardwareEvidenceSafe(tx:Prisma.TransactionClient,
       ['FAULTED','UNAVAILABLE'].includes(port.evse.status)) return false;
   const cachedController=version==='1.6J' ? controllerCache?.get(port.charging_device_id) : undefined;
   const checkController=version==='1.6J' && !cachedController;
-  const controllerReady=checkController ? Prisma.sql`
-    COALESCE((SELECT (payload->>'status'='AVAILABLE') IS TRUE FROM charger_events
-      WHERE charging_device_id=d.id AND action='ControllerStatus' AND direction='IN'
-      ORDER BY (payload->>'reportedAt')::timestamptz DESC, received_at DESC LIMIT 1),true)`
-    : Prisma.sql`true`;
+  const controllerReady=checkController ? controllerHardwareReady : Prisma.sql`true`;
   // Read the incident veto and current-epoch evidence in the same snapshot.
   // Both checks are needed again at the command's final-send transaction.
   const status=tx.$queryRaw<Array<{eligible:boolean;controller_ready:boolean}>>`

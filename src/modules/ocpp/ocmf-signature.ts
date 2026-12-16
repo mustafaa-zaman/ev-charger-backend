@@ -143,7 +143,7 @@ export function signedMeterSignatureResults(raw:unknown,deviceId:string,trust:Tr
 export type SignedMeterSession = {connectorId:string;tokenHash:string|null;
   startedAt:Date;stoppedAt:Date;startWh:string;stopWh:string};
 type Reading={serial:string;register:string;page:bigint;state:string;at:number;wh:string;
-  record:string};
+  record:string;ordinal:number};
 const register='1-b:1.8.0';
 
 /** Bind only authenticated import-register boundaries from the same certified
@@ -155,19 +155,21 @@ export function signedMeterTransactionBinding(raw:unknown,deviceId:string,trust:
   let invalidEnvelope=false;
   for(const {envelope} of envelopes(raw)){
     const authenticated:Reading[]=[];
+    let matchingTransaction=false;
     const record=createHash('sha256').update(JSON.stringify(envelope)).digest('hex');
     const outcome=verifyEnvelope(envelope,deviceId,trust,(payload,connectorId)=>{
       if(connectorId!==session.connectorId || payload.IS!==true || typeof payload.ID!=='string' ||
           createHash('sha256').update(payload.ID).digest('hex')!==session.tokenHash ||
           typeof payload.PG!=='string'||!/^T(?:0|[1-9][0-9]{0,19})$/.test(payload.PG))return;
+      matchingTransaction=true;
       let ri:unknown,ru:unknown,quality:unknown, state:unknown,errorFlags:unknown;
-      for(const rawReading of payload.RD as unknown[]){
+      for(const [ordinal,rawReading] of (payload.RD as unknown[]).entries()){
         const r=object(rawReading);
         ri=r.RI??ri;ru=r.RU??ru;quality=r.ST??quality;state=r.TX??state;errorFlags=r.EF??errorFlags;
         if(ri!==register)continue;
         const decimal=(r.RV as {[signedDecimal]?:string}|undefined)?.[signedDecimal];
         if((ru!=='Wh'&&ru!=='kWh')||quality!=='G'||errorFlags&&errorFlags!==''||
-            typeof state!=='string'||!decimal||typeof r.TM!=='string'){
+            !['B','C','E'].includes(String(state))||!decimal||typeof r.TM!=='string'){
           invalidRegister=true;continue;
         }
         // Test the storage precision before arithmetic can round a long token.
@@ -181,38 +183,44 @@ export function signedMeterTransactionBinding(raw:unknown,deviceId:string,trust:
         if(!time){invalidRegister=true;continue;}
         const at=Date.parse(time[1]+'.'+time[2]+time[3]+':'+time[4]);
         if(!Number.isFinite(at)){invalidRegister=true;continue;}
-        authenticated.push({serial:payload.MS as string,register,page:BigInt(payload.PG.slice(1)),state,at,
-          wh:energyWh(decimal,ru).toString(),record});
+        authenticated.push({serial:payload.MS as string,register,page:BigInt(payload.PG.slice(1)),state:String(state),at,
+          wh:energyWh(decimal,ru).toString(),record,ordinal});
       }
     });
-    if(outcome==='SIGNATURE_VERIFIED')readings.push(...authenticated);
+    if(outcome==='SIGNATURE_VERIFIED'&&matchingTransaction&&authenticated.length)
+      readings.push(...authenticated);
     else invalidEnvelope=true;
   }
   if(invalidRegister||invalidEnvelope)return 'SIGNED_BOUNDARIES_UNVERIFIED';
   const unique=readings.filter((reading,i)=>readings.findIndex(x=>x.serial===reading.serial&&
     x.state===reading.state&&x.page===reading.page&&x.at===reading.at&&x.wh===reading.wh&&
-    x.record===reading.record)===i);
+    x.record===reading.record&&x.ordinal===reading.ordinal)===i);
   // Pagination identifies one signed data set. Distinct authenticated records
   // cannot be stitched into one transaction by reusing the same page number.
   if(new Set(unique.map(r=>r.page.toString()+':'+r.record)).size!==
       new Set(unique.map(r=>r.page.toString())).size)return 'SIGNED_BOUNDARIES_UNVERIFIED';
-  const start=unique.filter(r=>r.state==='B'),end=unique.filter(r=>r.state==='E');
+  const ordered=unique.sort((x,y)=>x.page<y.page?-1:x.page>y.page?1:x.ordinal-y.ordinal);
+  const pages=[...new Set(ordered.map(r=>r.page))];
+  if(pages.some((page,index)=>index>0&&page!==pages[index-1]!+1n))
+    return 'SIGNED_BOUNDARIES_UNVERIFIED';
+  const start=ordered.filter(r=>r.state==='B'),end=ordered.filter(r=>r.state==='E');
   if(start.length!==1||end.length!==1)return 'SIGNED_BOUNDARIES_UNVERIFIED';
   const [b,e]=[start[0]!,end[0]!];
+  if(ordered[0]!==b||ordered[ordered.length-1]!==e)
+    return 'SIGNED_BOUNDARIES_UNVERIFIED';
   // Signed meter clocks can differ from the station clock and the closing
   // signature may follow the physical stop. Preserve order and bound skew.
   if(b.serial!==e.serial||b.register!==e.register||e.at<b.at||
-      (e.page!==b.page&&e.page!==b.page+1n)||
       (e.page===b.page&&e.record!==b.record)||
       Math.abs(b.at-session.startedAt.getTime())>30_000||
       Math.abs(e.at-session.stoppedAt.getTime())>30_000||
       b.wh!==session.startWh||e.wh!==session.stopWh)
     return 'REGISTER_OR_TRANSACTION_MISMATCH';
-  const inRange=unique.filter(r=>r.page>=b.page&&r.page<=e.page)
-    .sort((x,y)=>x.page<y.page?-1:x.page>y.page?1:0);
-  if(inRange.some((reading,index)=>reading.at<b.at||reading.at>e.at||
+  if(ordered.some((reading,index)=>reading.serial!==b.serial||
+      reading.at<b.at||reading.at>e.at||
+      index>0&&reading.at<ordered[index-1]!.at||
       index>0 &&
-      energyWh(reading.wh).lt(energyWh(inRange[index-1]!.wh))))
+      energyWh(reading.wh).lt(energyWh(ordered[index-1]!.wh))))
     return 'REGISTER_OR_TRANSACTION_MISMATCH';
   return 'TRANSACTION_REGISTER_VERIFIED';
 }

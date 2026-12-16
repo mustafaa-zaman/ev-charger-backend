@@ -542,11 +542,14 @@ export class OcppCommandOutbox {
       responseReceived?.();
       const accepted = result.status === 'Accepted';
       await this.prisma.withPlatformTransaction(async (tx) => {
-        await tx.chargerCommand.updateMany({where:{id:command.id,status:'SENDING'},data:{
-          status:accepted?'ACKNOWLEDGED':'REJECTED',
-          acknowledged_at:new Date(),
-          ...(accepted?{}:{error_code:'CHARGER_REJECTED'}),
-        }});
+        // Pending-start deadlines and status receipt chronology use the DB
+        // clock. An application/DB clock offset must not make an early status
+        // appear to arrive after the charger timeout.
+        await tx.$executeRaw`
+          UPDATE charger_commands SET status=${accepted?'ACKNOWLEDGED':'REJECTED'},
+            acknowledged_at=clock_timestamp(),updated_at=clock_timestamp(),
+            error_code=CASE WHEN ${accepted} THEN error_code ELSE 'CHARGER_REJECTED' END
+          WHERE id=${command.id}::uuid AND status='SENDING'`;
       });
     } catch (error) {
       const neverSent=!gatewayInvoked || error instanceof OcppCommandNotSentError;

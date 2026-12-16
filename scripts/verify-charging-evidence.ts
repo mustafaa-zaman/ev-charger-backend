@@ -295,13 +295,23 @@ try {
     assert.equal(queued.status,'PENDING');
     assert.ok(!JSON.stringify(queued.command_payload).includes(token));
     await assert.rejects(outbox.enqueue({...outboxInput,token:'invalid-token'}));
-    await outbox.dispatch(commandId);
+    const dbBeforeAck=(await owner.query('SELECT clock_timestamp() AS at')).rows[0].at as Date;
+    const RealDate=globalThis.Date;
+    globalThis.Date=new Proxy(RealDate,{
+      construct(target,args){return Reflect.construct(target,args.length?args:[target.now()-350]);},
+      get(target,key,receiver){return key==='now'?()=>target.now()-350:
+        Reflect.get(target,key,receiver);},
+    });
+    try{await outbox.dispatch(commandId);}finally{globalThis.Date=RealDate;}
+    const dbAfterAck=(await owner.query('SELECT clock_timestamp() AS at')).rows[0].at as Date;
     assert.equal(calls.length,1);
     assert.equal(calls[0]?.action,'RemoteStartTransaction');
     assert.deepEqual(calls[0]?.payload,{idTag:token,connectorId:1});
-    const command=(await owner.query('SELECT status FROM charger_commands WHERE id=$1',
+    const command=(await owner.query('SELECT status,acknowledged_at FROM charger_commands WHERE id=$1',
       [commandId])).rows[0];
     assert.equal(command.status,'ACKNOWLEDGED');
+    assert.ok(command.acknowledged_at>=dbBeforeAck && command.acknowledged_at<=dbAfterAck,
+      'ACK must use the database clock shared with status receipt chronology');
     assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
       [commandSession])).rows[0].status,'START_REQUESTED');
     assert.equal((await owner.query(`SELECT count(*)::int AS count FROM outbox_events
@@ -547,7 +557,34 @@ try {
     await owner.query(`UPDATE charging_sessions
       SET updated_at=now()-interval '3 minutes'
       WHERE id=$1`,[neverSent.sessionId]);
+    await owner.query(`UPDATE charger_commands SET acknowledged_at=now()
+      WHERE id=$1`,[neverSent.commandId]);
+    assert.equal(await reconciliation.recoverNeverSent(),0,
+      'a contradictory ACK marker must veto never-sent recovery');
+    assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
+      [neverSent.sessionId])).rows[0].status,'START_REQUESTED');
+    await owner.query(`UPDATE charger_commands SET acknowledged_at=NULL
+      WHERE id=$1`,[neverSent.commandId]);
+    const commandAlert=(await owner.query(`INSERT INTO outbox_events
+      (id,aggregate_type,aggregate_id,event_type,payload,occurred_at)
+      VALUES (gen_random_uuid(),'CHARGING_SESSION',$1,
+        'CHARGING_RECONCILIATION_REQUIRED',
+        '{"reason":"COMMAND_OUTCOME_UNCONFIRMED"}'::jsonb,now()) RETURNING id`,
+      [neverSent.sessionId])).rows[0].id;
+    const meterAlert=(await owner.query(`INSERT INTO outbox_events
+      (id,aggregate_type,aggregate_id,event_type,payload,occurred_at)
+      VALUES (gen_random_uuid(),'CHARGING_SESSION',$1,
+        'CHARGING_RECONCILIATION_REQUIRED',
+        '{"reason":"METER_EVIDENCE_UNCONFIRMED"}'::jsonb,now()+interval '1 millisecond')
+      RETURNING id`,[neverSent.sessionId])).rows[0].id;
     assert.equal(await reconciliation.recoverNeverSent(),1);
+    const alertResolution=(await owner.query(`SELECT payload->>'alertId' AS id
+      FROM outbox_events WHERE aggregate_type='CHARGING_SESSION' AND aggregate_id=$1
+        AND event_type='CHARGING_RECONCILIATION_RESOLVED'`,[neverSent.sessionId]))
+      .rows.map((row:{id:string})=>row.id);
+    assert.ok(alertResolution.includes(commandAlert));
+    assert.ok(!alertResolution.includes(meterAlert),
+      'a recovered start must not resolve an unrelated meter alert');
     assert.equal(await reconciliation.recoverNeverSent(),0);
     const recovered=(await owner.query(`SELECT s.status,t.status AS token_status
       FROM charging_sessions s JOIN charging_tokens t ON t.id=s.charging_token_id

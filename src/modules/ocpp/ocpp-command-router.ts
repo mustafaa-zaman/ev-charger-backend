@@ -62,6 +62,7 @@ interface QueuedCommand {
   resolve(value: Record<string, unknown>): void;
   reject(reason: Error): void;
   beforeSend?: () => Promise<boolean>;
+  canWrite?: () => boolean;
 }
 
 interface ConnectionState {
@@ -95,6 +96,10 @@ export class OcppCommandRouter {
       state.socket.readyState === WebSocket.OPEN;
   }
 
+  readyOn(deviceId:string,version:OcppVersion,socket:WebSocket):boolean{
+    return this.states.get(deviceId)?.socket===socket && this.ready(deviceId,version);
+  }
+
   readyDeviceIds(): string[] {
     return [...this.states].filter(([id,state])=>this.ready(id,state.version))
       .map(([id])=>id);
@@ -126,7 +131,8 @@ export class OcppCommandRouter {
 
   sendCommand(deviceId: string, version: OcppVersion, action: string,
     payload: Record<string, unknown>, timeoutMs = DEFAULT_TIMEOUT_MS,
-    trace?:OcppCommandTrace,beforeSend?:()=>Promise<boolean>): Promise<Record<string, unknown>> {
+    trace?:OcppCommandTrace,beforeSend?:()=>Promise<boolean>,
+    canWrite?:()=>boolean): Promise<Record<string, unknown>> {
     const state = this.states.get(deviceId);
     if (!state || !state.booted || state.version !== version || state.socket.readyState !== WebSocket.OPEN) {
       throw new OcppCommandUnavailableError('Charger is not ready for commands');
@@ -155,7 +161,7 @@ export class OcppCommandRouter {
         reject(new OcppCommandNotSentError('Charger command expired in queue before sending'));
       },timeoutMs);
       timeout.unref();
-      state.queue.push({id:messageId,action,frame,timeoutMs,timeout,resolve,reject,trace,beforeSend});
+      state.queue.push({id:messageId,action,frame,timeoutMs,timeout,resolve,reject,trace,beforeSend,canWrite});
       void this.pump(state);
     });
   }
@@ -195,6 +201,7 @@ export class OcppCommandRouter {
       return;
     }
     if(this.states.get(state.deviceId)!==state || !state.booted ||
+        (job.canWrite && !job.canWrite()) ||
         state.socket.readyState!==WebSocket.OPEN){
       this.logger.warn({message:'OCPP command not dispatched',chargerId:state.deviceId,
         commandId:job.trace?.commandId,sessionId:job.trace?.sessionId,

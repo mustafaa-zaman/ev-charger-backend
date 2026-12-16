@@ -323,4 +323,7 @@ export function assertRemoteStartProfile16(connectorId:number,chargingProfile:un
     if(error instanceof OcppPayloadError)fail('Profile is not valid for an OCPP 1.6 remote start');
     throw error;
   }
+  const validTo=(chargingProfile as {validTo?:unknown}).validTo;
+  if(typeof validTo==='string'&&Date.parse(validTo)<=Date.now())
+    fail('The staged charging profile validity window has expired');
 }

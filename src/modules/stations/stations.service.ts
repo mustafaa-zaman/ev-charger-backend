@@ -7,7 +7,7 @@ import { AuthService } from '../auth/auth.service.js';
 import type { NearbyQueryDto, StationListQueryDto } from './stations.dto.js';
 import { organizationBillingSettings } from '../charging/billing-settings.js';
 import { ChargingTariffSnapshotService } from '../charging/charging-tariff-snapshot.service.js';
-import { currentConnectorStatusEvidence } from '../ocpp/connector-start-eligibility.js';
+import { controllerHardwareReady, currentConnectorStatusEvidence } from '../ocpp/connector-start-eligibility.js';
 
 const stationSummary = { id: true, name: true, city: true, country_code: true,
   latitude: true, longitude: true } as const;
@@ -41,11 +41,7 @@ export class StationsService {
           AND NOT EXISTS (SELECT 1 FROM charging_sessions active_session
             WHERE active_session.evse_id=e.id AND active_session.status IN
               ('PENDING','START_REQUESTED','CHARGING','STOP_REQUESTED'))
-          AND COALESCE((SELECT latest.payload->>'status' FROM charger_events latest
-            WHERE latest.charging_device_id=d.id AND latest.action='ControllerStatus'
-              AND latest.direction='IN'
-            ORDER BY (latest.payload->>'reportedAt')::timestamptz DESC,
-              latest.received_at DESC LIMIT 1),'AVAILABLE')='AVAILABLE'
+          AND (d.protocol_version<>'1.6J' OR ${controllerHardwareReady})
           AND NOT EXISTS (SELECT 1 FROM station_closures sc WHERE sc.station_id=c.station_id
             AND sc.starts_at<=now() AND sc.ends_at>now())`)) : null;
     if(availableIds?.length===0)return paginated([],query.page,query.limit,0);
@@ -137,13 +133,9 @@ export class StationsService {
       if(allowed[0]?.allowed!==true)
         throw new ApiException('STATION_NOT_FOUND','Station not found',404);
       const controllers=devices.length?await tx.$queryRaw<Array<
-        {charging_device_id:string;status:string}>>`
-        SELECT DISTINCT ON (charging_device_id) charging_device_id,
-          payload->>'status' AS status FROM charger_events
-        WHERE charging_device_id IN (${Prisma.join(devices.map(d=>d.id))})
-          AND action='ControllerStatus' AND direction='IN'
-        ORDER BY charging_device_id,(payload->>'reportedAt')::timestamptz DESC,
-          received_at DESC`:[];
+        {charging_device_id:string;ready:boolean}>>`
+        SELECT d.id AS charging_device_id, ${controllerHardwareReady} AS ready
+        FROM charging_devices d WHERE d.id IN (${Prisma.join(devices.map(d=>d.id))})`:[];
       const activeSessions=await tx.chargingSession.findMany({where:{station_id:id,
         status:{in:['PENDING','START_REQUESTED','CHARGING','STOP_REQUESTED']}},
         select:{evse_id:true,status:true}});
@@ -153,7 +145,7 @@ export class StationsService {
           AND ${currentConnectorStatusEvidence}`;
       return {controllers,activeSessions,freshPorts};
     });
-    const controllerStatus=new Map(controllers.map(c=>[c.charging_device_id,c.status]));
+    const controllerStatus=new Map(controllers.map(c=>[c.charging_device_id,c.ready]));
     const busyEvse=new Map(activeSessions.map(s=>[s.evse_id,s.status]));
     const freshPortIds=new Set(freshPorts.map(port=>port.id));
     const now = Date.now();
@@ -168,8 +160,7 @@ export class StationsService {
             maxPowerKw: c.max_power_kw?.toString() ?? null,
             status: busyEvse.get(e.id)==='CHARGING'||busyEvse.get(e.id)==='STOP_REQUESTED'
               ? 'CHARGING' : busyEvse.has(e.id) ? 'UNKNOWN' :
-              connected && controllerStatus.get(d.id)!=='FAULTED' &&
-              controllerStatus.get(d.id)!=='UNAVAILABLE' && freshPortIds.has(c.id)
+              connected && controllerStatus.get(d.id)!==false && freshPortIds.has(c.id)
               ? c.current_status==='AVAILABLE' && e.status!=='AVAILABLE'
                 ? 'UNKNOWN' : c.current_status : 'UNKNOWN' })) })) };
     });

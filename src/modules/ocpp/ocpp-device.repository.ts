@@ -15,6 +15,7 @@ import { connectorHardwareEvidenceSafe, connectorStartEligible, OCPP_STATUS_EPOC
   './connector-start-eligibility.js';
 import { connectionTimeoutMatches } from './pending-start-timeout.js';
 import { completeScheduledControls } from './ocpp-scheduled-control.js';
+import { assertRemoteStartProfile16 } from './ocpp-operator-commands.js';
 
 const ACTIVE_EVIDENCE_GRACE_MS=24*60*60*1000;
 export interface InventoryReportPart {
@@ -309,10 +310,10 @@ export class OcppDeviceRepository {
       };
       if(action==='RemoteStartTransaction'||action==='RequestStartTransaction'){
         if(command.command_type!=='REMOTE_START'||!command.charging_session_id)return false;
-        const stopCapability=await tx.chargerCapability.findFirst({where:{
-          charging_device_id:deviceId,capability_key:'remoteStop',is_supported:true,
-          verified_at:{not:null}},select:{id:true}});
-        if(!stopCapability)return false;
+        const capabilities=await tx.chargerCapability.count({where:{
+          charging_device_id:deviceId,capability_key:{in:['remoteStart','remoteStop']},
+          is_supported:true,verified_at:{not:null}}});
+        if(capabilities!==2)return false;
         const session=await tx.chargingSession.findUnique({
           where:{id:command.charging_session_id},select:{
             user_id:true,organization_id:true,station_id:true,charging_device_id:true,
@@ -336,7 +337,15 @@ export class OcppDeviceRepository {
             evse:{select:{evse_numeric_id:true,status:true}}}});
         const target=command.command_payload as {
           connectorNumber?:unknown;evseNumericId?:unknown;tokenFingerprint?:unknown;
-          connectionTimeoutSeconds?:unknown;connectionTimeoutVerifiedAt?:unknown};
+          connectionTimeoutSeconds?:unknown;connectionTimeoutVerifiedAt?:unknown;
+          chargingProfile?:unknown};
+        let profileValid=true;
+        if(version==='1.6J'&&target.chargingProfile!==undefined){
+          try{
+            if(!port)profileValid=false;
+            else assertRemoteStartProfile16(port.connector_number,target.chargingProfile);
+          }catch{profileValid=false;}
+        }
         const timeoutValid=target.connectionTimeoutSeconds===undefined ||
           connectionTimeoutMatches(device.vendor_configuration,device.last_connected_at,
             target.connectionTimeoutSeconds,target.connectionTimeoutVerifiedAt);
@@ -345,6 +354,7 @@ export class OcppDeviceRepository {
           (!token.valid_from||token.valid_from<=now)&&
           (!token.valid_until||token.valid_until>now)&&
           target.tokenFingerprint===token.token_uid_hash&&
+          profileValid&&
           (!options?.markDispatch||options.wireTokenHash===token.token_uid_hash)&&
           !!authorization&&authorization.status==='AUTHORIZED'&&
           authorization.charging_token_id===session.charging_token_id&&

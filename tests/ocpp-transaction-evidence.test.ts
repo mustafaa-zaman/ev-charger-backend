@@ -229,8 +229,8 @@ test('OCMF verification requires the meter serial and binds the signed register 
   const rounded=meterFrame({MS:'fixture-01'},250,'session-credential',closed,undefined,'250.000000000000000001');
   assert.equal(signedMeterSignatureResults(rounded,deviceId,trust)[0]?.status,'SIGNATURE_VERIFIED');
   assert.equal(signedMeterTransactionBinding(rounded,deviceId,trust,session),'SIGNED_BOUNDARIES_UNVERIFIED');
-  const signedRecord=(page:string,readings:object[])=>{
-    const payload=JSON.stringify({MS:'fixture-01',PG:page,IS:true,ID:'session-credential',RD:readings});
+  const signedRecord=(page:string,readings:object[],identity='session-credential')=>{
+    const payload=JSON.stringify({MS:'fixture-01',PG:page,IS:true,ID:identity,RD:readings});
     const signature=sign('sha256',Buffer.from(payload),privateKey).toString('hex');
     return {encodingMethod:'OCMF',signingMethod:'',publicKey:'',
       signedMeterData:Buffer.from(`OCMF|${payload}|${JSON.stringify({SD:signature})}`).toString('base64')};
@@ -248,5 +248,26 @@ test('OCMF verification requires the meter serial and binds the signed register 
   ])),deviceId,trust,session),'SIGNED_BOUNDARIES_UNVERIFIED');
   assert.equal(signedMeterTransactionBinding(frame(
     signedRecord('T13',[beginning]),signedRecord('T13',[ending]),
+  ),deviceId,trust,session),'SIGNED_BOUNDARIES_UNVERIFIED');
+  const middle={TX:'C',RV:175,RI:'1-b:1.8.0',RU:'Wh',ST:'G',
+    TM:tm('2026-12-10T12:19:00.000Z')};
+  const last={...ending,RI:'1-b:1.8.0',RU:'Wh',ST:'G'};
+  assert.equal(signedMeterTransactionBinding(frame(
+    signedRecord('T1',[beginning]),signedRecord('T2',[middle]),signedRecord('T3',[last]),
+  ),deviceId,trust,session),'TRANSACTION_REGISTER_VERIFIED');
+  assert.equal(signedMeterTransactionBinding(frame(
+    signedRecord('T1',[beginning]),signedRecord('T3',[last]),
+  ),deviceId,trust,session),'SIGNED_BOUNDARIES_UNVERIFIED');
+  assert.equal(signedMeterTransactionBinding(frame(signedRecord('T13',[
+    beginning,{...middle,TX:'X'},ending,
+  ])),deviceId,trust,session),'SIGNED_BOUNDARIES_UNVERIFIED');
+  assert.equal(signedMeterTransactionBinding(frame(signedRecord('T13',[
+    beginning,{...middle,TM:tm('2026-12-10T12:20:00.000Z')},middle,ending,
+  ])),deviceId,trust,session),'REGISTER_OR_TRANSACTION_MISMATCH');
+  assert.equal(signedMeterTransactionBinding(frame(
+    signedRecord('T13',[beginning,ending]),signedRecord('T14',[middle],'different-customer'),
+  ),deviceId,trust,session),'SIGNED_BOUNDARIES_UNVERIFIED');
+  assert.equal(signedMeterTransactionBinding(frame(
+    signedRecord('T13',[beginning,ending]),signedRecord('T14',[middle]),
   ),deviceId,trust,session),'SIGNED_BOUNDARIES_UNVERIFIED');
 });

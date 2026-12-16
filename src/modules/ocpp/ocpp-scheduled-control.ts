@@ -36,9 +36,9 @@ export async function completeScheduledControls(tx:Prisma.TransactionClient,devi
         WHERE ${target}
           AND CASE WHEN job.command_type='OPERATOR_AVAILABILITY'
             THEN (${currentUnavailableConnectorReceipt}>=job.sent_at) IS NOT TRUE
-            ELSE ((CASE WHEN job.command_payload->>'activeImmediateReset'='true'
+            ELSE ((CASE WHEN job.command_payload->>'resetMode'='Immediate'
               THEN ${currentConnectorReceipt} ELSE ${currentAvailableConnectorReceipt} END)>=(SELECT
-                CASE WHEN b.payload->>'reason'=CASE WHEN job.command_payload->>'activeImmediateReset'='true'
+                CASE WHEN b.payload->>'reason'=CASE WHEN job.command_payload->>'resetMode'='Immediate'
               THEN 'RemoteReset' ELSE 'ScheduledReset' END
                 OR d.protocol_version='1.6J' THEN b.received_at END
               FROM charger_events b

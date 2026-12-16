@@ -93,7 +93,7 @@ export class ChargingReconciliationService {
     if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
       throw new RangeError('Recovery batch size must be 1-100');
     }
-    const neverSent = { OR: [
+    const neverSent = { sent_at:null,acknowledged_at:null,completed_at:null,OR: [
       { status:'UNKNOWN',error_code:'EXPIRED_BEFORE_SEND' },
       { status:'REJECTED',error_code:{in:[
         'COMMAND_PRECONDITION_CHANGED','AUTHORIZATION_NO_LONGER_VALID',
@@ -117,13 +117,15 @@ export class ChargingReconciliationService {
           select:{id:true,organization_id:true,status:true,updated_at:true,
             protocol_transaction_id:true,charging_token_id:true,authorization_id:true,
             reservation_id:true,
-            charger_commands:{select:{status:true,error_code:true,command_type:true}},
+            charger_commands:{select:{status:true,error_code:true,command_type:true,
+              sent_at:true,acknowledged_at:true,completed_at:true}},
           }});
         if (!session || session.status !== 'START_REQUESTED' ||
             session.protocol_transaction_id !== null ||
             session.updated_at.getTime() >= Date.now()-120_000) return false;
         const commands=session.charger_commands.filter(c=>c.command_type==='REMOTE_START');
         if (commands.length===0 || commands.some(c=>
+          c.sent_at!==null || c.acknowledged_at!==null || c.completed_at!==null ||
           !((c.status==='UNKNOWN' && c.error_code==='EXPIRED_BEFORE_SEND') ||
             (c.status==='REJECTED' && [
               'COMMAND_PRECONDITION_CHANGED','AUTHORIZATION_NO_LONGER_VALID',
@@ -159,7 +161,8 @@ export class ChargingReconciliationService {
           event_type:'CHARGING_UNSENT_START_RECOVERED',
           payload:{sessionId:id,reason:'REMOTE_START_NEVER_SENT'},occurred_at:now,
         }});
-        await this.resolveSessionAlert(tx,id,'REMOTE_START_NEVER_SENT');
+        await this.resolveSessionAlert(tx,id,'REMOTE_START_NEVER_SENT',
+          'COMMAND_OUTCOME_UNCONFIRMED');
         return true;
       });
       if (changed) recovered++;
@@ -295,7 +298,7 @@ export class ChargingReconciliationService {
           occurred_at:now,
         }});
         await this.resolveSessionAlert(tx,id,command.error_code,
-          provenUnsent?'COMMAND_OUTCOME_UNCONFIRMED':undefined);
+          'COMMAND_OUTCOME_UNCONFIRMED');
         if (expiredBeforeSend) await this.resolveExpiredStopAlerts(tx,[command.id]);
         return true;
       });

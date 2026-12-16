@@ -246,6 +246,16 @@ try{
         reportedAt:new Date()});
     assert.equal((await reservations.slots(stations[0]!,dateKey)).reservable,true);
     assert.equal((await reservations.slots(stations[1]!,dateKey)).reservable,true);
+    for(let i=0;i<2;i++){
+      await owner.query(`UPDATE charger_capabilities SET is_supported=false
+        WHERE charging_device_id=$1 AND capability_key='remoteStop'`,[devices[i]]);
+      assert.equal((await reservations.slots(stations[i]!,dateKey)).reservable,false,
+        'reservations must not advertise a charger that cannot safely stop');
+      await assert.rejects(create(i,user,`missing-stop-capability-${i}-123`),
+        {code:'RESERVATION_SLOT_UNAVAILABLE'});
+      await owner.query(`UPDATE charger_capabilities SET is_supported=true
+        WHERE charging_device_id=$1 AND capability_key='remoteStop'`,[devices[i]]);
+    }
     console.log('PASS reservation availability requires current-connection status and safe controller');
     // Keep an older physical session on another EVSE while the authenticated
     // socket's credential expires. Its recovery connection must admit no new

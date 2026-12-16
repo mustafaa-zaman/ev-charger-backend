@@ -17,7 +17,7 @@ import { OcppCommandNotSentError, OcppRemoteCommandError } from './ocpp-command-
 import type { OcppGatewayService } from './ocpp-gateway.service.js';
 import { OcppPayloadError, OcppSchemaValidator, type OcppVersion } from './schema-validator.js';
 import type { ChargerIdentity } from './ocpp.types.js';
-import { currentAvailableConnectorReceipt } from './connector-start-eligibility.js';
+import { controllerHardwareReady, currentAvailableConnectorReceipt } from './connector-start-eligibility.js';
 import { completeScheduledControls, unsafeScheduledControlSessions } from './ocpp-scheduled-control.js';
 
 const schema=new OcppSchemaValidator();
@@ -32,6 +32,7 @@ const acceptedStates=new Set(['Accepted','RebootRequired','Scheduled','Unlocked'
 type Tx=Prisma.TransactionClient;
 type Prepared={ action:string; encryptedWire:EncryptionEnvelope; fingerprint:string;
   requestId:number; credentialId?:string; oldCredentialId?:string; operatorReconciled?:boolean;
+  resetMode?:string;
   canSchedule?:boolean; controlPort?:number; controlConnector?:number; scheduledControl?:boolean;
   activeImmediateReset?:boolean; observeTransaction?:boolean; firmwareScheduledAt?:string;
   stopRecoverySessionId?:string; stopRecoveryPort?:number|null;
@@ -177,6 +178,7 @@ export class OcppOperatorService {
       }
       const envelope:Omit<Prepared,'encryptedWire'>={action:prepared.action,requestId,fingerprint,
         ...(canSchedule?{canSchedule}:{}),
+        ...(reset?{resetMode:reset.mode}:{}),
         ...(kind==='AVAILABILITY'||kind==='RESET'?{
           controlPort:kind==='AVAILABILITY'?parseOperatorInput('AVAILABILITY',input).port:0}:{}),
       };
@@ -432,9 +434,7 @@ export class OcppOperatorService {
                 AND b.processing_status='PROCESSED' AND b.received_at>=d.last_connected_at
                 AND b.payload->>'connectionEpoch'=${connection.epoch.toString()}
               ORDER BY b.received_at DESC,b.id DESC LIMIT 1) IS TRUE)
-            AND (d.protocol_version<>'1.6J' OR COALESCE((SELECT (e.payload->>'status'='AVAILABLE') IS TRUE
-              FROM charger_events e WHERE e.charging_device_id=d.id AND e.action='ControllerStatus'
-              AND e.direction='IN' ORDER BY (e.payload->>'reportedAt')::timestamptz DESC, e.received_at DESC LIMIT 1),true))
+            AND (d.protocol_version<>'1.6J' OR ${controllerHardwareReady})
         ) AS ready`;
       if(!proof?.ready||this.admission.connection(deviceId)!==connection)throw this.recoveryEvidenceRequired();
       if(kind==='ROTATE'){
@@ -570,7 +570,7 @@ export class OcppOperatorService {
         if(accepted&&!rebootRequired){
           await tx.chargerCredential.updateMany({where:{id:data.oldCredentialId!,
             charging_device_id:deviceId,revoked_at:null},data:{revoked_at:now}});
-        }else if(unsent||conclusiveCallError||!errorCode){
+        }else if(!rebootRequired&&(unsent||conclusiveCallError||!errorCode)){
           await tx.chargerCredential.updateMany({where:{id:data.credentialId,
             charging_device_id:deviceId,revoked_at:null},data:{revoked_at:now}});
         }
@@ -582,6 +582,7 @@ export class OcppOperatorService {
         acknowledged_at:!errorCode||conclusiveCallError?now:undefined,
         command_payload:{action:data.action,fingerprint:data.fingerprint,requestId:data.requestId,
           ...(currentData.operatorReconciled?{operatorReconciled:true}:{}),
+          ...(data.resetMode?{resetMode:data.resetMode}:{}),
           ...(data.diagnosticDestination?{diagnosticDestination:data.diagnosticDestination}:{}),
           ...(data.diagnosticProbe&&currentData.diagnosticProbeEpoch
             ?{diagnosticProbe:data.diagnosticProbe,diagnosticProbeEpoch:currentData.diagnosticProbeEpoch}:{}),
@@ -794,12 +795,21 @@ export class OcppOperatorService {
     }
     if(row.command_type==='OPERATOR_ROTATE'||row.command_type==='OPERATOR_CONFIG_WRITE'){
       if(row.protocol_version==='2.0.1'){
-        const values=reply.setVariableResult as Array<{attributeStatus:string;component:{name:string};variable:{name:string}}>;
-        const expected=(wire.setVariableData as Array<{component:{name:string};variable:{name:string}}>)[0]!;
-        const value=values.length===1&&values[0]?.component.name===expected.component.name&&
-          values[0]?.variable.name===expected.variable.name?values[0]:undefined;
+        type Target={attributeType?:string;component:{name:string;instance?:string;
+          evse?:{id:number;connectorId?:number}};variable:{name:string;instance?:string}};
+        const values=reply.setVariableResult as Array<Target&{attributeStatus:string}>;
+        const expected=(wire.setVariableData as Array<Target>)[0]!;
+        const value=values.length===1&&values[0]&&
+          (values[0].attributeType??'Actual')===(expected.attributeType??'Actual')&&
+          values[0].component.name===expected.component.name&&
+          (values[0].component.instance??null)===(expected.component.instance??null)&&
+          (values[0].component.evse?.id??null)===(expected.component.evse?.id??null)&&
+          (values[0].component.evse?.connectorId??null)===(expected.component.evse?.connectorId??null)&&
+          values[0].variable.name===expected.variable.name&&
+          (values[0].variable.instance??null)===(expected.variable.instance??null)
+          ?values[0]:undefined;
         const status=safeStatus(value?.attributeStatus)??'ResponseMismatch';
-        if(status==='ResponseMismatch'||row.command_type==='OPERATOR_ROTATE'&&status==='RebootRequired')
+        if(status==='ResponseMismatch')
           throw new Error('Uncertain configuration outcome');
         return {status};
       }
@@ -827,6 +837,10 @@ export class OcppOperatorService {
       if(status==='Accepted'&&row.protocol_version==='2.0.1'&&
           (!shape||shape.evseId!==wire.evseId||!shape.scheduleStart))
         return {status:'ResponseMismatch'};
+      if(status==='Accepted'&&row.protocol_version==='1.6J'&&
+          (!shape||!shape.chargingSchedulePeriod?.length||
+            reply.connectorId!==undefined&&reply.connectorId!==wire.connectorId))
+        return {status:'ResponseMismatch',result:{reportedStatus:'Accepted'}};
       const scheduleStart=shape?.scheduleStart??
         (typeof reply.scheduleStart==='string'?reply.scheduleStart:undefined);
       return {status,...(shape?{result:{

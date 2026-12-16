@@ -529,13 +529,14 @@ try {
     assert.equal((await owner.query('SELECT current_status FROM connectors WHERE id=$1',
       [freshConnector.id])).rows[0].current_status,'AVAILABLE');
     if(version==='1.6J'){
+      const controllerAt=stamp(1000);
       assert.equal((await exchange(dynamic,[2,'fresh-preparing-16','StatusNotification',
         status(2,'Preparing',stamp(1000))]))[0],3);
       assert.equal((await owner.query('SELECT status FROM evses WHERE id=$1',
         [freshEvse.id])).rows[0].status,'PREPARING');
       assert.equal((await exchange(dynamic,[2,'fresh-controller-fault-16','StatusNotification',
         {connectorId:0,status:'Faulted',errorCode:'GroundFailure',
-          info:'private-device-diagnostic',timestamp:stamp(1000)}]))[0],3);
+          info:'private-device-diagnostic',timestamp:controllerAt}]))[0],3);
       const controllerAudit=(await owner.query(`SELECT payload::text AS payload
         FROM charger_events WHERE charging_device_id=$1 AND action='ControllerStatus'
           AND message_id='fresh-controller-fault-16'`,[registered.id])).rows[0].payload;
@@ -554,6 +555,11 @@ try {
         return connectorStartEligible(tx,port,version,false,device.last_connected_at);
       });
       assert.equal(await eligible(),false);
+      assert.equal((await exchange(dynamic,[2,'fresh-controller-tied-available-16',
+        'StatusNotification',{connectorId:0,status:'Available',errorCode:'NoError',
+          timestamp:controllerAt}]))[0],3);
+      assert.equal(await eligible(),false,
+        'an equal-time healthy controller frame cannot clear a recorded fault');
       assert.equal((await exchange(dynamic,[2,'fresh-controller-recover-16','StatusNotification',
         {connectorId:0,status:'Available',errorCode:'NoError',timestamp:stamp(2000)}]))[0],3);
       const preparingAt=(await owner.query('SELECT last_status_at FROM connectors WHERE id=$1',
@@ -564,6 +570,19 @@ try {
       assert.equal((await exchange(dynamic,[2,'fresh-stale-controller-16',
         'StatusNotification',{connectorId:0,status:'Faulted',errorCode:'GroundFailure',
           timestamp:'2020-01-01T00:00:00Z'}]))[0],3);
+      assert.equal(await eligible(),true);
+      const reverseAt=stamp(3000);
+      assert.equal((await exchange(dynamic,[2,'fresh-controller-reverse-healthy-16',
+        'StatusNotification',{connectorId:0,status:'Available',errorCode:'NoError',
+          timestamp:reverseAt}]))[0],3);
+      assert.equal((await exchange(dynamic,[2,'fresh-controller-reverse-fault-16',
+        'StatusNotification',{connectorId:0,status:'Faulted',errorCode:'GroundFailure',
+          timestamp:reverseAt}]))[0],3);
+      assert.equal(await eligible(),false,
+        'an equal-time fault must veto a healthy frame regardless of arrival order');
+      assert.equal((await exchange(dynamic,[2,'fresh-controller-reverse-recovered-16',
+        'StatusNotification',{connectorId:0,status:'Available',errorCode:'NoError',
+          timestamp:new Date(Date.parse(reverseAt)+1000).toISOString()}]))[0],3);
       assert.equal(await eligible(),true);
       assert.equal((await owner.query('SELECT status FROM evses WHERE id=$1',
         [freshEvse.id])).rows[0].status,'PREPARING');
@@ -1676,9 +1695,20 @@ try {
     assert.equal((await exchange(dynamic,[2,`dispatch-recover-${version}`,
       'StatusNotification',status(2,'Available',new Date().toISOString())]))[0],3);
     console.log(`PASS ${version} final send vetoes connector fault after command claim`);
-    for(const change of ['suspension','credential-revocation','token-expiry','reservation-cancelled'] as const){
+    for(const change of ['suspension','credential-revocation','token-expiry',
+      'reservation-cancelled','remoteStart-disabled','remoteStop-disabled','profile-expired'] as const){
+      if(change==='profile-expired'&&version!=='1.6J')continue;
       const blocked=await app.get(OcppCustomerStartService).requestStart(customer,{
         connectorId:secondConnector.id,idempotencyKey:`final-${change}-${version.replaceAll('.','')}-${fixture}`});
+      if(change==='profile-expired'){
+        const expiredProfile={chargingProfileId:82,stackLevel:0,
+          chargingProfilePurpose:'TxProfile',chargingProfileKind:'Relative',
+          validTo:new Date(Date.now()-60_000).toISOString(),chargingSchedule:{
+            duration:600,chargingRateUnit:'A',chargingSchedulePeriod:[{startPeriod:0,limit:16}]}};
+        await owner.query(`UPDATE charger_commands SET command_payload=jsonb_set(
+          command_payload,'{chargingProfile}',$2::jsonb) WHERE id=$1`,
+        [blocked.commandId,JSON.stringify(expiredProfile)]);
+      }
       const booking=change==='reservation-cancelled'?randomUUID():null;
       if(booking){
         await owner.query(`INSERT INTO reservations(id,organization_id,user_id,station_id,
@@ -1714,6 +1744,10 @@ try {
             await owner.query(`UPDATE charging_tokens SET valid_from=now()-interval '1 hour',
               valid_until=now()-interval '1 minute' WHERE id=(SELECT charging_token_id FROM
               charging_sessions WHERE id=$1)`,[blocked.sessionId]);
+          else if(change==='remoteStart-disabled'||change==='remoteStop-disabled')
+            await config.capability(adminId,registered.id,{capabilityKey:change==='remoteStart-disabled'?
+              'remoteStart':'remoteStop',isSupported:false});
+          else if(change==='profile-expired')return validate(...args);
           else {
             await owner.query('BEGIN');
             try {
@@ -1742,6 +1776,9 @@ try {
           await owner.query("UPDATE organizations SET status='ACTIVE' WHERE id=$1",[organization]);
         else if(change==='credential-revocation')
           await owner.query("UPDATE charger_credentials SET revoked_at=NULL WHERE id=$1",[credential.id]);
+        else if(change==='remoteStart-disabled'||change==='remoteStop-disabled')
+          await config.capability(adminId,registered.id,{capabilityKey:change==='remoteStart-disabled'?
+            'remoteStart':'remoteStop',isSupported:true});
       }
       await owner.query("UPDATE charging_sessions SET status='FAILED' WHERE id=$1",[blocked.sessionId]);
       if(change==='suspension'||change==='credential-revocation'){
@@ -2151,8 +2188,49 @@ try {
       const emptyInventory=await ops.status(adminId,unit.id,empty.queued.operationId);
       assert.equal(emptyInventory.status,'ACKNOWLEDGED');
       assert.ok(emptyInventory.events.some(e=>(e.data as {status?:string}).status==='NotFound'));
-    }else await assert.rejects(ops.enqueue(adminId,unit.id,'CERT_LIST','unsupported-cert-all',{all:true}),
-      {code:'INVALID_OCPP_OPERATOR_REQUEST'});
+    }else{
+      const rootHash=(hashAlgorithm:'SHA256'|'SHA384'|'SHA512')=>({
+        hashAlgorithm,issuerNameHash:createHash(hashAlgorithm).update('fixture-issuer').digest('hex'),
+        issuerKeyHash:createHash(hashAlgorithm).update('fixture-key').digest('hex'),
+        serialNumber:'10',
+      });
+      for(const [type,key] of [
+        ['ManufacturerRootCertificate','manufacturer'],
+        ['CentralSystemRootCertificate','central-system'],
+      ] as const){
+        const installed=await issue('CERT_INSTALL',{artifactId:`root-${suffix}`,
+          certificateType:type},`oca-16-${key}-install`,{status:'Accepted'});
+        assert.deepEqual(installed.frame.slice(2),['InstallCertificate',{
+          certificateType:type,certificate:fixtureDevice.root}]);
+        assert.equal((await ops.status(adminId,unit.id,installed.queued.operationId)).status,
+          'ACKNOWLEDGED');
+        const listed=await issue('CERT_LIST',{certificateType:type},`oca-16-${key}-list`,{
+          status:'Accepted',certificateHashData:[rootHash('SHA256')]});
+        assert.deepEqual(listed.frame.slice(2),['GetInstalledCertificateIds',{
+          certificateType:type}]);
+        assert.ok((await ops.status(adminId,unit.id,listed.queued.operationId)).events.some(e=>
+          (e.data as {result?:Array<{serialNumber?:string}>}).result?.[0]?.serialNumber==='10'));
+      }
+      for(const algorithm of ['SHA256','SHA384','SHA512'] as const){
+        const key=`oca-16-delete-${algorithm}`;
+        await issue('CERT_INSTALL',{artifactId:`root-${suffix}`,
+          certificateType:'CentralSystemRootCertificate'},`${key}-install`,{status:'Accepted'});
+        const listed=await issue('CERT_LIST',{certificateType:'CentralSystemRootCertificate'},
+          `${key}-list`,{status:'Accepted',certificateHashData:[rootHash(algorithm)]});
+        const hash=(await ops.status(adminId,unit.id,listed.queued.operationId)).events
+          .flatMap(e=>(e.data as {result?:Array<ReturnType<typeof rootHash>>}).result??[])[0];
+        assert.deepEqual(hash,rootHash(algorithm));
+        const deleted=await issue('CERT_DELETE',hash,`${key}-delete`,{status:'Accepted'});
+        assert.deepEqual(deleted.frame.slice(2),['DeleteCertificate',{certificateHashData:hash}]);
+        const empty=await issue('CERT_LIST',{certificateType:'CentralSystemRootCertificate'},
+          `${key}-relist`,{status:'NotFound'});
+        assert.equal((await ops.status(adminId,unit.id,empty.queued.operationId)).status,
+          'ACKNOWLEDGED');
+      }
+      await assert.rejects(ops.enqueue(adminId,unit.id,'CERT_LIST','unsupported-cert-all',{all:true}),
+        {code:'INVALID_OCPP_OPERATOR_REQUEST'});
+      console.log('PASS internal 1.6J certificate install/list/delete SHA256 SHA384 SHA512 fixture cases');
+    }
     const fw=await issue('FIRMWARE',{artifactId:`fw-${suffix}`,retrieveAt:new Date(Date.now()+4000).toISOString()},
       'firmware-fixture',{status:'Accepted'});
     assert.equal(fw.frame[2],version==='1.6J'?'SignedUpdateFirmware':'UpdateFirmware');
@@ -2615,6 +2693,20 @@ try {
       }
       console.log(`PASS ${version} ${selected} scheduled during charging, held through physical stop and confirmed by charger evidence`);
     }
+    if(version==='2.0.1'){
+      const idleImmediate=await issue('RESET',{mode:'Immediate'},'idle-immediate-without-active-override',
+        {status:'Accepted'});
+      assert.equal((await ops.status(adminId,unit.id,idleImmediate.queued.operationId)).completedAt,null);
+      const gone=once(ws,'close');ws.terminate();await gone;
+      ws=await opened(connect(name,protocol,basicPassword(installed)));
+      assert.equal((await exchange(ws,[2,'idle-immediate-boot','BootNotification',{
+        reason:'RemoteReset',chargingStation:{model:'Test',vendorName:'Test',firmwareVersion:'safe-1.0'},
+      }]))[0],3);
+      await available('idle-immediate-available');
+      await available('idle-immediate-spare',2);
+      if(sibling)await portStatus('idle-immediate-sibling','Available',1,2);
+      assert.ok((await ops.status(adminId,unit.id,idleImmediate.queued.operationId)).completedAt);
+    }
     if(version==='1.6J'){
       for(const mode of ['Hard','Soft'] as const){
         const idleReset=await issue('RESET',{mode},`idle-reset-${mode}`,{status:'Accepted'});
@@ -2638,12 +2730,47 @@ try {
       assert.equal(rebootPending.errorCode,'CREDENTIAL_REBOOT_REQUIRED');
       assert.equal((await owner.query(`SELECT revoked_at FROM charger_credentials WHERE id=$1`,
         [currentCredential])).rows[0].revoked_at,null);
+      const stagedId=(await owner.query(`SELECT command_payload->>'credentialId' AS id
+        FROM charger_commands WHERE id=$1`,[rebootRotation.queued.operationId])).rows[0].id;
+      assert.equal((await owner.query(`SELECT revoked_at FROM charger_credentials WHERE id=$1`,
+        [stagedId])).rows[0].revoked_at,null);
+      const replacementPassword=Buffer.from(String(rebootRotation.frame[3].value),'hex');
+      const beforeReconnect=once(ws,'close');ws.terminate();await beforeReconnect;
+      ws=await opened(connect(name,protocol,replacementPassword));
+      assert.equal((await exchange(ws,[2,'reboot-rotation-reconnect','Heartbeat',{}]))[0],3);
+      assert.equal((await ops.status(adminId,unit.id,rebootRotation.queued.operationId)).status,'ACKNOWLEDGED');
+      assert.notEqual((await owner.query(`SELECT revoked_at FROM charger_credentials WHERE id=$1`,
+        [currentCredential])).rows[0].revoked_at,null);
       let reserved=(await owner.query(`SELECT count(*)::int AS n FROM charger_credentials
         WHERE charging_device_id=$1 AND revoked_at IS NULL
           AND (valid_until IS NULL OR valid_until>now())`,[unit.id])).rows[0].n as number;
       while(reserved++<8)await config.provisionCredential(adminId,unit.id,{});
       await assert.rejects(config.provisionCredential(adminId,unit.id,{}),
         {code:'CHARGER_CREDENTIAL_LIMIT'});
+    }
+    if(version==='2.0.1'){
+      const oldCredential=app.get(OcppAdmissionState).connection(unit.id)?.credentialId;
+      assert.ok(oldCredential);
+      const rebootRotation=await issue('ROTATE',{},'rotation-201-reboot-required',
+        {setVariableResult:[{attributeStatus:'RebootRequired',component:{name:'SecurityCtrlr'},
+          variable:{name:'BasicAuthPassword'}}]});
+      const pending=await ops.status(adminId,unit.id,rebootRotation.queued.operationId);
+      assert.equal(pending.status,'UNKNOWN');
+      assert.equal(pending.errorCode,'CREDENTIAL_REBOOT_REQUIRED');
+      const stagedId=(await owner.query(`SELECT command_payload->>'credentialId' AS id
+        FROM charger_commands WHERE id=$1`,[rebootRotation.queued.operationId])).rows[0].id;
+      assert.equal((await owner.query(`SELECT revoked_at FROM charger_credentials WHERE id=$1`,
+        [stagedId])).rows[0].revoked_at,null);
+      assert.equal((await owner.query(`SELECT revoked_at FROM charger_credentials WHERE id=$1`,
+        [oldCredential])).rows[0].revoked_at,null);
+      const newPassword=(rebootRotation.frame[3].setVariableData as Array<{
+        attributeValue:string}>)[0]!.attributeValue;
+      const gone=once(ws,'close');ws.terminate();await gone;
+      ws=await opened(connect(name,protocol,newPassword));
+      assert.equal((await exchange(ws,[2,'rotation-201-reboot-reconnect','Heartbeat',{}]))[0],3);
+      assert.equal((await ops.status(adminId,unit.id,rebootRotation.queued.operationId)).status,
+        'ACKNOWLEDGED');
+      await rejected(connect(name,protocol,basicPassword(installed)),401);
     }
     ws.terminate();
     process.env.OCPP_COMMAND_WORKER_ENABLED='false';
