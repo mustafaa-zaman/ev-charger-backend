@@ -38,7 +38,8 @@ const requestSchemas={
   FIRMWARE:z.strictObject({artifactId:id,retrieveAt:date,installAt:date.optional()}).refine(x=>
     !x.installAt||Date.parse(x.installAt)>Date.parse(x.retrieveAt)),
   CERT_INSTALL:z.strictObject({artifactId:id,certificateType:certType}),
-  CERT_LIST:z.strictObject({certificateType:certType}),
+  CERT_LIST:z.union([z.strictObject({certificateType:z.union([certType,
+    z.enum(['MORootCertificate','V2GCertificateChain'])])}),z.strictObject({all:z.literal(true)})]),
   CERT_DELETE:hash,
   CERT_SIGNED:z.strictObject({requestId:z.uuid(),artifactId:id}),
   LOG:z.strictObject({destinationId:id,logType:z.enum(['DiagnosticsLog','SecurityLog']),
@@ -49,10 +50,13 @@ const requestSchemas={
   CONFIG_WRITE:z.strictObject({key:stationVariable,value:z.number().int().min(1).max(86400)}),
   AVAILABILITY:z.strictObject({port:index,connectorId:index.min(1).optional(),state:z.enum(['Operative','Inoperative'])})
     .refine(b=>b.connectorId===undefined||b.port>0,'Connector scope requires an EVSE'),
-  RESET:z.strictObject({mode:z.enum(['Soft','Hard','Immediate','OnIdle'])}),
+  RESET:z.strictObject({mode:z.enum(['Soft','Hard','Immediate','OnIdle']),confirmActiveReset:z.literal(true).optional()})
+    .refine(b=>!b.confirmActiveReset||b.mode==='Immediate','Active reset confirmation requires Immediate'),
   UNLOCK:z.strictObject({connectorId:index.min(1),evseId:index.min(1).optional()}),
   TRIGGER:z.strictObject({message:z.enum(['BootNotification','Heartbeat','StatusNotification','MeterValues',
-    'FirmwareStatusNotification','LogStatusNotification','SignChargePointCertificate']),port:index.optional()}),
+    'FirmwareStatusNotification','LogStatusNotification','SignChargePointCertificate',
+    'SignChargingStationCertificate','TransactionEvent']),port:index.optional(),connectorId:index.min(1).optional()})
+    .refine(b=>b.connectorId===undefined||!!b.port,'Connector scope requires an EVSE'),
   CLEAR_CACHE:z.strictObject({}),
   PROFILE_SET:profile,
   PROFILE_TX:z.strictObject({sessionId:z.uuid(),profile}),
@@ -151,7 +155,12 @@ export function operatorRequest(kind:OperatorKind, version:OcppVersion, deviceId
     }
     case 'CERT_INSTALL':
     case 'CERT_LIST':{
-      const b=parseOperatorInput(kind,input), t=b.certificateType;
+      const b=parseOperatorInput(kind,input);
+      if(!('certificateType' in b)){
+        if(legacy)fail('OCPP 1.6J certificate inventory requires a certificate type');
+        return build('GetInstalledCertificateIds',{});
+      }
+      const t=b.certificateType;
       const certificateType=legacy?(t==='CSMSRootCertificate'?'CentralSystemRootCertificate':t)
         :(t==='CentralSystemRootCertificate'?'CSMSRootCertificate':t);
       if(kind==='CERT_LIST')return build('GetInstalledCertificateIds',
@@ -191,8 +200,12 @@ export function operatorRequest(kind:OperatorKind, version:OcppVersion, deviceId
     }
     case 'TRIGGER':{
       const b=parseOperatorInput(kind,input);
+      if(legacy&&(b.connectorId!==undefined||['SignChargingStationCertificate','TransactionEvent'].includes(b.message)))
+        fail('The requested trigger or scope requires OCPP 2.0.1');
+      const requestedMessage=!legacy&&b.message==='SignChargePointCertificate'?'SignChargingStationCertificate':b.message;
       return build(legacy&&['SignChargePointCertificate','LogStatusNotification'].includes(b.message)?'ExtendedTriggerMessage':'TriggerMessage',
-        {requestedMessage:b.message,...(b.port?legacy?{connectorId:b.port}:{evse:{id:b.port}}:{})});
+        {requestedMessage,...(b.port?legacy?{connectorId:b.port}:
+          {evse:{id:b.port,...(b.connectorId?{connectorId:b.connectorId}:{})}}:{})});
     }
     case 'CLEAR_CACHE':parseOperatorInput(kind,input);return build('ClearCache',{});
     case 'PROFILE_SET':

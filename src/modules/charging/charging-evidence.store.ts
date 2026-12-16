@@ -5,6 +5,7 @@ import type { ChargerEvidence } from './contract.js';
 import { decideChargingTransition, type LifecycleInput, type ChargingStatus } from './lifecycle.js';
 import { projectedEvseStatus } from '../ocpp/evse-status-projection.js';
 import { fenceOcppEvidence, lockDeviceLifecycle } from '../ocpp/device-lifecycle-lock.js';
+import { completeScheduledControls } from '../ocpp/ocpp-scheduled-control.js';
 import type { VerifiedTelemetrySample } from '../ocpp/transaction-evidence.js';
 
 export class UnmatchedChargingEvidenceError extends Error {}
@@ -205,6 +206,8 @@ export class ChargingEvidenceStore {
           occurred_at:new Date(),
         }});
       }
+      if(evidence.type==='TRANSACTION_ENDED'&&evidence.connectionEpoch!==undefined)
+        await completeScheduledControls(tx,evidence.port.deviceId);
       await tx.chargingSessionEvent.create({ data: {
         charging_session_id: session.id, organization_id: session.organization_id,
         event_type: evidence.type, previous_status: session.status,

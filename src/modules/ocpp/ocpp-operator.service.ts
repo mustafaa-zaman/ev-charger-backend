@@ -32,7 +32,8 @@ const acceptedStates=new Set(['Accepted','RebootRequired','Scheduled','Unlocked'
 type Tx=Prisma.TransactionClient;
 type Prepared={ action:string; encryptedWire:EncryptionEnvelope; fingerprint:string;
   requestId:number; credentialId?:string; oldCredentialId?:string; operatorReconciled?:boolean;
-  canSchedule?:boolean; controlPort?:number; controlConnector?:number; scheduledControl?:boolean; firmwareScheduledAt?:string };
+  canSchedule?:boolean; controlPort?:number; controlConnector?:number; scheduledControl?:boolean;
+  activeImmediateReset?:boolean; observeTransaction?:boolean; firmwareScheduledAt?:string };
 type Result={status:string;result?:Prisma.InputJsonValue};
 type OperatorRow=Prisma.ChargerCommandGetPayload<object>;
 const observation=z.strictObject({observedAt:z.iso.datetime({offset:true}),
@@ -97,9 +98,15 @@ export class OcppOperatorService {
           d.station.organization.status!=='ACTIVE'||!['1.6J','2.0.1'].includes(d.protocol_version))
         throw new ApiException('OCPP_CHARGER_NOT_READY','Commissioned profile-2 charger required',409);
       const version=d.protocol_version as OcppVersion;
-      const canSchedule=kind==='RESET'&&version==='2.0.1'&&parseOperatorInput(kind,input).mode==='OnIdle'
+      const reset=kind==='RESET'?parseOperatorInput(kind,input):undefined;
+      const activeImmediateReset=reset?.confirmActiveReset===true;
+      if(activeImmediateReset&&(version!=='2.0.1'||!await this.immediateResetSupported(tx,deviceId)))
+        throw new ApiException('OCPP_RESET_CAPABILITY_REQUIRED','Active Immediate Reset requires a verified charger capability',409);
+      const canSchedule=reset&&version==='2.0.1'&&(reset.mode==='OnIdle'||activeImmediateReset)
         ||kind==='AVAILABILITY'&&parseOperatorInput(kind,input).state==='Inoperative';
-      if(kind!=='PROFILE_TX')await this.assertIdle(tx,deviceId,canSchedule);
+      const observeTransaction=kind==='TRIGGER'&&version==='2.0.1'&&
+        parseOperatorInput(kind,input).message==='TransactionEvent';
+      if(kind!=='PROFILE_TX')await this.assertIdle(tx,deviceId,canSchedule||observeTransaction);
       const [earlier]=await tx.$queryRaw<Array<{busy:boolean}>>`
         SELECT EXISTS (SELECT 1 FROM charger_commands c
           WHERE c.charging_device_id=${deviceId}::uuid AND left(c.command_type,9)='OPERATOR_'
@@ -123,6 +130,8 @@ export class OcppOperatorService {
       }
       const envelope:Omit<Prepared,'encryptedWire'>={action:prepared.action,requestId,fingerprint,
         ...(canSchedule?{canSchedule,controlPort:kind==='AVAILABILITY'?parseOperatorInput(kind,input).port:0}:{})};
+      if(activeImmediateReset)envelope.activeImmediateReset=true;
+      if(observeTransaction)envelope.observeTransaction=true;
       if(kind==='AVAILABILITY'){
         const port=parseOperatorInput(kind,input);
         if(port.connectorId!==undefined)envelope.controlConnector=port.connectorId;
@@ -272,7 +281,8 @@ export class OcppOperatorService {
     wire:Record<string,unknown>) {
     const evse=wire.evse as {id?:number;connectorId?:number}|undefined;
     const connector=wire.connectorId??evse?.connectorId, evseId=wire.evseId??evse?.id;
-    if(typeof connector==='number' && connector>0 && (version==='1.6J'||kind==='UNLOCK'||kind==='AVAILABILITY')){
+    if(typeof connector==='number' && connector>0 &&
+      (version==='1.6J'||kind==='UNLOCK'||kind==='AVAILABILITY'||kind==='TRIGGER')){
       if(!await tx.connector.findFirst({where:{charging_device_id:deviceId,connector_number:connector,
         ...(version==='2.0.1'?{evse:{evse_numeric_id:Number(evseId)}}:{})},select:{id:true}}))
         throw new ApiException('OCPP_PORT_NOT_FOUND','Configured connector required',404);
@@ -425,7 +435,8 @@ export class OcppOperatorService {
       const terminalReport=longRunning.has(row.command_type)&&current?.status==='ACKNOWLEDGED'&&
         current.completed_at!==null&&current.acknowledged_at===null;
       if(!current||(current.status!=='SENDING'&&!terminalReport))return;
-      const accepted=acceptedStates.has(result.status);
+      const accepted=acceptedStates.has(result.status)||
+        (row.command_type==='OPERATOR_CERT_LIST'&&result.status==='NotFound');
       const unsent=!current.sent_at||errorCode==='OPERATOR_NOT_SENT';
       const status=terminalReport?'ACKNOWLEDGED':errorCode?(unsent?'REJECTED':'UNKNOWN'):
         accepted?'ACKNOWLEDGED':'REJECTED';
@@ -449,12 +460,13 @@ export class OcppOperatorService {
           ...(currentData.operatorReconciled?{operatorReconciled:true}:{}),
           ...(data.firmwareScheduledAt?{firmwareScheduledAt:data.firmwareScheduledAt}:{}),
           ...(scheduled?{scheduledControl:true,controlPort:currentData.controlPort!,
+            ...(currentData.activeImmediateReset?{activeImmediateReset:true}:{}),
             ...(currentData.controlConnector!==undefined?{controlConnector:currentData.controlConnector}:{})}:{}),
           ...(data.credentialId?{credentialId:data.credentialId,oldCredentialId:data.oldCredentialId!}:{})},
         completed_at:current.completed_at??(!errorCode&&(!accepted||(!longRunning.has(row.command_type)&&!scheduled))?now:undefined)}});
       await this.event(tx,row,'OperatorCommandResult',{status:result.status,
         ...(result.result!==undefined?{result:result.result}:{})});
-      if(status==='UNKNOWN'&&['OPERATOR_ROTATE','OPERATOR_FIRMWARE'].includes(row.command_type))
+      if(status==='UNKNOWN'&&(scheduled||['OPERATOR_ROTATE','OPERATOR_FIRMWARE'].includes(row.command_type)))
         await tx.outboxEvent.create({data:{aggregate_type:'CHARGER_COMMAND',aggregate_id:row.id,
           event_type:'OCPP_COMMAND_RECONCILIATION_REQUIRED',payload:{commandId:row.id,reason:result.status},
           occurred_at:now}});
@@ -470,12 +482,17 @@ export class OcppOperatorService {
       await lockDeviceLifecycle(tx,d);
       await fenceOcppEvidence(tx,d,epoch);
       const data=row.command_payload as Prepared;
+      if(data.activeImmediateReset&&(wire.type!=='Immediate'||row.protocol_version!=='2.0.1'||
+        !await this.immediateResetSupported(tx,d)))
+        return false;
       if(row.command_type==='OPERATOR_PROFILE_TX'){
         const target=await this.profileTransaction(tx,d,row.charging_session_id!,Number(wire.connectorId));
         if(target!==(wire.csChargingProfiles as {transactionId?:number}).transactionId)return false;
-      }else await this.assertIdle(tx,d,data.canSchedule);
+      }else await this.assertIdle(tx,d,data.canSchedule||data.observeTransaction);
       if(row.command_type==='OPERATOR_AVAILABILITY')
         await this.validatePort(tx,d,row.protocol_version as OcppVersion,'AVAILABILITY',wire);
+      if(row.command_type==='OPERATOR_TRIGGER')
+        await this.validatePort(tx,d,row.protocol_version as OcppVersion,'TRIGGER',wire);
       if(data.oldCredentialId&&data.oldCredentialId!==credentialId)return false;
       const schedule=data.canSchedule&&await tx.chargingSession.findFirst({where:{
         charging_device_id:d,status:'CHARGING'},select:{id:true}});
@@ -501,6 +518,11 @@ export class OcppOperatorService {
       }
       return true;
     });
+  }
+
+  private async immediateResetSupported(tx:Tx,deviceId:string){
+    return !!await tx.chargerCapability.findFirst({where:{charging_device_id:deviceId,
+      capability_key:'immediateReset',is_supported:true,verified_at:{not:null}},select:{id:true}});
   }
 
   async confirmRotation(identity:ChargerIdentity,credentialId:string,epoch:bigint){

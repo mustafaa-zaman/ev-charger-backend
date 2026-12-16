@@ -302,6 +302,7 @@ export class OcppCommandOutbox {
                 OR (c.command_type<>'OPERATOR_PROFILE_TX' AND
                   CASE WHEN c.command_type IN ('OPERATOR_RESET','OPERATOR_AVAILABILITY')
                       AND c.command_payload->>'canSchedule'='true'
+                    OR c.command_type='OPERATOR_TRIGGER' AND c.command_payload->>'observeTransaction'='true'
                     THEN NOT ${unsafeScheduledControlSessions(Prisma.sql`d.id`)}
                     ELSE NOT EXISTS (SELECT 1 FROM charging_sessions active
                       WHERE active.charging_device_id=d.id AND active.status IN ('PENDING','START_REQUESTED','CHARGING','STOP_REQUESTED'))
