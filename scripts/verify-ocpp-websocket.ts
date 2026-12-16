@@ -21,8 +21,19 @@ ownerUrl.pathname = appUrl.pathname = `/${process.env.DB_VERIFY_DATABASE}`;
 const owner = new pg.Client({ connectionString: ownerUrl.toString() });
 await owner.connect();
 async function fixtureReceiptTime():Promise<Date>{
-  return (await owner.query<{received_at:Date}>('SELECT clock_timestamp() AS received_at'))
+  const observed=(await owner.query<{received_at:Date}>('SELECT clock_timestamp() AS received_at'))
     .rows[0]!.received_at;
+  // The local Docker PostgreSQL clock can briefly move behind a just-read
+  // receipt during parallel CI work. Keep the synthetic observation in the
+  // past before testing the production future-evidence guard.
+  for(let attempt=0;attempt<50;attempt++){
+    const row=(await owner.query<{ready:boolean}>(
+      "SELECT clock_timestamp()>=$1::timestamptz+interval '250 milliseconds' AS ready",
+      [observed])).rows[0];
+    if(row?.ready)return observed;
+    await new Promise(resolve=>setTimeout(resolve,25));
+  }
+  throw new Error('Disposable PostgreSQL clock did not advance past observation');
 }
 await owner.query('GRANT USAGE ON SCHEMA public TO ev_charger_app');
 await owner.query('GRANT SELECT,INSERT,UPDATE,DELETE ON ALL TABLES IN SCHEMA public TO ev_charger_app');
@@ -435,6 +446,36 @@ try {
       assert.deepEqual(snapshot.fullInventory?.parts.map(part=>part.sequence),[0,1]);
       assert.equal(JSON.stringify(snapshot.fullInventory).includes('fixture-sensitive-inventory-value'),false);
       await config.capability(adminId,registered.id,{capabilityKey:'fullInventoryOnBoot',isSupported:false});
+      let removedReservationId='';
+      for(const [number,reported,expected] of [[700101,'Removed','CANCELLED'],
+        [700102,'Expired','EXPIRED']] as const){
+        const reservationId=randomUUID();
+        if(reported==='Removed')removedReservationId=reservationId;
+        await owner.query(`INSERT INTO reservations(id,organization_id,user_id,station_id,
+          charging_device_id,evse_id,connector_id,reservation_code,status,
+          starts_at,ends_at,policy_snapshot,reservation_fee,currency)
+          VALUES($1,$2,$3,$4,$5,$6,$7,$8,'CONFIRMED',now()+interval '1 hour',
+            now()+interval '90 minutes',$9::jsonb,0,'INR')`,
+        [reservationId,organization,customer,station,registered.id,freshEvse.id,
+          freshConnector.id,`status-${number}-${fixture}`,JSON.stringify({ocppReservationId:number})]);
+        const message=`reservation-${reported.toLowerCase()}-${fixture}`;
+        assert.deepEqual(await exchange(dynamic,[2,message,'ReservationStatusUpdate',
+          {reservationId:number,reservationUpdateStatus:reported}]),[3,message,{}]);
+        assert.equal((await owner.query('SELECT status FROM reservations WHERE id=$1',
+          [reservationId])).rows[0].status,expected);
+      }
+      assert.deepEqual(await exchange(dynamic,[2,`reservation-unmatched-${fixture}`,
+        'ReservationStatusUpdate',{reservationId:700999,reservationUpdateStatus:'Removed'}]),
+      [3,`reservation-unmatched-${fixture}`,{}]);
+      assert.deepEqual(await exchange(dynamic,[2,`reservation-replay-${fixture}`,
+        'ReservationStatusUpdate',{reservationId:700101,reservationUpdateStatus:'Removed'}]),
+      [3,`reservation-replay-${fixture}`,{}]);
+      assert.equal((await owner.query(`SELECT count(*)::int AS n FROM reservation_events
+        WHERE reservation_id=$1 AND event_type='CHARGER_RESERVATION_REMOVED'`,
+      [removedReservationId])).rows[0].n,1);
+      assert.equal((await owner.query(`SELECT processing_status FROM charger_events
+        WHERE charging_device_id=$1 AND message_id=$2`,
+      [registered.id,`reservation-unmatched-${fixture}`])).rows[0].processing_status,'REJECTED');
     }
     const idleDisconnect=once(dynamic,'close');
     dynamic.terminate();
@@ -491,6 +532,29 @@ try {
       [freshEvse.id])).rows[0].status,'FAULTED');
     assert.equal((await exchange(dynamic,[2,`fresh-fault-recovered-${version}`,'StatusNotification',
       status(1,'Available',stamp(1))]))[0],3);
+    const adminReads=app.get(AdminReadService);
+    assert.equal((await adminReads.chargerStatus(adminId,registered.id)).evses[0]?.connectors
+      .find(port=>port.id===freshConnector.id)?.status,'AVAILABLE');
+    const staleAdminClose=once(dynamic,'close');
+    dynamic.terminate();
+    await staleAdminClose;
+    dynamic=await opened(connect(identity,protocol,registered.password));
+    assert.equal((await exchange(dynamic,[2,`admin-epoch-heart-${version}`,'Heartbeat',{}]))[0],3);
+    assert.equal((await adminReads.chargerStatus(adminId,registered.id)).evses[0]?.connectors
+      .find(port=>port.id===freshConnector.id)?.status,'UNKNOWN');
+    await new Promise(resolve=>setTimeout(resolve,5));
+    const currentAdminAt=new Date().toISOString();
+    assert.equal((await exchange(dynamic,[2,`admin-epoch-available-${version}`,'StatusNotification',
+      status(1,'Available',currentAdminAt)]))[0],3);
+    const olderReportAt=new Date(Date.now()-6*60_000);
+    await owner.query('UPDATE connectors SET last_status_at=$2 WHERE id=$1',
+      [freshConnector.id,olderReportAt]);
+    const olderHistory=await owner.query(`UPDATE connector_status_history SET recorded_at=$2
+      WHERE connector_id=$1 AND recorded_at=$3`,
+    [freshConnector.id,olderReportAt,currentAdminAt]);
+    assert.equal(olderHistory.rowCount,1);
+    assert.equal((await adminReads.chargerStatus(adminId,registered.id)).evses[0]?.connectors
+      .find(port=>port.id===freshConnector.id)?.status,'AVAILABLE');
     // Advance only evidence timestamps in the disposable database: a charger
     // can remain idle without another event-driven StatusNotification.
     await config.capability(adminId,registered.id,{capabilityKey:'triggerMessage',
@@ -2752,8 +2816,8 @@ try {
       const oldCredential=app.get(OcppAdmissionState).connection(unit.id)?.credentialId;
       assert.ok(oldCredential);
       const rebootRotation=await issue('ROTATE',{},'rotation-201-reboot-required',
-        {setVariableResult:[{attributeStatus:'RebootRequired',component:{name:'SecurityCtrlr'},
-          variable:{name:'BasicAuthPassword'}}]});
+        {setVariableResult:[{attributeStatus:'RebootRequired',component:{name:'securityctrlr'},
+          variable:{name:'basicauthpassword'}}]});
       const pending=await ops.status(adminId,unit.id,rebootRotation.queued.operationId);
       assert.equal(pending.status,'UNKNOWN');
       assert.equal(pending.errorCode,'CREDENTIAL_REBOOT_REQUIRED');

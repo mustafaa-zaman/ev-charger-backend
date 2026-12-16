@@ -1,12 +1,13 @@
 import { Injectable } from '@nestjs/common';
 import { ApiException } from '../../common/api-exception.js';
 import { paginated } from '../../common/api-response.js';
-import type { Prisma } from '../../generated/prisma/client.js';
+import { Prisma } from '../../generated/prisma/client.js';
 import { PrismaService } from '../../database/prisma.service.js';
 import type { AdminListQueryDto } from './admin.dto.js';
 import { organizationBillingSettings } from '../charging/billing-settings.js';
 import { effectiveReservationPolicy } from '../reservations/reservations.service.js';
 import { countOpenOcppCommands, countOpenReconciliationAlerts } from '../ocpp/ocpp-operations.service.js';
+import { currentConnectorStatusEvidence } from '../ocpp/connector-start-eligibility.js';
 
 type Tx = Prisma.TransactionClient;
 type InventoryStatus = { requestId: number; requestedAt: string; completedAt: string|null;
@@ -364,6 +365,11 @@ export class AdminReadService {
             current_status: true, last_status_at: true } } } },
       } }), 'CHARGER_NOT_FOUND');
       const fresh = deviceStatus(r) === 'CONNECTED';
+      const evidence=fresh?await tx.$queryRaw<Array<{id:string;is_current:boolean}>>`
+        SELECT c.id,${currentConnectorStatusEvidence} AS is_current
+        FROM connectors c JOIN charging_devices d ON d.id=c.charging_device_id
+        WHERE d.id=${id}::uuid`:[];
+      const currentPorts=new Set(evidence.filter(port=>port.is_current).map(port=>port.id));
       const [inventory] = await tx.$queryRaw<Array<{ inventory: InventoryStatus }>>`
         WITH latest AS MATERIALIZED (
           SELECT id,payload,received_at,processing_status,processed_at,error
@@ -390,7 +396,7 @@ export class AdminReadService {
         ...(inventory ? { fullInventory: inventory.inventory } : {}),
         evses: r.evses.map((e) => ({ id: e.id, evseNumericId: e.evse_numeric_id,
           connectors: e.connectors.map((c) => ({ id: c.id, connectorNumber: c.connector_number,
-            status: fresh && c.last_status_at && Date.now() - c.last_status_at.getTime() <= 5 * 60_000
+            status: fresh && currentPorts.has(c.id)
               ? c.current_status : 'UNKNOWN', lastStatusAt: c.last_status_at })) })) };
     });
   }

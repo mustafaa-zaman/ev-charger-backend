@@ -8,7 +8,7 @@ import { InvalidStatusEvidenceError } from './status-evidence.js';
 import { bindSignedMeterAudit, canonicalOcppFingerprint, sanitizedOcppAudit } from './ocpp-audit.js';
 import { hasSignedMeterEnvelopes } from './ocmf-signature.js';
 import { MAX_ACTIVE_CHARGER_CREDENTIALS } from './charger-password.js';
-import { fenceOcppEvidence, lockDeviceLifecycle } from './device-lifecycle-lock.js';
+import { fenceOcppEvidence, lockDeviceLifecycle, StaleOcppConnectionError } from './device-lifecycle-lock.js';
 import { diagnosticCode, diagnosticId } from './ocpp-diagnostics.js';
 import { projectedEvseStatus } from './evse-status-projection.js';
 import { connectorHardwareEvidenceSafe, connectorStartEligible, OCPP_STATUS_EPOCH_PREFIX } from
@@ -16,6 +16,7 @@ import { connectorHardwareEvidenceSafe, connectorStartEligible, OCPP_STATUS_EPOC
 import { connectionTimeoutMatches } from './pending-start-timeout.js';
 import { completeScheduledControls } from './ocpp-scheduled-control.js';
 import { assertRemoteStartProfile16 } from './ocpp-operator-commands.js';
+import { OcppPayloadError } from './schema-validator.js';
 
 const ACTIVE_EVIDENCE_GRACE_MS=24*60*60*1000;
 export interface InventoryReportPart {
@@ -60,6 +61,85 @@ const SECURITY_EVENT_TYPES = new Set([
 @Injectable()
 export class OcppDeviceRepository {
   constructor(private readonly prisma: PrismaService) {}
+
+  /** A station's authenticated reservation removal is physical evidence, not
+   * authority to decide a customer credit. Keep issued finance records intact. */
+  async recordReservationStatus(identity:ChargerIdentity,messageId:string,
+    report:{reservationId:number;reservationUpdateStatus:'Expired'|'Removed'}):Promise<void>{
+    if(identity.connectionEpoch===undefined)
+      throw new StaleOcppConnectionError('Charger connection epoch is missing');
+    await this.prisma.withPlatformTransaction(async tx=>{
+      await lockDeviceLifecycle(tx,identity.id);
+      await fenceOcppEvidence(tx,identity.id,identity.connectionEpoch);
+      const prior=await tx.chargerEvent.findFirst({where:{charging_device_id:identity.id,
+        action:'ReservationStatusUpdate',message_id:messageId,direction:'IN'},
+      select:{payload:true}});
+      if(prior){
+        const previous=prior.payload as {reservationId?:number;reservationUpdateStatus?:string};
+        if(previous.reservationId!==report.reservationId||
+            previous.reservationUpdateStatus!==report.reservationUpdateStatus)
+          throw new OcppPayloadError('Reservation message ID reused with different content');
+        return;
+      }
+      const matches=await tx.reservation.findMany({where:{organization_id:identity.organizationId,
+        charging_device_id:identity.id,
+        policy_snapshot:{path:['ocppReservationId'],equals:report.reservationId}},
+      select:{id:true},take:2});
+      const now=new Date();
+      let result='UNMATCHED';
+      if(matches.length===1){
+        const reservationId=matches[0]!.id;
+        await tx.$queryRaw`SELECT id FROM reservations WHERE id=${reservationId}::uuid FOR UPDATE`;
+        const booking=await tx.reservation.findUnique({where:{id:reservationId},select:{
+          status:true,policy_snapshot:true,organization_id:true,user_id:true}});
+        if(booking){
+          const eventType=report.reservationUpdateStatus==='Removed'?
+            'CHARGER_RESERVATION_REMOVED':'CHARGER_RESERVATION_EXPIRED';
+          const recorded=await tx.reservationEvent.findFirst({where:{reservation_id:reservationId,
+            event_type:eventType},select:{id:true}});
+          let hadActive=false;
+          if(!recorded){
+            const active=await tx.chargingSession.findFirst({where:{reservation_id:reservationId,
+              status:{in:['PENDING','START_REQUESTED','CHARGING','STOP_REQUESTED','COMPLETED']}},
+            select:{id:true}});
+            hadActive=!!active;
+            const settled=booking.status==='CONFIRMED'&&!active;
+            const next=settled?(report.reservationUpdateStatus==='Removed'?'CANCELLED':'EXPIRED'):
+              booking.status;
+            if(settled){
+              await tx.reservation.update({where:{id:reservationId},data:{status:next,
+                ...(next==='CANCELLED'?{cancelled_at:now,cancellation_reason:'CHARGER_REMOVED'}:{})}});
+              const tokenId=(booking.policy_snapshot as {chargingTokenId?:string}).chargingTokenId;
+              if(tokenId)await tx.chargingToken.updateMany({where:{id:tokenId,status:'ACTIVE'},
+                data:{status:'REVOKED'}});
+            }
+            await tx.reservationEvent.create({data:{reservation_id:reservationId,
+              event_type:eventType,previous_status:booking.status,new_status:next,
+              event_data:{ocppReservationId:report.reservationId,
+                ...(active?{sessionId:active.id,requiresReconciliation:true}:{})},occurred_at:now}});
+            const invoice=await tx.invoice.findFirst({where:{reservation_id:reservationId,
+              status:{in:['ISSUED','PARTIALLY_PAID']}},select:{id:true}});
+            if(active||invoice||booking.status==='PENDING'||booking.status==='NO_SHOW')
+              await tx.outboxEvent.create({data:{aggregate_type:'RESERVATION',
+              aggregate_id:reservationId,event_type:'RESERVATION_RECONCILIATION_REQUIRED',
+              payload:{reservationId,reason:active?'PHYSICAL_SESSION_UNRESOLVED':
+                booking.status==='PENDING'?'RESERVE_COMMAND_UNRESOLVED':
+                  'CHARGER_REMOVAL_FINANCE_REVIEW'},occurred_at:now}});
+          }
+          result=recorded?'REPLAY':hadActive?'PHYSICAL_SESSION_UNRESOLVED':'MATCHED';
+        }
+      }else if(matches.length>1)result='AMBIGUOUS';
+      await tx.chargerEvent.create({data:{organization_id:identity.organizationId,
+        charging_device_id:identity.id,protocol_version:identity.version,
+        action:'ReservationStatusUpdate',direction:'IN',message_id:messageId,
+        payload:{reservationId:report.reservationId,
+          reservationUpdateStatus:report.reservationUpdateStatus,
+          connectionEpoch:identity.connectionEpoch?.toString(),result},
+        received_at:now,processed_at:now,
+        processing_status:result==='UNMATCHED'||result==='AMBIGUOUS'?'REJECTED':'PROCESSED',
+        ...(result==='UNMATCHED'||result==='AMBIGUOUS'?{error:result}:{})}});
+    });
+  }
 
   async markStopDispatch(target:{
     deviceId:string;version:string;credentialId:string;epoch:bigint;commandId:string;

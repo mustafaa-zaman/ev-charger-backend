@@ -30,6 +30,18 @@ const terminalReports=new Set(['Installed','DownloadedAndInstalled','Installatio
   'Uploaded','UploadFailed','UploadFailure','BadMessage','PermissionDenied','NotSupportedOperation']);
 const acceptedStates=new Set(['Accepted','RebootRequired','Scheduled','Unlocked','AcceptedCanceled','AcceptedWithWarning']);
 type Tx=Prisma.TransactionClient;
+type VariableTarget201={attributeType?:string;component:{name:string;instance?:string;
+  evse?:{id:number;connectorId?:number}};variable:{name:string;instance?:string}};
+const sameVariableTarget201=(expected:VariableTarget201,reported:VariableTarget201):boolean=>{
+  const sameText=(a:string|undefined,b:string|undefined)=>(a??'').toLowerCase()===(b??'').toLowerCase();
+  return sameText(expected.attributeType??'Actual',reported.attributeType??'Actual')&&
+    sameText(expected.component.name,reported.component.name)&&
+    sameText(expected.component.instance,reported.component.instance)&&
+    (expected.component.evse?.id??null)===(reported.component.evse?.id??null)&&
+    (expected.component.evse?.connectorId??null)===(reported.component.evse?.connectorId??null)&&
+    sameText(expected.variable.name,reported.variable.name)&&
+    sameText(expected.variable.instance,reported.variable.instance);
+};
 type Prepared={ action:string; encryptedWire:EncryptionEnvelope; fingerprint:string;
   requestId:number; credentialId?:string; oldCredentialId?:string; operatorReconciled?:boolean;
   resetMode?:string;
@@ -781,12 +793,15 @@ export class OcppOperatorService {
           return {key:x.key,readOnly:x.readonly,...(value===undefined?{}:{value})};
         })};
       }
-      const wanted=wire.getVariableData as Array<{component:{name:string};variable:{name:string}}>;
-      const values=reply.getVariableResult as Array<{component:{name:string};variable:{name:string};
+      const wanted=wire.getVariableData as VariableTarget201[];
+      const values=reply.getVariableResult as Array<VariableTarget201&{
         attributeStatus:string;attributeValue?:string}>;
-      return {status:'Accepted',result:values.filter(x=>wanted.some(w=>w.component.name===x.component.name&&
-        w.variable.name===x.variable.name)).map(x=>{
-          const value=x.component.name==='AuthCtrlr'
+      if(!Array.isArray(wanted)||!Array.isArray(values)||wanted.length!==values.length||
+          wanted.some(w=>values.filter(v=>sameVariableTarget201(w,v)).length!==1)||
+          values.some(v=>wanted.filter(w=>sameVariableTarget201(w,v)).length!==1))
+        return {status:'ResponseMismatch'};
+      return {status:'Accepted',result:values.map(x=>{
+          const value=x.component.name.toLowerCase()==='authctrlr'
             ?x.attributeStatus==='Accepted'?safeBoolean(x.attributeValue):undefined
             :safeValue(x.attributeValue);
           return {component:x.component.name,variable:x.variable.name,status:x.attributeStatus,
@@ -795,18 +810,9 @@ export class OcppOperatorService {
     }
     if(row.command_type==='OPERATOR_ROTATE'||row.command_type==='OPERATOR_CONFIG_WRITE'){
       if(row.protocol_version==='2.0.1'){
-        type Target={attributeType?:string;component:{name:string;instance?:string;
-          evse?:{id:number;connectorId?:number}};variable:{name:string;instance?:string}};
-        const values=reply.setVariableResult as Array<Target&{attributeStatus:string}>;
-        const expected=(wire.setVariableData as Array<Target>)[0]!;
-        const value=values.length===1&&values[0]&&
-          (values[0].attributeType??'Actual')===(expected.attributeType??'Actual')&&
-          values[0].component.name===expected.component.name&&
-          (values[0].component.instance??null)===(expected.component.instance??null)&&
-          (values[0].component.evse?.id??null)===(expected.component.evse?.id??null)&&
-          (values[0].component.evse?.connectorId??null)===(expected.component.evse?.connectorId??null)&&
-          values[0].variable.name===expected.variable.name&&
-          (values[0].variable.instance??null)===(expected.variable.instance??null)
+        const values=reply.setVariableResult as Array<VariableTarget201&{attributeStatus:string}>;
+        const expected=(wire.setVariableData as VariableTarget201[])[0]!;
+        const value=values.length===1&&values[0]&&sameVariableTarget201(expected,values[0])
           ?values[0]:undefined;
         const status=safeStatus(value?.attributeStatus)??'ResponseMismatch';
         if(status==='ResponseMismatch')

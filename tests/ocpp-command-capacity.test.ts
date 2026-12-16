@@ -40,6 +40,43 @@ test('2.0.1 credential response must match the complete variable target',()=>{
     /Uncertain configuration outcome/);
 });
 
+test('2.0.1 variable replies use schema defaults and case-insensitive full target identity',()=>{
+  const operator=new OcppOperatorService({} as never,{} as never) as unknown as {
+    sanitizedResult:(row:unknown,wire:unknown,reply:unknown)=>{status:string;result?:unknown};
+  };
+  const target={component:{name:'SecurityCtrlr',instance:'Primary',evse:{id:2,connectorId:1}},
+    variable:{name:'BasicAuthPassword',instance:'Local'}};
+  const matched={component:{name:'securityctrlr',instance:'PRIMARY',evse:{id:2,connectorId:1}},
+    variable:{name:'basicauthpassword',instance:'local'}};
+  const rotate={command_type:'OPERATOR_ROTATE',protocol_version:'2.0.1'};
+  const setWire={setVariableData:[{attributeType:'Actual',...target}]};
+  assert.equal(operator.sanitizedResult(rotate,setWire,{setVariableResult:[{
+    attributeStatus:'Accepted',...matched}]}).status,'Accepted');
+  for(const wrong of [
+    {...matched,component:{...matched.component,instance:'other'}},
+    {...matched,variable:{...matched.variable,instance:'other'}},
+    {...matched,component:{...matched.component,evse:{id:2,connectorId:2}}},
+  ])assert.throws(()=>operator.sanitizedResult(rotate,setWire,{setVariableResult:[{
+    attributeStatus:'Accepted',...wrong}]}),/Uncertain configuration outcome/);
+  assert.throws(()=>operator.sanitizedResult(rotate,setWire,{setVariableResult:[
+    {attributeStatus:'Accepted',...matched},{attributeStatus:'Accepted',...matched}]}),
+  /Uncertain configuration outcome/);
+
+  const read={command_type:'OPERATOR_CONFIG_READ',protocol_version:'2.0.1'};
+  const readWire={getVariableData:[{...target}]};
+  const valid=operator.sanitizedResult(read,readWire,{getVariableResult:[{
+    attributeStatus:'Accepted',attributeValue:'redacted-value',...matched}]});
+  assert.equal(valid.status,'Accepted');
+  assert.equal((valid.result as unknown[]).length,1);
+  for(const result of [
+    [{attributeStatus:'Accepted',attributeValue:'wrong',...matched,
+      component:{...matched.component,evse:{id:3,connectorId:1}}}],
+    [{attributeStatus:'Accepted',attributeValue:'one',...matched},
+      {attributeStatus:'Accepted',attributeValue:'two',...matched}],
+  ])assert.equal(operator.sanitizedResult(read,readWire,
+    {getVariableResult:result}).status,'ResponseMismatch');
+});
+
 test('1.6J composite ACK distinguishes wire acceptance from a usable target schedule',()=>{
   const operator=new OcppOperatorService({} as never,{} as never) as unknown as {
     sanitizedResult:(row:unknown,wire:unknown,reply:unknown)=>{

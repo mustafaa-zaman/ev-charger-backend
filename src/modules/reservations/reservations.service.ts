@@ -510,6 +510,8 @@ export class ReservationsService {
     const due=await this.prisma.withPlatformTransaction(tx=>
       tx.reservation.findMany({where:{
         status:{in:['PENDING','CONFIRMED']},
+        reservation_events:{none:{event_type:{in:[
+          'CHARGER_RESERVATION_REMOVED','CHARGER_RESERVATION_EXPIRED']}}},
         OR:[{ends_at:{lt:now}},{starts_at:{lt:new Date(now.getTime()-60000)}}],
         charging_sessions:{none:{status:{in:['PENDING','START_REQUESTED',
           'CHARGING','STOP_REQUESTED','COMPLETED']}}},
@@ -522,6 +524,9 @@ export class ReservationsService {
           id:true,status:true,starts_at:true,ends_at:true,
           policy_snapshot:true,organization_id:true,charging_device_id:true}});
         if(!row||!['PENDING','CONFIRMED'].includes(row.status))return false;
+        if(await tx.reservationEvent.findFirst({where:{reservation_id:id,
+          event_type:{in:['CHARGER_RESERVATION_REMOVED','CHARGER_RESERVATION_EXPIRED']}},
+        select:{id:true}}))return false;
         const p=row.policy_snapshot as {gracePeriodMinutes?:number;
           noShowBehavior?:string;noShowFee?:string;ocppReservationId?:number};
         const expired=row.ends_at<=now;

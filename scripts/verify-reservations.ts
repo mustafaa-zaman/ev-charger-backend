@@ -963,6 +963,118 @@ try{
       WHERE reservation_id IN ($1,$2,$3)`,[
       rejectedStartBooking.id,neverSentBooking.id,expiringBooking.id])).rows[0].n,0);
     console.log('PASS concurrent reservation start/cancel has one serialized winner');
+
+    const removedId=randomUUID(),ocppReservationId=710003;
+    await owner.query(`INSERT INTO reservations(id,organization_id,user_id,station_id,
+      charging_device_id,evse_id,connector_id,reservation_code,status,
+      starts_at,ends_at,policy_snapshot,reservation_fee,currency)
+      VALUES($1,$2,$3,$4,$5,$6,$7,$8,'CONFIRMED',now()-interval '2 minutes',
+        now()+interval '20 minutes',$9::jsonb,42,'INR')`,
+    [removedId,org,user,stations[1],devices[1],evses[1],connectors[1],
+      'charger-removed-'+removedId.slice(0,8),JSON.stringify({ocppReservationId})]);
+    const removedInvoice=randomUUID();
+    await owner.query(`INSERT INTO invoices(id,organization_id,user_id,reservation_id,
+      invoice_number,currency,subtotal,tax_total,grand_total,status,billing_snapshot)
+      VALUES($1,$2,$3,$4,$5,'INR',42,0,42,'DRAFT','{}')`,
+    [removedInvoice,org,user,removedId,'RES-'+removedId]);
+    await owner.query(`INSERT INTO invoice_items(id,invoice_id,description,item_type,
+      quantity,unit_price,tax_rate,tax_amount,line_total)
+      VALUES($1,$2,'Reservation fee','RESERVATION',1,42,0,0,42)`,
+    [randomUUID(),removedInvoice]);
+    await owner.query(`UPDATE invoices SET status='ISSUED',issued_at=now() WHERE id=$1`,
+      [removedInvoice]);
+    const reported={reservationId:ocppReservationId,
+      reservationUpdateStatus:'Removed' as const};
+    const identity={id:devices[1]!,organizationId:org,version:'2.0.1' as const,
+      protocol:'ocpp2.0.1' as const,connectionEpoch:1n};
+    await assert.rejects(statusRepository.recordReservationStatus({...identity,
+      connectionEpoch:0n},'stale-removal',reported),/lease changed/);
+    await statusRepository.recordReservationStatus(identity,'valid-removal',reported);
+    await statusRepository.recordReservationStatus(identity,'valid-removal-replay',reported);
+    await assert.rejects(statusRepository.recordReservationStatus(identity,'valid-removal',{
+      reservationId:ocppReservationId,reservationUpdateStatus:'Expired'}),
+    /message ID reused/);
+    assert.equal((await owner.query('SELECT status FROM reservations WHERE id=$1',
+      [removedId])).rows[0].status,'CANCELLED');
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM reservation_events
+      WHERE reservation_id=$1 AND event_type='CHARGER_RESERVATION_REMOVED'`,
+    [removedId])).rows[0].n,1);
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM outbox_events
+      WHERE aggregate_id=$1 AND event_type='RESERVATION_RECONCILIATION_REQUIRED'`,
+    [removedId])).rows[0].n,1);
+    assert.equal((await owner.query(`SELECT status FROM invoices WHERE id=$1`,
+      [removedInvoice])).rows[0].status,'ISSUED');
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM credit_notes
+      WHERE invoice_id=$1`,[removedInvoice])).rows[0].n,0);
+    await reservations.reconcile();
+    assert.equal((await owner.query('SELECT status FROM reservations WHERE id=$1',
+      [removedId])).rows[0].status,'CANCELLED');
+    const activeReservationId=randomUUID(),activeOcppId=710004,activeChargingId=randomUUID();
+    await owner.query(`INSERT INTO reservations(id,organization_id,user_id,station_id,
+      charging_device_id,evse_id,connector_id,reservation_code,status,
+      starts_at,ends_at,policy_snapshot,reservation_fee,currency)
+      VALUES($1,$2,$3,$4,$5,$6,$7,$8,'CONFIRMED',now()-interval '2 minutes',
+        now()+interval '20 minutes',$9::jsonb,0,'INR')`,
+    [activeReservationId,org,user,stations[1],devices[1],evses[1],connectors[1],
+      'charger-active-'+activeReservationId.slice(0,8),JSON.stringify({ocppReservationId:activeOcppId})]);
+    await owner.query(`INSERT INTO charging_sessions(id,organization_id,user_id,station_id,
+      charging_device_id,evse_id,connector_id,reservation_id,status,start_source)
+      VALUES($1,$2,$3,$4,$5,$6,$7,$8,'START_REQUESTED','APP')`,
+    [activeChargingId,org,user,stations[1],devices[1],evses[1],connectors[1],activeReservationId]);
+    await statusRepository.recordReservationStatus(identity,'active-removal',{
+      reservationId:activeOcppId,reservationUpdateStatus:'Removed'});
+    assert.equal((await owner.query('SELECT status FROM reservations WHERE id=$1',
+      [activeReservationId])).rows[0].status,'CONFIRMED');
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM outbox_events
+      WHERE aggregate_id=$1 AND event_type='RESERVATION_RECONCILIATION_REQUIRED'`,
+    [activeReservationId])).rows[0].n,1);
+    await owner.query(`UPDATE charging_sessions SET status='COMPLETED' WHERE id=$1`,
+      [activeChargingId]);
+    await statusRepository.recordReservationStatus(identity,'completed-expiry',{
+      reservationId:activeOcppId,reservationUpdateStatus:'Expired'});
+    assert.equal((await owner.query('SELECT status FROM reservations WHERE id=$1',
+      [activeReservationId])).rows[0].status,'CONFIRMED');
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM reservation_events
+      WHERE reservation_id=$1 AND event_type IN ('CHARGER_RESERVATION_REMOVED',
+        'CHARGER_RESERVATION_EXPIRED')`,[activeReservationId])).rows[0].n,2);
+    const otherDeviceReservation=randomUUID(),otherDeviceOcppId=710005;
+    await owner.query(`INSERT INTO reservations(id,organization_id,user_id,station_id,
+      charging_device_id,evse_id,connector_id,reservation_code,status,
+      starts_at,ends_at,policy_snapshot,reservation_fee,currency)
+      VALUES($1,$2,$3,$4,$5,$6,$7,$8,'CONFIRMED',now()+interval '3 days',
+        now()+interval '3 days 20 minutes',$9::jsonb,0,'INR')`,
+    [otherDeviceReservation,org,user,stations[0],devices[0],evses[0],connectors[0],
+      'wrong-device-'+otherDeviceReservation.slice(0,8),
+      JSON.stringify({ocppReservationId:otherDeviceOcppId})]);
+    await statusRepository.recordReservationStatus(identity,'wrong-device-removal',{
+      reservationId:otherDeviceOcppId,reservationUpdateStatus:'Removed'});
+    assert.equal((await owner.query('SELECT status FROM reservations WHERE id=$1',
+      [otherDeviceReservation])).rows[0].status,'CONFIRMED');
+    assert.equal((await owner.query(`SELECT processing_status FROM charger_events
+      WHERE charging_device_id=$1 AND message_id='wrong-device-removal'`,
+    [devices[1]])).rows[0].processing_status,'REJECTED');
+    const racingReservation=randomUUID(),racingOcppId=710006;
+    await owner.query(`INSERT INTO reservations(id,organization_id,user_id,station_id,
+      charging_device_id,evse_id,connector_id,reservation_code,status,
+      starts_at,ends_at,policy_snapshot,reservation_fee,currency)
+      VALUES($1,$2,$3,$4,$5,$6,$7,$8,'CONFIRMED',now()+interval '4 days',
+        now()+interval '4 days 20 minutes',$9::jsonb,0,'INR')`,
+    [racingReservation,org,user,stations[1],devices[1],evses[1],connectors[1],
+      'racing-removal-'+racingReservation.slice(0,8),
+      JSON.stringify({ocppReservationId:racingOcppId})]);
+    const removalRace=await Promise.allSettled([
+      statusRepository.recordReservationStatus(identity,'racing-removal',{
+        reservationId:racingOcppId,reservationUpdateStatus:'Removed'}),
+      reservations.cancel(user,racingReservation),
+    ]);
+    assert.equal(removalRace[0]?.status,'fulfilled');
+    assert.equal(removalRace[1]?.status,'fulfilled');
+    assert.equal((await owner.query('SELECT status FROM reservations WHERE id=$1',
+      [racingReservation])).rows[0].status,'CANCELLED');
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM reservation_events
+      WHERE reservation_id=$1 AND event_type='CHARGER_RESERVATION_REMOVED'`,
+    [racingReservation])).rows[0].n,1);
+    console.log('PASS 2.0.1 station removal is epoch-fenced, idempotent and preserves paid finance for review');
     console.log('PASS FREE/PAID station reservations, 1.6/2.0.1 ReserveNow, fees, cancellation credit and concurrency');
   }finally{await prisma.onApplicationShutdown();}
 }finally{await owner.end();}

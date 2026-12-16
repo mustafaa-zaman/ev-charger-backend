@@ -45,7 +45,7 @@ const RECONNECT_ACTIONS = new Set([
 ]);
 const RECONNECT_PROGRESS_ACTIONS = new Set([
   'FirmwareStatusNotification', 'SignedFirmwareStatusNotification',
-  'LogStatusNotification', 'DiagnosticsStatusNotification',
+  'LogStatusNotification', 'DiagnosticsStatusNotification', 'ReservationStatusUpdate',
 ]);
 const RETRYABLE_PROGRESS_ACTIONS = new Set([
   ...RECONNECT_PROGRESS_ACTIONS,'SecurityEventNotification','NotifyEvent',
@@ -610,6 +610,11 @@ export class OcppGatewayService implements OnModuleDestroy {
             'LogStatusNotification','DiagnosticsStatusNotification'].includes(frame.action)) {
             const part=frame.payload as {requestId?:number;status?:string};
             await this.operator.recordProgress(identity,frame.messageId,frame.action,part.requestId,part.status);
+            response=JSON.stringify([3,frame.messageId,{}]);
+          } else if(protocolReady && identity.version==='2.0.1' &&
+              frame.action==='ReservationStatusUpdate'){
+            await this.devices.recordReservationStatus(identity,frame.messageId,
+              frame.payload as {reservationId:number;reservationUpdateStatus:'Expired'|'Removed'});
             response=JSON.stringify([3,frame.messageId,{}]);
           } else if (frame.action === 'SecurityEventNotification' || frame.action === 'DataTransfer') {
             if (!booted && !canResume) {
