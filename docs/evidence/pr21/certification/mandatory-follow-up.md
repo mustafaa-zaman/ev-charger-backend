@@ -1,5 +1,24 @@
 # Mandatory CSMS follow-up
 
+## Operator workflows and signed transaction evidence
+
+Operator routes are under `/api/v1/admin/chargers/{id}/operations`. POST requests require a Super Admin session and `Idempotency-Key`. Swagger describes each request independently. The durable worker rechecks the actor, device, profile-2 credential, lease, expiry and relevant physical state at the serialized socket boundary. `GET {operationId}` reports the device's acknowledgement and any correlated progress. An acknowledged request and a completed device operation have separate evidence.
+
+| Operation | Route suffix and behavior |
+|---|---|
+| Device credential rotation | `credential-rotation` sends `AuthorizationKey` in 1.6J or `SecurityCtrlr.BasicAuthPassword` in 2.0.1. The replacement is hashed and staged, and the outgoing secret is encrypted in the outbox. Rejection retires the staged key. Acceptance retires the key that owned the connection. An uncertain send keeps both eligible for recovery until a new authenticated connection proves which key the charger installed. |
+| Signed firmware | `signed-firmware` takes `artifactId`, `retrieveAt` and optional `installAt`. An approved artifact supplies the HTTPS location, signing certificate and detached signature. The charger verifies the artifact. Only the device and request that received it can report that operation's status. |
+| Certificates | `certificates/install`, `certificates/list`, `certificates/delete` and `certificates/deliver-signed` map to the OCA messages. The `certificateSigning` capability enables requests from the authenticated station. OpenSSL checks the CSR signature and the expected station identity. The authorized operator retrieves `certificate-requests/latest`, signs it with the approved CA and provisions its chain. Delivery verifies the approved chain against the request public key. The CSMS holds no signing private key. |
+| Diagnostics | `secure-log` uses GetLog with a device-scoped private HTTPS destination. `diagnostics` supports 1.6J GetDiagnostics. Status responses omit the upload credential. Download and retention policy remain with the configured private storage system. |
+| Device configuration and control | `configuration/read`, `configuration/write`, `availability`, `reset`, `unlock`, `trigger` and `clear-cache` use explicit argument validation and schema checks for the device protocol. The configuration write allowlist excludes credentials, network profiles and offline authorization controls. |
+| 1.6J Smart Charging | `charging-profiles/set`, `charging-profiles/transaction`, `charging-profiles/next-start`, `charging-profiles/clear` and `charging-profiles/composite`. A running TxProfile requires the existing physical transaction and matching connector. The next-start profile attaches only to an authorized customer Remote Start and is consumed in that transaction. |
+
+`OCPP_OPERATOR_ARTIFACTS` is a deployment-owned JSON map keyed by artifact reference. Every entry includes `deviceId`. Firmware entries use `location`, `signingCertificate` and `signature`. Private diagnostic destinations use `location`. Preapproved root certificate and signed-chain entries use `certificate` and `certificateChain`, respectively. Keep signed upload URLs in deployment configuration and give them an expiry and storage scope specific to the job. Certificate-request processing also requires the platform OpenSSL executable.
+
+QR and Start use the same unresolved cancellation lookup and check the active credential for the current lease. The app's existing billing and authorization boundaries remain in use. Signed-meter register binding checks the pinned device and connector, OCMF `MS`, the authorized transaction token hash, pagination and the timestamp and value of each import-register boundary. `GS` identifies the gateway. Binding produces audit evidence and leaves numeric billing calculations in the existing lifecycle.
+
+Primary implementation references cover typed message endpoints, CSR processing, request-correlated firmware and log outcomes and Smart Charging. Use the OCA specifications when station behavior differs from a reference. The disposable fixture uses a test CA, signed sample data and synthetic upload destinations. Official OCTT execution still requires a licensed tool session and the applicable lab profile. [CitrineOS](https://github.com/citrineos/citrineos-core) · [OCA specifications](https://openchargealliance.org/my-oca/ocpp/) · [SAFE OCMF](https://github.com/SAFE-eV/OCMF-Open-Charge-Metering-Format/blob/master/OCMF-en.md)
+
 ## Follow-up to reviewed SHA `14857389c5d0f64aae46d2f6b17e31d4975b53d5`
 
 | File | Purpose |

@@ -17,6 +17,8 @@ const centralActions: Record<OcppVersion, ReadonlySet<string>> = {
     'GetDiagnostics', 'GetLocalListVersion', 'RemoteStartTransaction',
     'RemoteStopTransaction', 'ReserveNow', 'Reset', 'SendLocalList',
     'SetChargingProfile', 'TriggerMessage', 'UnlockConnector', 'UpdateFirmware',
+    'SignedUpdateFirmware','GetLog','InstallCertificate','DeleteCertificate',
+    'GetInstalledCertificateIds','CertificateSigned','ExtendedTriggerMessage',
   ]),
   '2.0.1': new Set([
     'CancelReservation', 'ChangeAvailability', 'ClearCache', 'ClearChargingProfile',
@@ -24,6 +26,7 @@ const centralActions: Record<OcppVersion, ReadonlySet<string>> = {
     'GetVariables', 'RequestStartTransaction', 'RequestStopTransaction',
     'ReserveNow', 'Reset', 'SetChargingProfile', 'SetVariables', 'TriggerMessage',
     'UnlockConnector', 'UpdateFirmware',
+    'GetLog','InstallCertificate','DeleteCertificate','GetInstalledCertificateIds','CertificateSigned',
   ]),
 };
 
@@ -38,6 +41,7 @@ export class OcppRemoteCommandError extends Error {
 export interface OcppCommandTrace {
   commandId?:string;sessionId?:string;requestedAtMs?:number;dispatchDeadlineMs?:number;
   claimCommittedAtMs?:number;
+  operatorFence?:(credentialId:string,epoch:bigint)=>Promise<boolean>;
 }
 
 interface PendingCommand {

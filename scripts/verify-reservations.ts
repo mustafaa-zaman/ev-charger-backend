@@ -68,6 +68,8 @@ try{
         credential_type,secret_reference,valid_from)
         VALUES($1,$2,'BASIC_AUTH',$3,now()-interval '1 minute')`,
         [credentialId,devices[i],await hashChargerPassword(`reservation-fixture-${i}`)]);
+      await owner.query(`INSERT INTO ocpp_connection_leases(charging_device_id,owner_id,epoch,expires_at)
+        VALUES($1,$2,1,now()+interval '15 minutes')`,[devices[i],randomUUID()]);
       admission.bind(devices[i]!,credentialId,1n);
       await owner.query(`INSERT INTO evses(id,organization_id,station_id,
         charging_device_id,evse_uid,evse_numeric_id,status)
@@ -116,7 +118,7 @@ try{
         return {status:'Accepted'};
       },
     };
-    const commands=new OcppCommandOutbox(prisma,gateway as never);
+    const commands=new OcppCommandOutbox(prisma,gateway as never,{} as never);
     const wallet=new WalletService(prisma);
     const {OcppDeviceRepository}=await import('../dist/modules/ocpp/ocpp-device.repository.js');
     const statusRepository=new OcppDeviceRepository(prisma);
@@ -130,7 +132,7 @@ try{
       await reportAvailable(messageId);
     };
     const qr=new ChargingService(prisma,{} as never,
-      new (await import('../dist/modules/charging/charging-tariff-snapshot.service.js')).ChargingTariffSnapshotService());
+      new (await import('../dist/modules/charging/charging-tariff-snapshot.service.js')).ChargingTariffSnapshotService(),admission);
     const chargingTariff=randomUUID(),chargingElement=randomUUID();
     await owner.query(`INSERT INTO tariffs(id,organization_id,name,currency,tariff_type,is_public,status)
       VALUES($1,$2,'Reservation charging rate','INR','ENERGY',true,'ACTIVE')`,
@@ -477,6 +479,23 @@ try{
         import('../dist/modules/charging/charging-invoice-accrual.service.js'),
       ]);
     const starts=new OcppCustomerStartService(prisma,new ChargingTariffSnapshotService(),admission);
+    const pendingCancelCommand=randomUUID();
+    await owner.query(`INSERT INTO charger_commands(id,organization_id,charging_device_id,
+      command_type,protocol_version,command_payload,status,idempotency_key,requested_at,expires_at)
+      VALUES($1,$2,$3,'CANCEL_RESERVATION','1.6J',$4,'UNKNOWN',$5,now(),now()+interval '1 minute')`,
+    [pendingCancelCommand,org,devices[0],{reservationId:free.id},'CANCEL_RES:'+free.id+':retry2']);
+    assert.equal((await qr.resolveQr(user,freeQr)).reasonCode,'RESERVATION_CANCELLATION_PENDING');
+    await assert.rejects(starts.requestStart(user,{connectorId:connectors[0]!,
+      idempotencyKey:'pending-cancel-qr-check'}),{code:'RESERVATION_CANCELLATION_PENDING'});
+    await owner.query("UPDATE charger_commands SET status='REJECTED' WHERE id=$1",[pendingCancelCommand]);
+    await owner.query("UPDATE charger_credentials SET valid_until=now()-interval '1 second' WHERE id=$1",
+    [credentialIds[0]]);
+    assert.equal((await qr.resolveQr(user,freeQr)).canStart,false);
+    await assert.rejects(starts.requestStart(user,{connectorId:connectors[0]!,
+      idempotencyKey:'expired-credential-qr-check'}),{code:'CHARGER_CREDENTIAL_NOT_READY'});
+    await owner.query('UPDATE charger_credentials SET valid_until=NULL WHERE id=$1',[credentialIds[0]]);
+    assert.equal((await qr.resolveQr(user,freeQr)).canStart,true);
+    console.log('PASS QR and Start agree for unresolved cancellation and expired current credentials');
     const started=await starts.requestStart(user,{
       connectorId:connectors[0]!,idempotencyKey:'linked-reservation-session-123',
     });

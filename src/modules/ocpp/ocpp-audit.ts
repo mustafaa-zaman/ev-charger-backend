@@ -1,9 +1,13 @@
 import { createHash } from 'node:crypto';
 import { Prisma } from '../../generated/prisma/client.js';
 import { env } from '../../config/env.js';
-import { loadOcmfTrust, signedMeterSignatureResults } from './ocmf-signature.js';
+import { loadOcmfTrust, signedMeterSignatureResults, signedMeterTransactionBinding,
+  type SignedMeterSession } from './ocmf-signature.js';
 
 const meterTrust=loadOcmfTrust(env.OCPP_OCMF_TRUST);
+
+export const bindSignedMeterAudit=(raw:unknown,deviceId:string,session:SignedMeterSession)=>
+  signedMeterTransactionBinding(raw,deviceId,meterTrust,session);
 
 function canonical(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(canonical);

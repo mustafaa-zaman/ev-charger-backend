@@ -4,7 +4,8 @@ import { PrismaService } from '../../database/prisma.service.js';
 import type { ChargerIdentity } from './ocpp.types.js';
 import type { StatusEvidence } from './status-evidence.js';
 import { InvalidStatusEvidenceError } from './status-evidence.js';
-import { canonicalOcppFingerprint, sanitizedOcppAudit } from './ocpp-audit.js';
+import { bindSignedMeterAudit, canonicalOcppFingerprint, sanitizedOcppAudit } from './ocpp-audit.js';
+import { hasSignedMeterEnvelopes } from './ocmf-signature.js';
 import { MAX_ACTIVE_CHARGER_CREDENTIALS } from './charger-password.js';
 import { fenceOcppEvidence, lockDeviceLifecycle } from './device-lifecycle-lock.js';
 import { diagnosticCode, diagnosticId } from './ocpp-diagnostics.js';
@@ -617,11 +618,17 @@ export class OcppDeviceRepository {
       const old=await tx.chargerEvent.findFirst({where:{
         charging_device_id:identity.id,action,message_id:messageId,direction:'IN',
       },select:{id:true,payload:true,processing_status:true}});
+      const body=raw as {transactionId?:number;eventType?:string;transactionInfo?:{transactionId:string}};
+      const transactionId=action==='StopTransaction'&&typeof body.transactionId==='number'
+        ?String(body.transactionId):body.eventType==='Ended'?body.transactionInfo?.transactionId:undefined;
+      const binding=transactionId&&status==='PROCESSED'&&hasSignedMeterEnvelopes(raw)
+        ?await this.bindMeterTransaction(tx,identity,transactionId,raw):undefined;
       if (old) {
         if(fromPending){
           if(old.processing_status==='PENDING')await tx.chargerEvent.update({where:{id:old.id},
             data:{processing_status:status,processed_at:new Date(),
-              payload:{...(old.payload as Record<string,unknown>),response} as Prisma.InputJsonValue,
+              payload:{...(old.payload as Record<string,unknown>),response,
+                ...(binding?{signedMeterBinding:binding}:{})} as Prisma.InputJsonValue,
               error:status==='REJECTED'?'INVALID_TRANSACTION_BOUNDARY':null}});
           return;
         }
@@ -629,16 +636,34 @@ export class OcppDeviceRepository {
         if (previous.canonicalFingerprint!==protectedPayload.canonicalFingerprint &&
             previous.fingerprint!==protectedPayload.fingerprint)
           throw new Error('Raw OCPP event replay mismatch');
+        if(binding && !(old.payload as {signedMeterBinding?:unknown}).signedMeterBinding)
+          await tx.chargerEvent.update({where:{id:old.id},data:{payload:{
+            ...(old.payload as Prisma.InputJsonObject),signedMeterBinding:binding}}});
         return;
       }
       await tx.chargerEvent.create({data:{
         organization_id:identity.organizationId,charging_device_id:identity.id,
         protocol_version:identity.version,action,message_id:messageId,
-        direction:'IN',payload:protectedPayload as Prisma.InputJsonValue,received_at:new Date(),
+        direction:'IN',payload:{...protectedPayload,...(binding?{signedMeterBinding:binding}:{})} as Prisma.InputJsonValue,
+        received_at:new Date(),
         processed_at:new Date(),processing_status:status,
         ...(status==='REJECTED'?{error:'INVALID_OR_UNAUTHORIZED_TRANSACTION_EVIDENCE'}:{}),
       }});
     });
+  }
+
+  private async bindMeterTransaction(tx:Prisma.TransactionClient,identity:ChargerIdentity,
+    transactionId:string,raw:unknown){
+    const matches=await tx.chargingSession.findMany({where:{charging_device_id:identity.id,
+      organization_id:identity.organizationId,protocol_transaction_id:transactionId,status:'COMPLETED'},
+      select:{id:true,connector_id:true,started_at:true,stopped_at:true,start_meter_wh:true,end_meter_wh:true,
+        charging_token:{select:{token_uid_hash:true}}},take:2});
+    const row=matches.length===1?matches[0]:undefined;
+    if(!row?.started_at||!row.stopped_at||row.start_meter_wh===null||row.end_meter_wh===null)
+      return {status:'SIGNED_BOUNDARIES_UNVERIFIED'};
+    return {sessionId:row.id,status:bindSignedMeterAudit(raw,identity.id,{connectorId:row.connector_id,
+      tokenHash:row.charging_token?.token_uid_hash??null,startedAt:row.started_at,stoppedAt:row.stopped_at,
+      startWh:row.start_meter_wh.toString(),stopWh:row.end_meter_wh.toString()})};
   }
 
   private event(identity: ChargerIdentity, action: string, messageId: string, payload: unknown) {

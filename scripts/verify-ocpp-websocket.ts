@@ -8,6 +8,7 @@ import pg from 'pg';
 import WebSocket from 'ws';
 import { Test } from '@nestjs/testing';
 import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
+import { makeStationCertificates } from './ocpp-certificate-fixture.js';
 import { hashChargerPassword } from '../src/modules/ocpp/charger-password.js';
 
 if (!/^ev_charger_ocpp_verify(?:_[a-z0-9]+)?$/.test(process.env.DB_VERIFY_DATABASE ?? '')) {
@@ -132,15 +133,29 @@ const publicKeySpkiBase64 = meterKey.publicKey.export({type:'spki',format:'der'}
 const fixtureMeterSerial = 'fixture-certified-meter';
 process.env.OCPP_OCMF_TRUST = JSON.stringify([device16,device201].map(deviceId => ({
   deviceId, meterSerial:fixtureMeterSerial, publicKeySpkiBase64,
+  connectorId:deviceId===device16?extraConnector16:extraConnector201,
 })));
-function fixtureSignedMeter(start:number,end:number,withPublicKey=false) {
-  const payload = JSON.stringify({FV:'1.0',MS:fixtureMeterSerial,PG:'T1',
-    RD:[{TX:'B',RV:start,RI:'1-b:1.8.0',RU:'Wh'}, {TX:'E',RV:end,RI:'1-b:1.8.0',RU:'Wh'}]});
+function fixtureSignedMeter(start:number,end:number,startedAt:Date,endedAt:Date,withPublicKey=false) {
+  const tm=(t:Date)=>t.toISOString().replace('.',',').replace('Z','+0000 R');
+  const payload = JSON.stringify({FV:'1.0',MS:fixtureMeterSerial,PG:'T1',IS:true,ID:authorizedToken,
+    RD:[{TX:'B',RV:start,RI:'1-b:1.8.0',RU:'Wh',TM:tm(startedAt),ST:'G'},
+      {TX:'E',RV:end,TM:tm(endedAt)}]});
   const signature = sign('sha256',Buffer.from(payload),meterKey.privateKey).toString('hex');
   const publicKey = withPublicKey ? Buffer.from(`oca:base64:asn1:${publicKeySpkiBase64}`).toString('base64') : '';
   return {encodingMethod:'OCMF',signingMethod:'',publicKey,signedMeterData:Buffer.from(
     `OCMF|${payload}|${JSON.stringify({SA:'ECDSA-secp256r1-SHA256',SD:signature})}`).toString('base64')};
 }
+const operatorFixtures=Object.fromEntries((['1.6J','2.0.1'] as const).map(version=>{
+  const name=`operator-${version}-${fixture}`;
+  return [version,{name,id:randomUUID(),...makeStationCertificates(name)}];
+}));
+process.env.OCPP_OPERATOR_ARTIFACTS=JSON.stringify(Object.fromEntries(Object.entries(operatorFixtures)
+  .flatMap(([version,b])=>[
+    [`fw-${version.replaceAll('.','')}`,{deviceId:b.id,location:'https://firmware.example.test/approved.bin',
+      signingCertificate:b.leaf,signature:b.signature}],
+    [`log-${version.replaceAll('.','')}`,{deviceId:b.id,location:'https://logs.example.test/upload?ticket=private-fixture-url'}],
+    [`cert-${version.replaceAll('.','')}`,{deviceId:b.id,certificateChain:b.leaf+b.root}],
+  ])));
 const { AppModule } = await import('../dist/app.module.js');
 const { OcppGatewayService } = await import('../dist/modules/ocpp/ocpp-gateway.service.js');
 const { ChargingReconciliationService } =
@@ -159,6 +174,7 @@ const { ReservationsService } = await import('../dist/modules/reservations/reser
 const { OcppCustomerStartService } = await import('../dist/modules/ocpp/ocpp-customer-start.service.js');
 const { OcppCustomerStopService } = await import('../dist/modules/ocpp/ocpp-customer-stop.service.js');
 const { OcppPendingStartService } = await import('../dist/modules/ocpp/ocpp-pending-start.service.js');
+const { OcppOperatorService } = await import('../dist/modules/ocpp/ocpp-operator.service.js');
 const { OcppCommandOutbox } = await import('../dist/modules/ocpp/ocpp-command-outbox.service.js');
 const { OcppDeviceRepository } = await import('../dist/modules/ocpp/ocpp-device.repository.js');
 const { OcppTransactionRepository } = await import('../dist/modules/ocpp/ocpp-transaction.repository.js');
@@ -543,6 +559,11 @@ try {
     }
     const qr=await app.get(ChargingService).resolveQr(customer,issued.code);
     assert.equal(qr.canStart,true,`${version} QR: ${qr.reasonCode}`);
+    if(version==='1.6J')await app.get(OcppOperatorService).stageStartProfile(adminId,registered.id,'next-start-fixture',{
+      connectorId:2,chargingProfileId:25,stackLevel:0,chargingProfilePurpose:'TxProfile',
+      chargingProfileKind:'Relative',chargingRateUnit:'A',duration:600,
+      periods:[{startPeriod:0,limit:16}],
+    });
     const started=await app.get(OcppCustomerStartService).requestStart(customer,{
       connectorId:secondConnector.id,idempotencyKey:`fresh-start-${version.replaceAll('.','')}`});
     assert.deepEqual(await app.get(OcppCustomerStartService).requestStart(customer,{
@@ -585,6 +606,7 @@ try {
     const startCall=JSON.parse((await outboundStart)[0].toString()) as
       [number,string,string,Record<string,unknown>];
     assert.equal(startCall[2],version==='1.6J'?'RemoteStartTransaction':'RequestStartTransaction');
+    if(version==='1.6J')assert.equal((startCall[3].chargingProfile as {chargingProfileId:number}).chargingProfileId,25);
     dynamic.send(JSON.stringify([3,startCall[1],{status:'Accepted'}]));
     await dispatchStart;
     slowPeer.terminate();
@@ -643,6 +665,22 @@ try {
       [freshEvse.id])).rows[0].status,'CHARGING');
     assert.ok((await owner.query(`SELECT count(*)::int AS n FROM meter_values
       WHERE charging_session_id=$1`,[started.sessionId])).rows[0].n>=1);
+    if(version==='1.6J'){
+      const ops=app.get(OcppOperatorService);
+      const profile={connectorId:2,chargingProfileId:26,stackLevel:0,
+        chargingProfilePurpose:'TxProfile',chargingProfileKind:'Relative',
+        chargingRateUnit:'A',duration:600,periods:[{startPeriod:0,limit:12}]};
+      const queued=await ops.enqueue(adminId,registered.id,'PROFILE_TX','active-profile-fixture',
+        {sessionId:started.sessionId,profile});
+      const call=once(dynamic,'message');
+      const result=app.get(OcppCommandOutbox).dispatch(queued.operationId);
+      const frame=JSON.parse((await call)[0].toString());
+      assert.equal(frame[2],'SetChargingProfile');
+      assert.equal(frame[3].csChargingProfiles.transactionId,Number(protocolTransactionId));
+      dynamic.send(JSON.stringify([3,frame[1],{status:'Accepted'}]));
+      assert.equal(await result,true);
+      assert.equal((await ops.status(adminId,registered.id,queued.operationId)).status,'ACKNOWLEDGED');
+    }
     const ping=randomBytes(8);
     const pong=once(dynamic,'pong',{signal:AbortSignal.timeout(5_000)});
     dynamic.ping(ping);
@@ -1194,9 +1232,10 @@ try {
         `late-historical-${version}`,operatorStart.sessionId,secondConnector.id,
         freshEvse.id,await fixtureReceiptTime()]);
     await owner.query(`INSERT INTO outbox_events(id,aggregate_type,aggregate_id,event_type,
-      payload,occurred_at) VALUES($1,'CHARGING_SESSION',$2,
-      'CHARGING_RECONCILIATION_REQUIRED','{}',clock_timestamp())`,
-    [randomUUID(),operatorStart.sessionId]);
+      payload,occurred_at) SELECT $1,'CHARGING_SESSION',$2::uuid,
+      'CHARGING_RECONCILIATION_REQUIRED','{}',GREATEST(clock_timestamp(),
+        max(occurred_at)+interval '1 millisecond')
+      FROM outbox_events WHERE aggregate_id=$2::uuid`,[randomUUID(),operatorStart.sessionId]);
     await assert.rejects(pending.operatorResolve(adminId,operatorStart.sessionId,
       'fixture-historical-available',historicalIncidentObservedAt),
       {code:'RECOVERY_NOT_VERIFIED'});
@@ -1573,6 +1612,117 @@ try {
       WHERE c.idempotency_key LIKE $1 AND s.status='START_REQUESTED'`,
     [`${queuePrefix}-%`])).rows[0].n,41);
   }
+  for(const [version,protocol] of [['1.6J','ocpp1.6'],['2.0.1','ocpp2.0.1']] as const){
+    const fixtureDevice=operatorFixtures[version]!;
+    const name=fixtureDevice.name;
+    await owner.query(`INSERT INTO charging_devices(id,organization_id,station_id,protocol_version,
+      charge_point_identity,security_profile,connection_status)
+      VALUES($1,$2,$3,$4,$5,2,'DISCONNECTED')`,[fixtureDevice.id,organization,station,version,name]);
+    const credential=await config.provisionCredential(adminId,fixtureDevice.id,{});
+    const unit={id:fixtureDevice.id,password:credential.password};
+    const evse=await config.addEvse(adminId,unit.id,{evseUid:name,numericId:1});
+    await config.addConnector(adminId,unit.id,{evseId:evse.id,connectorNumber:1,
+      standard:'IEC_62196_T2',powerType:'AC_3_PHASE'});
+    await config.commissionCharger(adminId,unit.id);
+    let ws=await opened(connect(name,protocol,unit.password));
+    const bootFrame=version==='1.6J'?[2,'operator-boot','BootNotification',{chargePointVendor:'Test',chargePointModel:'Test'}]:
+      [2,'operator-boot','BootNotification',{reason:'PowerUp',chargingStation:{model:'Test',vendorName:'Test'}}];
+    assert.equal((await exchange(ws,bootFrame))[0],3);
+    await new Promise(resolve=>setTimeout(resolve,100));
+    const ops=app.get(OcppOperatorService),outbox=app.get(OcppCommandOutbox);
+    process.env.OCPP_COMMAND_WORKER_ENABLED='true';
+    const issue=async(kind:Parameters<typeof ops.enqueue>[2],body:unknown,key:string,reply:Record<string,unknown>)=>{
+      const queued=await ops.enqueue(adminId,unit.id,kind,key,body);
+      assert.deepEqual(await ops.enqueue(adminId,unit.id,kind,key,body),queued);
+      const receive=once(ws,'message',{signal:AbortSignal.timeout(5_000)});
+      const dispatch=kind==='AVAILABILITY'?outbox.drainLocalPending(1).then(count=>count===1):
+        outbox.dispatch(queued.operationId);
+      const raw=await Promise.race([receive,dispatch.then(()=>{
+        throw new Error(`Operator ${kind} completed before the simulated charger received a CALL`);
+      })]);
+      const frame=JSON.parse(raw[0].toString()) as [number,string,string,Record<string,unknown>];
+      ws.send(JSON.stringify([3,frame[1],reply]));
+      assert.equal(await dispatch,true);
+      return {frame,queued};
+    };
+    const {frame:availability}=await issue('AVAILABILITY',{port:1,state:'Inoperative'},
+      'availability-test',{status:'Accepted'});
+    assert.equal(availability[2],'ChangeAvailability');
+    if(version==='1.6J'){
+      const {frame}=await issue('PROFILE_SET',{connectorId:0,chargingProfileId:12,stackLevel:0,
+        chargingProfilePurpose:'ChargePointMaxProfile',chargingProfileKind:'Absolute',
+        startSchedule:new Date().toISOString(),chargingRateUnit:'A',duration:360,
+        periods:[{startPeriod:0,limit:16}]},'profile-test',{status:'Accepted'});
+      assert.equal(frame[2],'SetChargingProfile');
+    }
+    await config.capability(adminId,unit.id,{capabilityKey:'certificateSigning',isSupported:true});
+    const peer=operatorFixtures[version==='1.6J'?'2.0.1':'1.6J']!;
+    const badCsr=await exchange(ws,[2,'other-station-csr','SignCertificate',{csr:peer.csr}]);
+    assert.deepEqual(badCsr[2],{status:'Rejected'});
+    const goodCsr=await exchange(ws,[2,'own-station-csr','SignCertificate',{csr:fixtureDevice.csr}]);
+    assert.deepEqual(goodCsr[2],{status:'Accepted'});
+    const request=await ops.certificateRequest(adminId,unit.id);
+    assert.equal(request.csr,fixtureDevice.csr);
+    const suffix=version.replaceAll('.','');
+    const signed=await issue('CERT_SIGNED',{requestId:request.requestId,artifactId:`cert-${suffix}`},
+      'certificate-delivery',{status:'Accepted'});
+    assert.equal(signed.frame[2],'CertificateSigned');
+    const fw=await issue('FIRMWARE',{artifactId:`fw-${suffix}`,retrieveAt:new Date(Date.now()+4000).toISOString()},
+      'firmware-fixture',{status:'Accepted'});
+    assert.equal(fw.frame[2],version==='1.6J'?'SignedUpdateFirmware':'UpdateFirmware');
+    const fwNotification=version==='1.6J'?'SignedFirmwareStatusNotification':'FirmwareStatusNotification';
+    const firmwareRequestId=fw.frame[3].requestId as number;
+    assert.equal((await exchange(ws,[2,'firmware-foreign-status',fwNotification,
+      {requestId:firmwareRequestId+1,status:'Installed'}]))[0],3);
+    assert.equal((await ops.status(adminId,unit.id,fw.queued.operationId)).completedAt,null);
+    assert.equal((await exchange(ws,[2,'firmware-own-status',fwNotification,
+      {requestId:firmwareRequestId,status:'Installed'}]))[0],3);
+    assert.ok((await ops.status(adminId,unit.id,fw.queued.operationId)).completedAt);
+    const log=await issue('LOG',{destinationId:`log-${suffix}`,logType:'SecurityLog'},'secure-log-fixture',
+      {status:'Accepted',filename:'approved-upload.log'});
+    assert.equal(log.frame[2],'GetLog');
+    assert.equal((await exchange(ws,[2,'operator-log-status','LogStatusNotification',
+      {requestId:log.frame[3].requestId,status:'Uploaded'}]))[0],3);
+    const logStatus=await ops.status(adminId,unit.id,log.queued.operationId);
+    assert.ok(logStatus.completedAt);
+    assert.equal(JSON.stringify(logStatus).includes('private-fixture-url'),false);
+    const rotateReply=(accepted:boolean)=>version==='1.6J'?{status:accepted?'Accepted':'Rejected'}:
+      {setVariableResult:[{attributeStatus:accepted?'Accepted':'Rejected',
+        component:{name:'SecurityCtrlr'},variable:{name:'BasicAuthPassword'}}]};
+    const rejectedRotation=await issue('ROTATE',{},'reject-rotation',rotateReply(false));
+    assert.equal((await ops.status(adminId,unit.id,rejectedRotation.queued.operationId)).status,'REJECTED');
+    assert.equal((await exchange(ws,[2,'operator-heart','Heartbeat',{}]))[0],3);
+    const rotated=await issue('ROTATE',{},'accept-rotation',rotateReply(true));
+    const wire=rotated.frame[3];
+    const password=version==='1.6J'?String(wire.value):
+      (wire.setVariableData as Array<{attributeValue:string}>)[0]!.attributeValue;
+    const status=await ops.status(adminId,unit.id,rotated.queued.operationId);
+    assert.equal(status.status,'ACKNOWLEDGED');
+    assert.equal(JSON.stringify(status).includes(password),false);
+    const closed=once(ws,'close');
+    ws.terminate();await closed;
+    await rejected(connect(name,protocol,unit.password),401);
+    ws=await opened(connect(name,protocol,password));
+    assert.equal((await exchange(ws,[2,'rotated-heart','Heartbeat',{}]))[0],3);
+    const reconnect=await ops.status(adminId,unit.id,rotated.queued.operationId);
+    assert.ok(reconnect.events.some(e=>(e.data as {status?:string}).status==='CredentialReconnectVerified'));
+    const lost=await ops.enqueue(adminId,unit.id,'ROTATE','lost-rotation-response',{});
+    const outbound=once(ws,'message',{signal:AbortSignal.timeout(5_000)});
+    const dispatched=outbox.dispatch(lost.operationId);
+    const wireAfterLoss=JSON.parse((await outbound)[0].toString())[3] as typeof wire;
+    const installed=version==='1.6J'?String(wireAfterLoss.value):
+      (wireAfterLoss.setVariableData as Array<{attributeValue:string}>)[0]!.attributeValue;
+    const gone=once(ws,'close');ws.terminate();await gone;
+    assert.equal(await dispatched,true);
+    assert.equal((await ops.status(adminId,unit.id,lost.operationId)).status,'UNKNOWN');
+    ws=await opened(connect(name,protocol,installed));
+    assert.equal((await exchange(ws,[2,'recovered-rotation-heart','Heartbeat',{}]))[0],3);
+    assert.equal((await ops.status(adminId,unit.id,lost.operationId)).status,'ACKNOWLEDGED');
+    await rejected(connect(name,protocol,password),401);
+    ws.terminate();
+    process.env.OCPP_COMMAND_WORKER_ENABLED='false';
+    console.log(`PASS ${version} station CSR, signed firmware, private log correlation and credential rotation recovery`);
+  }
   const capacityIdentity=`capacity-${fixture}`;
   const capacity=await config.provisionCharger(adminId,{stationId:station,
     identity:capacityIdentity,protocolVersion:'1.6J'});
@@ -1796,14 +1946,16 @@ try {
   assert.ok(transaction16 > 0);
   assert.equal((await owner.query('SELECT status,protocol_transaction_id FROM charging_sessions WHERE id=$1',
     [session16])).rows[0].status,'CHARGING');
+  const signedRange16=(await owner.query('SELECT started_at FROM charging_sessions WHERE id=$1',[session16])).rows[0];
+  const stopAt16=new Date(Date.now()+1000);
   const stopPayload16={
     transactionId:transaction16,meterStop:1450,
-    timestamp:new Date(Date.now()+1000).toISOString(),reason:'Local',idTag:authorizedToken,
+    timestamp:stopAt16.toISOString(),reason:'Local',idTag:authorizedToken,
     transactionData:[{timestamp:new Date().toISOString(),sampledValue:[
       {value:'900',measurand:'Energy.Active.Import.Register',unit:'Wh',
         context:'Sample.Periodic'},
       {value:'7',measurand:'Power.Active.Import',unit:'kW'},
-      {value:JSON.stringify(fixtureSignedMeter(200,1450)),format:'SignedData',context:'Transaction.End'},
+      {value:JSON.stringify(fixtureSignedMeter(200,1450,signedRange16.started_at,stopAt16)),format:'SignedData',context:'Transaction.End'},
     ]}],
   };
   const interrupted16 = once(resumed16,'close');
@@ -1818,6 +1970,9 @@ try {
   assert.deepEqual((await owner.query(`SELECT payload->'signedMeterSignatures' AS signatures
     FROM charger_events WHERE charging_device_id=$1 AND message_id='stop-authorized-16'`,[device16]))
     .rows[0].signatures,[{meterIndex:0,sampleIndex:2,status:'SIGNATURE_VERIFIED'}]);
+  assert.equal((await owner.query(`SELECT payload #>> '{signedMeterBinding,status}' AS status
+    FROM charger_events WHERE charging_device_id=$1 AND message_id='stop-authorized-16'`,[device16]))
+    .rows[0].status,'TRANSACTION_REGISTER_VERIFIED');
   const ended16 = (await owner.query('SELECT status,energy_kwh::text AS energy FROM charging_sessions WHERE id=$1',
     [session16])).rows[0];
   assert.equal(ended16.status,'COMPLETED');
@@ -2151,7 +2306,9 @@ try {
   v201.terminate();
   await interrupted201;
   v201 = await opened(connect(identity201,'ocpp2.0.1'));
-  const signedMeterValue = fixtureSignedMeter(100,1350,true);
+  const signedRange201=(await owner.query('SELECT started_at FROM charging_sessions WHERE id=$1',[session201])).rows[0];
+  const stopAt201=new Date(Date.now()+1000);
+  const signedMeterValue = fixtureSignedMeter(100,1350,signedRange201.started_at,stopAt201,true);
   const tamperedSignedMeter = {...signedMeterValue, signedMeterData:Buffer.from(
     Buffer.from(signedMeterValue.signedMeterData,'base64').toString().replace('1350','1351')).toString('base64')};
   const unrelatedSpki = generateKeyPairSync('ec',{namedCurve:'prime256v1'}).publicKey
@@ -2159,7 +2316,7 @@ try {
   const spoofedMeterKey = {...signedMeterValue,
     publicKey:Buffer.from(`oca:base64:asn1:${unrelatedSpki}`).toString('base64')};
   const endPayload201 = {
-    eventType:'Ended',timestamp:new Date(Date.now()+1000).toISOString(),
+    eventType:'Ended',timestamp:stopAt201.toISOString(),
     triggerReason:'EVDeparted',seqNo:3,
     transactionInfo:{transactionId:'tx-authorized-201',stoppedReason:'EVDisconnected'},
     evse:{id:2,connectorId:1},
@@ -2178,7 +2335,8 @@ try {
   assert.equal((await exchange(v201,[2,'end-replayed-201','TransactionEvent',endPayload201]))[0],3);
   const signedAudit=await owner.query(`SELECT payload #>
     '{frame,meterValue,0,sampledValue,0,signedMeterValue}' AS signed,
-    payload #>> '{frame,idToken,idToken}' AS token,payload->'signedMeterSignatures' AS signatures
+    payload #>> '{frame,idToken,idToken}' AS token,payload->'signedMeterSignatures' AS signatures,
+    payload #>> '{signedMeterBinding,status}' AS binding
     FROM charger_events WHERE charging_device_id=$1 AND action='TransactionEvent'
       AND message_id='end-authorized-201' AND processing_status='PROCESSED'`,[device201]);
   assert.equal(signedAudit.rowCount,1);
@@ -2189,6 +2347,7 @@ try {
     {meterIndex:0,sampleIndex:2,status:'CARRIED_KEY_MISMATCH'},
   ]);
   assert.equal(signedAudit.rows[0].token,null);
+  assert.equal(signedAudit.rows[0].binding,'TRANSACTION_REGISTER_VERIFIED');
   assert.equal((await owner.query(`SELECT count(*)::int AS n FROM charging_session_events
     WHERE charging_session_id=$1 AND event_type='TRANSACTION_ENDED'`,[session201])).rows[0].n,1);
   assert.equal((await owner.query('SELECT status FROM reservations WHERE id=$1',

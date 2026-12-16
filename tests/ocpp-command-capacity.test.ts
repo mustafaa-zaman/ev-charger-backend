@@ -46,7 +46,7 @@ for(const version of ['1.6J','2.0.1'] as const){
     const leases={acquire:async()=>1n,localEpoch:()=>1n,
       renewAuthorized:async()=>({authorized:true,owned:true}),release:async()=>true};
     const gateway=new OcppGatewayService(devices as never,undefined as never,
-      undefined as never,leases as never,undefined as never,{bind(){},unbind(){}} as never);
+      undefined as never,leases as never,undefined as never,{bind(){},unbind(){}} as never,{confirmRotation:async()=>{}} as never);
     const internal=gateway as unknown as {
       connected(identity:Record<string,unknown>,socket:WebSocket):void;
       discoverConnectionTimeout():Promise<boolean>;
@@ -108,7 +108,7 @@ test('worker scans keep using free charger slots while one response is pending',
   const prisma={withPlatformTransaction:async(work:(tx:unknown)=>unknown)=>
     work({$queryRaw:async()=>rows})};
   const gateway={readyLocalDeviceIds:()=>devices,isLocalChargerReady:()=>true};
-  const outbox=new OcppCommandOutbox(prisma as never,gateway as never);
+  const outbox=new OcppCommandOutbox(prisma as never,gateway as never,{} as never);
   const inFlight=new Map<string,()=>void>();
   const started:string[]=[];
   outbox.dispatch=async id=>{
@@ -137,7 +137,7 @@ test('Stop can dispatch in its reserved slot while all general CALL slots await 
   const prisma={withPlatformTransaction:async(work:(tx:unknown)=>unknown)=>
     work({$queryRaw:async()=>rows})};
   const gateway={readyLocalDeviceIds:()=>devices,isLocalChargerReady:()=>true};
-  const outbox=new OcppCommandOutbox(prisma as never,gateway as never);
+  const outbox=new OcppCommandOutbox(prisma as never,gateway as never,{} as never);
   const inflight=new Map<string,PromiseWithResolvers<boolean>>();
   outbox.dispatch=async id=>{
     const completion=Promise.withResolvers<boolean>();
@@ -165,7 +165,7 @@ test('response persistence frees a CALL slot within a bounded per-device budget'
   const gateway={readyLocalDeviceIds:()=>devices,isLocalChargerReady:()=>true};
   const prisma={withPlatformTransaction:async(work:(tx:unknown)=>unknown)=>
     work({$queryRaw:async()=>eligible})};
-  const outbox=new OcppCommandOutbox(prisma as never,gateway as never);
+  const outbox=new OcppCommandOutbox(prisma as never,gateway as never,{} as never);
   const pending=new Map<string,{respond:()=>void;finish:(value:boolean)=>void}>();
   outbox.dispatch=async (device,respond)=>{
     assert(!pending.has(device),'Device was dispatched again before ACK persistence');
@@ -332,7 +332,7 @@ test('expired credentials reject new commands as proven unsent before router dis
     allowRecovery=false)=>allowRecovery};
   const leases={localEpoch:()=>1n,valid:async()=>true};
   const gateway=new OcppGatewayService(devices as never,undefined as never,
-    undefined as never,leases as never,undefined as never,undefined as never);
+    undefined as never,leases as never,undefined as never,undefined as never,{confirmRotation:async()=>{}} as never);
   const internals=gateway as unknown as {
     connectionCredentials:Map<string,string>;
     commands:{sendCommand:()=>Promise<Record<string,unknown>>};
@@ -354,7 +354,7 @@ test('gateway classifies a router preflight rejection as unsent',async()=>{
   const devices={connectionAuthorized:async()=>true,
     commandTargetHardwareReady:async()=>true};
   const gateway=new OcppGatewayService(devices as never,undefined as never,
-    undefined as never,undefined as never,undefined as never,undefined as never);
+    undefined as never,undefined as never,undefined as never,undefined as never,{confirmRotation:async()=>{}} as never);
   const internals=gateway as unknown as {connectionCredentials:Map<string,string>};
   internals.connectionCredentials.set('charger','valid-credential');
   await assert.rejects(gateway.sendCommand('charger','1.6J',
@@ -367,7 +367,7 @@ test('queued physical work dispatches after occupancy clears only while admissio
     commandTargetHardwareReady:async()=>true};
   const leases={localEpoch:()=>1n,valid:async()=>true};
   const gateway=new OcppGatewayService(devices as never,undefined as never,
-    undefined as never,leases as never,undefined as never,undefined as never);
+    undefined as never,leases as never,undefined as never,undefined as never,{confirmRotation:async()=>{}} as never);
   const internal=gateway as unknown as {
     connectionCredentials:Map<string,string>;commands:OcppCommandRouter;
   };
@@ -405,7 +405,7 @@ test('queued physical work is proven unsent if organization suspends before sock
     commandTargetHardwareReady:async()=>true};
   const leases={localEpoch:()=>1n,valid:async()=>true};
   const gateway=new OcppGatewayService(devices as never,undefined as never,
-    undefined as never,leases as never,undefined as never,undefined as never);
+    undefined as never,leases as never,undefined as never,undefined as never,{confirmRotation:async()=>{}} as never);
   const internal=gateway as unknown as {
     connectionCredentials:Map<string,string>;commands:OcppCommandRouter;
   };
@@ -441,7 +441,7 @@ for(const changed of ['credential','controller fault','lease'] as const){
       commandTargetHardwareReady:async()=>hardware};
     const leases={localEpoch:()=>1n,valid:async()=>lease};
     const gateway=new OcppGatewayService(devices as never,undefined as never,
-      undefined as never,leases as never,undefined as never,undefined as never);
+      undefined as never,leases as never,undefined as never,undefined as never,{confirmRotation:async()=>{}} as never);
     const internal=gateway as unknown as {
       connectionCredentials:Map<string,string>;commands:OcppCommandRouter;
     };
@@ -519,7 +519,7 @@ test('outgoing command logs correlate safe command, session and OCPP message IDs
 
 test('upgrade diagnostics identify auth and subprotocol failures without logging headers',async()=>{
   const gateway=new OcppGatewayService(undefined as never,undefined as never,
-    undefined as never,undefined as never,undefined as never,undefined as never);
+    undefined as never,undefined as never,undefined as never,undefined as never,{confirmRotation:async()=>{}} as never);
   const events:Record<string,unknown>[]=[];
   const internal=gateway as unknown as {
     logger:{warn:(entry:Record<string,unknown>)=>void};

@@ -26,6 +26,7 @@ import { OcppConnectionLeaseService } from './ocpp-connection-lease.service.js';
 import { Ocpp201SequenceService, Ocpp201SequenceRejectedError } from './ocpp201-sequence.service.js';
 import { reportedConnectionTimeout } from './pending-start-timeout.js';
 import { OcppInventoryCollection } from './ocpp-inventory-collection.js';
+import { OcppOperatorService } from './ocpp-operator.service.js';
 import { StaleOcppConnectionError } from './device-lifecycle-lock.js';
 import { DatabaseCapacityError, withDatabaseWorkload } from '../../database/database-admission.js';
 type UpgradeRequest = IncomingMessage & { ocppProtocol?: string };
@@ -75,7 +76,8 @@ export class OcppGatewayService implements OnModuleDestroy {
     private readonly lifecycle: OcppLifecycleService,
     private readonly leases: OcppConnectionLeaseService,
     private readonly sequences: Ocpp201SequenceService,
-    private readonly admission: OcppAdmissionState) {}
+    private readonly admission: OcppAdmissionState,
+    private readonly operator: OcppOperatorService) {}
 
   // Internal boundary only: authorization, capability checks and durable command
   // creation belong to the charging/orchestration layer added in a later stage.
@@ -146,6 +148,7 @@ export class OcppGatewayService implements OnModuleDestroy {
         return false;
       const epoch=this.leases.localEpoch(deviceId);
       if(epoch===undefined || (fenced && epoch!==connectionEpoch))return false;
+      if(trace?.operatorFence)return epoch===connectionEpoch&&trace.operatorFence(credentialId,epoch);
       if(!fenced && (!await this.devices.connectionAuthorized(deviceId,credentialId,recoveryAllowed) ||
           !await this.leases.valid(deviceId,epoch)))return false;
       if(action==='GetBaseReport' && await this.devices.inventoryProbeState(deviceId)!=='READY')return false;
@@ -372,6 +375,7 @@ export class OcppGatewayService implements OnModuleDestroy {
       this.connectionEpochs.set(identity.id, owned);
       this.connectionCredentials.set(identity.id,identity.credentialId);
       this.admission.bind(identity.id,identity.credentialId,owned);
+      await this.operator.confirmRotation(identity,identity.credentialId,owned);
       this.commands.connected(identity.id, identity.version, ws);
       this.logger.log({message:previous&&previous!==ws||identity.hadPriorConnection?
         'OCPP charger reconnected':
@@ -540,6 +544,17 @@ export class OcppGatewayService implements OnModuleDestroy {
             response = booted && await inventory?.receive(frame.messageId,frame.payload as InventoryReportPart)
               ? JSON.stringify([3, frame.messageId, {}])
               : JSON.stringify([4, frame.messageId, 'ProtocolError', 'Inventory report does not match a pending request', {}]);
+          } else if (protocolReady && frame.action==='SignCertificate') {
+            const request=frame.payload as {csr:string;certificateType?:string};
+            const accepted=await this.devices.connectionAuthorized(identity.id,identity.credentialId)&&
+              await this.operator.recordCertificateRequest(identity,identity.chargePointIdentity,frame.messageId,
+                request.csr,request.certificateType??'ChargingStationCertificate');
+            response=JSON.stringify([3,frame.messageId,{status:accepted?'Accepted':'Rejected'}]);
+          } else if (protocolReady && ['FirmwareStatusNotification','SignedFirmwareStatusNotification',
+            'LogStatusNotification','DiagnosticsStatusNotification'].includes(frame.action)) {
+            const part=frame.payload as {requestId?:number;status?:string};
+            await this.operator.recordProgress(identity,frame.messageId,frame.action,part.requestId,part.status);
+            response=JSON.stringify([3,frame.messageId,{}]);
           } else if (frame.action === 'SecurityEventNotification' || frame.action === 'DataTransfer') {
             if (!booted && !canResume) {
               response = JSON.stringify([4, frame.messageId, 'ProtocolError', 'BootNotification required', {}]);

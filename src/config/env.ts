@@ -8,6 +8,7 @@ const schema = z
     DATABASE_URL: z.url().startsWith('postgresql://').optional(),
     DATABASE_POOL_MAX: z.coerce.number().int().min(10).max(40).default(10),
     OCPP_MAX_CONCURRENT_CHARGERS: z.coerce.number().int().min(2).max(32).default(5),
+    OCPP_OPERATOR_ARTIFACTS: z.string().max(65_536).optional(),
     OCPP_OCMF_TRUST: z.string().max(65_536).optional(),
     AUTH_SIGNING_KEY_BASE64: z.string().optional(),
     OTP_HASH_KEY_BASE64: z.string().optional(),

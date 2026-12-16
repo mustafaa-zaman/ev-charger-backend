@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
-import type { Prisma } from '../../generated/prisma/client.js';
+import { Prisma } from '../../generated/prisma/client.js';
 import { ApiException } from '../../common/api-exception.js';
+import { disruptiveOperatorTypes } from './ocpp-operator-commands.js';
 
 /** Credential of the socket owned by this application instance. */
 @Injectable()
@@ -15,17 +16,29 @@ export class OcppAdmissionState {
     if(this.connections.get(deviceId)?.epoch===epoch)this.connections.delete(deviceId);
   }
 
+  connection(deviceId:string){return this.connections.get(deviceId);}
+
+  async activeForNewWork(tx:Prisma.TransactionClient,deviceId:string):Promise<boolean>{
+    const connection=this.connections.get(deviceId);
+    if(!connection)return false;
+    const {credentialId,epoch}=connection;
+    const [row]=await tx.$queryRaw<Array<{active:boolean}>>`
+      SELECT EXISTS (SELECT 1 FROM charger_credentials k
+        JOIN ocpp_connection_leases l ON l.charging_device_id=k.charging_device_id
+        WHERE k.id=${credentialId}::uuid AND k.charging_device_id=${deviceId}::uuid
+          AND k.credential_type='BASIC_AUTH' AND k.revoked_at IS NULL
+          AND (k.valid_from IS NULL OR k.valid_from<=statement_timestamp())
+          AND (k.valid_until IS NULL OR k.valid_until>statement_timestamp())
+          AND l.epoch=${epoch} AND l.expires_at>clock_timestamp())
+        AND NOT EXISTS(SELECT 1 FROM charger_commands c WHERE c.charging_device_id=${deviceId}::uuid
+          AND ((c.command_type IN (${Prisma.join(disruptiveOperatorTypes)}) AND c.status='SENDING')
+            OR (c.command_type='OPERATOR_FIRMWARE' AND c.status IN ('ACKNOWLEDGED','UNKNOWN')
+              AND c.completed_at IS NULL AND c.sent_at IS NOT NULL))) AS active`;
+    return row?.active===true && this.connections.get(deviceId)===connection;
+  }
+
   async assertActiveForNewWork(tx:Prisma.TransactionClient,deviceId:string):Promise<void>{
-    const credentialId=this.connections.get(deviceId)?.credentialId;
-    if(!credentialId)throw new ApiException('CHARGER_CREDENTIAL_NOT_READY',
-      'An active charger credential is required for new work',503);
-    const now=new Date();
-    const credential=await tx.chargerCredential.findFirst({where:{
-      id:credentialId,charging_device_id:deviceId,credential_type:'BASIC_AUTH',
-      revoked_at:null,OR:[{valid_from:null},{valid_from:{lte:now}}],
-      AND:[{OR:[{valid_until:null},{valid_until:{gt:now}}]}],
-    },select:{id:true}});
-    if(!credential)throw new ApiException('CHARGER_CREDENTIAL_NOT_READY',
+    if(!await this.activeForNewWork(tx,deviceId))throw new ApiException('CHARGER_CREDENTIAL_NOT_READY',
       'An active charger credential is required for new work',503);
   }
 }

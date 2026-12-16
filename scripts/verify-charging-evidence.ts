@@ -66,6 +66,8 @@ try {
     credential_type,secret_reference,valid_from)
     VALUES($1,$2,'BASIC_AUTH',$3,now()-interval '1 minute')`,
   [admissionCredentialId,ids.device,await hashChargerPassword('charging-evidence-fixture')]);
+  await owner.query(`INSERT INTO ocpp_connection_leases(charging_device_id,owner_id,epoch,expires_at)
+    VALUES($1,$2,1,now()+interval '15 minutes')`,[ids.device,randomUUID()]);
   admission.bind(ids.device,admissionCredentialId,1n);
   try {
     const store = new ChargingEvidenceStore(prisma);
@@ -277,7 +279,7 @@ try {
       sendCommand:async (_device:string,_version:string,action:string,payload:unknown)=>{
       calls.push({action,payload});return {status:'Accepted'};
     }};
-    const outbox=new OcppCommandOutbox(prisma,gateway as never);
+    const outbox=new OcppCommandOutbox(prisma,gateway as never,{} as never);
     const idempotencyKey='verified-outbox-123';
     const outboxInput={sessionId:commandSession,action:'REMOTE_START' as const,
       idempotencyKey,requestedByUserId:ids.user,token};
@@ -420,7 +422,7 @@ try {
         createHash('sha256').update(qrCode).digest('hex')]);
     const { ChargingService }=await import('../dist/modules/charging/charging.service.js');
     const qrResolved=await new ChargingService(prisma,{} as never,
-      new ChargingTariffSnapshotService()).resolveQr(ids.user,qrCode);
+      new ChargingTariffSnapshotService(),admission).resolveQr(ids.user,qrCode);
     assert.equal(qrResolved.connectorId,freeConnector);
     assert.equal(qrResolved.canStart,true);
     assert.equal(qrResolved.reasonCode,null);
@@ -886,7 +888,7 @@ try {
       [randomUUID(),ids.org,ids.station,httpEvse,httpConnector,
         createHash('sha256').update(httpQr).digest('hex')]);
     assert.equal((await new ChargingService(prisma,{} as never,
-      new ChargingTariffSnapshotService()).resolveQr(ids.user,httpQr)).canStart,true);
+      new ChargingTariffSnapshotService(),admission).resolveQr(ids.user,httpQr)).canStart,true);
     const compatibleVehicle=randomUUID(),incompatibleVehicle=randomUUID();
     await owner.query(`INSERT INTO vehicles(id,user_id,brand,model) VALUES
       ($1,$3,'Test','Compatible'),($2,$3,'Test','Incompatible')`,

@@ -6,7 +6,7 @@ import { PrismaService } from '../../database/prisma.service.js';
 import { prepareDeferredBillingStartCommand, decryptToken } from './ocpp-command-outbox.service.js';
 import { ChargingTariffSnapshotService } from '../charging/charging-tariff-snapshot.service.js';
 import { decideChargingTransition } from '../charging/lifecycle.js';
-import { findRelevantChargingReservations } from '../reservations/charging-reservation-lookup.js';
+import { findRelevantChargingReservations, findUnresolvedReservationCancellation } from '../reservations/charging-reservation-lookup.js';
 import { effectiveReservationPolicy } from '../reservations/reservations.service.js';
 import { vehicleConnectorMatches } from '../vehicles/vehicle-compatibility.js';
 import { lockDeviceLifecycle } from './device-lifecycle-lock.js';
@@ -160,11 +160,7 @@ export class OcppCustomerStartService {
         if(!current||current.status!==reserved[0]!.status||current.ends_at<=now)
           throw new ApiException('RESERVATION_RESOURCE_CONFLICT',
             'Reservation changed or expired while starting charging',409);
-        const cancelling=await tx.chargerCommand.findFirst({where:{
-          charging_device_id:connector.charging_device_id,
-          idempotency_key:{startsWith:'CANCEL_RES:'+reserved[0]!.id},
-          status:{in:['PENDING','SENDING','ACKNOWLEDGED','UNKNOWN']},
-        },select:{id:true}});
+        const cancelling=await findUnresolvedReservationCancellation(tx,connector.charging_device_id,reserved[0]!.id);
         if(cancelling)throw new ApiException('RESERVATION_CANCELLATION_PENDING',
           'Reservation cancellation must be resolved before charging',409);
       }
@@ -261,11 +257,19 @@ export class OcppCustomerStartService {
         sessionId,organizationId:connector.organization_id,stationId:connector.station_id,
         evseId:connector.evse_id,connectorId:connector.id,at:now,
       });
+      const profileKey=String(connector.connector_number);
+      const chargingProfile=version==='1.6J'?(device.vendor_configuration as {
+        ocppNextStartProfiles?:Record<string,Prisma.InputJsonObject>
+      }).ocppNextStartProfiles?.[profileKey]:undefined;
+      if(chargingProfile)await tx.$executeRaw`
+        UPDATE charging_devices SET vendor_configuration=vendor_configuration #- ARRAY['ocppNextStartProfiles',${profileKey}::text]
+        WHERE id=${connector.charging_device_id}::uuid`;
       await tx.chargerCommand.create({data:{
         id:commandId,organization_id:connector.organization_id,
         charging_device_id:connector.charging_device_id,charging_session_id:sessionId,
         command_type:'REMOTE_START',protocol_version:version,
         command_payload:{...envelope,
+          ...(chargingProfile?{chargingProfile}:{}),
           ...(timeout?{connectionTimeoutSeconds:timeout.seconds}:{}),
           ...(timeout?{connectionTimeoutVerifiedAt:timeout.verifiedAt}:{}),
         },status:'PENDING',idempotency_key:scopedKey,

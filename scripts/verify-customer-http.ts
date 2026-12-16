@@ -2,8 +2,9 @@
 import 'dotenv/config';
 import 'reflect-metadata';
 import assert from 'node:assert/strict';
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID, X509Certificate } from 'node:crypto';
 import { writeFileSync } from 'node:fs';
+import { makeStationCertificates } from './ocpp-certificate-fixture.js';
 import pg from 'pg';
 import fc from 'fast-check';
 import { Test } from '@nestjs/testing';
@@ -138,6 +139,16 @@ process.env.DATABASE_URL = appUrl.toString();
 process.env.AUTH_SIGNING_KEY_BASE64 = randomBytes(32).toString('base64');
 process.env.OTP_HASH_KEY_BASE64 = randomBytes(32).toString('base64');
 process.env.OCPP_PUBLIC_WSS_BASE_URL='wss://ocpp-fixture.example.test';
+const operatorDevice=id(),operatorEvse=id(),operatorCredential=id(),operatorRequest=id();
+const {root,leaf,csr,signature}=makeStationCertificates('operator-http-charger');
+process.env.OCPP_OPERATOR_ARTIFACTS=JSON.stringify({
+  root:{deviceId:operatorDevice,certificate:root},
+  signed:{deviceId:operatorDevice,certificateChain:leaf+root},
+  firmware:{deviceId:operatorDevice,location:'https://firmware.example.test/certified.bin',
+    signingCertificate:leaf,signature},
+  logs:{deviceId:operatorDevice,location:'https://logs.example.test/upload?ticket=fixture-private-ticket'},
+});
+process.env.OCPP_COMMAND_KEY_BASE64=randomBytes(32).toString('base64');
 const { AppModule } = await import('../dist/app.module.js');
 const { OTP_DELIVERY } = await import('../dist/modules/auth/auth.service.js');
 const { PrismaService } = await import('../dist/database/prisma.service.js');
@@ -1555,6 +1566,115 @@ try {
     'Customer 403 without writes; terminal replay 409 without writes');
   negativeProof.set('POST /api/v1/admin/charging/sessions/{id}/reconcile-pending-start',
     'Invalid proof and malformed UUID 400 without writes');
+  await owner.query(`INSERT INTO charging_devices(id,organization_id,station_id,protocol_version,
+    charge_point_identity,commissioned_at,security_profile,connection_status)
+    VALUES($1,$2,$3,'1.6J','operator-http-charger',now(),2,'CONNECTED')`,[operatorDevice,org,near]);
+  await owner.query(`INSERT INTO evses(id,organization_id,station_id,charging_device_id,evse_uid,evse_numeric_id,status)
+    VALUES($1,$2,$3,$4,'operator-http-evse',1,'AVAILABLE')`,[operatorEvse,org,near,operatorDevice]);
+  await owner.query(`INSERT INTO connectors(id,organization_id,station_id,charging_device_id,evse_id,
+    connector_number,connector_standard,power_type,current_status)
+    VALUES($1,$2,$3,$4,$5,1,'IEC_62196_T2','AC_3_PHASE','AVAILABLE')`,[id(),org,near,operatorDevice,operatorEvse]);
+  const {hashChargerPassword}=await import('../dist/modules/ocpp/charger-password.js');
+  const {OcppAdmissionState}=await import('../dist/modules/ocpp/ocpp-admission-state.js');
+  await owner.query(`INSERT INTO charger_credentials(id,charging_device_id,credential_type,secret_reference)
+    VALUES($1,$2,'BASIC_AUTH',$3)`,[operatorCredential,operatorDevice,await hashChargerPassword('http-operator-fixture')]);
+  await owner.query(`INSERT INTO ocpp_connection_leases(charging_device_id,owner_id,epoch,expires_at)
+    VALUES($1,$2,1,now()+interval '10 minutes')`,[operatorDevice,id()]);
+  app.get(OcppAdmissionState).bind(operatorDevice,operatorCredential,1n);
+  const publicKeyDigest=createHash('sha256').update(new X509Certificate(leaf).publicKey
+    .export({format:'der',type:'spki'})).digest('hex');
+  await owner.query(`INSERT INTO charger_events(id,organization_id,charging_device_id,
+    protocol_version,action,direction,payload,processing_status,received_at)
+    VALUES($1,$2,$3,'1.6J','OperatorCertificateRequest','IN',$4,'PROCESSED',clock_timestamp())`,
+    [operatorRequest,org,operatorDevice,{csr,publicKeyDigest,certificateType:'ChargingStationCertificate'}]);
+  const fixtureHash='a'.repeat(64);
+  const operatorCommands=[
+    ['credential-rotation','ROTATE',{}],
+    ['signed-firmware','FIRMWARE',{artifactId:'firmware',retrieveAt:new Date(Date.now()+2000).toISOString()}],
+    ['certificates/install','CERT_INSTALL',{artifactId:'root',certificateType:'CentralSystemRootCertificate'}],
+    ['certificates/list','CERT_LIST',{certificateType:'CentralSystemRootCertificate'}],
+    ['certificates/delete','CERT_DELETE',{hashAlgorithm:'SHA256',issuerNameHash:fixtureHash,issuerKeyHash:fixtureHash,serialNumber:'10'}],
+    ['certificates/deliver-signed','CERT_SIGNED',{requestId:operatorRequest,artifactId:'signed'}],
+    ['secure-log','LOG',{destinationId:'logs',logType:'SecurityLog'}],
+    ['diagnostics','DIAGNOSTICS',{destinationId:'logs'}],
+    ['configuration/read','CONFIG_READ',{keys:['HeartbeatInterval']}],
+    ['configuration/write','CONFIG_WRITE',{key:'HeartbeatInterval',value:60}],
+    ['availability','AVAILABILITY',{port:1,state:'Inoperative'}],
+    ['reset','RESET',{mode:'Soft'}],
+    ['unlock','UNLOCK',{connectorId:1}],
+    ['trigger','TRIGGER',{message:'Heartbeat'}],
+    ['clear-cache','CLEAR_CACHE',{}],
+    ['charging-profiles/set','PROFILE_SET',{connectorId:0,chargingProfileId:11,stackLevel:0,
+      chargingProfilePurpose:'ChargePointMaxProfile',chargingProfileKind:'Absolute',
+      startSchedule:new Date().toISOString(),chargingRateUnit:'W',duration:600,periods:[{startPeriod:0,limit:1600}]}],
+    ['charging-profiles/clear','PROFILE_CLEAR',{chargingProfileId:11}],
+    ['charging-profiles/composite','COMPOSITE',{connectorId:1,duration:600,chargingRateUnit:'W'}],
+  ] as const;
+  const operatorMutations=new Set<string>();
+  let operatorResultId='';
+  process.env.OCPP_COMMAND_WORKER_ENABLED='true';
+  try{
+    for(const [suffix,kind,body] of operatorCommands){
+      const path=`/api/v1/admin/chargers/${operatorDevice}/operations/${suffix}`;
+      const route=`POST /api/v1/admin/chargers/{id}/operations/${suffix}`;
+      const send=(payload:object,token=adminToken)=>app.inject({method:'POST',url:path,payload,
+        headers:{authorization:`Bearer ${token}`,'idempotency-key':`ops-fixture-${kind}`}});
+      const before=await databaseDigest();
+      assert.equal((await send({...body,action:'RemoteStartTransaction'})).statusCode,400,route);
+      assert.equal((await send(body,t1)).statusCode,403,route);
+      assert.deepEqual(await databaseDigest(),before,`${route} denial modified database`);
+      const accepted=await send(body);
+      assert.equal(accepted.statusCode,201,`${kind}: ${accepted.body}`);
+      const {operationId,status}=accepted.json().data;
+      operatorResultId=operationId;
+      assert.equal(status,'PENDING');
+      assert.equal(JSON.stringify(accepted.json().data).includes('encryptedWire'),false);
+      await assertAdminAudit('ADMIN_OCPP_'+kind,operatorDevice);
+      const current=await owner.query('SELECT command_payload FROM charger_commands WHERE id=$1',[operationId]);
+      assert.ok(current.rows[0].command_payload.encryptedWire);
+      assert.equal(JSON.stringify(current.rows[0].command_payload).includes('fixture-private-ticket'),false);
+      const replay=await databaseDigest();
+      assert.equal((await send(body)).json().data.operationId,operationId);
+      assert.deepEqual(await databaseDigest(),replay,route);
+      assert.equal((await call('GET',`/admin/chargers/${d1}/operations/${operationId}`,undefined,adminToken)).statusCode,404);
+      authorizedProof.set(route,'Scoped operator request persisted with attributed audit; idempotent replay');
+      negativeProof.set(route,'Action injection 400 and customer 403 without database changes');
+      routeProof.set(route,'Super Admin only; device-scoped operation status and no plaintext command payload');
+      operatorMutations.add(route);
+      // The WebSocket suite verifies dispatch; release this synthetic queue entry for the next HTTP case.
+      await owner.query("UPDATE charger_commands SET status='REJECTED' WHERE id=$1",[operationId]);
+    }
+    const profile={connectorId:1,chargingProfileId:12,stackLevel:0,chargingProfilePurpose:'TxProfile',
+      chargingProfileKind:'Relative',chargingRateUnit:'W',duration:600,periods:[{startPeriod:0,limit:1000}]};
+    const sendProfile=(suffix:string,body:object,token=adminToken)=>app.inject({method:'POST',
+      url:`/api/v1/admin/chargers/${operatorDevice}/operations/charging-profiles/${suffix}`,payload:body,
+      headers:{authorization:`Bearer ${token}`,'idempotency-key':`ops-profile-${suffix}`}});
+    for(const suffix of ['next-start','transaction']){
+      if(suffix==='transaction'){
+        const connector=(await owner.query('SELECT id FROM connectors WHERE evse_id=$1',[operatorEvse])).rows[0].id;
+        await owner.query(`INSERT INTO charging_sessions(id,organization_id,user_id,station_id,charging_device_id,
+          evse_id,connector_id,status,start_source,protocol_transaction_id,started_at,start_meter_wh)
+          VALUES($1,$2,$3,$4,$5,$6,$7,'CHARGING','APP','4242',now(),0)`,
+          [operatorRequest,org,u1,near,operatorDevice,operatorEvse,connector]);
+      }
+      const body=suffix==='next-start'?profile:{sessionId:operatorRequest,profile};
+      const route=`POST /api/v1/admin/chargers/{id}/operations/charging-profiles/${suffix}`;
+      const before=await databaseDigest();
+      assert.equal((await sendProfile(suffix,{...body,action:'RemoteStartTransaction'})).statusCode,400);
+      assert.equal((await sendProfile(suffix,body,t1)).statusCode,403);
+      assert.deepEqual(await databaseDigest(),before);
+      const placed=await sendProfile(suffix,body);
+      assert.equal(placed.statusCode,201,placed.body);
+      await assertAdminAudit(suffix==='next-start'?'ADMIN_OCPP_PROFILE_FOR_START':'ADMIN_OCPP_PROFILE_TX',operatorDevice);
+      const after=await databaseDigest();
+      assert.equal((await sendProfile(suffix,body)).statusCode,201);
+      assert.deepEqual(await databaseDigest(),after);
+      authorizedProof.set(route,'Authorized scoped profile persisted with audit and idempotency');
+      negativeProof.set(route,'Unsupported action and customer role denied without database changes');
+      routeProof.set(route,'Connector or existing transaction scope enforced');
+      operatorMutations.add(route);
+    }
+  } finally{process.env.OCPP_COMMAND_WORKER_ENABLED='false';}
   const openApi=SwaggerModule.createDocument(app,new DocumentBuilder().setTitle('Test').setVersion('1').addBearerAuth().build());
   const nearbyParameters=openApi.paths['/api/v1/stations/nearby']?.get?.parameters??[];
   for(const name of ['page','limit','radiusMeters']){
@@ -1578,12 +1698,12 @@ try {
     tariffs:configuredTariffId,'platform-settings':platformId};
   for(const [path,methods] of Object.entries(openApi.paths)) {
     if(!path.startsWith('/api/v1/admin/')||!methods?.get)continue;
-    let target=path.slice('/api/v1'.length);
+    let target=path.slice('/api/v1'.length).replace('{operationId}',operatorResultId);
     if(path.includes('{id}')){
       const parts=path.split('/');
       const resource=parts[4]==='charging'?'charging':
         parts[4]==='support'?'support':parts[4];
-      const resourceId=resource==='charging'?completedSession:
+      const resourceId=path.includes('/operations/')?operatorDevice:resource==='charging'?completedSession:
         resource==='support'?ticketId:adminResourceIds[resource];
       assert.ok(resourceId,`Missing Admin GET fixture for ${path}`);
       target=target.replace('{id}',resourceId);
@@ -1775,7 +1895,7 @@ try {
       'POST /api/v1/admin/support/tickets/{id}/messages',
       'POST /api/v1/admin/charging/sessions/{id}/reconcile-pending-start',
     ]);
-    if(provenAdminMutations.has(key)&&authorizedProof.has(key)&&proof&&!!negative)
+    if((provenAdminMutations.has(key)||operatorMutations.has(key))&&authorizedProof.has(key)&&proof&&!!negative)
       return 'PASS: Admin mutation, role denial, adversarial input and audit integrity';
     if (method !== 'get') return blockedReason(key);
     if (key === 'GET /api/v1/health/live' && authHttpProof.has(key))

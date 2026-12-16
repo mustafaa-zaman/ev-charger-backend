@@ -1,4 +1,5 @@
-import { createPublicKey, timingSafeEqual, verify, type KeyObject } from 'node:crypto';
+import { energyWh } from './transaction-evidence.js';
+import { createHash, createPublicKey, timingSafeEqual, verify, type KeyObject } from 'node:crypto';
 
 const methods: ReadonlyMap<string,string> = new Map([
   ['ECDSA-secp192k1-SHA256','secp192k1'], ['ECDSA-secp256k1-SHA256','secp256k1'],
@@ -8,7 +9,7 @@ const methods: ReadonlyMap<string,string> = new Map([
 ]);
 const defaultMethod = 'ECDSA-secp256r1-SHA256';
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
-type Trust = ReadonlyMap<string, KeyObject>;
+type Trust = ReadonlyMap<string, {key:KeyObject;connectorId?:string}>;
 type Result = 'SIGNATURE_VERIFIED'|'INVALID_SIGNATURE'|'INVALID_ENVELOPE'|
   'METER_KEY_NOT_TRUSTED'|'UNSUPPORTED_FORMAT'|'UNSUPPORTED_METHOD'|'CARRIED_KEY_MISMATCH';
 
@@ -33,22 +34,24 @@ function object(value: unknown): Record<string,unknown> {
 /** Public keys are provisioned out of band and bound to an inventory device
  * and meter serial. Charger-provided keys are never trust anchors. */
 export function loadOcmfTrust(config: string|undefined): Trust {
-  const keys = new Map<string,KeyObject>();
+  const keys = new Map<string,{key:KeyObject;connectorId?:string}>();
   if (!config) return keys;
   try {
     const entries: unknown = JSON.parse(config);
     if (!Array.isArray(entries)) throw new Error('Invalid meter key entries');
     for (const entry of entries) {
-      const {deviceId,meterSerial,publicKeySpkiBase64} = object(entry);
+      const {deviceId,meterSerial,publicKeySpkiBase64,connectorId} = object(entry);
       if (typeof deviceId !== 'string' || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(deviceId) ||
-          typeof meterSerial !== 'string' || !meterSerial || meterSerial.length>128)
+          typeof meterSerial !== 'string' || !meterSerial || meterSerial.length>128 ||
+          (connectorId!==undefined&&(typeof connectorId!=='string'||
+            !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(connectorId))))
         throw new Error('Invalid meter identity');
       const id = JSON.stringify([deviceId,meterSerial]);
       const key = createPublicKey({key:base64(publicKeySpkiBase64),format:'der',type:'spki'});
       if (keys.has(id) || key.asymmetricKeyType !== 'ec' ||
           !Array.from(methods.values()).includes(key.asymmetricKeyDetails?.namedCurve ?? ''))
         throw new Error('Invalid meter key');
-      keys.set(id,key);
+      keys.set(id,{key,connectorId});
     }
   } catch {
     throw new Error('Invalid OCPP_OCMF_TRUST configuration');
@@ -66,7 +69,8 @@ function carriedKeyMatches(supplied: string, anchor: KeyObject): boolean {
   return expected.length===received.length && timingSafeEqual(expected,received);
 }
 
-function verifyEnvelope(value: unknown,deviceId:string,trust:Trust):Result {
+function verifyEnvelope(value: unknown,deviceId:string,trust:Trust,
+  verified?:(payload:Record<string,unknown>,connectorId?:string)=>void):Result {
   try {
     const {signedMeterData,signingMethod,encodingMethod,publicKey} = object(value);
     if (encodingMethod!=='OCMF') return typeof encodingMethod==='string'
@@ -80,7 +84,7 @@ function verifyEnvelope(value: unknown,deviceId:string,trust:Trust):Result {
     const payload = decoded.slice(5,separator);
     const meter = object(JSON.parse(payload));
     const {SA,SE,SM,SD} = object(JSON.parse(decoded.slice(separator+1)));
-    const serial = meter.MS ?? meter.GS;
+    const serial = meter.MS;
     if (typeof serial!=='string' || !serial || serial.length>128 ||
         !Array.isArray(meter.RD) || !meter.RD.length || (SA!==undefined && typeof SA!=='string'))
       return 'INVALID_ENVELOPE';
@@ -92,22 +96,21 @@ function verifyEnvelope(value: unknown,deviceId:string,trust:Trust):Result {
     if (signature.length > 110) return 'INVALID_ENVELOPE';
     const anchor = trust.get(JSON.stringify([deviceId,serial]));
     if (!anchor) return 'METER_KEY_NOT_TRUSTED';
-    if (anchor.asymmetricKeyDetails?.namedCurve!==curve) return 'INVALID_SIGNATURE';
-    if (publicKey && !carriedKeyMatches(publicKey,anchor)) return 'CARRIED_KEY_MISMATCH';
-    return verify('sha256',Buffer.from(payload,'utf8'),anchor,signature)
-      ? 'SIGNATURE_VERIFIED' : 'INVALID_SIGNATURE';
+    if (anchor.key.asymmetricKeyDetails?.namedCurve!==curve) return 'INVALID_SIGNATURE';
+    if (publicKey && !carriedKeyMatches(publicKey,anchor.key)) return 'CARRIED_KEY_MISMATCH';
+    if(!verify('sha256',Buffer.from(payload,'utf8'),anchor.key,signature))return 'INVALID_SIGNATURE';
+    verified?.(meter,anchor.connectorId);
+    return 'SIGNATURE_VERIFIED';
   } catch {
     return 'INVALID_ENVELOPE';
   }
 }
 
-/** A signature result authenticates the envelope bytes, independently of the
- * charging transaction, numeric billable samples, and metrology compliance. */
-export function signedMeterSignatureResults(raw:unknown,deviceId:string,trust:Trust) {
+function envelopes(raw:unknown) {
   const frame = raw as {meterValue?:unknown;transactionData?:unknown}|null;
   const meterValues = frame?.meterValue ?? frame?.transactionData;
-  if (!Array.isArray(meterValues)) return [];
-  const results: Array<{meterIndex:number;sampleIndex:number;status:Result}> = [];
+  const found:Array<{meterIndex:number;sampleIndex:number;envelope:unknown}>=[];
+  if (!Array.isArray(meterValues)) return found;
   for (const [meterIndex,meter] of meterValues.entries()) {
     const samples = (meter as {sampledValue?:unknown}|null)?.sampledValue;
     if (!Array.isArray(samples)) continue;
@@ -119,8 +122,66 @@ export function signedMeterSignatureResults(raw:unknown,deviceId:string,trust:Tr
         try { envelope = typeof item.value==='string' ? JSON.parse(item.value) : null; }
         catch { envelope = null; }
       }
-      if (envelope!==undefined) results.push({meterIndex,sampleIndex,status:verifyEnvelope(envelope,deviceId,trust)});
+      if (envelope!==undefined) found.push({meterIndex,sampleIndex,envelope});
     }
   }
-  return results;
+  return found;
+}
+
+export function hasSignedMeterEnvelopes(raw:unknown):boolean{return envelopes(raw).length>0;}
+
+export function signedMeterSignatureResults(raw:unknown,deviceId:string,trust:Trust) {
+  return envelopes(raw).map(({meterIndex,sampleIndex,envelope})=>({
+    meterIndex,sampleIndex,status:verifyEnvelope(envelope,deviceId,trust),
+  }));
+}
+
+export type SignedMeterSession = {connectorId:string;tokenHash:string|null;
+  startedAt:Date;stoppedAt:Date;startWh:string;stopWh:string};
+type Reading={serial:string;register:string;page:bigint;state:'B'|'E';at:number;wh:string};
+const register='1-b:1.8.0';
+
+/** Bind only authenticated import-register boundaries from the same certified
+ * meter and authorized transaction. OCMF snapshots are never billed here. */
+export function signedMeterTransactionBinding(raw:unknown,deviceId:string,trust:Trust,session:SignedMeterSession) {
+  if(!session.tokenHash)return 'TRANSACTION_IDENTITY_UNVERIFIED';
+  const readings:Reading[]=[];
+  for(const {envelope} of envelopes(raw)){
+    const authenticated:Reading[]=[];
+    const outcome=verifyEnvelope(envelope,deviceId,trust,(payload,connectorId)=>{
+      if(connectorId!==session.connectorId || payload.IS!==true || typeof payload.ID!=='string' ||
+          createHash('sha256').update(payload.ID).digest('hex')!==session.tokenHash ||
+          typeof payload.PG!=='string'||!/^T(?:0|[1-9][0-9]{0,19})$/.test(payload.PG))return;
+      let ri:unknown,ru:unknown,quality:unknown, state:unknown,errorFlags:unknown;
+      for(const rawReading of payload.RD as unknown[]){
+        const r=object(rawReading);
+        ri=r.RI??ri;ru=r.RU??ru;quality=r.ST??quality;state=r.TX??state;errorFlags=r.EF??errorFlags;
+        if(ri!==register||(ru!=='Wh'&&ru!=='kWh')||quality!=='G'||errorFlags&&errorFlags!==''||
+            (state!=='B'&&state!=='E')||typeof r.RV!=='number'||!Number.isFinite(r.RV)||typeof r.TM!=='string')continue;
+        // Accept synchronized or relative-but-synchronized meter clock
+        // samples with an explicit offset and the original OCMF precision.
+        const time=/^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}),(\d{3})([+-]\d{2})(\d{2}) [RS]$/.exec(r.TM);
+        if(!time)continue;
+        const at=Date.parse(time[1]+'.'+time[2]+time[3]+':'+time[4]);
+        if(!Number.isFinite(at))continue;
+        authenticated.push({serial:payload.MS as string,register,page:BigInt(payload.PG.slice(1)),state,at,
+          wh:energyWh(String(r.RV),ru).toString()});
+      }
+    });
+    if(outcome==='SIGNATURE_VERIFIED')readings.push(...authenticated);
+  }
+  const unique=readings.filter((reading,i)=>readings.findIndex(x=>x.serial===reading.serial&&
+    x.state===reading.state&&x.page===reading.page&&x.at===reading.at&&x.wh===reading.wh)===i);
+  const start=unique.filter(r=>r.state==='B'),end=unique.filter(r=>r.state==='E');
+  if(start.length!==1||end.length!==1)return 'SIGNED_BOUNDARIES_UNVERIFIED';
+  const [b,e]=[start[0]!,end[0]!];
+  // Signed meter clocks can differ from the station clock and the closing
+  // signature may follow the physical stop. Preserve order and bound skew.
+  if(b.serial!==e.serial||b.register!==e.register||e.at<b.at||
+      (e.page!==b.page&&e.page!==b.page+1n)||
+      Math.abs(b.at-session.startedAt.getTime())>30_000||
+      Math.abs(e.at-session.stoppedAt.getTime())>30_000||
+      b.wh!==session.startWh||e.wh!==session.stopWh)
+    return 'REGISTER_OR_TRANSACTION_MISMATCH';
+  return 'TRANSACTION_REGISTER_VERIFIED';
 }

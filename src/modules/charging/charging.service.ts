@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { findRelevantChargingReservations } from '../reservations/charging-reservation-lookup.js';
+import { findRelevantChargingReservations, findUnresolvedReservationCancellation } from '../reservations/charging-reservation-lookup.js';
 import { effectiveReservationPolicy } from '../reservations/reservations.service.js';
 import { Inject, Injectable, Logger, type MessageEvent } from '@nestjs/common';
 import { Observable } from 'rxjs';
@@ -11,6 +11,7 @@ import type { ChargingListQueryDto } from './charging.dto.js';
 import { AuthService } from '../auth/auth.service.js';
 import { ChargingTariffSnapshotService } from './charging-tariff-snapshot.service.js';
 import { connectorStartEligible } from '../ocpp/connector-start-eligibility.js';
+import { OcppAdmissionState } from '../ocpp/ocpp-admission-state.js';
 import { pendingStartDeadline } from '../ocpp/pending-start-timeout.js';
 import { Prisma } from '../../generated/prisma/client.js';
 import { quoteChargingSession, type BillableComponent } from './charging-billing.js';
@@ -47,7 +48,8 @@ export class ChargingService {
   private readonly logger = new Logger(ChargingService.name);
   constructor(@Inject(PrismaService) private readonly prisma: PrismaService,
     @Inject(AuthService) private readonly auth: AuthService,
-    @Inject(ChargingTariffSnapshotService) private readonly tariffs: ChargingTariffSnapshotService) {}
+    @Inject(ChargingTariffSnapshotService) private readonly tariffs: ChargingTariffSnapshotService,
+    @Inject(OcppAdmissionState) private readonly admission: OcppAdmissionState) {}
   private async progress(userId:string,ids:string[]):Promise<Map<string,Progress>>{
     const result=new Map<string,Progress>();
     if(!ids.length)return result;
@@ -168,8 +170,15 @@ export class ChargingService {
           continue;
         }
 
+        if (booked && await findUnresolvedReservationCancellation(tx,port.charging_device_id,booked.id)) {
+          reasonCode = 'RESERVATION_CANCELLATION_PENDING';
+          continue;
+        }
+
         if (!await connectorStartEligible(tx,port,device.protocol_version,
           !!booked,device.last_connected_at)) continue;
+
+        if (!await this.admission.activeForNewWork(tx,port.charging_device_id)) continue;
 
         if (booked) {
           const snapshot = booked.policy_snapshot as { chargingTokenId?: string };

@@ -28,7 +28,7 @@ test('charging history releases the customer transaction before reading pending 
         chargingSessionEvent:{findMany:async()=>[{charging_session_id:'session'}]}});
     },
   };
-  const charging=new ChargingService(prisma as never,{} as never,{} as never);
+  const charging=new ChargingService(prisma as never,{} as never,{} as never,{} as never);
   const history=await charging.list('user',{page:1,limit:10});
   assert.equal(history.data[0]?.cancellationStatus,'PENDING');
 });

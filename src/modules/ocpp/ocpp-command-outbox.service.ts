@@ -1,4 +1,4 @@
-import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { Injectable, Logger } from '@nestjs/common';
 import { Prisma } from '../../generated/prisma/client.js';
 import { PrismaService } from '../../database/prisma.service.js';
@@ -9,14 +9,16 @@ import { validOcpp16TransactionId } from './ocpp16-transaction-id.js';
 import { organizationBillingSettings } from '../charging/billing-settings.js';
 import { connectorStartEligible } from './connector-start-eligibility.js';
 import { env } from '../../config/env.js';
+import { commandKey, decryptToken, encryptToken, type EncryptionEnvelope } from './ocpp-command-encryption.js';
 import { withDatabaseWorkload } from '../../database/database-admission.js';
+import { OcppOperatorService } from './ocpp-operator.service.js';
+import { isOperatorType, operatorTypes } from './ocpp-operator-commands.js';
 
-export class UnsafeOcppCommandError extends Error {}
+export { decryptToken, encryptToken } from './ocpp-command-encryption.js';
+export { UnsafeOcppCommandError } from './ocpp-command-encryption.js';
+import { UnsafeOcppCommandError } from './ocpp-command-encryption.js';
 
 type CommandKind = 'REMOTE_START' | 'REMOTE_STOP';
-type EncryptionEnvelope = {
-  nonce: string; ciphertext: string; tag: string;
-};
 type PreparedCommand = {
   action: string;
   connectorNumber?: number;
@@ -28,27 +30,9 @@ type PreparedCommand = {
   deferredBilling?: boolean;
   connectionTimeoutSeconds?: number;
   connectionTimeoutVerifiedAt?: string;
+  chargingProfile?:Prisma.InputJsonObject;
 };
 
-function commandKey(): Buffer {
-  const raw = process.env.OCPP_COMMAND_KEY_BASE64;
-  const key = raw && /^[A-Za-z0-9+/]+={0,2}$/.test(raw) ? Buffer.from(raw, 'base64') : Buffer.alloc(0);
-  if (key.length !== 32) {
-    throw new UnsafeOcppCommandError('OCPP command encryption key must be a 32-byte base64 secret');
-  }
-  return key;
-}
-export function encryptToken(token: string, aad: string): EncryptionEnvelope {
-  if (!token || token.length > 36) throw new UnsafeOcppCommandError('Invalid short-lived remote token');
-  const iv = randomBytes(12);
-  const cipher = createCipheriv('aes-256-gcm', commandKey(), iv);
-  cipher.setAAD(Buffer.from(aad));
-  const ciphertext = Buffer.concat([cipher.update(token, 'utf8'), cipher.final()]);
-  return {
-    nonce: iv.toString('base64'), ciphertext: ciphertext.toString('base64'),
-    tag: cipher.getAuthTag().toString('base64'),
-  };
-}
 /**
  * Internal remote-start envelope for a deliberately deferred-billing session.
  * The raw charger credential never appears in HTTP responses or command JSON.
@@ -70,14 +54,6 @@ export function prepareDeferredBillingStartCommand(input: {
     encryptedToken: encryptToken(input.token, `${input.commandId}:${input.sessionId}`),
     deferredBilling: true,
   };
-}
-
-export function decryptToken(envelope: EncryptionEnvelope, aad: string): string {
-  const decipher = createDecipheriv('aes-256-gcm', commandKey(), Buffer.from(envelope.nonce, 'base64'));
-  decipher.setAAD(Buffer.from(aad));
-  decipher.setAuthTag(Buffer.from(envelope.tag, 'base64'));
-  return Buffer.concat([decipher.update(Buffer.from(envelope.ciphertext, 'base64')),
-    decipher.final()]).toString('utf8');
 }
 
 @Injectable()
@@ -103,7 +79,8 @@ export class OcppCommandOutbox {
     };
   }
   constructor(private readonly prisma: PrismaService,
-    private readonly gateway: OcppGatewayService) {}
+    private readonly gateway: OcppGatewayService,
+    private readonly operator: OcppOperatorService) {}
 
   // Internal orchestration only. A public caller must never be permitted to
   // send arbitrary commands or supply arbitrary charger IDs.
@@ -318,6 +295,13 @@ export class OcppCommandOutbox {
             OR (c.command_type='RESERVE' AND r.status='PENDING' AND r.ends_at>statement_timestamp()
               AND st.status='ACTIVE' AND org.status='ACTIVE')
             OR (c.command_type='CANCEL_RESERVATION' AND r.status IN ('CONFIRMED','NO_SHOW'))
+            OR (c.command_type IN (${Prisma.join(operatorTypes)})
+              AND st.status='ACTIVE' AND org.status='ACTIVE'
+              AND ((c.command_type='OPERATOR_PROFILE_TX' AND s.status='CHARGING')
+                OR (c.command_type<>'OPERATOR_PROFILE_TX' AND NOT EXISTS (SELECT 1 FROM charging_sessions active
+                WHERE active.charging_device_id=d.id AND active.status IN ('PENDING','START_REQUESTED','CHARGING','STOP_REQUESTED'))
+              AND NOT EXISTS (SELECT 1 FROM reservations active
+                WHERE active.charging_device_id=d.id AND active.status IN ('PENDING','CONFIRMED','ACTIVE')))))
           )
       ), last_work AS (
         SELECT charging_device_id,max(updated_at) AS processed_at
@@ -386,6 +370,12 @@ export class OcppCommandOutbox {
       if (!row || row.status !== 'PENDING') return null;
       if (row.command_type==='RESERVE' || row.command_type==='CANCEL_RESERVATION')
         return {reservation:true} as const;
+      if (isOperatorType(row.command_type)){
+        if(!row.expires_at||row.expires_at<=new Date()||!this.gateway.isLocalChargerReady(
+          row.charging_device_id,row.protocol_version as OcppVersion))return null;
+        await tx.chargerCommand.update({where:{id:row.id},data:{status:'SENDING'}});
+        return {reservation:false,row} as const;
+      }
       if (!this.gateway.isLocalChargerReady(
         row.charging_device_id,row.protocol_version as OcppVersion)) return null;
       const now = new Date();
@@ -502,6 +492,7 @@ export class OcppCommandOutbox {
     if (!claim) return false;
     if (claim.reservation) return this.dispatchReservation(commandId,responseReceived);
     const command=claim.row;
+    if(isOperatorType(command.command_type))return this.operator.dispatch(command,this.gateway,responseReceived);
     const claimCommittedAtMs=Date.now();
     const payload = command.command_payload as PreparedCommand;
     const version = command.protocol_version as OcppVersion;
@@ -515,7 +506,8 @@ export class OcppCommandOutbox {
         const token = decryptToken(payload.encryptedToken,
           `${command.id}:${command.charging_session_id}`);
         outbound = version === '1.6J'
-          ? {idTag:token,connectorId:payload.connectorNumber}
+          ? {idTag:token,connectorId:payload.connectorNumber,
+            ...(payload.chargingProfile?{chargingProfile:payload.chargingProfile}:{})}
           : {idToken:{idToken:token,type:'Central'},remoteStartId:payload.remoteStartId,
               evseId:payload.evseNumericId};
       } else {
@@ -803,7 +795,7 @@ export class OcppCommandOutbox {
         ]},
         orderBy:[{requested_at:'asc'},{id:'asc'}],
         take:100,select:{id:true,status:true,sent_at:true,charging_device_id:true,
-          charging_session_id:true,command_type:true},
+          charging_session_id:true,command_type:true,command_payload:true},
       });
       for (const row of stale) {
         const neverSent=row.sent_at===null;
@@ -816,9 +808,16 @@ export class OcppCommandOutbox {
             ? {sent_at:null,updated_at:{lt:staleSendingBefore}}
             : {sent_at:{lt:staleSendingBefore}};
         const updated = await tx.chargerCommand.updateMany({
-          where:{id:row.id,status:row.status,...stillStale},data:{status:'UNKNOWN',
+          where:{id:row.id,status:row.status,...stillStale},data:{
+            status:neverSent&&isOperatorType(row.command_type)?'REJECTED':'UNKNOWN',
+            ...(neverSent&&isOperatorType(row.command_type)?{completed_at:now}:{}),
             error_code:neverSent?'EXPIRED_BEFORE_SEND':'SENDING_STALE'},
         });
+        if(updated.count&&neverSent&&row.command_type==='OPERATOR_ROTATE'){
+          const staged=(row.command_payload as {credentialId?:string}).credentialId;
+          if(staged)await tx.chargerCredential.updateMany({where:{id:staged,
+            charging_device_id:row.charging_device_id,revoked_at:null},data:{revoked_at:now}});
+        }
         if (updated.count) this.logger.warn({
           message:'OCPP command expired without a resolved dispatch outcome',
           chargerId:row.charging_device_id,commandId:row.id,
