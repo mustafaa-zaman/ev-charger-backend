@@ -28,38 +28,37 @@ export const currentAvailableConnectorReceipt = Prisma.sql`
   (SELECT receipt.created_at FROM (${latestConnectorStatusReceipt}) receipt
     WHERE receipt.is_current AND receipt.status='AVAILABLE')`;
 
+/** The first frame in the latest contiguous Preparing run starts the 1.6J
+ * cable timer. Include an authenticated stale-timestamp frame: charger clock
+ * drift must not silently make an observed Preparing transition disappear.
+ * Repeated Preparing reports in that run do not restart the timer. */
+const latestPreparingTransition = Prisma.sql`
+  SELECT report.created_at,report.recorded_at FROM (
+    SELECT h.status,h.created_at,h.recorded_at,
+      lag(h.status) OVER (ORDER BY h.created_at,h.id) AS prior_status
+    FROM connector_status_history h
+    JOIN ocpp_connection_leases lease ON lease.charging_device_id=d.id
+      AND lease.expires_at>clock_timestamp()
+    WHERE h.connector_id=c.id AND h.created_at>=cmd.sent_at
+      AND h.source IN ('OCPP','OCPP_STALE')
+      AND h.info=${OCPP_STATUS_EPOCH_PREFIX} || lease.epoch::text
+      AND d.protocol_version='1.6J'
+  ) report WHERE report.status='PREPARING'
+    AND report.prior_status IS DISTINCT FROM 'PREPARING'
+  ORDER BY report.created_at DESC LIMIT 1`;
+
 /** A queued frame can arrive after the timeout while describing an earlier
- * physical state. For 1.6J, an observed Preparing transition starts the
- * cable-connection clock; ACK is only a fallback when no such frame exists. */
+ * physical state. Require both server receipt and charger chronology. */
 export const currentAvailableAfterStartTimeout = Prisma.sql`
-  (${currentAvailableConnectorReceipt} >= cmd.acknowledged_at +
-    ((cmd.command_payload->>'connectionTimeoutSeconds')::integer * interval '1 second')
-   AND EXISTS (SELECT 1 FROM (${latestConnectorStatusReceipt}) available
-     WHERE available.is_current AND available.status='AVAILABLE'
-       AND available.created_at >= COALESCE(
-         (SELECT max(preparing.created_at) +
-           ((cmd.command_payload->>'connectionTimeoutSeconds')::integer * interval '1 second')
-          FROM connector_status_history preparing
-          JOIN ocpp_connection_leases lease ON lease.charging_device_id=d.id
-            AND lease.expires_at>clock_timestamp()
-          WHERE preparing.connector_id=c.id AND preparing.status='PREPARING'
-            AND preparing.source='OCPP' AND preparing.created_at>=cmd.sent_at
-            AND preparing.info=${OCPP_STATUS_EPOCH_PREFIX} || lease.epoch::text
-            AND d.protocol_version='1.6J'),
-         cmd.acknowledged_at +
-           ((cmd.command_payload->>'connectionTimeoutSeconds')::integer * interval '1 second'))
-       AND available.recorded_at >= COALESCE(
-         (SELECT max(preparing.recorded_at) +
-           ((cmd.command_payload->>'connectionTimeoutSeconds')::integer * interval '1 second')
-          FROM connector_status_history preparing
-          JOIN ocpp_connection_leases lease ON lease.charging_device_id=d.id
-            AND lease.expires_at>clock_timestamp()
-          WHERE preparing.connector_id=c.id AND preparing.status='PREPARING'
-            AND preparing.source='OCPP' AND preparing.created_at>=cmd.sent_at
-            AND preparing.info=${OCPP_STATUS_EPOCH_PREFIX} || lease.epoch::text
-            AND d.protocol_version='1.6J'),
-         cmd.acknowledged_at +
-           ((cmd.command_payload->>'connectionTimeoutSeconds')::integer * interval '1 second'))))`;
+  EXISTS (SELECT 1 FROM (${latestConnectorStatusReceipt}) available
+    LEFT JOIN LATERAL (${latestPreparingTransition}) preparing ON true
+    WHERE available.is_current AND available.status='AVAILABLE'
+      AND available.created_at >= cmd.acknowledged_at +
+        ((cmd.command_payload->>'connectionTimeoutSeconds')::integer * interval '1 second')
+      AND available.created_at >= COALESCE(preparing.created_at,cmd.acknowledged_at) +
+        ((cmd.command_payload->>'connectionTimeoutSeconds')::integer * interval '1 second')
+      AND available.recorded_at >= COALESCE(preparing.recorded_at,cmd.acknowledged_at) +
+        ((cmd.command_payload->>'connectionTimeoutSeconds')::integer * interval '1 second'))`;
 
 export const currentUnavailableConnectorReceipt = Prisma.sql`
   (SELECT receipt.created_at FROM (${latestConnectorStatusReceipt}) receipt

@@ -191,10 +191,16 @@ function cumulativeReading(samples: SampledValue[], version: '1.6J' | '2.0.1'):
     (sample.measurand ?? 'Energy.Active.Import.Register') === 'Energy.Active.Import.Register' &&
     sample.phase === undefined);
   if (candidates.length === 0) return undefined;
-  if (candidates.length !== 1) {
+  // Location defaults to Outlet in both protocols. A simultaneous Inlet or
+  // Cable sample is independent evidence, not another billing register.
+  const outlets=candidates.filter(sample=>sample.location===undefined || sample.location==='Outlet');
+  const selected=outlets.length===1?outlets[0]:
+    outlets.length===0&&candidates.length===1?candidates[0]:undefined;
+  if (outlets.length>1) {
     throw new InvalidMeterEvidenceError('Ambiguous cumulative import readings');
   }
-  const sample = candidates[0]!;
+  if(!selected)return undefined;
+  const sample = selected;
   const unit = version === '1.6J' ? (sample.unit ?? 'Wh') : (sample.unitOfMeasure?.unit ?? 'Wh');
   if (version === '1.6J' && typeof sample.value !== 'string') {
     throw new InvalidMeterEvidenceError('OCPP 1.6 energy value must be a string');
@@ -217,14 +223,7 @@ export function normalizeMeterValues16(payload: {
   meterValue: { timestamp: string; sampledValue: SampledValue[] }[];
 }): { connectorNumber: number; transactionId?: string; samples: PhysicalMeterSample[];
   telemetry: VerifiedTelemetrySample[] } {
-  if (!Number.isInteger(payload.connectorId) || payload.connectorId < 0) {
-    throw new InvalidMeterEvidenceError('Invalid connector identity');
-  }
-  if (payload.transactionId !== undefined &&
-      (!Number.isSafeInteger(payload.transactionId) ||
-        (payload.transactionId < 1 && payload.transactionId !== -1))) {
-    throw new InvalidMeterEvidenceError('Invalid protocol transaction ID');
-  }
+  validateMeterValues16Envelope(payload);
   const samples: PhysicalMeterSample[] = [], telemetry:VerifiedTelemetrySample[]=[];
   for (const item of payload.meterValue) {
     const normalized=normalizedSamples(item,'1.6J');
@@ -234,6 +233,23 @@ export function normalizeMeterValues16(payload: {
   return { connectorNumber: payload.connectorId,
     ...(payload.transactionId !== undefined ? { transactionId: String(payload.transactionId) } : {}),
     samples,telemetry };
+}
+
+/** The draft-04 JSON schema requires these arrays but omits their 1..*
+ * cardinality from the OCPP 1.6 PDU definition. Check before any -1 path. */
+export function validateMeterValues16Envelope(payload:Parameters<typeof normalizeMeterValues16>[0]):void {
+  if (!Number.isInteger(payload.connectorId) || payload.connectorId < 0) {
+    throw new InvalidMeterEvidenceError('Invalid connector identity');
+  }
+  if (payload.transactionId !== undefined &&
+      (!Number.isSafeInteger(payload.transactionId) ||
+        (payload.transactionId < 1 && payload.transactionId !== -1))) {
+    throw new InvalidMeterEvidenceError('Invalid protocol transaction ID');
+  }
+  if (!Array.isArray(payload.meterValue) || payload.meterValue.length===0 ||
+      payload.meterValue.some(item=>!Array.isArray(item.sampledValue) ||
+        item.sampledValue.length===0))
+    throw new InvalidMeterEvidenceError('MeterValues requires nonempty meter and sample arrays');
 }
 
 export function normalizeTransactionEvent201(payload: {

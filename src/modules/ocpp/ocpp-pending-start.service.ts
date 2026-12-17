@@ -281,9 +281,15 @@ export class OcppPendingStartService {
             'No unresolved late-start incident for failed session',409);
         }
       }
-      const command=await tx.chargerCommand.findFirst({where:{
-        charging_session_id:sessionId,command_type:'REMOTE_START',sent_at:{not:null}},
-        select:{sent_at:true},orderBy:{requested_at:'desc'}});
+      // A worker can still be awaiting the CALL response. Lock its durable
+      // command before observing the physical no-transaction evidence so a
+      // stale worker cannot create an unresolved alert after this closure.
+      const commands=await tx.$queryRaw<Array<{id:string;status:string;sent_at:Date}>>`
+        SELECT id,status,sent_at FROM charger_commands
+        WHERE charging_session_id=${sessionId}::uuid AND command_type='REMOTE_START'
+          AND sent_at IS NOT NULL
+        ORDER BY requested_at DESC,id DESC FOR UPDATE`;
+      const command=commands.length===1?commands[0]:undefined;
       await lockLeaseGeneration(tx,session.charging_device_id);
       await tx.$queryRaw`SELECT epoch FROM ocpp_connection_leases
         WHERE charging_device_id=${session.charging_device_id}::uuid FOR SHARE`;
@@ -309,6 +315,17 @@ export class OcppPendingStartService {
           currentStatus?.eligible!==true)
         throw new ApiException('RECOVERY_NOT_VERIFIED',
           'Charger must confirm no active transaction on this connector',409);
+      if(command.status==='SENDING'){
+        const changed=await tx.chargerCommand.updateMany({where:{id:command.id,
+          status:'SENDING',sent_at:{not:null}},data:{status:'UNKNOWN',
+          error_code:'OPERATOR_VERIFIED_NO_TRANSACTION'}});
+        if(changed.count!==1)throw new ApiException('START_OUTCOME_CHANGED',
+          'Command outcome changed during reconciliation',409);
+        await tx.outboxEvent.create({data:{aggregate_type:'CHARGER_COMMAND',
+          aggregate_id:command.id,event_type:'OCPP_COMMAND_RECONCILIATION_REQUIRED',
+          payload:{commandId:command.id,reason:'OPERATOR_VERIFIED_NO_TRANSACTION'},
+          occurred_at:new Date()}});
+      }
       if(session.status==='START_REQUESTED')
         await this.finalize(tx,session,'CANCELLED','OPERATOR_VERIFIED_NO_TRANSACTION','SYSTEM');
       else await this.resolveAlert(tx,sessionId,

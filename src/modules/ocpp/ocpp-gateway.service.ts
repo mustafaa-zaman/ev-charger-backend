@@ -19,7 +19,7 @@ import type { ChargerIdentity } from './ocpp.types.js';
 import { normalizeStatus16 } from './ocpp16.adapter.js';
 import { normalizeStatus201 } from './ocpp201.adapter.js';
 import { InvalidStatusEvidenceError } from './status-evidence.js';
-import { InvalidMeterEvidenceError, normalizeMeterValues16, normalizeTransactionEvent201, normalizeMeterValues201 } from './transaction-evidence.js';
+import { InvalidMeterEvidenceError, normalizeMeterValues16, normalizeTransactionEvent201, normalizeMeterValues201, validateMeterValues16Envelope } from './transaction-evidence.js';
 import { OcppTransactionRepository, UnmatchedTransactionEvidenceError } from './ocpp-transaction.repository.js';
 import { OcppLifecycleService, OcppLifecycleRejectedError,
   LateStartReconciliationError } from './ocpp-lifecycle.service.js';
@@ -658,6 +658,7 @@ export class OcppGatewayService implements OnModuleDestroy {
             response = JSON.stringify([3, frame.messageId, payload]);
           } else if (protocolReady && identity.version === '1.6J' && frame.action === 'MeterValues') {
             const rawMeter=frame.payload as Parameters<typeof normalizeMeterValues16>[0];
+            validateMeterValues16Envelope(rawMeter);
             // The schema-valid -1 sentinel has no attributable transaction.
             // Preserve the authenticated frame without interpreting mixed
             // meter locations as a customer billing register.
