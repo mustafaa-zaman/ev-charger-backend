@@ -196,7 +196,7 @@ if(traceEnabled){
     return invoke().finally(()=>span('command claim transaction inclusive',at,undefined,trace));
   };
   const send=OcppCommandRouter.prototype.sendCommand;
-  OcppCommandRouter.prototype.sendCommand=function(device,version,action,payload,timeout,metadata,fence){
+  OcppCommandRouter.prototype.sendCommand=function(device,version,action,payload,timeout,metadata,fence,canWrite){
     const trace=traceContext.getStore(),start=performance.now();
     const sent=send.call(this,device,version,action,payload,timeout,metadata,fence&&(()=>{
       const at=performance.now();
@@ -204,7 +204,7 @@ if(traceEnabled){
         try{return await fence();}
         finally{span('final send fence inclusive',at);}
       });
-    }));
+    }),canWrite);
     return sent.finally(()=>span('router entry to protocol result inclusive',start,undefined,trace));
   };
   const socketSend=WebSocket.prototype.send;
@@ -225,6 +225,35 @@ if(traceEnabled){
     if(matched)routerResponse.set(args[2].messageId,began);
     return matched;
   };
+}
+if(process.env.PERF_TRACE_PARITY_CHECK==='1'){
+  const {OcppCommandRouter,OcppCommandNotSentError}=
+    await import('../dist/modules/ocpp/ocpp-command-router.js');
+  const {OcppSchemaValidator}=await import('../dist/modules/ocpp/schema-validator.js');
+  for(const [version,action,payload] of [
+    ['1.6J','RemoteStartTransaction',{idTag:'fixture',connectorId:1}],
+    ['1.6J','RemoteStopTransaction',{transactionId:1}],
+    ['2.0.1','RequestStartTransaction',{idToken:{idToken:'fixture',type:'Central'},remoteStartId:1,evseId:1}],
+    ['2.0.1','RequestStopTransaction',{transactionId:'fixture'}],
+  ] as const){
+    let socketWrites=0,writeChecks=0;
+    const socket={
+      readyState:WebSocket.OPEN,
+      send:()=>{socketWrites++;},
+      close:()=>{},
+    } as unknown as WebSocket;
+    const router=new OcppCommandRouter(new OcppSchemaValidator());
+    const device=randomUUID();
+    router.connected(device,version,socket);
+    router.bootAccepted(device,socket);
+    await assert.rejects(router.sendCommand(device,version,action,payload,500,
+      undefined,async()=>true,()=>{writeChecks++;return false;}),OcppCommandNotSentError);
+    assert.equal(writeChecks,1,`${version} ${action} must retain the socket-write fence`);
+    assert.equal(socketWrites,0,`${version} ${action} must not write after a failed fence`);
+    router.shutdown();
+  }
+  console.log(JSON.stringify({phase:'trace socket-write parity',traceEnabled,result:'PASS',
+    actions:4}));
 }
 class BenchmarkExceptionFilter extends HttpExceptionFilter {
   override catch(exception:unknown,host:ArgumentsHost):void {
