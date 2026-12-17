@@ -353,7 +353,8 @@ export class AdminConfigurationService {
   }
   async capability(actor:string,deviceId:string,b:AdminHardwareCapabilityDto){
     return this.prisma.withVerifiedPlatformTransaction(actor,async tx=>{
-      if(['immediateReset','remoteStart','remoteStop'].includes(b.capabilityKey))
+      if(['immediateReset','remoteStart','remoteStop','reserveNow',
+        'cancelReservation'].includes(b.capabilityKey))
         await lockDeviceLifecycle(tx,deviceId);
       const device=await tx.chargingDevice.findUnique({where:{id:deviceId},
         select:{organization_id:true}});

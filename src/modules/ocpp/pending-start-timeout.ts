@@ -1,3 +1,5 @@
+import { sameVariableTarget201, type VariableTarget201 } from './ocpp-variable-target.js';
+
 /** A charger-reported value, not an assumed CSMS or mobile-app timeout. */
 export interface ConnectionTimeoutEvidence {
   seconds: number;
@@ -5,14 +7,25 @@ export interface ConnectionTimeoutEvidence {
 }
 
 export function reportedConnectionTimeout(version: string, response: unknown): number | null {
-  const value = version === '1.6J'
-    ? (response as {configurationKey?:Array<{key?:string;value?:string}>})
-      ?.configurationKey?.find(item=>item.key==='ConnectionTimeOut')?.value
-    : (response as {getVariableResult?:Array<{attributeStatus?:string;
-        attributeValue?:string;component?:{name?:string};variable?:{name?:string}}>})
-      ?.getVariableResult?.find(item=>item.attributeStatus==='Accepted' &&
-        item.component?.name==='TxCtrlr' &&
-        item.variable?.name==='EVConnectionTimeout')?.attributeValue;
+  let value:unknown;
+  if(version==='1.6J'){
+    const data=response as {configurationKey?:Array<{key?:string;value?:string}>;
+      unknownKey?:string[]}|null;
+    const items=data?.configurationKey;
+    if(!Array.isArray(items)||items.length!==1||items[0]?.key!=='ConnectionTimeOut'||
+        data?.unknownKey?.some(key=>key==='ConnectionTimeOut'))return null;
+    value=items[0].value;
+  }else if(version==='2.0.1'){
+    const data=response as {getVariableResult?:Array<VariableTarget201&{
+      attributeStatus?:string;attributeValue?:string}>}|null;
+    const items=data?.getVariableResult;
+    const expected:VariableTarget201={component:{name:'TxCtrlr'},
+      variable:{name:'EVConnectionTimeout'},attributeType:'Actual'};
+    if(!Array.isArray(items)||items.length!==1||!items[0]||
+        !sameVariableTarget201(expected,items[0])||
+        items[0].attributeStatus!=='Accepted')return null;
+    value=items[0].attributeValue;
+  }else return null;
   if (typeof value!=='string' || !/^[1-9]\d{0,5}$/.test(value)) return null;
   const seconds=Number(value);
   return Number.isSafeInteger(seconds) && seconds<=86_400 ? seconds : null;

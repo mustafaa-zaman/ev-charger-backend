@@ -192,7 +192,7 @@ const { OcppCustomerStartService } = await import('../dist/modules/ocpp/ocpp-cus
 const { OcppCustomerStopService } = await import('../dist/modules/ocpp/ocpp-customer-stop.service.js');
 const { OcppPendingStartService } = await import('../dist/modules/ocpp/ocpp-pending-start.service.js');
 const { OcppOperatorService } = await import('../dist/modules/ocpp/ocpp-operator.service.js');
-const { OcppCommandOutbox } = await import('../dist/modules/ocpp/ocpp-command-outbox.service.js');
+const { OcppCommandOutbox, encryptToken } = await import('../dist/modules/ocpp/ocpp-command-outbox.service.js');
 const { OcppDeviceRepository } = await import('../dist/modules/ocpp/ocpp-device.repository.js');
 const { OcppTransactionRepository } = await import('../dist/modules/ocpp/ocpp-transaction.repository.js');
 const { StaleOcppConnectionError } = await import('../dist/modules/ocpp/device-lifecycle-lock.js');
@@ -555,6 +555,59 @@ try {
     assert.equal(olderHistory.rowCount,1);
     assert.equal((await adminReads.chargerStatus(adminId,registered.id)).evses[0]?.connectors
       .find(port=>port.id===freshConnector.id)?.status,'AVAILABLE');
+    if(version==='2.0.1'){
+      for(const capability of ['remoteStart','remoteStop','reserveNow','cancelReservation'])
+        await config.capability(adminId,registered.id,{capabilityKey:capability,isSupported:true});
+      for(const [day,notification,stationFirst] of [[2,'Removed',true],
+        [3,'Expired',false]] as const){
+        const bookingId=randomUUID(),commandId=randomUUID(),tokenId=randomUUID();
+        const rawToken=randomBytes(10).toString('hex'),ocppId=720000+day;
+        await owner.query(`INSERT INTO charging_tokens(id,user_id,token_uid_hash,token_type,
+          issuer_organization_id,status,valid_from,valid_until)
+          VALUES($1,$2,$3,'APP',$4,'ACTIVE',now()-interval '1 minute',
+            now()+interval '10 days')`,
+        [tokenId,customer,createHash('sha256').update(rawToken).digest('hex'),organization]);
+        await owner.query(`INSERT INTO reservations(id,organization_id,user_id,station_id,
+          charging_device_id,evse_id,connector_id,reservation_code,status,
+          starts_at,ends_at,policy_snapshot,reservation_fee,currency)
+          VALUES($1,$2,$3,$4,$5,$6,$7,$8,'PENDING',now()+($9::integer*interval '1 day'),
+            now()+($9::integer*interval '1 day')+interval '20 minutes',$10::jsonb,42,'INR')`,
+        [bookingId,organization,customer,station,registered.id,freshEvse.id,
+          freshConnector.id,`interleave-${day}-${fixture}`,day,
+          JSON.stringify({ocppReservationId:ocppId,chargingTokenId:tokenId})]);
+        await owner.query(`INSERT INTO charger_commands(id,organization_id,charging_device_id,
+          command_type,protocol_version,command_payload,status,idempotency_key,
+          requested_by_user_id,requested_at,expires_at)
+          VALUES($1,$2,$3,'RESERVE','2.0.1',$4::jsonb,'PENDING',$5,$6,now(),
+            now()+interval '1 minute')`,
+        [commandId,organization,registered.id,JSON.stringify({action:'ReserveNow',
+          reservationId:bookingId,ocppReservationId:ocppId,connectorNumber:1,
+          evseNumericId:1,expiresAt:new Date(Date.now()+day*86400000+20*60000).toISOString(),
+          encryptedToken:encryptToken(rawToken,commandId+':'+bookingId)}),
+          'RESERVE:'+bookingId,customer]);
+        const outbound=once(dynamic,'message',{signal:AbortSignal.timeout(5_000)});
+        const processing=app.get(OcppCommandOutbox).dispatch(commandId);
+        const call=JSON.parse((await outbound)[0].toString()) as unknown[];
+        assert.equal(call[2],'ReserveNow');
+        const stationReport=async()=>assert.deepEqual(await exchange(dynamic,
+          [2,`interleave-${day}-${fixture}`,'ReservationStatusUpdate',{
+            reservationId:ocppId,reservationUpdateStatus:notification}]),
+        [3,`interleave-${day}-${fixture}`,{}]);
+        if(stationFirst)await stationReport();
+        dynamic.send(JSON.stringify([3,call[1],{status:'Accepted'}]));
+        await processing;
+        if(!stationFirst)await stationReport();
+        assert.equal((await owner.query('SELECT status FROM reservations WHERE id=$1',
+          [bookingId])).rows[0].status,stationFirst?'PENDING':'EXPIRED');
+        assert.equal((await owner.query(`SELECT count(*)::int AS n FROM invoices
+          WHERE reservation_id=$1`,[bookingId])).rows[0].n,stationFirst?0:1);
+        // Retire only this disposable unresolved fixture so the later
+        // credential-rotation test can exercise its independent preconditions.
+        if(stationFirst)await owner.query(`UPDATE reservations SET status='EXPIRED'
+          WHERE id=$1 AND status='PENDING'`,[bookingId]);
+      }
+      console.log('PASS 2.0.1 authenticated reservation status and ReserveNow reply ordering');
+    }
     // Advance only evidence timestamps in the disposable database: a charger
     // can remain idle without another event-driven StatusNotification.
     await config.capability(adminId,registered.id,{capabilityKey:'triggerMessage',
@@ -757,9 +810,15 @@ try {
     const transactionId=`fresh-${version}-${fixture}`;
     let protocolTransactionId:string;
     if(version==='1.6J'){
-      const physical=await exchange(dynamic,[2,'fresh-physical-start-16','StartTransaction',{
+      const startFrame:[number,string,string,Record<string,unknown>]=
+        [2,'fresh-physical-start-16','StartTransaction',{
         connectorId:2,idTag:startCall[3].idTag,meterStart:0,
-        timestamp:new Date().toISOString()}]);
+        timestamp:new Date().toISOString()}];
+      const evidenceStore=app.get(ChargingEvidenceStore),originalIngest=evidenceStore.ingest;
+      evidenceStore.ingest=async()=>{throw new Error('Synthetic transient start storage failure');};
+      try{assert.equal((await exchange(dynamic,startFrame))[2],'InternalError');}
+      finally{evidenceStore.ingest=originalIngest;}
+      const physical=await exchange(dynamic,startFrame);
       assert.equal(physical[0],3);
       protocolTransactionId=String((physical[2] as {transactionId:number}).transactionId);
       assert.equal((await exchange(dynamic,[2,'fresh-meter-16','MeterValues',{
@@ -768,13 +827,19 @@ try {
         }],
       }]))[0],3);
     }else{
-      const physical=await exchange(dynamic,[2,'fresh-physical-start-201','TransactionEvent',{
+      const startFrame:[number,string,string,Record<string,unknown>]=
+        [2,'fresh-physical-start-201','TransactionEvent',{
         eventType:'Started',timestamp:new Date().toISOString(),triggerReason:'RemoteStart',
         seqNo:0,transactionInfo:{transactionId,remoteStartId:startCall[3].remoteStartId},
         evse:{id:1,connectorId:2},idToken:startCall[3].idToken,
         meterValue:[{timestamp:new Date().toISOString(),sampledValue:[{value:0,
           context:'Transaction.Begin'}]}],
-      }]);
+      }];
+      const lifecycle=app.get(OcppLifecycleService),originalEvent=lifecycle.event201;
+      lifecycle.event201=async()=>{throw new Error('Synthetic transient start storage failure');};
+      try{assert.equal((await exchange(dynamic,startFrame))[2],'InternalError');}
+      finally{lifecycle.event201=originalEvent;}
+      const physical=await exchange(dynamic,startFrame);
       assert.equal(physical[0],3);
       assert.deepEqual(physical[2],{idTokenInfo:{status:'Accepted'}});
       protocolTransactionId=transactionId;
@@ -1829,7 +1894,8 @@ try {
       };
       try {
         await app.get(OcppCommandOutbox).dispatch(blocked.commandId);
-        assert.equal(changed,true,'Start must reach the final serialized check');
+        assert.equal(changed,change!=='profile-expired',
+          'Only an expired profile may be vetoed before the final serialized check');
         assert.deepEqual((await owner.query('SELECT status,error_code,sent_at FROM charger_commands WHERE id=$1',
           [blocked.commandId])).rows[0],{status:'UNKNOWN',error_code:'EXPIRED_BEFORE_SEND',sent_at:null});
         assert.equal(sent.some(action=>action==='RemoteStartTransaction'||action==='RequestStartTransaction'),false);

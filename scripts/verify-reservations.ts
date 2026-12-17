@@ -330,6 +330,14 @@ try{
         index?'2.0.1':'1.6J','ReserveNow',commandId),false);
       await owner.query(`UPDATE charging_tokens SET status='ACTIVE' WHERE id=$1`,
         [reservationToken]);
+      for(const capability of ['remoteStart','remoteStop','reserveNow','cancelReservation']){
+        await owner.query(`UPDATE charger_capabilities SET is_supported=false
+          WHERE charging_device_id=$1 AND capability_key=$2`,[devices[index],capability]);
+        assert.equal(await statusRepository.commandTargetHardwareReady(devices[index]!,
+          index?'2.0.1':'1.6J','ReserveNow',commandId),false);
+        await owner.query(`UPDATE charger_capabilities SET is_supported=true
+          WHERE charging_device_id=$1 AND capability_key=$2`,[devices[index],capability]);
+      }
       if(index===0){
         await statusRepository.recordStatus(controllerIdentity,'dispatch-reservation-fault',
           {connectorId:0,status:'Faulted',errorCode:'GroundFailure'},
@@ -983,6 +991,9 @@ try{
     [randomUUID(),removedInvoice]);
     await owner.query(`UPDATE invoices SET status='ISSUED',issued_at=now() WHERE id=$1`,
       [removedInvoice]);
+    // A settled invoice is immutable financial history even if the charger
+    // later reports that its reservation slot was removed.
+    await owner.query("UPDATE invoices SET status='PAID' WHERE id=$1",[removedInvoice]);
     const reported={reservationId:ocppReservationId,
       reservationUpdateStatus:'Removed' as const};
     const identity={id:devices[1]!,organizationId:org,version:'2.0.1' as const,
@@ -1003,9 +1014,11 @@ try{
       WHERE aggregate_id=$1 AND event_type='RESERVATION_RECONCILIATION_REQUIRED'`,
     [removedId])).rows[0].n,1);
     assert.equal((await owner.query(`SELECT status FROM invoices WHERE id=$1`,
-      [removedInvoice])).rows[0].status,'ISSUED');
+    [removedInvoice])).rows[0].status,'PAID');
     assert.equal((await owner.query(`SELECT count(*)::int AS n FROM credit_notes
       WHERE invoice_id=$1`,[removedInvoice])).rows[0].n,0);
+    assert.equal((await reservations.notifications(user)).some(event=>
+      event.reservation_id===removedId&&event.event_type==='CHARGER_RESERVATION_REMOVED'),true);
     await reservations.reconcile();
     assert.equal((await owner.query('SELECT status FROM reservations WHERE id=$1',
       [removedId])).rows[0].status,'CANCELLED');
@@ -1028,6 +1041,9 @@ try{
     assert.equal((await owner.query(`SELECT count(*)::int AS n FROM outbox_events
       WHERE aggregate_id=$1 AND event_type='RESERVATION_RECONCILIATION_REQUIRED'`,
     [activeReservationId])).rows[0].n,1);
+    assert.equal((await reservations.notifications(user)).some(event=>
+      event.reservation_id===activeReservationId&&
+      event.event_type==='CHARGER_RESERVATION_REMOVED'),false);
     await owner.query(`UPDATE charging_sessions SET status='COMPLETED' WHERE id=$1`,
       [activeChargingId]);
     await statusRepository.recordReservationStatus(identity,'completed-expiry',{
@@ -1074,6 +1090,105 @@ try{
     assert.equal((await owner.query(`SELECT count(*)::int AS n FROM reservation_events
       WHERE reservation_id=$1 AND event_type='CHARGER_RESERVATION_REMOVED'`,
     [racingReservation])).rows[0].n,1);
+    const {encryptToken}=await import('../dist/modules/ocpp/ocpp-command-outbox.service.js');
+    const pendingReplyBooking=async(day:number)=>{
+      const bookingId=randomUUID(),commandId=randomUUID(),tokenId=randomUUID();
+      const rawToken=randomBytes(10).toString('hex'),ocppId=720000+day;
+      await owner.query(`INSERT INTO charging_tokens(id,user_id,token_uid_hash,token_type,
+        issuer_organization_id,status,valid_from,valid_until)
+        VALUES($1,$2,$3,'APP',$4,'ACTIVE',now()-interval '1 minute',
+          now()+interval '10 days')`,
+      [tokenId,user,createHash('sha256').update(rawToken).digest('hex'),org]);
+      await owner.query(`INSERT INTO reservations(id,organization_id,user_id,station_id,
+        charging_device_id,evse_id,connector_id,reservation_code,status,
+        starts_at,ends_at,policy_snapshot,reservation_fee,currency)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8,'PENDING',now()+($9::integer*interval '1 day'),
+          now()+($9::integer*interval '1 day')+interval '20 minutes',$10::jsonb,42,'INR')`,
+      [bookingId,org,user,stations[1],devices[1],evses[1],connectors[1],
+        'late-reply-'+bookingId.slice(0,8),day,
+        JSON.stringify({ocppReservationId:ocppId,chargingTokenId:tokenId})]);
+      await owner.query(`INSERT INTO charger_commands(id,organization_id,charging_device_id,
+        command_type,protocol_version,command_payload,status,idempotency_key,
+        requested_by_user_id,requested_at,expires_at)
+        VALUES($1,$2,$3,'RESERVE','2.0.1',$4::jsonb,'PENDING',$5,$6,now(),
+          now()+interval '1 minute')`,
+      [commandId,org,devices[1],JSON.stringify({action:'ReserveNow',reservationId:bookingId,
+        ocppReservationId:ocppId,connectorNumber:1,evseNumericId:1,
+        expiresAt:new Date(Date.now()+day*86400000+20*60000).toISOString(),
+        encryptedToken:encryptToken(rawToken,commandId+':'+bookingId)}),
+        'RESERVE:'+bookingId,user]);
+      return {bookingId,commandId,ocppId};
+    };
+    for(const [day,notification] of [[5,'Removed'],[6,'Expired']] as const){
+      const booking=await pendingReplyBooking(day);
+      const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+      const delayed=new OcppCommandOutbox(prisma,{
+        ...gateway,sendCommand:async()=>{entered.resolve();await release.promise;
+          return {status:'Accepted'};},
+      } as never,{} as never);
+      const dispatch=delayed.dispatch(booking.commandId);
+      await entered.promise;
+      await statusRepository.recordReservationStatus(identity,`late-${notification}-${day}`,{
+        reservationId:booking.ocppId,reservationUpdateStatus:notification});
+      release.resolve();
+      await dispatch;
+      assert.equal((await owner.query('SELECT status FROM reservations WHERE id=$1',
+        [booking.bookingId])).rows[0].status,'PENDING');
+      assert.equal((await owner.query(`SELECT count(*)::int AS n FROM invoices
+        WHERE reservation_id=$1`,[booking.bookingId])).rows[0].n,0);
+      assert.equal((await owner.query(`SELECT count(*)::int AS n FROM outbox_events
+        WHERE aggregate_id=$1 AND event_type='RESERVATION_RECONCILIATION_REQUIRED'`,
+      [booking.bookingId])).rows[0].n,1);
+    }
+    const capabilityBooking=await pendingReplyBooking(7);
+    const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+    const delayed=new OcppCommandOutbox(prisma,{
+      ...gateway,sendCommand:async()=>{entered.resolve();await release.promise;
+        return {status:'Accepted'};},
+    } as never,{} as never);
+    const dispatch=delayed.dispatch(capabilityBooking.commandId);
+    await entered.promise;
+    await owner.query(`UPDATE charger_capabilities SET is_supported=false
+      WHERE charging_device_id=$1 AND capability_key='reserveNow'`,[devices[1]]);
+    release.resolve();
+    await dispatch;
+    assert.equal((await owner.query('SELECT status FROM reservations WHERE id=$1',
+      [capabilityBooking.bookingId])).rows[0].status,'PENDING');
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM invoices
+      WHERE reservation_id=$1`,[capabilityBooking.bookingId])).rows[0].n,0);
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM reservation_events
+      WHERE reservation_id=$1 AND event_type='CHARGER_REPLY_UNRESOLVED'`,
+    [capabilityBooking.bookingId])).rows[0].n,1);
+    await owner.query(`UPDATE reservations SET starts_at=now()-interval '2 minutes',
+      ends_at=now()-interval '1 minute' WHERE id=$1`,[capabilityBooking.bookingId]);
+    await reservations.reconcile();
+    assert.equal((await owner.query('SELECT status FROM reservations WHERE id=$1',
+      [capabilityBooking.bookingId])).rows[0].status,'PENDING');
+    await owner.query(`UPDATE charger_capabilities SET is_supported=true
+      WHERE charging_device_id=$1 AND capability_key='reserveNow'`,[devices[1]]);
+    const cancelBooking=await pendingReplyBooking(8);
+    await owner.query("UPDATE reservations SET status='CONFIRMED' WHERE id=$1",
+      [cancelBooking.bookingId]);
+    await owner.query(`UPDATE charger_commands SET command_type='CANCEL_RESERVATION',
+      command_payload=$2::jsonb WHERE id=$1`,[cancelBooking.commandId,
+      JSON.stringify({action:'CancelReservation',reservationId:cancelBooking.bookingId,
+        ocppReservationId:cancelBooking.ocppId})]);
+    const cancelEntered=Promise.withResolvers<void>(),cancelRelease=Promise.withResolvers<void>();
+    const rejectedCancel=new OcppCommandOutbox(prisma,{
+      ...gateway,sendCommand:async()=>{cancelEntered.resolve();await cancelRelease.promise;
+        return {status:'Rejected'};},
+    } as never,{} as never);
+    const cancelDispatch=rejectedCancel.dispatch(cancelBooking.commandId);
+    await cancelEntered.promise;
+    await statusRepository.recordReservationStatus(identity,'late-cancel-rejection',{
+      reservationId:cancelBooking.ocppId,reservationUpdateStatus:'Removed'});
+    cancelRelease.resolve();
+    await cancelDispatch;
+    assert.equal((await owner.query('SELECT status FROM reservations WHERE id=$1',
+      [cancelBooking.bookingId])).rows[0].status,'CANCELLED');
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM invoices
+      WHERE reservation_id=$1`,[cancelBooking.bookingId])).rows[0].n,0);
+    console.log('PASS delayed ReserveNow replies cannot reopen removed bookings or issue fees');
     console.log('PASS 2.0.1 station removal is epoch-fenced, idempotent and preserves paid finance for review');
     console.log('PASS FREE/PAID station reservations, 1.6/2.0.1 ReserveNow, fees, cancellation credit and concurrency');
   }finally{await prisma.onApplicationShutdown();}

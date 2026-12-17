@@ -18,7 +18,16 @@ export async function countOpenOcppCommands(tx:Prisma.TransactionClient) {
         AND EXISTS (SELECT 1 FROM outbox_events r
           WHERE r.aggregate_type='CHARGER_COMMAND' AND r.aggregate_id=c.id
             AND r.event_type='CHARGING_RECONCILIATION_RESOLVED'
-            AND r.payload->>'reason'='EXPIRED_BEFORE_SEND'))`;
+            AND r.payload->>'reason'='EXPIRED_BEFORE_SEND'))
+      AND NOT (c.status='UNKNOWN' AND c.command_type='REMOTE_START'
+        AND c.sent_at IS NOT NULL
+        AND EXISTS (SELECT 1 FROM outbox_events a JOIN outbox_events r ON
+          r.aggregate_type=a.aggregate_type AND r.aggregate_id=a.aggregate_id
+          AND r.event_type='CHARGING_RECONCILIATION_RESOLVED'
+          AND r.payload->>'alertId'=a.id::text
+          AND r.payload->>'reason'='TRANSACTION_STARTED'
+          WHERE a.aggregate_type='CHARGER_COMMAND' AND a.aggregate_id=c.id
+            AND a.event_type='OCPP_COMMAND_RECONCILIATION_REQUIRED'))`;
   return {pendingCommands:Number(row?.pending??0n),unknownCommands:Number(row?.unknown??0n)};
 }
 
@@ -28,7 +37,8 @@ export async function countOpenReconciliationAlerts(tx:Prisma.TransactionClient)
     FROM outbox_events o
     WHERE o.published_at IS NULL AND o.event_type IN
       ('OCPP_COMMAND_RECONCILIATION_REQUIRED','CHARGING_RECONCILIATION_REQUIRED',
-       'CHARGING_METER_RECONCILIATION_REQUIRED','OCPP_SEQUENCE_GAP_DETECTED')
+       'CHARGING_METER_RECONCILIATION_REQUIRED','OCPP_SEQUENCE_GAP_DETECTED',
+       'RESERVATION_RECONCILIATION_REQUIRED')
       AND NOT EXISTS (SELECT 1 FROM outbox_events resolved
         WHERE resolved.aggregate_type=o.aggregate_type
           AND resolved.aggregate_id=o.aggregate_id

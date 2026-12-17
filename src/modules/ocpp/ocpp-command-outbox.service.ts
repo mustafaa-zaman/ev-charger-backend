@@ -14,6 +14,7 @@ import { withDatabaseWorkload } from '../../database/database-admission.js';
 import { OcppOperatorService } from './ocpp-operator.service.js';
 import { canObserveStop16, isOperatorType, operatorTypes, stopObservationTypes } from './ocpp-operator-commands.js';
 import { unsafeScheduledControlSessions } from './ocpp-scheduled-control.js';
+import { lockDeviceLifecycle } from './device-lifecycle-lock.js';
 
 export { decryptToken, encryptToken } from './ocpp-command-encryption.js';
 export { UnsafeOcppCommandError } from './ocpp-command-encryption.js';
@@ -529,7 +530,9 @@ export class OcppCommandOutbox {
       if (!await this.gateway.isLocalLeaseValid(command.charging_device_id, version, false)) {
         throw new UnsafeOcppCommandError('Local charger ownership lost before dispatch');
       }
-      const deadline=command.expires_at?.getTime()??0;
+      const profileUntil=version==='1.6J'&&payload.chargingProfile?.validTo;
+      const profileDeadline=typeof profileUntil==='string'?Date.parse(profileUntil):Infinity;
+      const deadline=Math.min(command.expires_at?.getTime()??0,profileDeadline);
       const dispatchTimeout=Math.min(15_000,deadline-Date.now());
       if(dispatchTimeout<50)throw new OcppCommandNotSentError(
         'Charger command expired before socket dispatch');
@@ -605,6 +608,7 @@ export class OcppCommandOutbox {
     if (!this.gateway.isLocalChargerReady(row.charging_device_id,version) ||
         !await this.gateway.isLocalLeaseValid(row.charging_device_id,version))return false;
     const claimed=await this.prisma.withPlatformTransaction(async tx=>{
+      await lockDeviceLifecycle(tx,row.charging_device_id);
       await tx.$queryRaw`SELECT id FROM reservations WHERE id=${payload.reservationId}::uuid FOR UPDATE`;
       await tx.$queryRaw`SELECT id FROM charger_commands WHERE id=${commandId}::uuid FOR UPDATE`;
       const current=await tx.chargerCommand.findUnique({where:{id:commandId},
@@ -612,9 +616,18 @@ export class OcppCommandOutbox {
       const reservation=await tx.reservation.findUnique({
         where:{id:payload.reservationId},select:{status:true,ends_at:true}});
       if(row.command_type==='RESERVE'){
+        const capabilities=await tx.chargerCapability.count({where:{
+          charging_device_id:row.charging_device_id,
+          capability_key:{in:['remoteStart','remoteStop','reserveNow','cancelReservation']},
+          is_supported:true,verified_at:{not:null},
+        }});
+        const removed=await tx.reservationEvent.findFirst({where:{
+          reservation_id:payload.reservationId,event_type:{in:[
+            'CHARGER_RESERVATION_REMOVED','CHARGER_RESERVATION_EXPIRED']},
+        },select:{id:true}});
         const device=await tx.chargingDevice.findUnique({where:{id:row.charging_device_id},
           select:{station:{select:{status:true,organization:{select:{status:true}}}}}});
-        if(!device || device.station.status!=='ACTIVE' ||
+        if(capabilities!==4 || removed || !device || device.station.status!=='ACTIVE' ||
             device.station.organization.status!=='ACTIVE'){
           await tx.chargerCommand.updateMany({where:{id:commandId,status:'PENDING'},
             data:{status:'REJECTED',error_code:'COMMAND_PRECONDITION_CHANGED'}});
@@ -657,6 +670,7 @@ export class OcppCommandOutbox {
       responseReceived?.();
       const accepted=result.status==='Accepted';
       await this.prisma.withPlatformTransaction(async tx=>{
+        await lockDeviceLifecycle(tx,row.charging_device_id);
         await tx.$queryRaw`SELECT id FROM reservations WHERE id=${payload.reservationId}::uuid FOR UPDATE`;
         const reservation=await tx.reservation.findUnique({
           where:{id:payload.reservationId},
@@ -671,10 +685,35 @@ export class OcppCommandOutbox {
         });
         if(!updated.count || !reservation)return;
         const booking=row.command_type==='RESERVE';
+        const stationChange=await tx.reservationEvent.findFirst({where:{
+          reservation_id:reservation.id,event_type:{in:[
+            'CHARGER_RESERVATION_REMOVED','CHARGER_RESERVATION_EXPIRED']},
+        },select:{id:true}});
+        const capabilities=booking && accepted ? await tx.chargerCapability.count({where:{
+          charging_device_id:row.charging_device_id,
+          capability_key:{in:['remoteStart','remoteStop','reserveNow','cancelReservation']},
+          is_supported:true,verified_at:{not:null},
+        }}):4;
+        const mayTransition=booking ? reservation.status==='PENDING' &&
+          !stationChange && (!accepted || capabilities===4) :
+          ['CONFIRMED','NO_SHOW'].includes(reservation.status) && !stationChange;
+        if(!mayTransition){
+          if(booking && accepted && reservation.status==='PENDING' &&
+              !stationChange && capabilities!==4)
+            await tx.reservationEvent.create({data:{reservation_id:reservation.id,
+              event_type:'CHARGER_REPLY_UNRESOLVED',previous_status:'PENDING',
+              new_status:'PENDING',event_data:{commandId,reason:'CAPABILITY_CHANGED'},
+              occurred_at:new Date()}});
+          if(!stationChange)await tx.outboxEvent.create({data:{aggregate_type:'RESERVATION',
+            aggregate_id:reservation.id,event_type:'RESERVATION_RECONCILIATION_REQUIRED',
+            payload:{reservationId:reservation.id,commandId,
+              reason:capabilities!==4?'CAPABILITY_CHANGED':'TERMINAL_BOOKING_PRECEDES_REPLY'},
+            occurred_at:new Date()}});
+          return;
+        }
         const expected=booking?'PENDING':reservation.status;
         const next=booking?(accepted?'CONFIRMED':'EXPIRED'):
           (reservation.status==='NO_SHOW'?'NO_SHOW':accepted?'CANCELLED':'CONFIRMED');
-        if(reservation.status!==expected)return;
         await tx.reservation.update({where:{id:reservation.id},data:{
           status:next,...(!booking && accepted && expected==='CONFIRMED'?
             {cancelled_at:new Date(),cancellation_reason:'CUSTOMER'}:{})

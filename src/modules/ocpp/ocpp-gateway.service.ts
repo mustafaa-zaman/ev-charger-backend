@@ -824,8 +824,9 @@ export class OcppGatewayService implements OnModuleDestroy {
           response = JSON.stringify([4, frame.messageId, code,
             error instanceof DatabaseCapacityError?'Database busy':'Request could not be processed', {}]);
           retryableCall=code==='InternalError'&&(stop16||
+            identity.version==='1.6J'&&frame.action==='StartTransaction'||
             identity.version==='2.0.1'&&frame.action==='TransactionEvent'&&
-            (frame.payload as {eventType?:unknown}).eventType==='Ended'||
+            ['Started','Ended'].includes(String((frame.payload as {eventType?:unknown}).eventType))||
             RETRYABLE_PROGRESS_ACTIONS.has(frame.action));
           if (code === 'InternalError' && ['SecurityEventNotification', 'NotifyEvent', 'NotifyReport'].includes(frame.action)) {
             // The station may replay an unconfirmed event after storage recovers.
@@ -912,10 +913,16 @@ export class OcppGatewayService implements OnModuleDestroy {
       if(deferForPhysicalWork && (!await this.devices.connectionTimeoutProbeAllowed(identity.id) ||
           !await this.devices.connectionAuthorized(identity.id,identity.credentialId) ||
           !this.commands.idle(identity.id,ws)))return false;
+      if(this.connections.get(identity.id)!==ws ||
+          this.connectionEpochs.get(identity.id)!==epoch ||
+          this.leases.localEpoch(identity.id)!==epoch ||
+          ws.readyState!==WebSocket.OPEN)return true;
       const response=await this.commands.sendCommand(identity.id,identity.version,
         action,payload,deferForPhysicalWork?1_000:10_000);
       const seconds=reportedConnectionTimeout(identity.version,response);
-      if(seconds===null || this.connections.get(identity.id)!==ws)return true;
+      if(seconds===null || this.connections.get(identity.id)!==ws ||
+          this.connectionEpochs.get(identity.id)!==epoch ||
+          this.leases.localEpoch(identity.id)!==epoch)return true;
       if(await this.devices.recordConnectionTimeout(identity.id,epoch,seconds))
         this.logger.log({message:'Charger connection timeout verified',
           chargerId:identity.id,protocolVersion:identity.version,seconds});

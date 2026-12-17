@@ -256,6 +256,11 @@ test('OCMF verification requires the meter serial and binds the signed register 
     signedRecord('T1',[beginning]),signedRecord('T2',[middle]),signedRecord('T3',[last]),
   ),deviceId,trust,session),'TRANSACTION_REGISTER_VERIFIED');
   assert.equal(signedMeterTransactionBinding(frame(
+    signedRecord('T1',[beginning]),
+    signedRecord('T2',[{TX:'X',EF:'E'},{...middle,EF:''}]),
+    signedRecord('T3',[last]),
+  ),deviceId,trust,session),'SIGNED_BOUNDARIES_UNVERIFIED');
+  assert.equal(signedMeterTransactionBinding(frame(
     signedRecord('T1',[beginning]),signedRecord('T3',[last]),
   ),deviceId,trust,session),'SIGNED_BOUNDARIES_UNVERIFIED');
   assert.equal(signedMeterTransactionBinding(frame(signedRecord('T13',[

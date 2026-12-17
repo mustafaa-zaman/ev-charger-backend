@@ -166,6 +166,12 @@ export function signedMeterTransactionBinding(raw:unknown,deviceId:string,trust:
       for(const [ordinal,rawReading] of (payload.RD as unknown[]).entries()){
         const r=object(rawReading);
         ri=r.RI??ri;ru=r.RU??ru;quality=r.ST??quality;state=r.TX??state;errorFlags=r.EF??errorFlags;
+        // Error-only records can precede the first import-register sample on
+        // a signed page. A later good sample must not erase that evidence.
+        if((r.EF!==undefined&&r.EF!=='')||
+            (r.TX!==undefined&&!['B','C','E'].includes(String(r.TX)))){
+          invalidRegister=true;continue;
+        }
         if(ri!==register)continue;
         const decimal=(r.RV as {[signedDecimal]?:string}|undefined)?.[signedDecimal];
         if((ru!=='Wh'&&ru!=='kWh')||quality!=='G'||errorFlags&&errorFlags!==''||

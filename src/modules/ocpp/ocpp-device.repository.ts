@@ -118,7 +118,7 @@ export class OcppDeviceRepository {
               event_data:{ocppReservationId:report.reservationId,
                 ...(active?{sessionId:active.id,requiresReconciliation:true}:{})},occurred_at:now}});
             const invoice=await tx.invoice.findFirst({where:{reservation_id:reservationId,
-              status:{in:['ISSUED','PARTIALLY_PAID']}},select:{id:true}});
+              status:{in:['ISSUED','PARTIALLY_PAID','PAID']}},select:{id:true}});
             if(active||invoice||booking.status==='PENDING'||booking.status==='NO_SHOW')
               await tx.outboxEvent.create({data:{aggregate_type:'RESERVATION',
               aggregate_id:reservationId,event_type:'RESERVATION_RECONCILIATION_REQUIRED',
@@ -298,6 +298,7 @@ export class OcppDeviceRepository {
       fence?:{credentialId:string;epoch:bigint;sessionId:string}}):Promise<boolean>{
     if(!commandId)return false;
     return this.prisma.withPlatformTransaction(async tx=>{
+      if(action==='ReserveNow')await lockDeviceLifecycle(tx,deviceId);
       const fence=options?.fence;
       type Booking = {status:string|null;ends_at:Date|null;connector_id:string|null};
       let lockedBooking: Booking|undefined;
@@ -357,6 +358,7 @@ export class OcppDeviceRepository {
           device.station.organization.status!=='ACTIVE'||
           !device.last_heartbeat_at||
           now.getTime()-device.last_heartbeat_at.getTime()>180_000)return false;
+      let profileValidUntil:Date|null=null;
       const finalize=async(eligible:boolean)=>{
         if(!eligible)return false;
         if(!options?.markDispatch)return true;
@@ -367,6 +369,8 @@ export class OcppDeviceRepository {
             UPDATE charger_commands c SET sent_at=clock_timestamp(),updated_at=clock_timestamp()
             WHERE c.id=${commandId}::uuid AND c.status='SENDING' AND c.sent_at IS NULL
               AND c.acknowledged_at IS NULL AND c.completed_at IS NULL AND c.expires_at>clock_timestamp()
+              AND (${profileValidUntil}::timestamptz IS NULL OR
+                ${profileValidUntil}::timestamptz>clock_timestamp())
               AND EXISTS (SELECT 1 FROM ocpp_connection_leases l
                 WHERE l.charging_device_id=${deviceId}::uuid AND l.epoch=${fence.epoch}
                   AND l.expires_at>clock_timestamp())
@@ -423,7 +427,11 @@ export class OcppDeviceRepository {
         if(version==='1.6J'&&target.chargingProfile!==undefined){
           try{
             if(!port)profileValid=false;
-            else assertRemoteStartProfile16(port.connector_number,target.chargingProfile);
+            else {
+              assertRemoteStartProfile16(port.connector_number,target.chargingProfile);
+              const validTo=(target.chargingProfile as {validTo?:string}).validTo;
+              if(validTo)profileValidUntil=new Date(validTo);
+            }
           }catch{profileValid=false;}
         }
         const timeoutValid=target.connectionTimeoutSeconds===undefined ||
@@ -457,6 +465,12 @@ export class OcppDeviceRepository {
             !!session.reservation_id,device.last_connected_at));
       }
       if(action!=='ReserveNow'||command.command_type!=='RESERVE')return false;
+      const reservationCapabilities=await tx.chargerCapability.count({where:{
+        charging_device_id:deviceId,
+        capability_key:{in:['remoteStart','remoteStop','reserveNow','cancelReservation']},
+        is_supported:true,verified_at:{not:null},
+      }});
+      if(reservationCapabilities!==4)return false;
       const payload=command.command_payload as {
         reservationId?:unknown;connectorNumber?:unknown;evseNumericId?:unknown};
       if(typeof payload.reservationId!=='string'||
@@ -469,12 +483,16 @@ export class OcppDeviceRepository {
             connector_number:true,current_status:true,last_status_at:true,
             evse:{select:{evse_numeric_id:true,status:true}}}},
         }});
+      const removed=await tx.reservationEvent.findFirst({where:{
+        reservation_id:payload.reservationId,event_type:{in:[
+          'CHARGER_RESERVATION_REMOVED','CHARGER_RESERVATION_EXPIRED']},
+      },select:{id:true}});
       const port=reservation?.connector;
       const tokenId=(reservation?.policy_snapshot as {chargingTokenId?:unknown}|undefined)?.chargingTokenId;
       const token=typeof tokenId==='string'?await tx.chargingToken.findUnique({
         where:{id:tokenId},select:{user_id:true,issuer_organization_id:true,
           token_uid_hash:true,status:true,valid_from:true,valid_until:true}}):null;
-      return finalize(!!reservation&&!!token&&token.user_id===reservation.user_id&&
+      return finalize(!removed&&!!reservation&&!!token&&token.user_id===reservation.user_id&&
         token.issuer_organization_id===reservation.organization_id&&
         token.status==='ACTIVE'&&
         (!token.valid_from||token.valid_from<=now)&&

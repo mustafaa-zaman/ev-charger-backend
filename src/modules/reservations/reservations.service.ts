@@ -419,11 +419,12 @@ export class ReservationsService {
   async notifications(userId:string,limit=50){
     const bounded=Math.max(1,Math.min(100,limit));
     return this.prisma.withRlsContext({userId},tx=>tx.reservationEvent.findMany({
-      where:{reservation:{user_id:userId},event_type:{in:[
+      where:{reservation:{user_id:userId},OR:[{event_type:{in:[
         'CHARGER_ACCEPTED','CHARGER_REJECTED','RESERVATION_REMINDER',
         'CANCELLATION_ACCEPTED','CANCELLATION_REJECTED','CANCELLED_BEFORE_SEND',
         'NO_SHOW','EXPIRED',
-      ]}},
+      ]}},{event_type:{in:['CHARGER_RESERVATION_REMOVED',
+        'CHARGER_RESERVATION_EXPIRED']},new_status:{in:['CANCELLED','EXPIRED']}}]},
       select:{id:true,reservation_id:true,event_type:true,new_status:true,occurred_at:true},
       orderBy:[{occurred_at:'desc'},{id:'desc'}],take:bounded,
     }));
@@ -511,7 +512,8 @@ export class ReservationsService {
       tx.reservation.findMany({where:{
         status:{in:['PENDING','CONFIRMED']},
         reservation_events:{none:{event_type:{in:[
-          'CHARGER_RESERVATION_REMOVED','CHARGER_RESERVATION_EXPIRED']}}},
+          'CHARGER_RESERVATION_REMOVED','CHARGER_RESERVATION_EXPIRED',
+          'CHARGER_REPLY_UNRESOLVED']}}},
         OR:[{ends_at:{lt:now}},{starts_at:{lt:new Date(now.getTime()-60000)}}],
         charging_sessions:{none:{status:{in:['PENDING','START_REQUESTED',
           'CHARGING','STOP_REQUESTED','COMPLETED']}}},
@@ -525,7 +527,8 @@ export class ReservationsService {
           policy_snapshot:true,organization_id:true,charging_device_id:true}});
         if(!row||!['PENDING','CONFIRMED'].includes(row.status))return false;
         if(await tx.reservationEvent.findFirst({where:{reservation_id:id,
-          event_type:{in:['CHARGER_RESERVATION_REMOVED','CHARGER_RESERVATION_EXPIRED']}},
+          event_type:{in:['CHARGER_RESERVATION_REMOVED','CHARGER_RESERVATION_EXPIRED',
+            'CHARGER_REPLY_UNRESOLVED']}},
         select:{id:true}}))return false;
         const p=row.policy_snapshot as {gracePeriodMinutes?:number;
           noShowBehavior?:string;noShowFee?:string;ocppReservationId?:number};

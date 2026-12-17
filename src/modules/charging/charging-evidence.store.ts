@@ -259,6 +259,28 @@ export class ChargingEvidenceStore {
           requiresReconciliation: decision.requiresReconciliation} as Prisma.InputJsonValue,
         occurred_at: evidence.occurredAt, source: evidence.source,
       } });
+      if(evidence.type==='TRANSACTION_STARTED' && transactionId){
+        // A durable, correlated physical start resolves the warning for an
+        // uncertain sent command. Keep the original command and alert intact.
+        await tx.$executeRaw`
+          INSERT INTO outbox_events(id,aggregate_type,aggregate_id,event_type,payload,occurred_at)
+          SELECT gen_random_uuid(),a.aggregate_type,a.aggregate_id,
+            'CHARGING_RECONCILIATION_RESOLVED',
+            jsonb_build_object('sessionId',${session.id}::uuid,'commandId',c.id,
+              'alertId',a.id,'reason','TRANSACTION_STARTED'),clock_timestamp()
+          FROM charger_commands c JOIN outbox_events a ON
+            a.aggregate_type='CHARGER_COMMAND' AND a.aggregate_id=c.id
+            AND a.event_type='OCPP_COMMAND_RECONCILIATION_REQUIRED'
+          WHERE c.charging_session_id=${session.id}::uuid
+            AND c.charging_device_id=${evidence.port.deviceId}::uuid
+            AND c.organization_id=${session.organization_id}::uuid
+            AND c.command_type='REMOTE_START' AND c.status='UNKNOWN'
+            AND c.sent_at IS NOT NULL
+            AND NOT EXISTS (SELECT 1 FROM outbox_events r
+              WHERE r.aggregate_type=a.aggregate_type AND r.aggregate_id=a.aggregate_id
+                AND r.event_type='CHARGING_RECONCILIATION_RESOLVED'
+                AND r.payload->>'alertId'=a.id::text)`;
+      }
       if (evidence.type==='TRANSACTION_STARTED' ||
           evidence.type==='TRANSACTION_ENDED') {
         const alert=await tx.outboxEvent.findFirst({where:{

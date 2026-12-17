@@ -17,6 +17,23 @@ test('1.6J and 2.0.1 use only charger-reported connection timeouts',()=>{
     getVariableResult:[{attributeStatus:'UnknownVariable',attributeValue:'120',
       component:{name:'TxCtrlr'},variable:{name:'EVConnectionTimeout'}}]}),null);
   assert.equal(reportedConnectionTimeout('1.6J',{}),null);
+  assert.equal(reportedConnectionTimeout('1.6J',{
+    configurationKey:[{key:'ConnectionTimeOut',value:'1'},
+      {key:'ConnectionTimeOut',value:'45'}]}),null);
+  assert.equal(reportedConnectionTimeout('1.6J',{
+    configurationKey:[{key:'ConnectionTimeOut',value:'1'}],
+    unknownKey:['ConnectionTimeOut']}),null);
+  assert.equal(reportedConnectionTimeout('2.0.1',{
+    getVariableResult:[{attributeStatus:'Accepted',attributeValue:'1',
+      attributeType:'Target',component:{name:'TxCtrlr'},variable:{name:'EVConnectionTimeout'}},
+      {attributeStatus:'Accepted',attributeValue:'45',
+        component:{name:'TxCtrlr'},variable:{name:'EVConnectionTimeout'}}]}),null);
+  assert.equal(reportedConnectionTimeout('2.0.1',{
+    getVariableResult:[{attributeStatus:'Accepted',attributeValue:'1',
+      component:{name:'TxCtrlr',instance:'other'},variable:{name:'EVConnectionTimeout'}}]}),null);
+  assert.equal(reportedConnectionTimeout('2.0.1',{
+    getVariableResult:[{attributeStatus:'Accepted',attributeValue:'45',
+      component:{name:'txctrlr'},variable:{name:'evconnectiontimeout'}}]}),45);
 });
 
 test('reconnect invalidates cached timeout and absence never invents a deadline',()=>{

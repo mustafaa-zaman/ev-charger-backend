@@ -476,10 +476,25 @@ try {
     assert.equal(expectedHash,storedHash);
     assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
       [initiated.sessionId])).rows[0].status,'START_REQUESTED');
+    // The simulator records its accepted wire call but does not write the
+    // gateway's PostgreSQL socket marker. Model that marker explicitly here.
+    await owner.query(`UPDATE charger_commands SET status='UNKNOWN',
+      error_code='SENDING_STALE',sent_at=clock_timestamp()
+      WHERE id=$1 AND status='ACKNOWLEDGED'`,[initiated.commandId]);
+    await owner.query(`INSERT INTO outbox_events(id,aggregate_type,aggregate_id,event_type,
+      payload,occurred_at) VALUES($1,'CHARGER_COMMAND',$2,
+      'OCPP_COMMAND_RECONCILIATION_REQUIRED',$3::jsonb,now())`,
+    [randomUUID(),initiated.commandId,JSON.stringify({commandId:initiated.commandId,
+      reason:'SENDING_STALE'})]);
     const freePort={...port,evseId:freeEvse,connectorId:freeConnector};
     await store.ingest({sessionId:initiated.sessionId,port:freePort,
       eventKey:'pilot-physical-begin-1',occurredAt:new Date(),source:'OCPP_1_6J',
       type:'TRANSACTION_STARTED',protocolTransactionId:'1002',meterWh:'0'});
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM outbox_events
+      WHERE aggregate_id=$1 AND event_type='CHARGING_RECONCILIATION_RESOLVED'
+        AND payload->>'reason'='TRANSACTION_STARTED'`,[initiated.commandId])).rows[0].n,1);
+    assert.equal((await owner.query(`SELECT status FROM charger_commands WHERE id=$1`,
+      [initiated.commandId])).rows[0].status,'UNKNOWN');
     await store.ingest({sessionId:initiated.sessionId,port:freePort,
       eventKey:'pilot-physical-meter-1',occurredAt:new Date(),source:'OCPP_1_6J',
       type:'METER_READING',protocolTransactionId:'1002',meterWh:'1450'});
