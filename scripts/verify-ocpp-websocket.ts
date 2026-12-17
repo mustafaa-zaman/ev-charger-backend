@@ -2421,9 +2421,14 @@ try {
     // first 41 candidates have stale timeout snapshots; the newest candidate
     // has current timeout evidence and fresh Available evidence.
     const queuePrefix=`recovery-queue-${version}-${fixture}`;
-    const timeoutConfig=(await owner.query(`SELECT vendor_configuration
-      FROM charging_devices WHERE id=$1`,[registered.id])).rows[0].vendor_configuration;
-    const timeoutEvidence=timeoutConfig?.ocppConnectionTimeout;
+    // The gateway records this evidence asynchronously after the charger answers its own
+    // discovery request, so wait (bounded) for it; the predicate itself is unchanged.
+    let timeoutEvidence:{seconds?:number;verifiedAt?:string}|undefined;
+    for(const deadline=Date.now()+10_000;;await new Promise(resolve=>setTimeout(resolve,100))){
+      timeoutEvidence=(await owner.query(`SELECT vendor_configuration
+        FROM charging_devices WHERE id=$1`,[registered.id])).rows[0].vendor_configuration?.ocppConnectionTimeout;
+      if(Number.isInteger(timeoutEvidence?.seconds)||Date.now()>=deadline)break;
+    }
     assert.ok(Number.isInteger(timeoutEvidence?.seconds)&&typeof timeoutEvidence?.verifiedAt==='string');
     // A separate disposable charger keeps the 42-candidate batch from changing
     // connector mapping on the live WebSocket fixture. Its audit rows remain
@@ -2798,11 +2803,19 @@ try {
         [3,'n30-part-2-retry',{}]);
       assert.equal(await partRows(),2);
       assert.equal((await reportState(n30.queued.operationId)).state,'COMPLETE');
+      const partSnapshot=async()=>(await owner.query(`SELECT id,payload FROM charger_events
+        WHERE charging_device_id=$1 AND action='NotifyCustomerInformation'
+          AND payload->>'operationId'=$2 ORDER BY received_at,id`,[unit.id,n30.queued.operationId])).rows;
+      const beforeConflict=await partSnapshot();
       // A different payload for an already reported sequence number is a conflict.
       assert.deepEqual(await notify(ws,'n30-part-2-conflict',{data:secret1,seqNo:1,tbc:false,requestId:n30Id}),
         [3,'n30-part-2-conflict',{}]);
       assert.equal(await partRows(),3);
       assert.equal((await reportState(n30.queued.operationId)).state,'CONFLICT');
+      // Audit integrity: a conflicting repeat never rewrites or replaces the original part.
+      const afterConflict=await partSnapshot();
+      assert.deepEqual(afterConflict.filter(r=>(r.payload as {conflict?:boolean}).conflict!==true),beforeConflict);
+      assert.equal(afterConflict.length,beforeConflict.length+1);
       assert.ok((await reportsOf(n30.queued.operationId)).some(r=>(r as {conflict?:boolean}).conflict===true));
       // Repeating the same conflicting part is itself idempotent.
       await notify(ws,'n30-part-2-conflict-retry',{data:secret1,seqNo:1,tbc:false,requestId:n30Id});
@@ -2845,6 +2858,57 @@ try {
       assert.deepEqual((await reportsOf(n27.queued.operationId)).map(r=>r.requestId),[n27Request.requestId]);
       assert.deepEqual((await reportsOf(n28.queued.operationId)).map(r=>r.requestId),[n28Id]);
 
+      // Hostile sequence numbers are bounded: never expanded, flagged as anomalies.
+      const hostile=await issue('CUSTOMER_INFO',{report:true,clear:false,idToken:subject},'oca-hostile-seq',{status:'Accepted'});
+      const hostileId=(hostile.frame[3] as {requestId:number}).requestId;
+      for(const [label,seqNo] of [['huge',2_000_000_000],['limit',256],['negative',-1]] as const)
+        assert.deepEqual(await notify(ws,`hostile-${label}`,{data:secret1,seqNo,tbc:false,requestId:hostileId}),
+          [3,`hostile-${label}`,{}]);
+      const hostileStarted=performance.now();
+      const hostileReport=await reportState(hostile.queued.operationId);
+      assert.ok(performance.now()-hostileStarted<2_000);
+      assert.equal(hostileReport.state,'CONFLICT');
+      assert.ok(hostileReport.missingSeqNo.length<=256);
+      assert.equal((await owner.query(`SELECT count(*)::int AS n FROM charger_events
+        WHERE charging_device_id=$1 AND action='NotifyCustomerInformation'
+          AND payload->>'operationId'=$2 AND payload->>'outOfRange'='true' AND NOT (payload ? 'seqNo')`,
+      [unit.id,hostile.queued.operationId])).rows[0].n,3);
+      // Malformed station frames are protocol errors and store nothing.
+      const beforeMalformed=await owner.query(`SELECT count(*)::int AS n FROM charger_events
+        WHERE charging_device_id=$1 AND action='NotifyCustomerInformation'`,[unit.id]);
+      for(const bad of [{data:'x'.repeat(513),seqNo:0,requestId:hostileId},
+          {data:'',seqNo:1.5,requestId:hostileId},{data:'',seqNo:'0',requestId:hostileId},
+          {data:'',seqNo:0,requestId:'1'},{data:'',seqNo:0,requestId:hostileId,tbc:'no'}])
+        assert.equal((await notify(ws,`malformed-${JSON.stringify(bad).length}`,bad))[0],4);
+      assert.deepEqual((await owner.query(`SELECT count(*)::int AS n FROM charger_events
+        WHERE charging_device_id=$1 AND action='NotifyCustomerInformation'`,[unit.id])).rows,beforeMalformed.rows);
+      // A full-size report is exact and the stored parts per operation are capped, so reading
+      // them back is complete and deterministic.
+      const capped=await issue('CUSTOMER_INFO',{report:true,clear:false,idToken:subject},'oca-cap-report',{status:'Accepted'});
+      const cappedId=(capped.frame[3] as {requestId:number}).requestId;
+      const repository=app.get(OcppDeviceRepository);
+      const cappedIdentity={id:unit.id,organizationId:organization,version:'2.0.1' as const,protocol:'ocpp2.0.1',
+        connectionEpoch:BigInt((await owner.query(`SELECT epoch::text FROM ocpp_connection_leases
+          WHERE charging_device_id=$1`,[unit.id])).rows[0].epoch)};
+      for(let seqNo=0;seqNo<256;seqNo++)
+        await repository.recordCustomerInformationReport(cappedIdentity as never,`cap-${seqNo}`,
+          {data:`part-${seqNo}`,seqNo,tbc:seqNo<255,requestId:cappedId});
+      assert.deepEqual(await reportState(capped.queued.operationId),
+        {state:'COMPLETE',receivedParts:256,missingSeqNo:[],finalSeqNo:255});
+      for(let seqNo=0;seqNo<260;seqNo++)
+        await repository.recordCustomerInformationReport(cappedIdentity as never,`cap-conflict-${seqNo}`,
+          {data:`other-${seqNo}`,seqNo:seqNo%256,tbc:seqNo%256<255,requestId:cappedId});
+      assert.equal((await owner.query(`SELECT count(*)::int AS n FROM charger_events
+        WHERE charging_device_id=$1 AND action='NotifyCustomerInformation' AND payload->>'operationId'=$2`,
+      [unit.id,capped.queued.operationId])).rows[0].n,512);
+      const cappedStatus=async()=>(await ops.status(adminId,unit.id,capped.queued.operationId)) as unknown as
+        {events:Array<{data:{seqNo?:number;conflict?:boolean}}>;report:{state:string}};
+      const firstRead=await cappedStatus(),secondRead=await cappedStatus();
+      assert.equal(firstRead.events.filter(e=>e.data.seqNo!==undefined).length,512);
+      assert.equal(firstRead.report.state,'CONFLICT');
+      assert.deepEqual(secondRead.events.map(e=>e.data),firstRead.events.map(e=>e.data));
+      console.log('PASS CustomerInformation bounded sequence and part processing');
+
       // Unsolicited, uncorrelated and unknown-request notifications are acknowledged
       // but never attach to an operation or create one.
       const commandsBefore=(await owner.query(`SELECT count(*)::int AS n FROM charger_commands
@@ -2886,8 +2950,13 @@ try {
         requestId:n27Request.requestId}),[3,'foreign-report',{}]);
       assert.deepEqual((await reportsOf(n27.queued.operationId)).map(r=>r.seqNo),[0]);
       const foreignRow=(await owner.query(`SELECT organization_id,charging_device_id FROM charger_events
-        WHERE payload->>'seqNo'='7' AND action='NotifyCustomerInformation'`)).rows;
+        WHERE payload->>'seqNo'='7' AND action='NotifyCustomerInformation'
+          AND charging_device_id=$1`,[foreign.id])).rows;
       assert.deepEqual(foreignRow,[{organization_id:unaffectedOrg,charging_device_id:foreign.id}]);
+      // Nothing from the foreign charger reached the operation or any other tenant's charger.
+      assert.equal((await owner.query(`SELECT count(*)::int AS n FROM charger_events
+        WHERE action='NotifyCustomerInformation' AND charging_device_id<>$1
+          AND organization_id=$2`,[foreign.id,unaffectedOrg])).rows[0].n,0);
       await assert.rejects(ops.status(adminId,foreign.id,n27.queued.operationId),/not found/i);
       const foreignClosed=once(foreignSocket,'close');foreignSocket.terminate();await foreignClosed;
       console.log('PASS CustomerInformation tenant isolation and identity ownership');
@@ -3456,6 +3525,16 @@ try {
       }
       for(const mode of version==='1.6J'?['Hard','Soft']:['Immediate'])
         await assert.rejects(ops.enqueue(adminId,unit.id,'RESET',`interrupt-${mode}`,{mode}),{code:'OCPP_CHARGER_BUSY'});
+      if(version==='2.0.1'){
+        // CustomerInformation shares the idle guard: no command is created during a session.
+        const commandsBefore=(await owner.query(`SELECT count(*)::int AS n FROM charger_commands
+          WHERE charging_device_id=$1 AND command_type='OPERATOR_CUSTOMER_INFO'`,[unit.id])).rows[0].n;
+        await assert.rejects(ops.enqueue(adminId,unit.id,'CUSTOMER_INFO','active-session-customer-info',
+          {report:true,clear:false,customerIdentifier:'cust-active'}),{code:'OCPP_CHARGER_BUSY'});
+        assert.equal((await owner.query(`SELECT count(*)::int AS n FROM charger_commands
+          WHERE charging_device_id=$1 AND command_type='OPERATOR_CUSTOMER_INFO'`,[unit.id])).rows[0].n,commandsBefore);
+        console.log('PASS CustomerInformation is refused while a charging session is active');
+      }
       if(immediate){
         await assert.rejects(ops.enqueue(adminId,unit.id,'RESET','unverified-reset',
           {mode:'Immediate',confirmActiveReset:true}),{code:'OCPP_RESET_CAPABILITY_REQUIRED'});

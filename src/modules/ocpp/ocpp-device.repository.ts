@@ -1,3 +1,4 @@
+import { CUSTOMER_INFO_MAX_REPORT_EVENTS, customerReportSeqInRange } from './ocpp-customer-information.js';
 import { Injectable } from '@nestjs/common';
 import { performance } from 'node:perf_hooks';
 import { Prisma } from '../../generated/prisma/client.js';
@@ -828,7 +829,6 @@ export class OcppDeviceRepository {
   async recordCustomerInformationReport(identity: ChargerIdentity, messageId: string,
     payload: { requestId: number; seqNo: number; tbc?: boolean; data: string }): Promise<void> {
     const tbc = payload.tbc === true;
-    const part = { seqNo: payload.seqNo, tbc, empty: payload.data === '' };
     const digest = canonicalOcppFingerprint({ seqNo: payload.seqNo, tbc, data: payload.data });
     const id = diagnosticId(messageId)!;
     await this.prisma.withPlatformTransaction(async tx => {
@@ -851,17 +851,25 @@ export class OcppDeviceRepository {
           { requestId: payload.requestId, seqNo: payload.seqNo, correlated: false }) });
         return;
       }
+      // Rows per operation are capped below, so this read is always the complete set.
       const earlier = (await tx.chargerEvent.findMany({ where: {
         organization_id: identity.organizationId, charging_device_id: identity.id,
         action: 'NotifyCustomerInformation',
         payload: { path: ['operationId'], equals: operation.id } },
-      take: 500, select: { payload: true } })).map(x => x.payload as { seqNo?: number; digest?: string });
-      const sameSeq = earlier.filter(x => x.seqNo === payload.seqNo);
-      // An identical repeat is idempotent; a different one is kept as a conflict.
-      if (sameSeq.some(x => x.digest === digest)) return;
+      orderBy: [{ received_at: 'asc' }, { id: 'asc' }], take: CUSTOMER_INFO_MAX_REPORT_EVENTS,
+      select: { payload: true } })).map(x => x.payload as { seqNo?: number; digest?: string });
+      // An identical repeat (same seqNo, tbc and data) is idempotent.
+      if (earlier.some(x => x.digest === digest)) return;
+      // Beyond the cap nothing more is stored; the status read reports the anomaly.
+      if (earlier.length >= CUSTOMER_INFO_MAX_REPORT_EVENTS) return;
+      const inRange = customerReportSeqInRange(payload.seqNo);
+      const repeated = inRange && earlier.some(x => x.seqNo === payload.seqNo);
       await tx.chargerEvent.create({ data: this.event(identity, 'NotifyCustomerInformation', id, {
-        operationId: operation.id, requestId: payload.requestId, correlated: true, ...part, digest,
-        ...(sameSeq.length ? { conflict: true } : {}) }) });
+        operationId: operation.id, requestId: payload.requestId, correlated: true, tbc,
+        empty: payload.data === '', digest,
+        // An out-of-range sequence number is flagged, never stored or expanded.
+        ...(inRange ? { seqNo: payload.seqNo } : { outOfRange: true }),
+        ...(repeated ? { conflict: true } : {}) }) });
     });
   }
 

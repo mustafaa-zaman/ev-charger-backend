@@ -1,4 +1,4 @@
-import { summarizeCustomerReport } from './ocpp-customer-information.js';
+import { CUSTOMER_INFO_MAX_REPORT_EVENTS, summarizeCustomerReport } from './ocpp-customer-information.js';
 import { createHash, randomBytes, randomInt, randomUUID } from 'node:crypto';
 import { Injectable } from '@nestjs/common';
 import { ApiException } from '../../common/api-exception.js';
@@ -380,16 +380,16 @@ export class OcppOperatorService {
         select:{received_at:true,payload:true}});
       const customerReport=row.command_type==='OPERATOR_CUSTOMER_INFO'?await tx.chargerEvent.findMany({where:{
         organization_id:row.organization_id,charging_device_id:deviceId,action:'NotifyCustomerInformation',
-        payload:{path:['operationId'],equals:operationId}},orderBy:{received_at:'asc'},take:500,
+        payload:{path:['operationId'],equals:operationId}},orderBy:[{received_at:'asc'},{id:'asc'}],take:CUSTOMER_INFO_MAX_REPORT_EVENTS,
         select:{received_at:true,payload:true}}):[];
-      const parts=customerReport.map(x=>x.payload as {requestId:number;seqNo:number;tbc:boolean;
-        empty:boolean;conflict?:boolean});
+      const parts=customerReport.map(x=>x.payload as {requestId:number;seqNo?:number;tbc:boolean;
+        empty:boolean;conflict?:boolean;outOfRange?:boolean});
       return {operationId:row.id,operation:row.command_type,status:row.status,errorCode:row.error_code,
         requestedAt:row.requested_at,sentAt:row.sent_at,completedAt:row.completed_at,
         events:[...events.map(x=>({receivedAt:x.received_at,data:x.payload})),
           ...customerReport.map((x,i)=>({receivedAt:x.received_at,data:{requestId:parts[i]!.requestId,
-            seqNo:parts[i]!.seqNo,tbc:parts[i]!.tbc,empty:parts[i]!.empty,
-            ...(parts[i]!.conflict?{conflict:true}:{})}}))],
+            ...(parts[i]!.seqNo===undefined?{}:{seqNo:parts[i]!.seqNo}),tbc:parts[i]!.tbc,empty:parts[i]!.empty,
+            ...(parts[i]!.conflict?{conflict:true}:{}),...(parts[i]!.outOfRange?{outOfRange:true}:{})}}))],
         // Command acknowledgement and report completion are separate facts.
         ...(row.command_type==='OPERATOR_CUSTOMER_INFO'?{report:summarizeCustomerReport({
           accepted:row.status==='ACKNOWLEDGED',since:row.completed_at??row.sent_at,parts,now:new Date()})}:{})};

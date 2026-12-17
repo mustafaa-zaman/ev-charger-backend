@@ -66,3 +66,29 @@ test('gaps, a missing start, silence and conflicts are not reported as complete'
   assert.equal(summarize([{ seqNo: 0, tbc: false }, { seqNo: 1, tbc: false }]).state, 'CONFLICT');
   assert.equal(summarize([{ seqNo: 0, tbc: false }, { seqNo: 3, tbc: true }]).state, 'CONFLICT');
 });
+
+import { CUSTOMER_INFO_MAX_PARTS, CUSTOMER_INFO_MAX_REPORT_EVENTS } from '../src/modules/ocpp/ocpp-customer-information.js';
+
+test('report processing is bounded for hostile sequence numbers and part counts', () => {
+  const started = performance.now();
+  for (const seqNo of [2_000_000_000, Number.MAX_SAFE_INTEGER, CUSTOMER_INFO_MAX_PARTS, -1, 1.5, Number.NaN]) {
+    const result = summarize([{ seqNo: 0, tbc: true }, { seqNo, tbc: false }]);
+    assert.equal(result.state, 'CONFLICT', String(seqNo));
+    assert.ok(result.missingSeqNo.length <= CUSTOMER_INFO_MAX_PARTS);
+  }
+  assert.equal(summarize([{ tbc: false, outOfRange: true }]).state, 'CONFLICT');
+  assert.ok(performance.now() - started < 500, 'no work proportional to the sequence number');
+});
+
+test('a complete report at the largest accepted size is exact, and a full event table is an anomaly', () => {
+  const full = Array.from({ length: CUSTOMER_INFO_MAX_PARTS }, (_, seqNo) =>
+    ({ seqNo, tbc: seqNo < CUSTOMER_INFO_MAX_PARTS - 1 }));
+  assert.deepEqual(summarize(full), { state: 'COMPLETE', receivedParts: CUSTOMER_INFO_MAX_PARTS,
+    missingSeqNo: [], finalSeqNo: CUSTOMER_INFO_MAX_PARTS - 1 });
+  const flooded = [...full, ...Array.from({ length: CUSTOMER_INFO_MAX_REPORT_EVENTS - full.length },
+    () => ({ seqNo: 0, tbc: false, conflict: true }))];
+  assert.equal(flooded.length, CUSTOMER_INFO_MAX_REPORT_EVENTS);
+  assert.equal(summarize(flooded).state, 'CONFLICT');
+  // Order of arrival never changes the outcome.
+  assert.deepEqual(summarize([...full].reverse()), summarize(full));
+});

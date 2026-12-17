@@ -13,8 +13,18 @@
  * and an authorised read path) that is deliberately not made here.
  */
 export const CUSTOMER_INFO_REPORT_TIMEOUT_MS = 10 * 60_000;
+/** Largest report accepted: seqNo 0..255. Each part carries at most 512 characters
+ * of data (the schema limit), so a report is bounded to 128 KiB on the wire. */
+export const CUSTOMER_INFO_MAX_PARTS = 256;
+/** Stored parts per operation: every valid part plus an equal number of conflicts.
+ * Reading this many rows is always complete, so a report is never truncated. */
+export const CUSTOMER_INFO_MAX_REPORT_EVENTS = CUSTOMER_INFO_MAX_PARTS * 2;
+export const customerReportSeqInRange = (seqNo: unknown): seqNo is number =>
+  Number.isInteger(seqNo) && (seqNo as number) >= 0 && (seqNo as number) < CUSTOMER_INFO_MAX_PARTS;
 
-export interface CustomerReportPart { seqNo: number; tbc: boolean; conflict?: boolean }
+export interface CustomerReportPart {
+  seqNo?: number; tbc: boolean; conflict?: boolean; outOfRange?: boolean;
+}
 export type CustomerReportState = 'NOT_EXPECTED' | 'PENDING' | 'COMPLETE' | 'INCOMPLETE' | 'CONFLICT';
 export interface CustomerReportSummary {
   state: CustomerReportState;
@@ -29,13 +39,19 @@ export function summarizeCustomerReport(input: {
   const empty = { receivedParts: 0, missingSeqNo: [] as number[] };
   // A rejected or unconfirmed request carries no report obligation.
   if (!input.accepted) return { state: 'NOT_EXPECTED', ...empty };
-  const unique = [...new Map(input.parts.filter(p => !p.conflict).map(p => [p.seqNo, p])).values()];
+  // Out-of-range sequence numbers and a full event table are protocol anomalies;
+  // they are never expanded into loops or lists.
+  const anomalous = input.parts.some(p => p.conflict || p.outOfRange || !customerReportSeqInRange(p.seqNo)) ||
+    input.parts.length >= CUSTOMER_INFO_MAX_REPORT_EVENTS;
+  const usable = input.parts.filter(p => !p.conflict && !p.outOfRange && customerReportSeqInRange(p.seqNo)) as
+    Array<CustomerReportPart & { seqNo: number }>;
+  const unique = [...new Map(usable.map(p => [p.seqNo, p])).values()];
   const finals = unique.filter(p => !p.tbc);
   const finalSeqNo = finals.length === 1 ? finals[0]!.seqNo : undefined;
   const highest = unique.reduce((max, p) => Math.max(max, p.seqNo), -1);
   const base = { receivedParts: unique.length, ...(finalSeqNo === undefined ? {} : { finalSeqNo }) };
   // Conflicting repeats, two last parts, or a part beyond the last part.
-  if (input.parts.some(p => p.conflict) || finals.length > 1 ||
+  if (anomalous || finals.length > 1 ||
       (finalSeqNo !== undefined && highest > finalSeqNo))
     return { state: 'CONFLICT', missingSeqNo: [], ...base };
   const seen = new Set(unique.map(p => p.seqNo));
