@@ -85,8 +85,10 @@ test('recovery ordering does not hide a newer eligible candidate behind 40 stale
   assert.match(source,/\$\{currentAvailableAfterStartTimeout\}/);
   const evidence=readFileSync(new URL('../src/modules/ocpp/connector-start-eligibility.ts',import.meta.url),'utf8');
   assert.match(evidence,/available\.recorded_at >= COALESCE/);
-  assert.match(evidence,/report\.status='PREPARING'/);
-  assert.match(evidence,/report\.prior_status IS DISTINCT FROM 'PREPARING'/);
+  assert.match(evidence,/p\.status='PREPARING'/);
+  assert.match(evidence,/p\.created_at<=available\.created_at/);
+  assert.match(evidence,/other\.status<>'PREPARING'/);
+  assert.match(evidence,/GROUP BY latest\.recorded_at/);
 });
 
 test('independent recovery failures leave subsequent work and heartbeat running',async()=>{

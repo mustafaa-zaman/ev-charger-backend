@@ -62,6 +62,14 @@ test('multiple meter locations select the unique Outlet register without adding 
     {value:'102'}]),InvalidMeterEvidenceError);
 });
 
+test('2.0.1 explicit boundaries do not collapse different physical meter locations',()=>{
+  const at=new Date('2026-11-23T00:00:00Z');
+  assert.throws(()=>transactionBoundary201([
+    {reportedAt:at,meterWh:energyWh('1000'),context:'Transaction.End',location:'Outlet'},
+    {reportedAt:at,meterWh:energyWh('1000'),context:'Transaction.End',location:'Inlet'},
+  ],'Ended',at),InvalidMeterEvidenceError);
+});
+
 test('electrical telemetry is unit-normalized and rejects unverified units',()=>{
   const event=normalizeMeterValues16({connectorId:1,meterValue:[{timestamp:'2026-11-23T00:00:00Z',
     sampledValue:[{value:'7.2',measurand:'Power.Active.Import',unit:'kW'},

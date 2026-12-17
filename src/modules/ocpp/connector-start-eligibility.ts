@@ -28,24 +28,32 @@ export const currentAvailableConnectorReceipt = Prisma.sql`
   (SELECT receipt.created_at FROM (${latestConnectorStatusReceipt}) receipt
     WHERE receipt.is_current AND receipt.status='AVAILABLE')`;
 
-/** The first frame in the latest contiguous Preparing run starts the 1.6J
- * cable timer. Include an authenticated stale-timestamp frame: charger clock
- * drift must not silently make an observed Preparing transition disappear.
- * Repeated Preparing reports in that run do not restart the timer. */
+/** A fresh Preparing report in the current uninterrupted run can supersede
+ * a clock-drifted earlier report. Repeats of the same charger timestamp use
+ * their first server receipt and cannot extend the timer. */
 const latestPreparingTransition = Prisma.sql`
-  SELECT report.created_at,report.recorded_at FROM (
-    SELECT h.status,h.created_at,h.recorded_at,
-      lag(h.status) OVER (ORDER BY h.created_at,h.id) AS prior_status
-    FROM connector_status_history h
+  SELECT min(h.created_at) AS created_at,latest.recorded_at FROM (
+    SELECT p.created_at,p.recorded_at,lease.epoch FROM connector_status_history p
     JOIN ocpp_connection_leases lease ON lease.charging_device_id=d.id
       AND lease.expires_at>clock_timestamp()
-    WHERE h.connector_id=c.id AND h.created_at>=cmd.sent_at
-      AND h.source IN ('OCPP','OCPP_STALE')
-      AND h.info=${OCPP_STATUS_EPOCH_PREFIX} || lease.epoch::text
+    WHERE p.connector_id=c.id AND p.created_at>=cmd.sent_at
+      AND p.created_at<=available.created_at AND p.status='PREPARING'
+      AND p.source IN ('OCPP','OCPP_STALE')
+      AND p.info=${OCPP_STATUS_EPOCH_PREFIX} || lease.epoch::text
       AND d.protocol_version='1.6J'
-  ) report WHERE report.status='PREPARING'
-    AND report.prior_status IS DISTINCT FROM 'PREPARING'
-  ORDER BY report.created_at DESC LIMIT 1`;
+    ORDER BY p.created_at DESC,p.recorded_at DESC LIMIT 1
+  ) latest JOIN connector_status_history h ON h.connector_id=c.id
+    AND h.status='PREPARING' AND h.source IN ('OCPP','OCPP_STALE')
+    AND h.info=${OCPP_STATUS_EPOCH_PREFIX} || latest.epoch::text
+    AND h.recorded_at=latest.recorded_at
+    AND h.created_at<=latest.created_at AND h.created_at>=cmd.sent_at
+    AND h.created_at>COALESCE((SELECT max(other.created_at)
+      FROM connector_status_history other WHERE other.connector_id=c.id
+        AND other.created_at<latest.created_at AND other.created_at>=cmd.sent_at
+        AND other.source IN ('OCPP','OCPP_STALE')
+        AND other.info=${OCPP_STATUS_EPOCH_PREFIX} || latest.epoch::text
+        AND other.status<>'PREPARING'),cmd.sent_at - interval '1 microsecond')
+  GROUP BY latest.recorded_at`;
 
 /** A queued frame can arrive after the timeout while describing an earlier
  * physical state. Require both server receipt and charger chronology. */

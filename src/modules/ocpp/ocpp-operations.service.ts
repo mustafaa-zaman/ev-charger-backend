@@ -19,6 +19,29 @@ export async function countOpenOcppCommands(tx:Prisma.TransactionClient) {
           WHERE r.aggregate_type='CHARGER_COMMAND' AND r.aggregate_id=c.id
             AND r.event_type='CHARGING_RECONCILIATION_RESOLVED'
             AND r.payload->>'reason'='EXPIRED_BEFORE_SEND'))
+      AND NOT (c.status='UNKNOWN' AND c.command_type='REMOTE_STOP'
+        AND EXISTS (SELECT 1 FROM charging_sessions s
+          JOIN charging_session_events e ON e.charging_session_id=s.id
+            AND e.event_type='TRANSACTION_ENDED' AND e.occurred_at=s.stopped_at
+            AND e.event_data->>'protocolTransactionId'=s.protocol_transaction_id
+          JOIN outbox_events a ON a.aggregate_type='CHARGER_COMMAND'
+            AND a.aggregate_id=c.id AND a.event_type='OCPP_COMMAND_RECONCILIATION_REQUIRED'
+          JOIN outbox_events r ON r.aggregate_type=a.aggregate_type
+            AND r.aggregate_id=a.aggregate_id
+            AND r.event_type='CHARGING_RECONCILIATION_RESOLVED'
+            AND r.payload->>'alertId'=a.id::text
+            AND r.payload->>'reason'='TRANSACTION_ENDED'
+          WHERE s.id=c.charging_session_id AND s.status='COMPLETED'
+            AND c.command_payload->>'protocolTransactionId'=s.protocol_transaction_id)
+        AND NOT EXISTS (SELECT 1 FROM outbox_events open_alert
+          WHERE open_alert.aggregate_type='CHARGER_COMMAND'
+            AND open_alert.aggregate_id=c.id
+            AND open_alert.event_type='OCPP_COMMAND_RECONCILIATION_REQUIRED'
+            AND NOT EXISTS (SELECT 1 FROM outbox_events closed
+              WHERE closed.aggregate_type=open_alert.aggregate_type
+                AND closed.aggregate_id=open_alert.aggregate_id
+                AND closed.event_type='CHARGING_RECONCILIATION_RESOLVED'
+                AND closed.payload->>'alertId'=open_alert.id::text)))
       AND NOT (c.status='UNKNOWN' AND c.command_type='REMOTE_START'
         AND c.sent_at IS NOT NULL
         AND EXISTS (SELECT 1 FROM outbox_events a JOIN outbox_events r ON

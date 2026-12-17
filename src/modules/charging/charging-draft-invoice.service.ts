@@ -52,6 +52,29 @@ export class ChargingDraftInvoiceService {
       });
       if (existing) return {invoiceId:existing.id,
         amount:existing.grand_total.toFixed(6),currency:existing.currency};
+      const boundaries=await tx.chargingSessionEvent.findMany({where:{
+        charging_session_id:sessionId,
+        event_type:{in:['TRANSACTION_STARTED','TRANSACTION_ENDED']},
+      },select:{event_type:true,source:true,event_data:true},orderBy:{occurred_at:'asc'}});
+      const opening=boundaries.find(row=>row.event_type==='TRANSACTION_STARTED');
+      const closing=boundaries.find(row=>row.event_type==='TRANSACTION_ENDED');
+      const recovered=await tx.chargingSessionEvent.findFirst({where:{
+        charging_session_id:sessionId,event_type:'METER_EVIDENCE_RECOVERED',
+      },select:{event_data:true}});
+      const recoveredLocation=(recovered?.event_data as {meterLocation?:unknown}|undefined)?.meterLocation;
+      const location=(row:typeof opening)=>{
+        const data=row?.event_data as {meterLocation?:unknown;meterLocationMismatch?:unknown}|undefined;
+        return data?.meterLocationMismatch===true?undefined:
+          typeof data?.meterLocation==='string'?data.meterLocation:
+            row?.source==='OCPP_1_6J'?'Outlet':undefined;
+      };
+      if((opening?.source==='OCPP_2_0_1'||opening?.source==='OCPP_1_6J'||
+          closing?.source==='OCPP_2_0_1'||closing?.source==='OCPP_1_6J')&&
+          ((!location(opening)||location(opening)!==location(closing)) &&
+           !(typeof recoveredLocation==='string' &&
+             (!location(opening)||location(opening)===recoveredLocation) &&
+             (!location(closing)||location(closing)===recoveredLocation))))
+        throw new UnbillableChargingSessionError('Opening and closing meter locations are not verified as the same register');
       const applied = await tx.sessionTariffSnapshot.findUnique({
         where:{charging_session_id:sessionId},
         select:{currency:true,snapshot:true},

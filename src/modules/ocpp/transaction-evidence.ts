@@ -59,7 +59,8 @@ function explicitTransactionBoundary(samples: PhysicalMeterSample[],
     throw new InvalidMeterEvidenceError('Transaction boundary timestamp is inconsistent');
   }
   if (matching.some(sample => !sample.meterWh.eq(first.meterWh) ||
-      sample.reportedAt.getTime() !== first.reportedAt.getTime())) {
+      sample.reportedAt.getTime() !== first.reportedAt.getTime() ||
+      (sample.location ?? 'Outlet') !== (first.location ?? 'Outlet'))) {
     throw new InvalidMeterEvidenceError('Conflicting transaction boundary registers');
   }
   return first;

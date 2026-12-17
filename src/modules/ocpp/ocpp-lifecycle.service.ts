@@ -247,8 +247,25 @@ export class OcppLifecycleService {
     return sessions[0]!;
   }
 
+  private async verifyReportedReservation(identity:ChargerIdentity,session:SessionMatch,
+    reportedId:number|undefined):Promise<void>{
+    if(reportedId===undefined)return;
+    if(!Number.isSafeInteger(reportedId)||reportedId<1||!session.reservation_id)
+      throw new OcppLifecycleRejectedError('Reported reservation does not match the authorized session');
+    const booking=await this.prisma.withPlatformTransaction(tx=>tx.reservation.findUnique({
+      where:{id:session.reservation_id!},select:{organization_id:true,
+        charging_device_id:true,policy_snapshot:true},
+    }));
+    const snapshot=booking?.policy_snapshot as {ocppReservationId?:unknown}|undefined;
+    if(booking?.organization_id!==identity.organizationId ||
+        booking?.charging_device_id!==identity.id ||
+        snapshot?.ocppReservationId!==reportedId)
+      throw new OcppLifecycleRejectedError('Reported reservation does not match the authorized session');
+  }
+
   async start16(identity: ChargerIdentity, messageId: string, payload: {
     connectorId: number; idTag: string; meterStart: number; timestamp: string;
+    reservationId?: number;
   }): Promise<{ transactionId: number; idTagInfo: { status: 'Accepted' | 'Invalid' } }> {
     const startedAt = timestamp(payload.timestamp);
     const meterWh = safeMeter(payload.meterStart);
@@ -337,6 +354,7 @@ export class OcppLifecycleService {
       throw new LateStartReconciliationError(
         'Late physical start awaits connector reconciliation');
     }
+    await this.verifyReportedReservation(identity,session,payload.reservationId);
     if (!await this.startAdmissionAllowed(identity, session)) {
       throw new OcppLifecycleRejectedError('Start not eligible for recovery');
     }
@@ -353,7 +371,7 @@ export class OcppLifecycleService {
       eventKey, sessionId: session.id, port: portOf(session), occurredAt: startedAt,
       connectionEpoch:identity.connectionEpoch,
       source: 'OCPP_1_6J', type: 'TRANSACTION_STARTED',
-      protocolTransactionId: String(transactionId), meterWh, requestFingerprint,
+      protocolTransactionId: String(transactionId), meterWh, meterLocation:'Outlet',requestFingerprint,
     });
     await this.devices?.recordTransaction(identity,'StartTransaction',messageId,payload);
     return { transactionId, idTagInfo: { status: 'Accepted' } };
@@ -415,11 +433,12 @@ export class OcppLifecycleService {
         connectorId:connector.connector_number,transactionId:payload.transactionId,
         meterValue:payload.transactionData as Parameters<typeof normalizeMeterValues16>[0]['meterValue'],
       }).samples:[];
-      if(embedded.length && session.start_meter_wh===null)
+      const comparable=embedded.filter(sample=>(sample.location??'Outlet')==='Outlet');
+      if(comparable.length && session.start_meter_wh===null)
         throw new InvalidMeterEvidenceError('Stop transaction has no verified opening register');
-      const preciseStart=embedded.length?preciseBoundary16(embedded,'Started',startedAt,
+      const preciseStart=comparable.length?preciseBoundary16(comparable,'Started',startedAt,
         session.start_meter_wh!.floor().toString()):undefined;
-      const preciseEnd=preciseBoundary16(embedded,'Ended',endedAt,reportedStopWh);
+      const preciseEnd=preciseBoundary16(comparable,'Ended',endedAt,reportedStopWh);
       const integerStop=!preciseEnd;
       const meterWh=preciseEnd?.meterWh.toString()??reportedStopWh;
       // With no explicit closing sample, price the two OCPP integer registers.
@@ -432,7 +451,7 @@ export class OcppLifecycleService {
           (preciseStart.location!==undefined&&preciseEnd.location!==undefined&&
             preciseStart.location!==preciseEnd.location)))
         throw new InvalidMeterEvidenceError('Embedded transaction boundaries conflict');
-      if(embedded.some(sample=>sample.reportedAt<startedAt || sample.reportedAt>endedAt ||
+      if(comparable.some(sample=>sample.reportedAt<startedAt || sample.reportedAt>endedAt ||
           (integerStop?sample.meterWh.floor():sample.meterWh).gt(meterWh) ||
           (preciseStart && sample.meterWh.lt(preciseStart.meterWh))))
         throw new InvalidMeterEvidenceError('Stop transaction data conflicts with boundary');
@@ -467,6 +486,7 @@ export class OcppLifecycleService {
       }
       await this.evidence.ingest({
         ...termination,meterWh,
+        meterLocation:preciseEnd?.location??'Outlet',
         ...(integerStop?{integerMeterStop16:true as const}:{}),
         ...(preciseEnd?{meterMeasuredAt:preciseEnd.reportedAt}:{}),
         ...(preciseMeter16?{preciseMeter16}:{}),
@@ -537,6 +557,7 @@ export class OcppLifecycleService {
     Parameters<typeof normalizeTransactionEvent201>[0] & {
       idToken?: { idToken: string; type: string };
       offline?: boolean;
+      reservationId?: number;
     }, fromPending=false, protectedAudit?:{
       canonicalFingerprint:string;tokenHash?:string;tokenType?:string;
     }): Promise<{idTokenInfo?:{status:'Accepted'|'Invalid'}}> {
@@ -600,6 +621,7 @@ export class OcppLifecycleService {
         throw new LateStartReconciliationError(
           'Late physical start awaits connector reconciliation');
       }
+      await this.verifyReportedReservation(identity,session,payload.reservationId);
       if (!await this.startAdmissionAllowed(identity, session)) {
         throw new OcppLifecycleRejectedError('Start not eligible for recovery');
       }
@@ -683,6 +705,7 @@ export class OcppLifecycleService {
       ...(boundaryError?{protocolCallError:boundaryError.message}:{}),
       ...(meterSample ? {meterWh:meterSample.meterWh.toString()} : {}),
       ...(meterSample ? {meterMeasuredAt:meterSample.reportedAt} : {}),
+      ...(meterSample ? {meterLocation:meterSample.location??'Outlet'} : {}),
     };
     try {
       await this.evidence.ingest(evidence);

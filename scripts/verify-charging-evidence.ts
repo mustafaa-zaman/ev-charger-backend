@@ -188,6 +188,32 @@ try {
       [finalStop.commandId])).rows[0].count,1);
     assert.equal((await owner.query('SELECT status FROM charger_commands WHERE id=$1',
       [finalStop.commandId])).rows[0].status,'UNKNOWN');
+    const historicalStop=randomUUID();
+    await owner.query(`INSERT INTO charger_commands(id,organization_id,charging_device_id,
+      charging_session_id,command_type,protocol_version,command_payload,status,
+      idempotency_key,requested_at,sent_at,error_code)
+      VALUES($1,$2,$3,$4,'REMOTE_STOP','1.6J',$5::jsonb,'UNKNOWN',$6,
+        now()-interval '2 minutes',now()-interval '1 minute','COMMAND_OUTCOME_UNKNOWN')`,
+    [historicalStop,ids.org,ids.device,ids.session,
+      JSON.stringify({protocolTransactionId:transaction}),`historical-stop-${historicalStop}`]);
+    const stopAlertIds=[] as string[];
+    for(const reason of ['COMMAND_TIMEOUT','CONNECTION_LOST']){
+      const alert=(await owner.query(`INSERT INTO outbox_events(id,aggregate_type,
+        aggregate_id,event_type,payload,occurred_at) VALUES(gen_random_uuid(),
+          'CHARGER_COMMAND',$1,'OCPP_COMMAND_RECONCILIATION_REQUIRED',$2::jsonb,now())
+        RETURNING id`,[historicalStop,JSON.stringify({reason})])).rows[0].id as string;
+      stopAlertIds.push(alert);
+    }
+    assert.equal((await operations.snapshot()).unknownCommands,1);
+    await Promise.all([rejected.resolveCompletedStopAlerts(),
+      new RejectRecovery(prisma).resolveCompletedStopAlerts()]);
+    assert.equal((await operations.snapshot()).unknownCommands,0);
+    const closed=(await owner.query(`SELECT payload->>'alertId' AS id FROM outbox_events
+      WHERE aggregate_id=$1 AND event_type='CHARGING_RECONCILIATION_RESOLVED'`,
+    [historicalStop])).rows.map((row:{id:string})=>row.id);
+    assert.deepEqual(new Set(closed),new Set(stopAlertIds));
+    assert.equal((await owner.query(`SELECT status FROM charger_commands WHERE id=$1`,
+      [historicalStop])).rows[0].status,'UNKNOWN');
     const final = (await owner.query(`SELECT status,energy_kwh::text AS energy,protocol_transaction_id,
       start_meter_wh::text AS initial,end_meter_wh::text AS final
       FROM charging_sessions WHERE id=$1`,[ids.session])).rows[0];
@@ -915,6 +941,69 @@ try {
     assert.equal((await owner.query(`SELECT count(*)::int AS n FROM wallet_transactions
       WHERE charging_session_id=$1`,[fairSession])).rows[0].n,0);
     console.log('PASS 41 unresolved invoices defer durably across worker restart; valid invoice issued once');
+    const mixedSession=randomUUID(),mixedTx='mixed-register-201';
+    await owner.query(`INSERT INTO charging_sessions(id,organization_id,user_id,
+      station_id,charging_device_id,evse_id,connector_id,authorization_id,
+      status,start_source) VALUES($1,$2,$3,$4,$5,$6,$7,$8,'START_REQUESTED','APP')`,
+    [mixedSession,ids.org,ids.user,ids.station,ids.device,gapEvse,gapConnector,fairAuth]);
+    await owner.query(`INSERT INTO session_tariff_snapshots(id,organization_id,
+      charging_session_id,currency,snapshot,calculated_at)
+      VALUES($1,$2,$3,'INR',$4::jsonb,now())`,
+    [randomUUID(),ids.org,mixedSession,JSON.stringify(approvedSnapshot)]);
+    const mixedStart=new Date(Date.now()-4000),mixedEnd=new Date(Date.now()-1000);
+    await store.ingest({sessionId:mixedSession,port:gapPort,eventKey:'mixed-start',
+      occurredAt:mixedStart,source:'OCPP_2_0_1',type:'TRANSACTION_STARTED',
+      protocolTransactionId:mixedTx,meterWh:'1000',meterLocation:'Outlet'});
+    const inletRaw={eventType:'Updated',timestamp:new Date(mixedStart.getTime()+1000).toISOString(),
+      triggerReason:'MeterValuePeriodic',seqNo:2,transactionInfo:{transactionId:mixedTx},
+      meterValue:[{timestamp:new Date(mixedStart.getTime()+1000).toISOString(),
+        sampledValue:[{value:5000,measurand:'Energy.Active.Import.Register',
+          context:'Sample.Periodic',location:'Inlet'}]}]};
+    await meterRepo.recordMeterEvidence(gapIdentity,'mixed-inlet','TransactionEvent',inletRaw,{
+      protocolTransactionId:mixedTx,samples:[{reportedAt:new Date(mixedStart.getTime()+1000),
+        meterWh:new Prisma.Decimal(5000),context:'Sample.Periodic',location:'Inlet'}]});
+    await store.ingest({sessionId:mixedSession,port:gapPort,eventKey:'mixed-end',
+      occurredAt:mixedEnd,source:'OCPP_2_0_1',type:'TRANSACTION_ENDED',
+      protocolTransactionId:mixedTx,meterWh:'5100',meterLocation:'Inlet'});
+    const mixedState=(await owner.query(`SELECT status,energy_kwh,end_meter_wh
+      FROM charging_sessions WHERE id=$1`,[mixedSession])).rows[0];
+    assert.equal(mixedState.status,'COMPLETED');
+    assert.equal(mixedState.energy_kwh,null);
+    assert.equal(mixedState.end_meter_wh,null);
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM invoices
+      WHERE charging_session_id=$1`,[mixedSession])).rows[0].n,0);
+    const lateOutlet={eventType:'Updated',timestamp:mixedEnd.toISOString(),
+      triggerReason:'MeterValuePeriodic',seqNo:3,transactionInfo:{transactionId:mixedTx},
+      meterValue:[{timestamp:mixedEnd.toISOString(),sampledValue:[{
+        value:1100,measurand:'Energy.Active.Import.Register',
+        context:'Transaction.End',location:'Outlet'}]}]};
+    await meterRepo.recordMeterEvidence(gapIdentity,'mixed-outlet-end','TransactionEvent',
+      lateOutlet,{protocolTransactionId:mixedTx,samples:[{reportedAt:mixedEnd,
+        meterWh:new Prisma.Decimal(1100),context:'Transaction.End',location:'Outlet'}]});
+    assert.equal(await rejected.recoverMissingMeters(),1);
+    assert.equal((await accrual.accrue(mixedSession)).amount,'0.700000');
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM invoices
+      WHERE charging_session_id=$1`,[mixedSession])).rows[0].n,1);
+    const lowerSession=randomUUID(),lowerTx='lower-alternate-register-201';
+    await owner.query(`INSERT INTO charging_sessions(id,organization_id,user_id,
+      station_id,charging_device_id,evse_id,connector_id,authorization_id,
+      status,start_source) VALUES($1,$2,$3,$4,$5,$6,$7,$8,'START_REQUESTED','APP')`,
+    [lowerSession,ids.org,ids.user,ids.station,ids.device,gapEvse,gapConnector,fairAuth]);
+    await store.ingest({sessionId:lowerSession,port:gapPort,eventKey:'lower-start',
+      occurredAt:mixedStart,source:'OCPP_2_0_1',type:'TRANSACTION_STARTED',
+      protocolTransactionId:lowerTx,meterWh:'5000',meterLocation:'Outlet'});
+    await store.ingest({sessionId:lowerSession,port:gapPort,eventKey:'lower-end',
+      occurredAt:mixedEnd,source:'OCPP_2_0_1',type:'TRANSACTION_ENDED',
+      protocolTransactionId:lowerTx,meterWh:'1100',meterLocation:'Inlet'});
+    const lowerState=(await owner.query(`SELECT status,energy_kwh,end_meter_wh
+      FROM charging_sessions WHERE id=$1`,[lowerSession])).rows[0];
+    assert.equal(lowerState.status,'COMPLETED');
+    assert.equal(lowerState.energy_kwh,null);
+    assert.equal(lowerState.end_meter_wh,null);
+    assert.equal((await owner.query(`SELECT payload->>'reason' AS reason FROM outbox_events
+      WHERE aggregate_id=$1 AND event_type='CHARGING_METER_RECONCILIATION_REQUIRED'`,
+    [lowerSession])).rows[0].reason,'METER_LOCATION_MISMATCH');
+    console.log('PASS mixed Outlet/Inlet physical end holds billing; delayed matching register recovers one invoice');
     console.log('PASS delayed 2.0.1 boundary meters recover once; missing or periodic meters never bill');
     console.log('PASS concurrent start race: one winner and one customer EVSE_BUSY error');
     console.log('PASS never-sent deferred start auto-recovery and ambiguous outcome fencing');
@@ -1147,7 +1236,11 @@ try {
         payload,received_at,processing_status)
         VALUES($1,$2,$3,'2.0.1','TransactionEvent',$4,'IN',$5::jsonb,
           now(),'PROCESSED')`,[rawId,ids.org,ids.device,randomUUID(),
-          JSON.stringify({frame:{transactionInfo:{transactionId:txId}}})]);
+          JSON.stringify({frame:{transactionInfo:{transactionId:txId},
+            meterValue:[{timestamp:at.toISOString(),sampledValue:[{
+              value:Number(value),measurand:'Energy.Active.Import.Register',
+              context,location:'Outlet',
+            }]}]}})]);
       await owner.query(`INSERT INTO meter_values(id,organization_id,
         charging_session_id,charging_device_id,station_id,evse_id,connector_id,
         measured_at,measurand,value,unit,context,source_protocol,raw_event_id)
@@ -1218,7 +1311,8 @@ try {
         charging_session_id,event_type,previous_status,new_status,source,
         occurred_at,event_data) VALUES($1,$2,$3,$4,'CHARGING','COMPLETED',
           'OCPP_2_0_1',$5,$6::jsonb)`,[randomUUID(),ids.org,sessionId,type,eventAt,
-          JSON.stringify({eventKey,type,protocolTransactionId:txId,meterWh:value})]);
+          JSON.stringify({eventKey,type,protocolTransactionId:txId,meterWh:value,
+            meterLocation:'Outlet'})]);
       await owner.query(`INSERT INTO meter_values(id,organization_id,
         charging_session_id,charging_device_id,station_id,evse_id,connector_id,
         measured_at,measurand,value,unit,source_protocol,source_message_key)
@@ -1314,6 +1408,14 @@ try {
         id,organization_id,charging_session_id,currency,snapshot,calculated_at)
         VALUES($1,$2,$3,'INR',$4::jsonb,now())`,
       [randomUUID(),ids.org,sessionId,JSON.stringify(approvedSnapshot)]);
+      await owner.query(`INSERT INTO charging_session_events(id,organization_id,
+        charging_session_id,event_type,previous_status,new_status,source,
+        occurred_at,event_data) VALUES($1,$2,$3,'TRANSACTION_STARTED',
+          'START_REQUESTED','CHARGING','OCPP_1_6J',$4,$5::jsonb)`,
+      [randomUUID(),ids.org,sessionId,startedAt,JSON.stringify({
+        eventKey:`${protocolTransactionId}:start`,type:'TRANSACTION_STARTED',
+        protocolTransactionId,meterWh:sample.opening,meterLocation:'Outlet',
+      })]);
       const hardwarePort={...port,evseId:gapEvse,connectorId:gapConnector};
       for(const offset of sample.offsets){
         await store.ingest({eventKey:`${protocolTransactionId}:meter:${offset}`,
@@ -1346,6 +1448,14 @@ try {
       VALUES($1,$2,$3,$4,$5,$6,$7,$8,'STOP_REQUESTED','APP',$9,$10,100)`,
     [precisionSession,ids.org,ids.user,ids.station,ids.device,gapEvse,gapConnector,gapAuth,
       precisionTx,precisionStart]);
+    await owner.query(`INSERT INTO charging_session_events(id,organization_id,
+      charging_session_id,event_type,previous_status,new_status,source,
+      occurred_at,event_data) VALUES($1,$2,$3,'TRANSACTION_STARTED',
+        'START_REQUESTED','CHARGING','OCPP_2_0_1',$4,$5::jsonb)`,
+    [randomUUID(),ids.org,precisionSession,precisionStart,JSON.stringify({
+      eventKey:'precision-start-201',type:'TRANSACTION_STARTED',
+      protocolTransactionId:precisionTx,meterWh:'100',meterLocation:'Outlet',
+    })]);
     await store.ingest({eventKey:'precision-end-201',source:'OCPP_2_0_1',
       type:'TRANSACTION_ENDED',port:gapPort,sessionId:precisionSession,
       protocolTransactionId:precisionTx,occurredAt:precisionEnd,meterWh:'100.0001'});

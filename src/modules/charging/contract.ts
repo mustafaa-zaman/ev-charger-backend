@@ -45,6 +45,8 @@ interface ChargerEvidenceBase {
   port: ChargingPort;
   occurredAt: Date;
   meterMeasuredAt?: Date;
+  /** OCPP sampledValue location; an omitted location means Outlet. */
+  meterLocation?: string;
   source: 'SIMULATOR' | 'OCPP_1_6J' | 'OCPP_2_0_1';
   /** Digest of the authenticated raw protocol request, never the credential itself. */
   requestFingerprint?: string;

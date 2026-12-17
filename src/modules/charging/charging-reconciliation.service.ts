@@ -2,7 +2,8 @@ import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../../database/prisma.service.js';
 import { Prisma } from '../../generated/prisma/client.js';
 import { boundarySampleWithinEvent, boundarySamplesChronological,
-  MAX_METER_CLOCK_SKEW_MS } from '../ocpp/transaction-evidence.js';
+  MAX_METER_CLOCK_SKEW_MS, normalizeMeterValues16,
+  normalizeMeterValues201 } from '../ocpp/transaction-evidence.js';
 import { persistedBoundaryMeasuredAt } from './persisted-boundary.js';
 
 /**
@@ -33,19 +34,19 @@ export class ChargingReconciliationService {
     }});
   }
 
-  private async resolveExpiredStopAlerts(tx:Prisma.TransactionClient,
+  private async resolveCompletedStopCommandAlerts(tx:Prisma.TransactionClient,
     commandIds:string[]):Promise<void>{
     if (commandIds.length===0) return;
     await tx.$executeRaw`
       INSERT INTO outbox_events (id,aggregate_type,aggregate_id,event_type,payload,occurred_at)
       SELECT gen_random_uuid(),a.aggregate_type,c.id,'CHARGING_RECONCILIATION_RESOLVED',
         jsonb_build_object('sessionId',c.charging_session_id,'commandId',c.id,
-          'alertId',a.id,'reason','EXPIRED_BEFORE_SEND'),now()
+          'alertId',a.id,'reason',CASE WHEN c.error_code='EXPIRED_BEFORE_SEND'
+            AND c.sent_at IS NULL THEN 'EXPIRED_BEFORE_SEND' ELSE 'TRANSACTION_ENDED' END),now()
       FROM outbox_events a JOIN charger_commands c ON c.id=a.aggregate_id
       WHERE c.id IN (${Prisma.join(commandIds.map(id=>Prisma.sql`${id}::uuid`))})
         AND a.aggregate_type='CHARGER_COMMAND'
         AND a.event_type='OCPP_COMMAND_RECONCILIATION_REQUIRED'
-        AND a.payload->>'reason'='EXPIRED_BEFORE_SEND'
         AND NOT EXISTS (SELECT 1 FROM outbox_events r
           WHERE r.aggregate_type=a.aggregate_type AND r.aggregate_id=a.aggregate_id
             AND r.event_type='CHARGING_RECONCILIATION_RESOLVED'
@@ -108,8 +109,6 @@ export class ChargingReconciliationService {
         JOIN charging_sessions s ON s.id=c.charging_session_id
           AND s.organization_id=c.organization_id AND s.charging_device_id=c.charging_device_id
         WHERE c.command_type='REMOTE_STOP' AND c.status='UNKNOWN'
-          AND c.error_code='EXPIRED_BEFORE_SEND' AND c.sent_at IS NULL
-          AND c.acknowledged_at IS NULL AND c.completed_at IS NULL
           AND s.status='COMPLETED' AND s.stopped_at IS NOT NULL
           AND c.command_payload->>'protocolTransactionId'=s.protocol_transaction_id
           AND EXISTS (SELECT 1 FROM charging_session_events e
@@ -119,13 +118,12 @@ export class ChargingReconciliationService {
           AND EXISTS (SELECT 1 FROM outbox_events a
             WHERE a.aggregate_type='CHARGER_COMMAND' AND a.aggregate_id=c.id
               AND a.event_type='OCPP_COMMAND_RECONCILIATION_REQUIRED'
-              AND a.payload->>'reason'='EXPIRED_BEFORE_SEND'
               AND NOT EXISTS (SELECT 1 FROM outbox_events r
                 WHERE r.aggregate_type=a.aggregate_type AND r.aggregate_id=a.aggregate_id
                   AND r.event_type='CHARGING_RECONCILIATION_RESOLVED'
                   AND r.payload->>'alertId'=a.id::text))
         ORDER BY c.updated_at,c.id LIMIT ${limit} FOR UPDATE OF s SKIP LOCKED`;
-      await this.resolveExpiredStopAlerts(tx,commands.map(command=>command.id));
+      await this.resolveCompletedStopCommandAlerts(tx,commands.map(command=>command.id));
     });
   }
 
@@ -346,7 +344,7 @@ export class ChargingReconciliationService {
         }});
         await this.resolveSessionAlert(tx,id,command.error_code,
           'COMMAND_OUTCOME_UNCONFIRMED');
-        if (expiredBeforeSend) await this.resolveExpiredStopAlerts(tx,[command.id]);
+        if (expiredBeforeSend) await this.resolveCompletedStopCommandAlerts(tx,[command.id]);
         return true;
       });
       if (didChange) changed++;
@@ -425,15 +423,53 @@ export class ChargingReconciliationService {
           source_protocol:true,raw_event_id:true},orderBy:[
           {measured_at:'asc'},{id:'asc'},
         ]});
+        const origins=await tx.chargerEvent.findMany({where:{
+          id:{in:meters.flatMap(m=>m.raw_event_id?[m.raw_event_id]:[])},
+          charging_device_id:session.charging_device_id,
+          organization_id:session.organization_id,processing_status:'PROCESSED',
+        },select:{id:true,payload:true}});
+        const rawById=new Map(origins.map(origin=>[origin.id,origin.payload]));
+        const locationFor=(m:typeof meters[number]):string|undefined=>{
+          if(!m.raw_event_id)return undefined;
+          const audit=rawById.get(m.raw_event_id) as {frame?:{
+            transactionInfo?:{transactionId?:string};
+            transactionId?:number;connectorId?:number;
+            meterValue?:unknown[];
+          }}|undefined;
+          if(!Array.isArray(audit?.frame?.meterValue))return undefined;
+          try{
+            let samples;
+            if(m.source_protocol==='1.6J'){
+              const parsed=normalizeMeterValues16({connectorId:audit.frame.connectorId??0,
+                transactionId:audit.frame.transactionId,
+                meterValue:audit.frame.meterValue as Parameters<typeof normalizeMeterValues16>[0]['meterValue']});
+              if(parsed.transactionId!==session.protocol_transaction_id)return undefined;
+              samples=parsed.samples;
+            }else{
+              if(audit.frame.transactionInfo?.transactionId!==session.protocol_transaction_id)
+                return undefined;
+              const parsed=normalizeMeterValues201({evseId:0,
+                meterValue:audit.frame.meterValue as Parameters<typeof normalizeMeterValues201>[0]['meterValue']});
+              samples=parsed.samples;
+            }
+            const matches=samples.filter(sample=>
+              sample.reportedAt.getTime()===m.measured_at.getTime() &&
+              sample.meterWh.eq(m.value) && sample.context===m.context);
+            const locations=new Set(matches.map(sample=>sample.location??'Outlet'));
+            return locations.size===1?[...locations][0]:undefined;
+          }catch{return undefined;}
+        };
+        const locationByMeter=new Map(meters.map(m=>[m.id,locationFor(m)]));
         const candidatesFor=(context:'Transaction.Begin'|'Transaction.End')=>{
           const boundaryAt=context==='Transaction.Begin'?session.started_at!:session.stopped_at!;
           const eligible=meters.filter(m=>m.context===context &&
             m.raw_event_id!==null &&
+            locationByMeter.has(m.id) && locationByMeter.get(m.id)!==undefined &&
             (m.source_protocol==='2.0.1'||m.source_protocol==='OCPP_2_0_1') &&
             boundarySampleWithinEvent(m.measured_at,boundaryAt) &&
             m.value.gte(0));
           const distinct=[...new Set(eligible.map(m=>
-            `${m.measured_at.getTime()}:${m.value.toString()}`))];
+            `${m.measured_at.getTime()}:${m.value.toString()}:${locationByMeter.get(m.id)}`))];
           return distinct.length===1?eligible[0]!:null;
         };
         const opening=missingStart?candidatesFor('Transaction.Begin'):null;
@@ -450,6 +486,24 @@ export class ChargingReconciliationService {
         const start=missingStart?opening?.value??null:session.start_meter_wh;
         const end=missingEnd?closing?.value??null:session.end_meter_wh;
         if(start===null || end===null || end.lt(start))return false;
+        const boundaries=await tx.chargingSessionEvent.findMany({where:{
+          charging_session_id:session.id,event_type:{in:['TRANSACTION_STARTED','TRANSACTION_ENDED']},
+        },select:{event_type:true,source:true,event_data:true},orderBy:{occurred_at:'asc'}});
+        const persistedLocation=(type:'TRANSACTION_STARTED'|'TRANSACTION_ENDED')=>{
+          const row=boundaries.find(item=>item.event_type===type);
+          const data=row?.event_data as {meterLocation?:unknown;meterLocationMismatch?:unknown}|undefined;
+          if(data?.meterLocationMismatch===true)return undefined;
+          return typeof data?.meterLocation==='string'?data.meterLocation:
+            row?.source==='OCPP_1_6J'?'Outlet':undefined;
+        };
+        const openingLocation=missingStart?opening&&locationByMeter.get(opening.id):
+          persistedLocation('TRANSACTION_STARTED');
+        const closingLocation=missingEnd?closing&&locationByMeter.get(closing.id):
+          persistedLocation('TRANSACTION_ENDED');
+        if(!openingLocation||openingLocation!==closingLocation)return false;
+        if(meters.some(m=>m.raw_event_id && !locationByMeter.get(m.id)))return false;
+        const comparableMeters=meters.filter(m=>m.raw_event_id===null ||
+          locationByMeter.get(m.id)===openingLocation);
         const openingAt=missingStart?opening?.measured_at??null:
           await persistedBoundaryMeasuredAt(tx,{
             sessionId:session.id,organizationId:session.organization_id,
@@ -465,7 +519,7 @@ export class ChargingReconciliationService {
           });
         if(!openingAt || !closingAt ||
           !boundarySamplesChronological(openingAt,closingAt))return false;
-        if(meters.some(m=>m.value.lt(start) || m.value.gt(end) ||
+        if(comparableMeters.some(m=>m.value.lt(start) || m.value.gt(end) ||
           (disputedStop16 && m.measured_at>=closingAt && !m.value.eq(end)) ||
           m.measured_at.getTime()<session.started_at!.getTime()-MAX_METER_CLOCK_SKEW_MS ||
           m.measured_at.getTime()>session.stopped_at!.getTime()+MAX_METER_CLOCK_SKEW_MS))return false;
@@ -492,6 +546,7 @@ export class ChargingReconciliationService {
           new_status:'COMPLETED',source:'SYSTEM',occurred_at:now,
           event_data:{eventKey:`meter-recovered:${session.id}`,
             startWh:start.toString(),endWh:end.toString(),
+            meterLocation:openingLocation,
             protocolTransactionId:session.protocol_transaction_id},
         }});
         await tx.outboxEvent.create({data:{

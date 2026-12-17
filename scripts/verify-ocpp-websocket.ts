@@ -89,6 +89,14 @@ await owner.query(`INSERT INTO charging_sessions(
          ($2,$3,$4,$5,$9,$10,$11,'tx-active-201','CHARGING','APP',now()-interval '2 minutes',0)`,
   [activeSession16, activeSession201, organization, customer, station,
     device16, evse16, connector16, device201, evse201, connector201]);
+await owner.query(`INSERT INTO charging_session_events(id,organization_id,
+  charging_session_id,event_type,previous_status,new_status,source,occurred_at,event_data)
+  SELECT gen_random_uuid(),s.organization_id,s.id,'TRANSACTION_STARTED',
+    'START_REQUESTED','CHARGING',CASE WHEN s.id=$1 THEN 'OCPP_1_6J' ELSE 'OCPP_2_0_1' END,
+    s.started_at,jsonb_build_object('eventKey','fixture-opening-'||s.id::text,
+      'type','TRANSACTION_STARTED','protocolTransactionId',s.protocol_transaction_id,
+      'meterWh','0','meterLocation','Outlet')
+  FROM charging_sessions s WHERE s.id IN ($1,$2)`,[activeSession16,activeSession201]);
 const authorizedToken = `tok-${fixture}`;
 const authorizedTokenHash = createHash('sha256').update(authorizedToken).digest('hex');
 const tokenId = randomUUID(), auth16 = randomUUID(), auth201 = randomUUID();
@@ -1750,12 +1758,11 @@ try {
       const started=performance.now();
       const at=async(ms:number)=>new Promise<void>(resolve=>setTimeout(resolve,
         Math.max(0,ms-(performance.now()-started))));
-      await at(7_000);
-      const availableAt=new Date();
-      assert.equal((await exchange(dynamic,[2,'drift-available-7s','StatusNotification',
-        status(2,'Available',availableAt.toISOString())]))[0],3);
+      await at(1_000);
+      assert.equal((await exchange(dynamic,[2,'drift-stale-preparing-1s','StatusNotification',
+        status(2,'Preparing',new Date(Date.now()-20_000).toISOString())]))[0],3);
       await at(8_000);
-      const preparingAt=new Date(availableAt.getTime()-1_000).toISOString();
+      const preparingAt=new Date().toISOString();
       assert.equal((await exchange(dynamic,[2,'drift-preparing-8s','StatusNotification',
         status(2,'Preparing',preparingAt)]))[0],3);
       await at(9_000);
@@ -2390,9 +2397,9 @@ try {
       const receive=once(ws,'message',{signal:AbortSignal.timeout(5_000)});
       const dispatch=kind==='AVAILABILITY'?outbox.drainLocalPending(1).then(count=>count===1):
         outbox.dispatch(queued.operationId);
-      const raw=await Promise.race([receive,dispatch.then(()=>{
-        throw new Error(`Operator ${kind} completed before the simulated charger received a CALL`);
-      })]);
+      // Socket delivery is observed on a later event-loop turn. A completed
+      // local dispatch promise can legitimately precede the message event.
+      const raw=await receive;
       const frame=JSON.parse(raw[0].toString()) as [number,string,string,Record<string,unknown>];
       await beforeAck?.(frame,queued.operationId);
       if(reply)ws.send(JSON.stringify([3,frame[1],reply]));
@@ -3514,6 +3521,9 @@ try {
   const startPayload16={
     connectorId:2,idTag:authorizedToken,meterStart:200,timestamp:beginAt16,
   };
+  assert.equal((await exchange(resumed16,[2,'start-wrong-reservation-16',
+    'StartTransaction',{...startPayload16,reservationId:9402}]))[2],
+  'PropertyConstraintViolation');
   const started16 = await exchange(resumed16,[2,'start-authorized-16','StartTransaction',startPayload16]);
   assert.equal(started16[0],3);
   const transaction16 = (started16[2] as {transactionId:number}).transactionId;
@@ -3846,7 +3856,7 @@ try {
     charging_device_id,evse_id,connector_id,reservation_code,status,starts_at,ends_at,
     policy_snapshot,reservation_fee,currency)
     VALUES($1,$2,$3,$4,$5,$6,$7,$8,'CONFIRMED',now()-interval '5 minutes',
-      now()+interval '30 minutes','{}'::jsonb,0,'INR')`,
+      now()+interval '30 minutes','{"ocppReservationId":9401}'::jsonb,0,'INR')`,
   [reservation201,organization,customer,station,device201,extraEvse201,
     extraConnector201,`RES-${fixture}`]);
   await owner.query('UPDATE charging_sessions SET reservation_id=$1 WHERE id=$2',
@@ -3868,9 +3878,18 @@ try {
     invalidStart201]))[2],{idTokenInfo:{status:'Invalid'}});
   assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
     [session201])).rows[0].status,'START_REQUESTED');
+  assert.equal((await exchange(v201,[2,'wrong-reservation-start-201','TransactionEvent',{
+    eventType:'Started',timestamp:timestamp201,triggerReason:'RemoteStart',seqNo:0,
+    transactionInfo:{transactionId:'tx-wrong-reservation-201',remoteStartId:77},
+    evse:{id:2,connectorId:1},reservationId:9402,
+    idToken:{idToken:authorizedToken,type:'Central'},
+  }]))[2],'PropertyConstraintViolation');
+  assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
+    [session201])).rows[0].status,'START_REQUESTED');
   const started201 = await exchange(v201,[2,'start-authorized-201','TransactionEvent',{
     eventType:'Started',timestamp:timestamp201,triggerReason:'RemoteStart',seqNo:0,
     transactionInfo:{transactionId:'tx-authorized-201',remoteStartId:77},evse:{id:2,connectorId:1},
+    reservationId:9401,
     idToken:{idToken:authorizedToken,type:'Central'},
     meterValue:[{timestamp:timestamp201,sampledValue:[{value:100,context:'Transaction.Begin'}]}],
   }]);
@@ -3890,6 +3909,7 @@ try {
     'TransactionEvent',{
       eventType:'Started',timestamp:timestamp201,triggerReason:'RemoteStart',seqNo:0,
       transactionInfo:{transactionId:'tx-authorized-201',remoteStartId:77},
+      reservationId:9401,
       evse:{id:2,connectorId:1},idToken:{idToken:authorizedToken,type:'Central'},
       meterValue:[{timestamp:timestamp201,
         sampledValue:[{value:100,context:'Transaction.Begin'}]}],

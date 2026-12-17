@@ -473,7 +473,17 @@ export class OcppTransactionRepository {
           current.charging_device_id !== identity.id || current.connector_id !== connectorId) {
         throw new UnmatchedTransactionEvidenceError('Session changed during ingestion');
       }
-      const ordered = [...evidence.samples].sort((a, b) => a.reportedAt.getTime() - b.reportedAt.getTime());
+      const openingEvent=await tx.chargingSessionEvent.findFirst({where:{
+        charging_session_id:sessionId,event_type:'TRANSACTION_STARTED',
+      },orderBy:{occurred_at:'asc'},select:{source:true,event_data:true}});
+      const openingData=openingEvent?.event_data as {meterLocation?:unknown}|undefined;
+      const openingLocation=typeof openingData?.meterLocation==='string'?
+        openingData.meterLocation:openingEvent?.source==='OCPP_1_6J'?'Outlet':undefined;
+      // Keep every authenticated frame in charger_events, but only comparable
+      // registers may enter the session's monotonic and billing meter stream.
+      const ordered=evidence.samples.filter(sample=>!openingLocation||
+        (sample.location??'Outlet')===openingLocation)
+        .sort((a,b)=>a.reportedAt.getTime()-b.reportedAt.getTime());
       let previousBatch: PhysicalMeterSample | undefined;
       for (const sample of ordered) {
         if(sample.reportedAt.getTime()>Date.now()+MAX_METER_CLOCK_SKEW_MS)
