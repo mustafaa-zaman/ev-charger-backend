@@ -268,7 +268,8 @@ export function operatorRequest(kind:OperatorKind, version:OcppVersion, deviceId
       if(!legacy&&b.message==='DiagnosticsStatusNotification')fail('This diagnostic status observation requires OCPP 1.6J');
       if(legacy&&(b.connectorId!==undefined||['SignChargingStationCertificate','TransactionEvent'].includes(b.message)))
         fail('The requested trigger or scope requires OCPP 2.0.1');
-      if(b.port===0)fail('Station-level trigger scope is unsupported');
+      // OCPP 1.6 allows connectorId 0 (the charge point itself) for StatusNotification.
+      if(!legacy&&b.port===0)fail('Station-level trigger scope is unsupported');
       const requestedMessage=!legacy&&b.message==='SignChargePointCertificate'?'SignChargingStationCertificate':b.message;
       return build(legacy&&['SignChargePointCertificate','LogStatusNotification'].includes(b.message)?'ExtendedTriggerMessage':'TriggerMessage',
         {requestedMessage,...(b.port!==undefined?legacy?{connectorId:b.port}:

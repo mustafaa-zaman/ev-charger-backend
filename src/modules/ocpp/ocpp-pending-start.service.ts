@@ -312,7 +312,7 @@ export class OcppPendingStartService {
         CROSS JOIN LATERAL (SELECT ${currentAvailableConnectorReceipt} AS received_at) receipt
         WHERE c.id=${session.connector_id}::uuid AND d.id=${session.charging_device_id}::uuid`;
       if(!command?.sent_at||observedAt<command.sent_at||physical||active||
-          currentStatus?.eligible!==true)
+          currentStatus?.eligible!==true||!currentStatus.received_at)
         throw new ApiException('RECOVERY_NOT_VERIFIED',
           'Charger must confirm no active transaction on this connector',409);
       if(command.status==='SENDING'){

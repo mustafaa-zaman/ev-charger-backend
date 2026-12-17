@@ -17,10 +17,13 @@ import { diagnosticAction, diagnosticCode, diagnosticId, diagnosticPort,
   diagnosticUntrustedIdentity } from
   '../src/modules/ocpp/ocpp-diagnostics.js';
 
-test('explicit station-level trigger scope is rejected instead of silently omitted',()=>{
+test('station-level trigger scope: 1.6J connectorId 0 is valid, 2.0.1 rejects it',()=>{
+  assert.deepEqual(operatorRequest('TRIGGER','1.6J','device',
+    {message:'StatusNotification',port:0},1).wire,
+    {requestedMessage:'StatusNotification',connectorId:0});
+  assert.throws(()=>operatorRequest('TRIGGER','2.0.1','device',
+    {message:'StatusNotification',port:0},1),/Station-level trigger scope is unsupported/);
   for(const version of ['1.6J','2.0.1'] as const){
-    assert.throws(()=>operatorRequest('TRIGGER',version,'device',
-      {message:'StatusNotification',port:0},1),/Station-level trigger scope is unsupported/);
     const request=operatorRequest('TRIGGER',version,'device',
       {message:'StatusNotification',port:1},1);
     assert.deepEqual(request.wire,version==='1.6J'?
