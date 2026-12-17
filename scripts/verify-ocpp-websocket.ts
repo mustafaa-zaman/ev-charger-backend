@@ -1430,6 +1430,31 @@ try {
               .result?.[0]?.value==='FTPS,HTTPS'));
           }
         }
+        const diagnosticHold=(await owner.query<{id:string}>(`INSERT INTO charger_commands
+          (id,organization_id,charging_device_id,command_type,protocol_version,command_payload,
+            status,idempotency_key,requested_by_user_id,requested_at,sent_at,acknowledged_at,expires_at)
+          VALUES (gen_random_uuid(),$1,$2,'OPERATOR_DIAGNOSTICS','1.6J','{}'::jsonb,
+            'ACKNOWLEDGED',$3,$4,now(),now(),now(),now()+interval '1 minute') RETURNING id`,
+          [organization,registered.id,`fixture-diagnostic-hold-${fixture}`,adminId])).rows[0]!.id;
+        try {
+          await assert.rejects(operator.enqueue(adminId,registered.id,'CONFIG_READ',
+            `blocked-by-diagnostic-${fixture}`,{keys:['HeartbeatInterval']}),
+          {code:'OCPP_CHARGER_BUSY'});
+          for(const message of ['StatusNotification','MeterValues'] as const){
+            const probe=await operator.enqueue(adminId,registered.id,'TRIGGER',
+              `stop-${message}-diagnostic-${fixture}`,{message,port:2});
+            const outbound=once(dynamic,'message');
+            const dispatched=app.get(OcppCommandOutbox).drainLocalPending(1);
+            const frame=JSON.parse((await outbound)[0].toString()) as unknown[];
+            assert.deepEqual(frame.slice(2),['TriggerMessage',
+              {requestedMessage:message,connectorId:2}]);
+            dynamic.send(JSON.stringify([3,frame[1],{status:'Accepted'}]));
+            assert.equal(await dispatched,1);
+            assert.equal((await operator.status(adminId,registered.id,probe.operationId)).status,'ACKNOWLEDGED');
+          }
+        } finally {
+          await owner.query("UPDATE charger_commands SET completed_at=now() WHERE id=$1",[diagnosticHold]);
+        }
         assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
           [started.sessionId])).rows[0].status,'STOP_REQUESTED');
         console.log('PASS 1.6J acknowledged-stop observations are fenced and non-disruptive');
