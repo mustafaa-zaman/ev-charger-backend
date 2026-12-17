@@ -343,7 +343,8 @@ export class ChargingService {
     const tariff=metadata.session_tariff_snapshots[0];
     const {row,meter,power,voltage,current}=owned;
     const now=new Date();
-    const duration=row.duration_seconds??(row.started_at ?
+    const terminalWithoutEnd=['FAILED','CANCELLED'].includes(row.status) && !row.stopped_at;
+    const duration=row.duration_seconds??(row.started_at && !terminalWithoutEnd ?
       BigInt(Math.max(0,Math.floor(((row.stopped_at??now).getTime()-
         row.started_at.getTime())/1000))):null);
     const register=meter?.measurand.toUpperCase().replaceAll('.','_')===

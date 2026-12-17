@@ -443,7 +443,11 @@ export class OcppGatewayService implements OnModuleDestroy {
       if (!connectionReady || owned === null || ws.readyState !== WebSocket.OPEN ||
           leaseChecking || frameVerification) return;
       leaseChecking = true;
+      const renewalStarted=performance.now();
       void withDatabaseWorkload('lease', () => renewAuthorized(owned)).then(({owned:valid,authorized}) => {
+        const renewalDurationMs=Math.round(performance.now()-renewalStarted);
+        if(renewalDurationMs>1_000)this.logger.warn({
+          message:'OCPP charger lease renewal slow',...charger,renewalDurationMs});
         if(!authorized){
           this.logger.warn({message:'OCPP charger credential became inactive',
             ...charger,errorCode:'CREDENTIAL_INACTIVE'});
@@ -455,6 +459,8 @@ export class OcppGatewayService implements OnModuleDestroy {
       }).catch((error: unknown) => {
         this.logger.error({ message: 'Charger lease renewal failed',
           ...charger,
+          renewalDurationMs:Math.round(performance.now()-renewalStarted),
+          ...(error instanceof DatabaseCapacityError?{capacitySource:error.source}:{}),
           errorType: error instanceof Error ? error.name : 'UnknownError' });
         ws.close(1011, 'Charger lease unavailable');
       }).finally(() => { leaseChecking = false; });
@@ -834,8 +840,9 @@ export class OcppGatewayService implements OnModuleDestroy {
               error.message!=='Invalid status timestamp'?{
                 diagnosticReason:'EVSE_CONNECTOR_UNMAPPED',
                 ...diagnosticPort(frame.payload)}:{}),
-            ...(stop16?{...diagnosticStopBoundary(frame.payload),...diagnosticDatabaseCodes(error),
-              diagnosticReason}:error instanceof UnmatchedTransactionEvidenceError?{diagnosticReason}:{}),
+            ...(stop16?{...diagnosticStopBoundary(frame.payload),diagnosticReason}:
+              error instanceof UnmatchedTransactionEvidenceError?{diagnosticReason}:{}),
+            ...(code==='InternalError'?diagnosticDatabaseCodes(error):{}),
             errorType:error instanceof Error?error.name:'UnknownError'};
           if(code==='InternalError')this.logger.error(detail);
           else this.logger.warn(detail);

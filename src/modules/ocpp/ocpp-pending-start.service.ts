@@ -299,8 +299,8 @@ export class OcppPendingStartService {
         evse_id:session.evse_id,id:{not:sessionId},
         status:{in:['PENDING','START_REQUESTED','CHARGING','STOP_REQUESTED']}},
         select:{id:true}});
-      const [currentStatus]=await tx.$queryRaw<Array<{eligible:boolean}>>`
-        SELECT c.current_status='AVAILABLE' AND d.connection_status='CONNECTED' AND
+      const [currentStatus]=await tx.$queryRaw<Array<{eligible:boolean;received_at:Date|null}>>`
+        SELECT receipt.received_at,c.current_status='AVAILABLE' AND d.connection_status='CONNECTED' AND
           receipt.received_at >= ${observedAt}::timestamptz AND NOT EXISTS (
             SELECT 1 FROM charger_events e
             WHERE e.charging_device_id=d.id AND e.action='LateStartIncident'
@@ -331,6 +331,30 @@ export class OcppPendingStartService {
       else await this.resolveAlert(tx,sessionId,
         session.status==='FAILED'?'OPERATOR_VERIFIED_HISTORICAL_FAILURE':
           'OPERATOR_VERIFIED_HISTORICAL_CANCEL');
+      // Distinct delayed OCPP message IDs each have an immutable alert. The
+      // verified no-transaction observation covers this incident set only.
+      await tx.$executeRaw`
+        INSERT INTO outbox_events(id,aggregate_type,aggregate_id,event_type,payload,occurred_at)
+        SELECT gen_random_uuid(),a.aggregate_type,a.aggregate_id,
+          'CHARGING_RECONCILIATION_RESOLVED',
+          jsonb_build_object('alertId',a.id,'sessionId',${sessionId}::uuid,
+            'messageId',e.message_id,'reason','OPERATOR_VERIFIED_NO_TRANSACTION'),clock_timestamp()
+        FROM outbox_events a JOIN charger_events e ON
+          e.charging_device_id=${session.charging_device_id}::uuid
+          AND e.action='LateStartIncident' AND e.processing_status='PENDING'
+          AND e.message_id=a.payload->>'messageId'
+          AND e.payload->>'sessionId'=${sessionId}
+          AND e.payload->>'connectorId'=${session.connector_id}
+        WHERE a.aggregate_type='CHARGING_SESSION' AND a.aggregate_id=${sessionId}::uuid
+          AND a.event_type='CHARGING_RECONCILIATION_REQUIRED'
+          AND a.payload->>'reason'='LATE_PHYSICAL_START_UNRESOLVED'
+          AND a.payload->>'chargerId'=${session.charging_device_id}
+          AND a.payload->>'connectorId'=${session.connector_id}
+          AND e.received_at<=${currentStatus.received_at!}::timestamptz
+          AND NOT EXISTS (SELECT 1 FROM outbox_events r
+            WHERE r.aggregate_type=a.aggregate_type AND r.aggregate_id=a.aggregate_id
+              AND r.event_type='CHARGING_RECONCILIATION_RESOLVED'
+              AND r.payload->>'alertId'=a.id::text)`;
       await this.resolveStartCommandAlerts(tx,sessionId,'OPERATOR_VERIFIED_NO_TRANSACTION');
       await tx.chargerEvent.updateMany({where:{
         charging_device_id:session.charging_device_id,action:'LateStartIncident',

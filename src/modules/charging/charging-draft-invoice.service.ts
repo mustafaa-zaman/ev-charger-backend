@@ -48,9 +48,9 @@ export class ChargingDraftInvoiceService {
       }
       const existing = await tx.invoice.findFirst({
         where:{charging_session_id:sessionId},
-        select:{id:true,grand_total:true,currency:true},
+        select:{id:true,status:true,subtotal:true,tax_total:true,grand_total:true,currency:true},
       });
-      if (existing) return {invoiceId:existing.id,
+      if (existing && existing.status!=='DRAFT') return {invoiceId:existing.id,
         amount:existing.grand_total.toFixed(6),currency:existing.currency};
       const boundaries=await tx.chargingSessionEvent.findMany({where:{
         charging_session_id:sessionId,
@@ -91,6 +91,20 @@ export class ChargingDraftInvoiceService {
         currency:applied.currency,energyWh,
         durationSeconds:session.duration_seconds,components:parsed.data.components,
       });
+      if(existing){
+        const items=await tx.invoiceItem.findMany({where:{invoice_id:existing.id},
+          select:{item_type:true,unit_price:true,quantity:true,tax_amount:true,line_total:true}});
+        const actual=items.map(item=>[item.item_type,item.quantity.toString(),
+          item.unit_price.toFixed(6),item.tax_amount.toFixed(6),item.line_total.toFixed(6)].join(':')).sort();
+        const expected=quote.lines.map(line=>[line.type,line.quantity,
+          line.pricePerUnit,line.tax,line.total].join(':')).sort();
+        if(existing.currency!==quote.currency||existing.subtotal.toFixed(6)!==quote.subtotal||
+          existing.tax_total.toFixed(6)!==quote.taxTotal||
+          existing.grand_total.toFixed(6)!==quote.grandTotal||
+          JSON.stringify(actual)!==JSON.stringify(expected))
+          throw new UnbillableChargingSessionError('Existing draft invoice conflicts with verified meter or tariff evidence');
+        return {invoiceId:existing.id,amount:quote.grandTotal,currency:quote.currency};
+      }
       const invoice = await tx.invoice.create({data:{
         organization_id:session.organization_id,user_id:session.user_id,
         charging_session_id:session.id,

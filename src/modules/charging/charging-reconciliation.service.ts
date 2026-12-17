@@ -54,7 +54,8 @@ export class ChargingReconciliationService {
   }
 
   private async resolveStartCommandAlerts(tx:Prisma.TransactionClient,
-    commandIds:string[],reason:'TRANSACTION_STARTED'|'REMOTE_START_NEVER_SENT'):Promise<void>{
+    commandIds:string[],reason:'TRANSACTION_STARTED'|'REMOTE_START_NEVER_SENT'|
+      'TERMINAL_START_REJECTED'):Promise<void>{
     if(!commandIds.length)return;
     await tx.$executeRaw`
       INSERT INTO outbox_events(id,aggregate_type,aggregate_id,event_type,payload,occurred_at)
@@ -95,6 +96,38 @@ export class ChargingReconciliationService {
                   AND r.payload->>'alertId'=a.id::text))
         ORDER BY c.updated_at,c.id LIMIT ${limit} FOR UPDATE OF s SKIP LOCKED`;
       await this.resolveStartCommandAlerts(tx,commands.map(row=>row.id),'TRANSACTION_STARTED');
+      // A terminal request with no physical transaction can close only a
+      // proven-unsent or explicitly charger-rejected command warning. Sent
+      // UNKNOWN outcomes remain open for operator/physical reconciliation.
+      const terminal=await tx.$queryRaw<Array<{id:string}>>`
+        SELECT c.id FROM charger_commands c JOIN charging_sessions s
+          ON s.id=c.charging_session_id AND s.organization_id=c.organization_id
+          AND s.charging_device_id=c.charging_device_id
+        WHERE c.command_type='REMOTE_START' AND s.status IN ('CANCELLED','FAILED')
+          AND s.protocol_transaction_id IS NULL
+          AND NOT EXISTS (SELECT 1 FROM charging_session_events e
+            WHERE e.charging_session_id=s.id AND e.event_type='TRANSACTION_STARTED')
+          AND NOT EXISTS (SELECT 1 FROM charger_events e
+            WHERE e.charging_device_id=s.charging_device_id
+              AND e.action='LateStartIncident' AND e.processing_status='PENDING'
+              AND e.payload->>'sessionId'=s.id::text)
+          AND ((c.status='REJECTED' AND c.error_code IN
+            ('CHARGER_REJECTED','COMMAND_PRECONDITION_CHANGED',
+              'AUTHORIZATION_NO_LONGER_VALID','FUNDING_HOLD_NO_LONGER_VALID',
+              'DEFERRED_BILLING_SNAPSHOT_MISSING'))
+            OR (c.status='UNKNOWN' AND c.sent_at IS NULL
+              AND c.acknowledged_at IS NULL AND c.completed_at IS NULL
+              AND c.error_code='EXPIRED_BEFORE_SEND'))
+          AND EXISTS (SELECT 1 FROM outbox_events a
+            WHERE a.aggregate_type='CHARGER_COMMAND' AND a.aggregate_id=c.id
+              AND a.event_type='OCPP_COMMAND_RECONCILIATION_REQUIRED'
+              AND NOT EXISTS (SELECT 1 FROM outbox_events r
+                WHERE r.aggregate_type=a.aggregate_type AND r.aggregate_id=a.aggregate_id
+                  AND r.event_type='CHARGING_RECONCILIATION_RESOLVED'
+                  AND r.payload->>'alertId'=a.id::text))
+        ORDER BY c.updated_at,c.id LIMIT ${limit} FOR UPDATE OF s SKIP LOCKED`;
+      await this.resolveStartCommandAlerts(tx,terminal.map(row=>row.id),
+        'TERMINAL_START_REJECTED');
     });
   }
 
@@ -454,7 +487,7 @@ export class ChargingReconciliationService {
             }
             const matches=samples.filter(sample=>
               sample.reportedAt.getTime()===m.measured_at.getTime() &&
-              sample.meterWh.eq(m.value) && sample.context===m.context);
+              sample.meterWh.eq(m.value) && (sample.context??null)===m.context);
             const locations=new Set(matches.map(sample=>sample.location??'Outlet'));
             return locations.size===1?[...locations][0]:undefined;
           }catch{return undefined;}
@@ -554,7 +587,7 @@ export class ChargingReconciliationService {
           event_type:'CHARGING_INVOICE_ACCRUAL_REQUESTED',occurred_at:now,
           payload:{sessionId:session.id,reason:'RECOVERED_VERIFIED_METERS'},
         }});
-        if(disputedStop16)await tx.$executeRaw`
+        await tx.$executeRaw`
           INSERT INTO outbox_events (id,aggregate_type,aggregate_id,event_type,payload,occurred_at)
           SELECT gen_random_uuid(),a.aggregate_type,a.aggregate_id,'CHARGING_RECONCILIATION_RESOLVED',
             jsonb_build_object('sessionId',a.aggregate_id,'alertId',a.id,'reason','RECOVERED_VERIFIED_METERS'),now()

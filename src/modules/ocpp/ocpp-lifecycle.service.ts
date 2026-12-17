@@ -12,6 +12,7 @@ import { boundarySamplesChronological, InvalidMeterEvidenceError,
   preciseBoundary16, transactionBoundary201 } from './transaction-evidence.js';
 import { ContradictoryMeterHistoryError, OcppTransactionRepository } from './ocpp-transaction.repository.js';
 import { canonicalOcppFingerprint } from './ocpp-audit.js';
+import { fenceOcppEvidence } from './device-lifecycle-lock.js';
 
 type SessionMatch = {
   id: string;
@@ -23,6 +24,7 @@ type SessionMatch = {
   reservation_id: string | null;
   protocol_transaction_id: string | null;
   status: string;
+  failure_code: string | null;
   started_at: Date | null;
   start_meter_wh: Prisma.Decimal | null;
   charging_token: {
@@ -123,7 +125,7 @@ export class OcppLifecycleService {
       select: {
         id: true, organization_id: true, station_id: true, charging_device_id: true,
         evse_id: true, connector_id: true, reservation_id:true,
-        protocol_transaction_id: true, status: true,
+        protocol_transaction_id: true, status: true, failure_code:true,
         started_at:true,start_meter_wh:true,
         charging_token: { select: {
           token_uid_hash: true, status: true, valid_from: true, valid_until: true,
@@ -386,9 +388,12 @@ export class OcppLifecycleService {
       throw new OcppLifecycleRejectedError('Invalid transaction ID');
     }
     const session = this.one(await this.matches(identity, {
-      states: ['CHARGING', 'STOP_REQUESTED', 'COMPLETED'],
+      states: ['CHARGING', 'STOP_REQUESTED', 'COMPLETED', 'FAILED'],
       protocolTransactionId: String(payload.transactionId),
     }));
+    if(session.status==='FAILED' &&
+        session.failure_code!=='TEST_TERMINAL_EVIDENCE_UNAVAILABLE')
+      throw new OcppLifecycleRejectedError('Failed transaction is not a quarantined test session');
     if (!session.authorization || !session.charging_token) {
       throw new OcppLifecycleRejectedError('Unowned transaction');
     }
@@ -402,6 +407,36 @@ export class OcppLifecycleService {
     if(!startedAt||endedAt<startedAt)
       throw new UnmatchedChargingEvidenceError('End predates start','STOP_BEFORE_START');
     const requestFingerprint=canonicalOcppFingerprint(payload);
+    if(session.status==='FAILED'){
+      // An owner-quarantined test session may still deliver its real terminal
+      // frame. Preserve the authenticated frame for operator review without
+      // reopening the session, using its meter for billing, or creating an invoice.
+      safeMeter(payload.meterStop);
+      await this.devices?.recordTransaction(identity,'StopTransaction',messageId,payload,
+        false,{...response,diagnosticReason:'QUARANTINED_TERMINAL_EVIDENCE'},'PENDING');
+      await this.prisma.withPlatformTransaction(async tx=>{
+        await fenceOcppEvidence(tx,identity.id,identity.connectionEpoch);
+        await tx.$queryRaw`SELECT 1 FROM (SELECT pg_advisory_xact_lock(hashtextextended(
+          ${session.id+':quarantined-stop:'+messageId},0))) AS locked`;
+        const event=await tx.chargerEvent.findFirst({where:{
+          charging_device_id:identity.id,organization_id:identity.organizationId,
+          action:'StopTransaction',message_id:messageId,direction:'IN',
+        },select:{id:true}});
+        if(!event)throw new OcppLifecycleRejectedError('Terminal evidence was not persisted');
+        const prior=await tx.outboxEvent.findFirst({where:{
+          aggregate_type:'CHARGING_SESSION',aggregate_id:session.id,
+          event_type:'CHARGING_RECONCILIATION_REQUIRED',
+          payload:{path:['messageId'],equals:messageId},
+        },select:{id:true}});
+        if(!prior)await tx.outboxEvent.create({data:{
+          aggregate_type:'CHARGING_SESSION',aggregate_id:session.id,
+          event_type:'CHARGING_RECONCILIATION_REQUIRED',occurred_at:new Date(),
+          payload:{sessionId:session.id,chargerId:identity.id,connectorId:session.connector_id,
+            eventId:event.id,messageId,reason:'QUARANTINED_TERMINAL_EVIDENCE',billingHeld:true},
+        }});
+      });
+      return response;
+    }
     const termination={
       eventKey:`${identity.id}:StopTransaction:${messageId}`,
       connectionEpoch:identity.connectionEpoch,

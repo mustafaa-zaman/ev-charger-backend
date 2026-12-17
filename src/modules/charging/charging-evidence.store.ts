@@ -7,6 +7,7 @@ import { projectedEvseStatus } from '../ocpp/evse-status-projection.js';
 import { fenceOcppEvidence, lockDeviceLifecycle } from '../ocpp/device-lifecycle-lock.js';
 import { completeScheduledControls } from '../ocpp/ocpp-scheduled-control.js';
 import type { VerifiedTelemetrySample } from '../ocpp/transaction-evidence.js';
+import { normalizeMeterValues16, normalizeMeterValues201 } from '../ocpp/transaction-evidence.js';
 
 export class UnmatchedChargingEvidenceError extends Error {
   constructor(message:string,readonly reasonCode?:
@@ -147,12 +148,67 @@ export class ChargingEvidenceStore {
         throw new UnmatchedChargingEvidenceError('Embedded opening register conflicts with recorded evidence',
           'METER_REGISTER_DECREASED');
       const opening=preciseStart??session.start_meter_wh;
-      const prev = await tx.meterValue.findFirst({
+      let prev = await tx.meterValue.findFirst({
         where: { charging_session_id: session.id,
           measurand: 'Energy.Active.Import.Register' },
         select: { measured_at: true, value: true },
         orderBy: [{ measured_at: 'desc' }, { id: 'desc' }],
       });
+      if(evidence.type==='TRANSACTION_ENDED'&&session.start_meter_wh===null&&
+          billableRegister!==undefined&&endingLocation){
+        // With no opening boundary, periodic readings may belong to another
+        // physical register. Compare only a proven matching register; an
+        // ambiguous higher reading still blocks the claimed closing meter.
+        const priorMeters=await tx.meterValue.findMany({where:{
+          charging_session_id:session.id,measurand:'Energy.Active.Import.Register',
+        },select:{id:true,measured_at:true,value:true,context:true,
+          source_protocol:true,raw_event_id:true},orderBy:[
+          {measured_at:'desc'},{id:'desc'},
+        ]});
+        const origins=await tx.chargerEvent.findMany({where:{id:{in:priorMeters.flatMap(
+          row=>row.raw_event_id?[row.raw_event_id]:[])},
+          charging_device_id:session.charging_device_id,
+          organization_id:session.organization_id,processing_status:'PROCESSED',
+        },select:{id:true,payload:true}});
+        const rawById=new Map(origins.map(row=>[row.id,row.payload]));
+        const locationOf=(row:typeof priorMeters[number]):string|undefined=>{
+          if(!row.raw_event_id)return undefined;
+          const raw=rawById.get(row.raw_event_id) as {frame?:{
+            connectorId?:number;transactionId?:number;
+            transactionInfo?:{transactionId?:string};meterValue?:unknown[];
+          }}|undefined;
+          if(!Array.isArray(raw?.frame?.meterValue))return undefined;
+          try{
+            const legacy=row.source_protocol==='1.6J'||row.source_protocol==='OCPP_1_6J';
+            if((legacy?String(raw.frame.transactionId):raw.frame.transactionInfo?.transactionId)!==
+                session.protocol_transaction_id)return undefined;
+            const samples=legacy?
+              normalizeMeterValues16({connectorId:raw.frame.connectorId??0,
+                transactionId:raw.frame.transactionId,
+                meterValue:raw.frame.meterValue as Parameters<typeof normalizeMeterValues16>[0]['meterValue']}).samples:
+              normalizeMeterValues201({evseId:0,
+                meterValue:raw.frame.meterValue as Parameters<typeof normalizeMeterValues201>[0]['meterValue']}).samples;
+            const matches=samples.filter(sample=>sample.reportedAt.getTime()===row.measured_at.getTime()&&
+              sample.meterWh.eq(row.value)&&(sample.context??null)===row.context);
+            const locations=new Set(matches.map(sample=>sample.location??'Outlet'));
+            return locations.size===1?[...locations][0]:undefined;
+          }catch{return undefined;}
+        };
+        const integerStop16=evidence.source==='OCPP_1_6J'&&
+          evidence.integerMeterStop16===true&&billableRegister.isInteger();
+        const greater=(value:Prisma.Decimal)=>
+          (integerStop16?value.floor():value).gt(billableRegister);
+        const comparable=priorMeters.filter(row=>{
+          const location=locationOf(row);
+          if(!location&&greater(row.value))
+            throw new UnmatchedChargingEvidenceError('Unverified earlier meter register',
+              'METER_REGISTER_DECREASED');
+          return location===endingLocation;
+        });
+        if(comparable.some(row=>greater(row.value)))
+          throw new UnmatchedChargingEvidenceError('Decreasing energy reading','METER_REGISTER_DECREASED');
+        prev=comparable[0]??null;
+      }
       if (billableRegister !== undefined) {
         const measuredAt=evidence.meterMeasuredAt??evidence.occurredAt;
         const integerStop=evidence.type==='TRANSACTION_ENDED'&&evidence.source==='OCPP_1_6J'&&

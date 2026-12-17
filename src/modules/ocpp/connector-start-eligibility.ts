@@ -41,7 +41,9 @@ const latestPreparingTransition = Prisma.sql`
       AND p.source IN ('OCPP','OCPP_STALE')
       AND p.info=${OCPP_STATUS_EPOCH_PREFIX} || lease.epoch::text
       AND d.protocol_version='1.6J'
-    ORDER BY p.created_at DESC,p.recorded_at DESC LIMIT 1
+    -- A replay received after a fresh Preparing must not replace the newer
+    -- charger transition. Equal charger timestamps retain the first receipt.
+    ORDER BY p.recorded_at DESC,p.created_at ASC LIMIT 1
   ) latest JOIN connector_status_history h ON h.connector_id=c.id
     AND h.status='PREPARING' AND h.source IN ('OCPP','OCPP_STALE')
     AND h.info=${OCPP_STATUS_EPOCH_PREFIX} || latest.epoch::text

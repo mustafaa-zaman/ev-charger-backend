@@ -800,7 +800,7 @@ export class OcppDeviceRepository {
   /** Protected transaction audit. No raw charger idTag/idToken is stored. */
   async recordTransaction(identity: ChargerIdentity, action:string,
     messageId:string, raw:unknown, fromPending=false,
-    response:Record<string,unknown>={},status:'PROCESSED'|'REJECTED'='PROCESSED'):Promise<void> {
+    response:Record<string,unknown>={},status:'PROCESSED'|'REJECTED'|'PENDING'='PROCESSED'):Promise<void> {
     const protectedPayload={...(sanitizedOcppAudit(raw,identity.id) as {
       fingerprint:string;canonicalFingerprint:string}),response};
     await this.prisma.withPlatformTransaction(async tx=>{
@@ -820,10 +820,11 @@ export class OcppDeviceRepository {
       if (old) {
         if(fromPending){
           if(old.processing_status==='PENDING')await tx.chargerEvent.update({where:{id:old.id},
-            data:{processing_status:status,processed_at:new Date(),
+            data:{processing_status:status,processed_at:status==='PENDING'?null:new Date(),
               payload:{...(old.payload as Record<string,unknown>),response,
                 ...(binding?{signedMeterBinding:binding}:{})} as Prisma.InputJsonValue,
-              error:status==='REJECTED'?'INVALID_TRANSACTION_BOUNDARY':null}});
+              error:status==='REJECTED'?'INVALID_TRANSACTION_BOUNDARY':
+                status==='PENDING'?'QUARANTINED_TERMINAL_EVIDENCE':null}});
           return;
         }
         const previous=old.payload as {fingerprint?:string;canonicalFingerprint?:string};
@@ -840,8 +841,9 @@ export class OcppDeviceRepository {
         protocol_version:identity.version,action,message_id:messageId,
         direction:'IN',payload:{...protectedPayload,...(binding?{signedMeterBinding:binding}:{})} as Prisma.InputJsonValue,
         received_at:new Date(),
-        processed_at:new Date(),processing_status:status,
-        ...(status==='REJECTED'?{error:'INVALID_OR_UNAUTHORIZED_TRANSACTION_EVIDENCE'}:{}),
+        processed_at:status==='PENDING'?null:new Date(),processing_status:status,
+        ...(status==='REJECTED'?{error:'INVALID_OR_UNAUTHORIZED_TRANSACTION_EVIDENCE'}:
+          status==='PENDING'?{error:'QUARANTINED_TERMINAL_EVIDENCE'}:{}),
       }});
     });
   }

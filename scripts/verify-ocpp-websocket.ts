@@ -1378,12 +1378,24 @@ try {
     {status:'REJECTED',error_code:'COMMAND_PRECONDITION_CHANGED',sent_at:null});
     const stopped=await app.get(OcppCustomerStopService).requestStop(customer,
       started.sessionId,`fresh-stop-${version.replaceAll('.','')}`);
+    // The older ReserveNow is genuinely due and unexpired. The worker's
+    // PostgreSQL ranking, not a direct dispatch call, must choose Stop first.
+    await owner.query(`UPDATE reservations SET starts_at=now()-interval '1 minute',
+      ends_at=now()+interval '30 minutes' WHERE id=$1`,[futureBooking]);
+    await owner.query(`UPDATE charger_commands SET command_payload=jsonb_set(
+      command_payload,'{sendNotBefore}',to_jsonb((now()-interval '1 minute')::text)),
+      expires_at=now()+interval '30 minutes' WHERE id=$1`,[olderCommands[0]]);
+    assert.equal((await owner.query(`SELECT c.status='PENDING' AND c.expires_at>now()
+      AND (c.command_payload->>'sendNotBefore')::timestamptz<=now()
+      AND r.status='PENDING' AND r.ends_at>now() AS due
+      FROM charger_commands c JOIN reservations r ON r.id=(c.command_payload->>'reservationId')::uuid
+      WHERE c.id=$1`,[olderCommands[0]])).rows[0].due,true);
     const outboundStop=once(dynamic,'message');
-    const dispatchStop=app.get(OcppCommandOutbox).dispatch(stopped.commandId);
+    const dispatchStop=app.get(OcppCommandOutbox).drainLocalPending(1);
     const stopCall=JSON.parse((await outboundStop)[0].toString()) as [number,string,string,unknown];
     assert.equal(stopCall[2],version==='1.6J'?'RemoteStopTransaction':'RequestStopTransaction');
     dynamic.send(JSON.stringify([3,stopCall[1],{status:'Accepted'}]));
-    await dispatchStop;
+    assert.equal(await dispatchStop,1);
     assert.equal((await owner.query('SELECT status FROM charger_commands WHERE id=$1',
       [stopped.commandId])).rows[0].status,'ACKNOWLEDGED');
     assert.equal((await owner.query('SELECT status FROM charger_commands WHERE id=$1',
@@ -1805,13 +1817,16 @@ try {
       const at=async(ms:number)=>new Promise<void>(resolve=>setTimeout(resolve,
         Math.max(0,ms-(performance.now()-started))));
       await at(1_000);
+      const stalePreparingAt=new Date(Date.now()-20_000).toISOString();
       assert.equal((await exchange(dynamic,[2,'drift-stale-preparing-1s','StatusNotification',
-        status(2,'Preparing',new Date(Date.now()-20_000).toISOString())]))[0],3);
+        status(2,'Preparing',stalePreparingAt)]))[0],3);
       await at(8_000);
       const preparingAt=new Date().toISOString();
       assert.equal((await exchange(dynamic,[2,'drift-preparing-8s','StatusNotification',
         status(2,'Preparing',preparingAt)]))[0],3);
       await at(9_000);
+      assert.equal((await exchange(dynamic,[2,'drift-stale-replay-9s','StatusNotification',
+        status(2,'Preparing',stalePreparingAt)]))[0],3);
       assert.equal((await exchange(dynamic,[2,'drift-repeat-9s','StatusNotification',
         status(2,'Preparing',preparingAt)]))[0],3);
       await at(11_000);
@@ -1840,6 +1855,25 @@ try {
       [randomUUID(),organization,registered.id,version,
         `failed-late-${version}`,timedStart.sessionId,secondConnector.id,
         freshEvse.id,await fixtureReceiptTime()]);
+    const lateAlertIds:string[]=[];
+    for(const suffix of ['existing','second']){
+      const messageId=suffix==='existing'?`failed-late-${version}`:
+        `failed-late-second-${version}`;
+      if(suffix==='second')await owner.query(`INSERT INTO charger_events(id,organization_id,
+        charging_device_id,protocol_version,action,message_id,direction,payload,
+        received_at,processing_status,error) VALUES($1,$2,$3,$4,
+        'LateStartIncident',$5,'IN',jsonb_build_object('sessionId',$6::uuid,
+          'connectorId',$7::uuid,'evseId',$8::uuid),$9,'PENDING',
+          'LATE_PHYSICAL_START_UNRESOLVED')`,
+      [randomUUID(),organization,registered.id,version,messageId,timedStart.sessionId,
+        secondConnector.id,freshEvse.id,await fixtureReceiptTime()]);
+      lateAlertIds.push((await owner.query(`INSERT INTO outbox_events(id,aggregate_type,
+        aggregate_id,event_type,payload,occurred_at) VALUES($1,'CHARGING_SESSION',$2,
+        'CHARGING_RECONCILIATION_REQUIRED',jsonb_build_object('sessionId',$2::uuid,
+          'reason','LATE_PHYSICAL_START_UNRESOLVED','chargerId',$3::uuid,
+          'connectorId',$4::uuid,'messageId',$5::text),clock_timestamp()) RETURNING id`,
+      [randomUUID(),timedStart.sessionId,registered.id,secondConnector.id,messageId])).rows[0].id);
+    }
     await owner.query(`INSERT INTO outbox_events(id,aggregate_type,aggregate_id,event_type,
       payload,occurred_at) VALUES($1,'CHARGING_SESSION',$2,
       'CHARGING_RECONCILIATION_REQUIRED','{}',clock_timestamp())`,
@@ -1850,6 +1884,9 @@ try {
     await refreshAvailable(`failed-reconcile-fresh-available-${version}`);
     assert.equal((await pending.operatorResolve(adminId,timedStart.sessionId,
       'fixture-failed-late-start-no-transaction-fresh',failedObservedAt)).status,'FAILED');
+    for(const alertId of lateAlertIds)assert.equal((await owner.query(`SELECT count(*)::int AS n
+      FROM outbox_events WHERE aggregate_id=$1 AND event_type='CHARGING_RECONCILIATION_RESOLVED'
+        AND payload->>'alertId'=$2`,[timedStart.sessionId,alertId])).rows[0].n,1);
     assert.equal((await owner.query(`SELECT processing_status FROM charger_events
       WHERE message_id=$1`,[`failed-late-${version}`])).rows[0].processing_status,'PROCESSED');
     const operatorStart=await app.get(OcppCustomerStartService).requestStart(customer,{
@@ -2271,6 +2308,35 @@ try {
     {status:'UNKNOWN',error_code:'EXPIRED_BEFORE_SEND',sent_at:null});
     await owner.query("UPDATE charging_sessions SET status='FAILED' WHERE id=$1",
       [queuedStart.sessionId]);
+    if(version==='1.6J'){
+      const quarantinedId=randomUUID(),quarantinedTx=2147000000;
+      await owner.query(`INSERT INTO charging_sessions(id,organization_id,user_id,station_id,
+        charging_device_id,evse_id,connector_id,authorization_id,charging_token_id,
+        status,start_source,protocol_transaction_id,started_at,start_meter_wh,failure_code)
+        SELECT $1,organization_id,user_id,station_id,charging_device_id,evse_id,
+          connector_id,authorization_id,charging_token_id,'FAILED',start_source,
+          $2::text,now()-interval '30 seconds',1000,
+          'TEST_TERMINAL_EVIDENCE_UNAVAILABLE'
+        FROM charging_sessions WHERE id=$3`,[quarantinedId,quarantinedTx,started.sessionId]);
+      const terminal={transactionId:quarantinedTx,meterStop:1100,
+        timestamp:new Date().toISOString()};
+      const terminalId=`quarantined-stop-${fixture}`;
+      assert.equal((await exchange(dynamic,[2,terminalId,'StopTransaction',terminal]))[0],3);
+      assert.equal((await exchange(dynamic,[2,terminalId,'StopTransaction',terminal]))[0],3);
+      assert.deepEqual((await owner.query(`SELECT status,stopped_at,energy_kwh
+        FROM charging_sessions WHERE id=$1`,[quarantinedId])).rows[0],
+      {status:'FAILED',stopped_at:null,energy_kwh:null});
+      assert.equal((await owner.query(`SELECT count(*)::int AS n FROM invoices
+        WHERE charging_session_id=$1`,[quarantinedId])).rows[0].n,0);
+      assert.equal((await owner.query(`SELECT count(*)::int AS n FROM charger_events
+        WHERE charging_device_id=$1 AND action='StopTransaction' AND message_id=$2
+          AND processing_status='PENDING'`,[registered.id,terminalId])).rows[0].n,1);
+      assert.equal((await owner.query(`SELECT count(*)::int AS n FROM outbox_events
+        WHERE aggregate_id=$1 AND event_type='CHARGING_RECONCILIATION_REQUIRED'
+          AND payload->>'reason'='QUARANTINED_TERMINAL_EVIDENCE'
+          AND payload->>'messageId'=$2`,[quarantinedId,terminalId])).rows[0].n,1);
+      console.log('PASS 1.6J quarantined delayed StopTransaction is audited once without billing');
+    }
     console.log(`PASS ${version} queued persisted expiry prevents socket dispatch`);
     console.log(`PASS fresh ${version} Admin UNKNOWN -> WSS status -> QR -> start -> meter -> stop -> EVSE recovery`);
     process.env.OCPP_COMMAND_WORKER_ENABLED='false';
@@ -2427,6 +2493,8 @@ try {
     await config.capability(adminId,unit.id,{capabilityKey:'remoteStart',isSupported:true});
     await config.capability(adminId,unit.id,{capabilityKey:'remoteStop',isSupported:true});
     let ws=await opened(connect(name,protocol,unit.password));
+    let operatorClose: { code:number; reason:string }|undefined;
+    ws.on('close',(code,reason)=>{operatorClose={code,reason:reason.toString()};});
     const bootFrame=version==='1.6J'?[2,'operator-boot','BootNotification',
       {chargePointVendor:'Test',chargePointModel:'Test',firmwareVersion:'safe-1.0'}]:
       [2,'operator-boot','BootNotification',{reason:'PowerUp',
@@ -2465,12 +2533,15 @@ try {
       const frame=JSON.parse(data.toString()) as [number,string,string,Record<string,unknown>];
       if(frame[0]!==2||frame[2]!==
           (version==='1.6J'?'GetConfiguration':'GetVariables'))return;
-      ws.send(JSON.stringify([3,frame[1],version==='1.6J'?
-        {configurationKey:[{key:'ConnectionTimeOut',readonly:false,value:'45'}]}:
-        {getVariableResult:[{component:{name:'TxCtrlr'},
-          variable:{name:'EVConnectionTimeout'},attributeStatus:'Accepted',attributeValue:'45'}]}]));
+      // opened() already answers the discovery CALL. Observe it here without
+      // emitting a second CALLRESULT, which would close the socket as invalid.
       readback.resolve();
     };
+    const internals=gateway as unknown as {commands:{idle:(id:string,socket:WebSocket)=>boolean};
+      connections:Map<string,WebSocket>};
+    const router=internals.commands;
+    const routerIdle=()=>{const serverSocket=internals.connections.get(unit.id);
+      return !!serverSocket&&router.idle(unit.id,serverSocket);};
     ws.on('message',readbackListener);
     try{
       await issue('CONFIG_WRITE',{key:'ConnectionTimeOut',value:45},
@@ -2493,6 +2564,21 @@ try {
         if(attempt===99)throw new Error('Fresh timeout readback was not persisted');
         await new Promise(resolve=>setTimeout(resolve,25));
       }
+      // Keep answering any already-queued discovery read until the router
+      // releases its slot. The first response can precede a second queued
+      // readback when the test database is slow.
+      for(let attempt=0;attempt<200&&!routerIdle();attempt++){
+        if(attempt===199){
+          const state=(router as unknown as {states:Map<string,{pending:Map<string,{action:string}>;
+            queue:Array<{action:string}>;pumping:boolean}>}).states.get(unit.id);
+          throw new Error(`${version} timeout readback did not release the router: `+
+            JSON.stringify({pending:[...state?.pending.values()??[]].map(x=>x.action),
+              queue:state?.queue.map(x=>x.action),pumping:state?.pumping,
+              serverSocket:!!internals.connections.get(unit.id),
+              clientState:ws.readyState,close:operatorClose}));
+        }
+        await new Promise(resolve=>setTimeout(resolve,25));
+      }
     }finally{ws.off('message',readbackListener);}
     console.log(`PASS ${version} timeout write invalidates stale proof and requires current readback`);
     if(!gateway.isLocalChargerReady(unit.id,version)){
@@ -2501,6 +2587,13 @@ try {
         'Heartbeat',{}]))[0],3);
       assert.equal(gateway.isLocalChargerReady(unit.id,version),true);
     }
+    // A charger response can reach this fixture before the gateway has
+    // completed its database-backed response handling. Start the held-CALL
+    // test only after the preceding timeout readback releases the router.
+    for(let attempt=0;attempt<200&&!routerIdle();attempt++){
+      if(attempt===199)throw new Error(`${version} timeout readback did not release the router`);
+      await new Promise(resolve=>setTimeout(resolve,25));
+    }
     const configAction=version==='1.6J'?'GetConfiguration':'GetVariables';
     // Hold the router queue with a request the simulator does not auto-answer;
     // its built-in timeout discovery responder must not clear this slot.
@@ -2508,9 +2601,14 @@ try {
       component:{name:'AuthCtrlr'},variable:{name:'LocalAuthorizeOffline'},attributeType:'Actual'}]};
     const firstMessage=once(ws,'message',{signal:AbortSignal.timeout(5_000)});
     const heldCommand=gateway.sendCommand(unit.id,version,configAction,configPayload,5_000);
+    let heldFailure:string|undefined;
+    void heldCommand.catch(error=>{heldFailure=error instanceof Error?
+      `${error.name}: ${error.message}`:String(error);});
     const heldRejected=assert.rejects(heldCommand);
     const firstRead=JSON.parse((await firstMessage.catch(error=>{
-      throw new Error(`${version} held configuration CALL was not sent`,{cause:error});
+      throw new Error(`${version} held configuration CALL was not sent: `+
+        JSON.stringify({heldFailure,clientState:ws.readyState,close:operatorClose,
+          serverSocket:!!internals.connections.get(unit.id)}),{cause:error});
     }))[0].toString()) as unknown[];
     assert.equal(firstRead[2],configAction);
     const oldSocketActions:string[]=[];

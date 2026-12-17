@@ -8,7 +8,7 @@ import { OcppCommandRouter, OcppCommandNotSentError, OcppCommandUnavailableError
 import { OcppGatewayService } from '../src/modules/ocpp/ocpp-gateway.service.js';
 import { OcppCommandOutbox } from '../src/modules/ocpp/ocpp-command-outbox.service.js';
 import { OcppOperatorService } from '../src/modules/ocpp/ocpp-operator.service.js';
-import { assertRemoteStartProfile16, nextStartProfile } from
+import { assertRemoteStartProfile16, nextStartProfile, operatorRequest } from
   '../src/modules/ocpp/ocpp-operator-commands.js';
 import { DatabaseAdmission, DatabaseCapacityError, withDatabaseWorkload } from
   '../src/database/database-admission.js';
@@ -16,6 +16,18 @@ import { HealthController } from '../src/modules/health/health.controller.js';
 import { diagnosticAction, diagnosticCode, diagnosticId, diagnosticPort,
   diagnosticUntrustedIdentity } from
   '../src/modules/ocpp/ocpp-diagnostics.js';
+
+test('explicit station-level trigger scope is rejected instead of silently omitted',()=>{
+  for(const version of ['1.6J','2.0.1'] as const){
+    assert.throws(()=>operatorRequest('TRIGGER',version,'device',
+      {message:'StatusNotification',port:0},1),/Station-level trigger scope is unsupported/);
+    const request=operatorRequest('TRIGGER',version,'device',
+      {message:'StatusNotification',port:1},1);
+    assert.deepEqual(request.wire,version==='1.6J'?
+      {requestedMessage:'StatusNotification',connectorId:1}:
+      {requestedMessage:'StatusNotification',evse:{id:1}});
+  }
+});
 
 test('2.0.1 credential response must match the complete variable target',()=>{
   const operator=new OcppOperatorService({} as never,{} as never) as unknown as {
