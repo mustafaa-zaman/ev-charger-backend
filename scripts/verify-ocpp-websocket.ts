@@ -235,6 +235,32 @@ function connect(name: string, protocol: string, secret: string|Buffer = fixture
   const ws = new WebSocket(`${url}/ocpp/${name}`, protocol, { headers: { authorization } });
   return ws;
 }
+type DiscoveryRequest={key?:string[];
+  getVariableData?:Array<{component:{name:string};variable:{name:string}}>};
+function isTimeoutDiscovery(action:unknown,request:DiscoveryRequest):boolean{
+  const timeoutVariable=request.getVariableData?.[0];
+  return action==='GetConfiguration'
+    ?request.key?.length===1&&request.key[0]==='ConnectionTimeOut'
+    :action==='GetVariables'&&request.getVariableData?.length===1&&
+      timeoutVariable?.component.name==='TxCtrlr'&&timeoutVariable.variable.name==='EVConnectionTimeout';
+}
+/** The gateway sends its own timeout-discovery and inventory CALLs shortly
+ * after a connection is accepted, at a time that depends on scheduling. opened()
+ * answers them, so a test waiting for an operator CALL must not take one of them
+ * as "the next message". Every other frame, and its content, is still asserted. */
+function nextOperatorFrame(ws:WebSocket):Promise<[WebSocket.RawData]>{
+  return new Promise((resolve,reject)=>{
+    const cleanup=()=>{clearTimeout(timer);ws.off('message',listener);};
+    const timer=setTimeout(()=>{cleanup();reject(new Error('No operator frame within 5 s'));},5_000);
+    const listener=(raw:WebSocket.RawData)=>{
+      const frame=JSON.parse(raw.toString()) as unknown[];
+      if(frame[0]===2&&(frame[2]==='GetBaseReport'||
+          isTimeoutDiscovery(frame[2],frame[3] as DiscoveryRequest)))return;
+      cleanup();resolve([raw]);
+    };
+    ws.on('message',listener);
+  });
+}
 async function opened(ws: WebSocket): Promise<WebSocket> {
   await once(ws,'open');
   ws.on('message',(raw:WebSocket.RawData)=>{
@@ -249,12 +275,7 @@ async function opened(ws: WebSocket): Promise<WebSocket> {
     if(action!=='GetConfiguration' && action!=='GetVariables')return;
     const request=incoming[3] as {key?:string[];
       getVariableData?:Array<{component:{name:string};variable:{name:string}}>};
-    const timeoutVariable=request.getVariableData?.[0];
-    const discovery=action==='GetConfiguration'
-      ?request.key?.length===1&&request.key[0]==='ConnectionTimeOut'
-      :request.getVariableData?.length===1&&timeoutVariable?.component.name==='TxCtrlr'&&
-        timeoutVariable.variable.name==='EVConnectionTimeout';
-    if(!discovery)return;
+    if(!isTimeoutDiscovery(action,request))return;
     configQueriesSeen.set(ws,(configQueriesSeen.get(ws)??0)+1);
     const response=action==='GetConfiguration'?
       {configurationKey:[{key:'ConnectionTimeOut',readonly:true,value:'45'}]}:
@@ -1759,8 +1780,9 @@ try {
         'StatusNotification',status(2,'Available',new Date().toISOString())]))[0],3);
       // A distinct new Preparing transition after Available restarts the
       // observed cable timer; another Available immediately is insufficient.
+      const newPreparingAt=new Date();
       assert.equal((await exchange(dynamic,[2,'timeout-new-preparing-16',
-        'StatusNotification',status(2,'Preparing',new Date().toISOString())]))[0],3);
+        'StatusNotification',status(2,'Preparing',newPreparingAt.toISOString())]))[0],3);
       assert.equal((await exchange(dynamic,[2,'timeout-new-available-16',
         'StatusNotification',status(2,'Available',new Date().toISOString())]))[0],3);
       assert.equal(await app.get(OcppPendingStartService).recoverTimedOut(),0);
@@ -1775,6 +1797,11 @@ try {
         if(attempt===159)throw new Error('Disposable Preparing receipt clock did not advance');
         await new Promise(resolve=>setTimeout(resolve,50));
       }
+      // The predicate also compares the two charger-reported times. The frame is
+      // stamped by this process, whose clock can differ from the database's by
+      // tens of milliseconds on a virtualised host, so wait on the stamping clock too.
+      await new Promise(resolve=>setTimeout(resolve,
+        Math.max(0,newPreparingAt.getTime()+2_000+1-Date.now())));
       assert.equal((await exchange(dynamic,[2,'timeout-new-late-available-16',
         'StatusNotification',status(2,'Available',new Date().toISOString())]))[0],3);
     }
@@ -2508,7 +2535,7 @@ try {
       beforeAck?:(frame:[number,string,string,Record<string,unknown>],operationId:string)=>Promise<void>)=>{
       const queued=await ops.enqueue(adminId,unit.id,kind,key,body);
       assert.deepEqual(await ops.enqueue(adminId,unit.id,kind,key,body),queued);
-      const receive=once(ws,'message',{signal:AbortSignal.timeout(5_000)});
+      const receive=nextOperatorFrame(ws);
       const dispatch=kind==='AVAILABILITY'?outbox.drainLocalPending(1).then(count=>count===1):
         outbox.dispatch(queued.operationId);
       // Socket delivery is observed on a later event-loop turn. A completed
@@ -2599,7 +2626,7 @@ try {
     // its built-in timeout discovery responder must not clear this slot.
     const configPayload=version==='1.6J'?{key:['TransactionMessageAttempts']}:{getVariableData:[{
       component:{name:'AuthCtrlr'},variable:{name:'LocalAuthorizeOffline'},attributeType:'Actual'}]};
-    const firstMessage=once(ws,'message',{signal:AbortSignal.timeout(5_000)});
+    const firstMessage=nextOperatorFrame(ws);
     const heldCommand=gateway.sendCommand(unit.id,version,configAction,configPayload,5_000);
     let heldFailure:string|undefined;
     void heldCommand.catch(error=>{heldFailure=error instanceof Error?
@@ -2677,6 +2704,201 @@ try {
     const localListResult=await ops.status(adminId,unit.id,localListVersion.queued.operationId);
     assert.equal(localListResult.status,'ACKNOWLEDGED');
     assert.ok(localListResult.events.some(e=>(e.data as {result?:{version:number}}).result?.version===0));
+    if(version==='1.6J'){
+      const before=(await owner.query(`SELECT count(*)::int AS n FROM charger_commands
+        WHERE charging_device_id=$1`,[unit.id])).rows[0].n;
+      await assert.rejects(ops.enqueue(adminId,unit.id,'CUSTOMER_INFO','customer-info-16j',
+        {report:true,clear:false,customerIdentifier:'cust-16j'}),/requires OCPP 2\.0\.1/);
+      assert.equal((await owner.query(`SELECT count(*)::int AS n FROM charger_commands
+        WHERE charging_device_id=$1`,[unit.id])).rows[0].n,before);
+      console.log('PASS 1.6J CustomerInformation is refused without queuing a command');
+    }
+    if(version==='2.0.1'){
+      const secret1='fixture-customer-record-alpha',secret2='fixture-customer-record-beta';
+      const subject={idToken:'VALID-IDTOKEN-1',type:'ISO14443'};
+      const notify=async(socket:WebSocket,id:string,payload:Record<string,unknown>)=>
+        exchange(socket,[2,id,'NotifyCustomerInformation',
+          {generatedAt:new Date().toISOString(),...payload}]);
+      const reportsOf=async(operationId:string)=>(await ops.status(adminId,unit.id,operationId))
+        .events.map(e=>e.data as {requestId?:number;seqNo?:number;tbc?:boolean;empty?:boolean})
+        .filter(d=>d.seqNo!==undefined);
+      const reportState=async(operationId:string)=>(await ops.status(adminId,unit.id,operationId) as unknown as
+        {report:{state:string;receivedParts:number;missingSeqNo:number[];finalSeqNo?:number}}).report;
+      const storedCount=async(text:string)=>(await owner.query(`SELECT ((SELECT count(*) FROM charger_events WHERE payload::text LIKE $1)
+        +(SELECT count(*) FROM charger_commands WHERE command_payload::text LIKE $1))::int AS n`,
+      [`%${text}%`])).rows[0].n as number;
+
+      // TC_N_27_CSMS: report=true, clear=false with an idToken; data is returned.
+      const n27=await issue('CUSTOMER_INFO',{report:true,clear:false,idToken:subject},'oca-n27-getdata',{status:'Accepted'});
+      assert.equal(n27.frame[2],'CustomerInformation');
+      const n27Request=n27.frame[3] as {requestId:number;report:boolean;clear:boolean;idToken:unknown};
+      assert.deepEqual({report:n27Request.report,clear:n27Request.clear,idToken:n27Request.idToken},
+        {report:true,clear:false,idToken:subject});
+      assert.ok(Number.isSafeInteger(n27Request.requestId)&&n27Request.requestId>0);
+      const n27Done=await ops.status(adminId,unit.id,n27.queued.operationId);
+      assert.equal(n27Done.status,'ACKNOWLEDGED');
+      assert.ok(n27Done.completedAt,'operation is terminal once the station answered');
+      // Acknowledging the command is not report completion.
+      assert.equal((await reportState(n27.queued.operationId)).state,'PENDING');
+      assert.deepEqual(await notify(ws,'n27-report',{data:secret1,seqNo:0,requestId:n27Request.requestId}),
+        [3,'n27-report',{}]);
+      assert.deepEqual(await reportState(n27.queued.operationId),
+        {state:'COMPLETE',receivedParts:1,missingSeqNo:[],finalSeqNo:0});
+      const n27Reports=await reportsOf(n27.queued.operationId);
+      assert.equal(n27Reports.length,1);
+      assert.deepEqual({requestId:n27Reports[0]!.requestId,seqNo:n27Reports[0]!.seqNo,empty:n27Reports[0]!.empty},
+        {requestId:n27Request.requestId,seqNo:0,empty:false});
+      console.log('PASS TC_N_27_CSMS get customer information with data');
+
+      // TC_N_28_CSMS: Accepted, no data (empty string per N09.FR.06).
+      const n28=await issue('CUSTOMER_INFO',{report:true,clear:false,idToken:subject},'oca-n28-nodata',{status:'Accepted'});
+      const n28Id=(n28.frame[3] as {requestId:number}).requestId;
+      assert.notEqual(n28Id,n27Request.requestId);
+      assert.deepEqual(await notify(ws,'n28-report',{data:'',seqNo:0,requestId:n28Id}),[3,'n28-report',{}]);
+      assert.equal((await reportsOf(n28.queued.operationId))[0]!.empty,true);
+      console.log('PASS TC_N_28_CSMS get customer information without data');
+
+      // TC_N_29_CSMS: the station rejects; no report follows and the operation is rejected.
+      const n29Request=(op:{frame:[number,string,string,Record<string,unknown>]})=>
+        (op.frame[3] as {requestId:number}).requestId;
+      const n29=await issue('CUSTOMER_INFO',{report:true,clear:false,idToken:subject},'oca-n29-reject',{status:'Rejected'});
+      const n29Status=await ops.status(adminId,unit.id,n29.queued.operationId);
+      assert.equal(n29Status.status,'REJECTED');
+      assert.deepEqual(await reportsOf(n29.queued.operationId),[]);
+      assert.equal((await reportState(n29.queued.operationId)).state,'NOT_EXPECTED');
+      // A report that cites a rejected request is not correlated to it.
+      assert.deepEqual(await notify(ws,'n29-late',{data:secret1,seqNo:0,requestId:n29Request(n29)}),
+        [3,'n29-late',{}]);
+      assert.equal((await reportState(n29.queued.operationId)).state,'NOT_EXPECTED');
+      assert.deepEqual(await reportsOf(n29.queued.operationId),[]);
+      console.log('PASS TC_N_29_CSMS rejected customer information request');
+
+      // TC_N_30_CSMS: combined clear+report, reported in two ordered parts (tbc).
+      const n30=await issue('CUSTOMER_INFO',{report:true,clear:true,idToken:subject},'oca-n30-clearrep',{status:'Accepted'});
+      assert.deepEqual({report:(n30.frame[3] as {report:boolean}).report,clear:(n30.frame[3] as {clear:boolean}).clear},
+        {report:true,clear:true});
+      const n30Id=(n30.frame[3] as {requestId:number}).requestId;
+      assert.deepEqual(await notify(ws,'n30-part-1',{data:secret1,seqNo:0,tbc:true,requestId:n30Id}),[3,'n30-part-1',{}]);
+      assert.equal((await reportState(n30.queued.operationId)).state,'PENDING');
+      assert.deepEqual(await notify(ws,'n30-part-2',{data:secret2,seqNo:1,tbc:false,requestId:n30Id}),[3,'n30-part-2',{}]);
+      assert.deepEqual((await reportsOf(n30.queued.operationId)).map(r=>[r.seqNo,r.tbc]),[[0,true],[1,false]]);
+      assert.deepEqual(await reportState(n30.queued.operationId),
+        {state:'COMPLETE',receivedParts:2,missingSeqNo:[],finalSeqNo:1});
+      const identity={id:unit.id,organizationId:organization,version:'2.0.1' as const,protocol:'ocpp2.0.1',
+        connectionEpoch:BigInt((await owner.query(`SELECT epoch::text FROM ocpp_connection_leases
+          WHERE charging_device_id=$1`,[unit.id])).rows[0].epoch)};
+      const partRows=async()=>(await owner.query(`SELECT count(*)::int AS n FROM charger_events
+        WHERE charging_device_id=$1 AND action='NotifyCustomerInformation'
+          AND payload->>'operationId'=$2`,[unit.id,n30.queued.operationId])).rows[0].n as number;
+      assert.equal(await partRows(),2);
+      // The same CALL re-recorded, and an identical part under a new message id, are idempotent.
+      await app.get(OcppDeviceRepository).recordCustomerInformationReport(identity as never,'n30-part-2',
+        {data:secret2,seqNo:1,tbc:false,requestId:n30Id});
+      assert.deepEqual(await notify(ws,'n30-part-2-retry',{data:secret2,seqNo:1,tbc:false,requestId:n30Id}),
+        [3,'n30-part-2-retry',{}]);
+      assert.equal(await partRows(),2);
+      assert.equal((await reportState(n30.queued.operationId)).state,'COMPLETE');
+      // A different payload for an already reported sequence number is a conflict.
+      assert.deepEqual(await notify(ws,'n30-part-2-conflict',{data:secret1,seqNo:1,tbc:false,requestId:n30Id}),
+        [3,'n30-part-2-conflict',{}]);
+      assert.equal(await partRows(),3);
+      assert.equal((await reportState(n30.queued.operationId)).state,'CONFLICT');
+      assert.ok((await reportsOf(n30.queued.operationId)).some(r=>(r as {conflict?:boolean}).conflict===true));
+      // Repeating the same conflicting part is itself idempotent.
+      await notify(ws,'n30-part-2-conflict-retry',{data:secret1,seqNo:1,tbc:false,requestId:n30Id});
+      assert.equal(await partRows(),3);
+      console.log('PASS TC_N_30_CSMS clear and report with sequenced parts and duplicate handling');
+
+      // TC_N_31_CSMS: clear+report, nothing stored on the station (empty data).
+      const n31=await issue('CUSTOMER_INFO',{report:true,clear:true,idToken:subject},'oca-n31-clearnod',{status:'Accepted'});
+      const n31Id=(n31.frame[3] as {requestId:number}).requestId;
+      assert.deepEqual(await notify(ws,'n31-report',{data:'',seqNo:0,requestId:n31Id}),[3,'n31-report',{}]);
+      assert.equal((await reportsOf(n31.queued.operationId))[0]!.empty,true);
+      assert.equal((await reportState(n31.queued.operationId)).state,'COMPLETE');
+      console.log('PASS TC_N_31_CSMS clear and report without data');
+
+      // TC_N_32_CSMS: clear only (report=false); the station still confirms with a notification.
+      const n32=await issue('CUSTOMER_INFO',{report:false,clear:true,customerIdentifier:'CUST-0001'},
+        'oca-n32-clearonly',{status:'Accepted'});
+      assert.deepEqual({report:(n32.frame[3] as {report:boolean}).report,clear:(n32.frame[3] as {clear:boolean}).clear,
+        customerIdentifier:(n32.frame[3] as {customerIdentifier:string}).customerIdentifier},
+      {report:false,clear:true,customerIdentifier:'CUST-0001'});
+      const n32Id=(n32.frame[3] as {requestId:number}).requestId;
+      assert.equal((await reportState(n32.queued.operationId)).state,'PENDING');
+      assert.deepEqual(await notify(ws,'n32-cleared',{data:'',seqNo:0,requestId:n32Id}),[3,'n32-cleared',{}]);
+      assert.equal((await reportState(n32.queued.operationId)).state,'COMPLETE');
+
+      // A skipped sequence number is detected and cannot be completed later.
+      const gap=await issue('CUSTOMER_INFO',{report:true,clear:false,idToken:subject},'oca-gap-report',{status:'Accepted'});
+      const gapId=(gap.frame[3] as {requestId:number}).requestId;
+      await notify(ws,'gap-0',{data:secret1,seqNo:0,tbc:true,requestId:gapId});
+      await notify(ws,'gap-2',{data:secret2,seqNo:2,tbc:false,requestId:gapId});
+      assert.deepEqual(await reportState(gap.queued.operationId),
+        {state:'INCOMPLETE',receivedParts:2,missingSeqNo:[1],finalSeqNo:2});
+      // A report that never starts at seqNo 0 is incomplete too.
+      const late=await issue('CUSTOMER_INFO',{report:true,clear:false,idToken:subject},'oca-late-start',{status:'Accepted'});
+      await notify(ws,'late-1',{data:secret1,seqNo:1,tbc:false,requestId:(late.frame[3] as {requestId:number}).requestId});
+      assert.deepEqual((await reportState(late.queued.operationId)).missingSeqNo,[0]);
+      console.log('PASS TC_N_32_CSMS clear without report');
+
+      // Correlation: each operation lists only its own reports.
+      assert.deepEqual((await reportsOf(n27.queued.operationId)).map(r=>r.requestId),[n27Request.requestId]);
+      assert.deepEqual((await reportsOf(n28.queued.operationId)).map(r=>r.requestId),[n28Id]);
+
+      // Unsolicited, uncorrelated and unknown-request notifications are acknowledged
+      // but never attach to an operation or create one.
+      const commandsBefore=(await owner.query(`SELECT count(*)::int AS n FROM charger_commands
+        WHERE charging_device_id=$1`,[unit.id])).rows[0].n;
+      assert.deepEqual(await notify(ws,'unsolicited-1',{data:secret1,seqNo:0,requestId:2_000_000_001}),
+        [3,'unsolicited-1',{}]);
+      // A malformed report (no request id) is a protocol error, not a stored event.
+      const notificationRows=async()=>(await owner.query(`SELECT count(*)::int AS n FROM charger_events
+        WHERE charging_device_id=$1 AND action='NotifyCustomerInformation'`,[unit.id])).rows[0].n as number;
+      const rowsBefore=await notificationRows();
+      assert.equal((await notify(ws,'unsolicited-malformed',{data:'',seqNo:0}))[0],4);
+      assert.equal(await notificationRows(),rowsBefore);
+      assert.equal((await owner.query(`SELECT count(*)::int AS n FROM charger_commands
+        WHERE charging_device_id=$1`,[unit.id])).rows[0].n,commandsBefore);
+      for(const op of [n27,n28,n29,n30,n31,n32])
+        assert.ok(!(await reportsOf(op.queued.operationId)).some(r=>r.requestId===2_000_000_001));
+      assert.deepEqual((await owner.query(`SELECT payload->>'correlated' AS c,payload->>'operationId' AS o
+        FROM charger_events WHERE charging_device_id=$1 AND action='NotifyCustomerInformation'
+          AND (payload->>'requestId')::bigint=2000000001`,[unit.id])).rows,[{c:'false',o:null}]);
+      assert.equal((await reportState(n27.queued.operationId)).state,'COMPLETE');
+      assert.equal((await reportState(n29.queued.operationId)).state,'NOT_EXPECTED');
+      console.log('PASS unsolicited and malformed NotifyCustomerInformation are bounded');
+
+      // Tenant isolation and identity ownership: a station in another organization that
+      // reuses a request id can neither appear in nor alter this operation.
+      const foreignName=`foreign-201-${fixture}`;
+      const foreign=await config.provisionCharger(adminId,{stationId:unaffectedStation,
+        identity:foreignName,protocolVersion:'2.0.1'});
+      const foreignEvse=await config.addEvse(adminId,foreign.id,{evseUid:`foreign-201-${fixture}`,numericId:1});
+      await config.addConnector(adminId,foreign.id,{evseId:foreignEvse.id,connectorNumber:1,
+        standard:'IEC_62196_T2',powerType:'AC_3_PHASE'});
+      await config.commissionCharger(adminId,foreign.id);
+      const foreignSocket=await opened(connect(foreignName,'ocpp2.0.1',foreign.password));
+      assert.equal((await exchange(foreignSocket,[2,'foreign-early','NotifyCustomerInformation',
+        {data:'',seqNo:0,generatedAt:new Date().toISOString(),requestId:n27Request.requestId}]))[2],'ProtocolError');
+      assert.equal((await exchange(foreignSocket,[2,'foreign-boot','BootNotification',{reason:'PowerUp',
+        chargingStation:{model:'Test',vendorName:'Test',firmwareVersion:'safe-1.0'}}]))[0],3);
+      assert.deepEqual(await notify(foreignSocket,'foreign-report',{data:secret2,seqNo:7,
+        requestId:n27Request.requestId}),[3,'foreign-report',{}]);
+      assert.deepEqual((await reportsOf(n27.queued.operationId)).map(r=>r.seqNo),[0]);
+      const foreignRow=(await owner.query(`SELECT organization_id,charging_device_id FROM charger_events
+        WHERE payload->>'seqNo'='7' AND action='NotifyCustomerInformation'`)).rows;
+      assert.deepEqual(foreignRow,[{organization_id:unaffectedOrg,charging_device_id:foreign.id}]);
+      await assert.rejects(ops.status(adminId,foreign.id,n27.queued.operationId),/not found/i);
+      const foreignClosed=once(foreignSocket,'close');foreignSocket.terminate();await foreignClosed;
+      console.log('PASS CustomerInformation tenant isolation and identity ownership');
+
+      // Privacy: neither station customer data nor the subject identifiers are stored in clear.
+      for(const needle of [secret1,secret2,'VALID-IDTOKEN-1','CUST-0001'])
+        assert.equal(await storedCount(needle),0,`stored: ${needle}`);
+      assert.doesNotMatch(JSON.stringify(await ops.status(adminId,unit.id,n30.queued.operationId)),
+        new RegExp(`${secret1}|${secret2}|VALID-IDTOKEN-1`));
+      console.log('PASS CustomerInformation stores and exposes no customer data');
+    }
     if(version==='1.6J'){
       const clearedCache=await issue('CLEAR_CACHE',{},'oca-16-clear-cache',{status:'Accepted'});
       assert.deepEqual(clearedCache.frame.slice(2),['ClearCache',{}]);
@@ -3041,7 +3263,7 @@ try {
     const reconnect=await ops.status(adminId,unit.id,rotated.queued.operationId);
     assert.ok(reconnect.events.some(e=>(e.data as {status?:string}).status==='CredentialReconnectVerified'));
     const lost=await ops.enqueue(adminId,unit.id,'ROTATE','lost-rotation-response',{});
-    const outbound=once(ws,'message',{signal:AbortSignal.timeout(5_000)});
+    const outbound=nextOperatorFrame(ws);
     const dispatched=outbox.dispatch(lost.operationId);
     const wireAfterLoss=JSON.parse((await outbound)[0].toString())[3] as typeof wire;
     const installed=version==='1.6J'?String(wireAfterLoss.value):
@@ -3054,7 +3276,7 @@ try {
     assert.equal((await ops.status(adminId,unit.id,lost.operationId)).status,'ACKNOWLEDGED');
     await rejected(connect(name,protocol,basicPassword(password)),401);
     const abandoned=await ops.enqueue(adminId,unit.id,'ROTATE','rotation-operator-rollback',{});
-    const rotationFrame=once(ws,'message',{signal:AbortSignal.timeout(5_000)});
+    const rotationFrame=nextOperatorFrame(ws);
     const abandonedDispatch=outbox.dispatch(abandoned.operationId);
     const abandonedWire=JSON.parse((await rotationFrame)[0].toString())[3] as typeof wire;
     const abandonedPassword=version==='1.6J'?String(abandonedWire.value):
@@ -3200,7 +3422,7 @@ try {
       const selected=immediate?'immediate':lostAck?'lost-ack':`${kind.toLowerCase()}-${scope}-${connectorId??0}`;
       const started=await app.get(OcppCustomerStartService).requestStart(customer,{
         connectorId:operatorConnector.id,idempotencyKey:`control-start-${selected}`});
-      const startOutbound=once(ws,'message',{signal:AbortSignal.timeout(5_000)});
+      const startOutbound=nextOperatorFrame(ws);
       const dispatchStart=outbox.dispatch(started.commandId);
       const call=JSON.parse((await startOutbound)[0].toString());
       ws.send(JSON.stringify([3,call[1],{status:'Accepted'}]));

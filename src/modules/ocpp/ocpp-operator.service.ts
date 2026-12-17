@@ -1,3 +1,4 @@
+import { summarizeCustomerReport } from './ocpp-customer-information.js';
 import { createHash, randomBytes, randomInt, randomUUID } from 'node:crypto';
 import { Injectable } from '@nestjs/common';
 import { ApiException } from '../../common/api-exception.js';
@@ -371,15 +372,27 @@ export class OcppOperatorService {
     return this.prisma.withVerifiedPlatformTransaction(actor,async tx=>{
       const row=await tx.chargerCommand.findFirst({where:{id:operationId,charging_device_id:deviceId,
         command_type:{startsWith:'OPERATOR_'}},select:{id:true,command_type:true,status:true,error_code:true,
-        requested_at:true,sent_at:true,completed_at:true}});
+        requested_at:true,sent_at:true,completed_at:true,organization_id:true}});
       if(!row)throw new ApiException('OCPP_OPERATION_NOT_FOUND','Charger operation not found',404);
       const events=await tx.chargerEvent.findMany({where:{charging_device_id:deviceId,
         action:{in:['OperatorCommandResult','OperatorCommandProgress','OperatorCommandReconciled']},
         payload:{path:['operationId'],equals:operationId}},orderBy:{received_at:'desc'},take:25,
         select:{received_at:true,payload:true}});
+      const customerReport=row.command_type==='OPERATOR_CUSTOMER_INFO'?await tx.chargerEvent.findMany({where:{
+        organization_id:row.organization_id,charging_device_id:deviceId,action:'NotifyCustomerInformation',
+        payload:{path:['operationId'],equals:operationId}},orderBy:{received_at:'asc'},take:500,
+        select:{received_at:true,payload:true}}):[];
+      const parts=customerReport.map(x=>x.payload as {requestId:number;seqNo:number;tbc:boolean;
+        empty:boolean;conflict?:boolean});
       return {operationId:row.id,operation:row.command_type,status:row.status,errorCode:row.error_code,
         requestedAt:row.requested_at,sentAt:row.sent_at,completedAt:row.completed_at,
-        events:events.map(x=>({receivedAt:x.received_at,data:x.payload}))};
+        events:[...events.map(x=>({receivedAt:x.received_at,data:x.payload})),
+          ...customerReport.map((x,i)=>({receivedAt:x.received_at,data:{requestId:parts[i]!.requestId,
+            seqNo:parts[i]!.seqNo,tbc:parts[i]!.tbc,empty:parts[i]!.empty,
+            ...(parts[i]!.conflict?{conflict:true}:{})}}))],
+        // Command acknowledgement and report completion are separate facts.
+        ...(row.command_type==='OPERATOR_CUSTOMER_INFO'?{report:summarizeCustomerReport({
+          accepted:row.status==='ACKNOWLEDGED',since:row.completed_at??row.sent_at,parts,now:new Date()})}:{})};
     });
   }
 

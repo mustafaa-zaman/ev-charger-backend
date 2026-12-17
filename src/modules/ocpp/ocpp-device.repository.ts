@@ -821,6 +821,50 @@ export class OcppDeviceRepository {
     });
   }
 
+  /** N09/N10 report part. The part is bound to the exact acknowledged
+   * CustomerInformation operation of this authenticated charger and tenant by
+   * request id; anything else is audited as uncorrelated and completes nothing.
+   * Customer data is reduced to a digest used only to compare repeated parts. */
+  async recordCustomerInformationReport(identity: ChargerIdentity, messageId: string,
+    payload: { requestId: number; seqNo: number; tbc?: boolean; data: string }): Promise<void> {
+    const tbc = payload.tbc === true;
+    const part = { seqNo: payload.seqNo, tbc, empty: payload.data === '' };
+    const digest = canonicalOcppFingerprint({ seqNo: payload.seqNo, tbc, data: payload.data });
+    const id = diagnosticId(messageId)!;
+    await this.prisma.withPlatformTransaction(async tx => {
+      await fenceOcppEvidence(tx, identity.id, identity.connectionEpoch);
+      await tx.$queryRaw`SELECT 1 FROM (SELECT pg_advisory_xact_lock(hashtextextended(
+        ${`${identity.id}:customer-information:${payload.requestId}`}, 0))) AS locked`;
+      const prior = await tx.chargerEvent.findFirst({ where: {
+        organization_id: identity.organizationId, charging_device_id: identity.id,
+        protocol_version: identity.version, direction: 'IN',
+        action: 'NotifyCustomerInformation', message_id: id }, select: { id: true } });
+      if (prior) return;
+      const operation = await tx.chargerCommand.findFirst({ where: {
+        organization_id: identity.organizationId, charging_device_id: identity.id,
+        command_type: 'OPERATOR_CUSTOMER_INFO', protocol_version: '2.0.1',
+        status: { in: ['SENDING', 'ACKNOWLEDGED'] }, sent_at: { not: null },
+        command_payload: { path: ['requestId'], equals: payload.requestId },
+      }, orderBy: { requested_at: 'desc' }, select: { id: true } });
+      if (!operation) {
+        await tx.chargerEvent.create({ data: this.event(identity, 'NotifyCustomerInformation', id,
+          { requestId: payload.requestId, seqNo: payload.seqNo, correlated: false }) });
+        return;
+      }
+      const earlier = (await tx.chargerEvent.findMany({ where: {
+        organization_id: identity.organizationId, charging_device_id: identity.id,
+        action: 'NotifyCustomerInformation',
+        payload: { path: ['operationId'], equals: operation.id } },
+      take: 500, select: { payload: true } })).map(x => x.payload as { seqNo?: number; digest?: string });
+      const sameSeq = earlier.filter(x => x.seqNo === payload.seqNo);
+      // An identical repeat is idempotent; a different one is kept as a conflict.
+      if (sameSeq.some(x => x.digest === digest)) return;
+      await tx.chargerEvent.create({ data: this.event(identity, 'NotifyCustomerInformation', id, {
+        operationId: operation.id, requestId: payload.requestId, correlated: true, ...part, digest,
+        ...(sameSeq.length ? { conflict: true } : {}) }) });
+    });
+  }
+
   /** Protected transaction audit. No raw charger idTag/idToken is stored. */
   async recordTransaction(identity: ChargerIdentity, action:string,
     messageId:string, raw:unknown, fromPending=false,

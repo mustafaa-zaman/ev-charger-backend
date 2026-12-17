@@ -23,6 +23,7 @@ const hash=z.strictObject({ hashAlgorithm:z.enum(['SHA256','SHA384','SHA512']),
   serialNumber:z.string().regex(/^[0-9a-f]+$/i).max(40),
 }).refine(h=>h.issuerNameHash.length===Number(h.hashAlgorithm.slice(3))/4 &&
   h.issuerKeyHash.length===h.issuerNameHash.length);
+const customerIdentifier=z.string().regex(/^[A-Za-z0-9*\-_=:+|@.]+$/).min(1).max(64);
 const profileId=z.number().int().min(1).max(2147483647);
 const rates=z.enum(['A','W']);
 const purpose=z.enum(['ChargePointMaxProfile','TxDefaultProfile','TxProfile']);
@@ -70,6 +71,13 @@ const requestSchemas={
       :b.diagnosticOperationId===undefined&&b.destinationId===undefined,
     'A diagnostic status observation requires the prior operation and its approved destination'),
   CLEAR_CACHE:z.strictObject({}),
+  CUSTOMER_INFO:z.strictObject({report:z.boolean(),clear:z.boolean(),
+    idToken:z.strictObject({idToken:customerIdentifier.max(36),type:z.enum(['Central','eMAID','ISO14443',
+      'ISO15693','KeyCode','Local','MacAddress','NoAuthorization'])}).optional(),
+    customerCertificate:hash.optional(),customerIdentifier:customerIdentifier.optional()})
+    .refine(b=>b.report||b.clear,'Request a report, a clear, or both')
+    .refine(b=>[b.idToken,b.customerCertificate,b.customerIdentifier].filter(x=>x!==undefined).length===1,
+      'Provide exactly one customer reference'),
   LOCAL_LIST_VERSION:z.strictObject({}),
   PROFILE_SET:profile,
   PROFILE_TX:z.strictObject({sessionId:z.uuid(),profile}),
@@ -86,7 +94,7 @@ export function operatorBodySchema(kind:OperatorKind|'PROFILE_NEXT_START'){
 export const operatorTypes=Object.keys(requestSchemas).map(kind=>'OPERATOR_'+kind);
 export const isOperatorType=(type:string)=>operatorTypes.includes(type);
 export const disruptiveOperatorTypes=operatorTypes.filter(x=>!['OPERATOR_CERT_LIST','OPERATOR_CONFIG_READ',
-  'OPERATOR_COMPOSITE','OPERATOR_LOG','OPERATOR_TRIGGER','OPERATOR_LOCAL_LIST_VERSION'].includes(x));
+  'OPERATOR_COMPOSITE','OPERATOR_LOG','OPERATOR_TRIGGER','OPERATOR_LOCAL_LIST_VERSION','OPERATOR_CUSTOMER_INFO'].includes(x));
 export const stopObservationTypes=['OPERATOR_CONFIG_READ','OPERATOR_TRIGGER','OPERATOR_DIAGNOSTICS'] as const;
 
 /** Return the connector scope of a standard read-only 1.6J recovery request. */
@@ -276,6 +284,10 @@ export function operatorRequest(kind:OperatorKind, version:OcppVersion, deviceId
           {evse:{id:b.port,...(b.connectorId?{connectorId:b.connectorId}:{})}}:{})});
     }
     case 'CLEAR_CACHE':parseOperatorInput(kind,input);return build('ClearCache',{});
+    case 'CUSTOMER_INFO':{
+      if(legacy)fail('Customer information requires OCPP 2.0.1');
+      return build('CustomerInformation',{requestId,...parseOperatorInput(kind,input)});
+    }
     case 'LOCAL_LIST_VERSION':parseOperatorInput(kind,input);return build('GetLocalListVersion',{});
     case 'PROFILE_SET':
     case 'PROFILE_TX':{

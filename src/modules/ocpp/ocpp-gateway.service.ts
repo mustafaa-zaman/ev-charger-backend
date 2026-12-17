@@ -632,7 +632,10 @@ export class OcppGatewayService implements OnModuleDestroy {
               Object.hasOwn(UNMANAGED_201_NOTIFICATIONS, frame.action)) {
             const payload = UNMANAGED_201_NOTIFICATIONS[frame.action]!;
             this.schemas.validate(identity.version, frame.action, 'Response', payload);
-            await this.devices.recordUnmanagedNotification(identity, frame.messageId,
+            if (frame.action === 'NotifyCustomerInformation')
+              await this.devices.recordCustomerInformationReport(identity, frame.messageId,
+                frame.payload as { requestId: number; seqNo: number; tbc?: boolean; data: string });
+            else await this.devices.recordUnmanagedNotification(identity, frame.messageId,
               frame.action, frame.payload);
             response = JSON.stringify([3, frame.messageId, payload]);
           } else if (frame.action === 'SecurityEventNotification' || frame.action === 'DataTransfer') {

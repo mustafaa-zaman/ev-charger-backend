@@ -22,7 +22,7 @@ const centralActions: Record<OcppVersion, ReadonlySet<string>> = {
   ]),
   '2.0.1': new Set([
     'CancelReservation', 'ChangeAvailability', 'ClearCache', 'ClearChargingProfile',
-    'DataTransfer', 'GetBaseReport', 'GetChargingProfiles', 'GetCompositeSchedule',
+    'CustomerInformation','DataTransfer', 'GetBaseReport', 'GetChargingProfiles', 'GetCompositeSchedule',
     'GetLocalListVersion', 'GetVariables', 'RequestStartTransaction', 'RequestStopTransaction',
     'ReserveNow', 'Reset', 'SetChargingProfile', 'SetVariables', 'TriggerMessage',
     'UnlockConnector', 'UpdateFirmware',
