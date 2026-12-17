@@ -1,6 +1,6 @@
 # PR #21 audit evidence
 
-[Review and benchmark results](../../OCPP-DISPATCH-PERFORMANCE.md)
+[Review and benchmark results](../../OCPP-DISPATCH-PERFORMANCE.md) · [Correction and audit log](corrections-log.md)
 
 | Item | Provenance |
 |---|---|
@@ -41,7 +41,7 @@ The PostgreSQL warning observed during optional mixed-load profiling points to a
 | File | Contents | SHA-256 |
 |---|---|---|
 | [Current VPS results](current-vps-results.json.gz) | Raw per-trial outcomes, scenario evidence, arrival and response times, exact UTC manifests, settings, role/listener metadata, migration checksums and existing restore output | `8096ffcf7d6f55595ccd4aa229d48c92c0ccf4538fac82f87b5389995d50ebb8` |
-| [Previous VPS results](previous-vps-results.json) | The previously reported benchmark/control runs with their original sampling boundaries and restore output | `42edfc91705e6f0cf38906ebde3a2928b5816e3af16b06f695234ece8d77b2f6` |
+| Previous VPS results (`previous-vps-results.json`, 287,948 bytes) | Removed from the working tree as superseded by the current results. Recover with `git show 9bdfac22913593ffe281bfb293972129614590ba:docs/evidence/pr21/previous-vps-results.json` and verify the hash. | `42edfc91705e6f0cf38906ebde3a2928b5816e3af16b06f695234ece8d77b2f6` |
 | [Runtime SBOM](runtime-sbom.cdx.json) | CycloneDX pre-build lockfile production closure, including resolved optional and peer dependencies | `69bb93f8e7f3b0030bd09138c7d325be981e4df06076faf31ef6c355da8b8e4f` |
 | [generate-runtime-sbom.cjs](generate-runtime-sbom.cjs) | Production-closure generator and independent lockfile graph checks | `f1758e3802c09441b1976c47a8e8d36bd50b91c68c993976bd5535bf5db7e613` |
 | [runtime-sbom-validation.json](runtime-sbom-validation.json) | Source hashes, tool versions, dependency counts and checks for the archived SBOM | `08840f44f4016e58ef99d6a83bf00f4db161a3982bb09d38232ae6103e66cff4` |
