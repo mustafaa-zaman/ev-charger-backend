@@ -36,6 +36,18 @@ export const currentAvailableAfterStartTimeout = Prisma.sql`
     ((cmd.command_payload->>'connectionTimeoutSeconds')::integer * interval '1 second')
    AND EXISTS (SELECT 1 FROM (${latestConnectorStatusReceipt}) available
      WHERE available.is_current AND available.status='AVAILABLE'
+       AND available.created_at >= COALESCE(
+         (SELECT max(preparing.created_at) +
+           ((cmd.command_payload->>'connectionTimeoutSeconds')::integer * interval '1 second')
+          FROM connector_status_history preparing
+          JOIN ocpp_connection_leases lease ON lease.charging_device_id=d.id
+            AND lease.expires_at>clock_timestamp()
+          WHERE preparing.connector_id=c.id AND preparing.status='PREPARING'
+            AND preparing.source='OCPP' AND preparing.created_at>=cmd.sent_at
+            AND preparing.info=${OCPP_STATUS_EPOCH_PREFIX} || lease.epoch::text
+            AND d.protocol_version='1.6J'),
+         cmd.acknowledged_at +
+           ((cmd.command_payload->>'connectionTimeoutSeconds')::integer * interval '1 second'))
        AND available.recorded_at >= COALESCE(
          (SELECT max(preparing.recorded_at) +
            ((cmd.command_payload->>'connectionTimeoutSeconds')::integer * interval '1 second')
@@ -43,7 +55,7 @@ export const currentAvailableAfterStartTimeout = Prisma.sql`
           JOIN ocpp_connection_leases lease ON lease.charging_device_id=d.id
             AND lease.expires_at>clock_timestamp()
           WHERE preparing.connector_id=c.id AND preparing.status='PREPARING'
-            AND preparing.source='OCPP' AND preparing.recorded_at>=cmd.sent_at
+            AND preparing.source='OCPP' AND preparing.created_at>=cmd.sent_at
             AND preparing.info=${OCPP_STATUS_EPOCH_PREFIX} || lease.epoch::text
             AND d.protocol_version='1.6J'),
          cmd.acknowledged_at +

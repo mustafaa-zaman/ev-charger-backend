@@ -657,22 +657,31 @@ export class OcppGatewayService implements OnModuleDestroy {
             this.schemas.validate(identity.version, frame.action, 'Response', payload);
             response = JSON.stringify([3, frame.messageId, payload]);
           } else if (protocolReady && identity.version === '1.6J' && frame.action === 'MeterValues') {
-            const evidence = normalizeMeterValues16(frame.payload as Parameters<typeof normalizeMeterValues16>[0]);
-            if (!evidence.transactionId || evidence.transactionId==='-1' ||
-                evidence.connectorNumber === 0) {
+            const rawMeter=frame.payload as Parameters<typeof normalizeMeterValues16>[0];
+            // The schema-valid -1 sentinel has no attributable transaction.
+            // Preserve the authenticated frame without interpreting mixed
+            // meter locations as a customer billing register.
+            if (rawMeter.transactionId===-1) {
               await this.transactions.recordUnattributed16(identity,frame.messageId,
-                frame.payload,evidence.transactionId);
-            } else if(evidence.samples.length===0&&evidence.telemetry.length===0){
-              await this.transactions.recordUnmetered16(identity,frame.messageId,frame.payload,
-                evidence.transactionId,evidence.connectorNumber);
-            } else if(!await this.transactions.recordFinalizedTelemetry16(identity,
-              frame.messageId,frame.payload,evidence.transactionId,evidence.connectorNumber,
-              evidence.telemetry)) {
-              await this.transactions.recordMeterEvidence(identity, frame.messageId, frame.action, frame.payload, {
-                protocolTransactionId: evidence.transactionId,
-                connectorNumber: evidence.connectorNumber, samples: evidence.samples,
-                telemetry:evidence.telemetry,
-              });
+                frame.payload,'-1');
+            } else {
+              const evidence = normalizeMeterValues16(rawMeter);
+              if (!evidence.transactionId || evidence.connectorNumber === 0) {
+                await this.transactions.recordUnattributed16(identity,frame.messageId,
+                  frame.payload,evidence.transactionId);
+              } else if(evidence.samples.length===0&&evidence.telemetry.length===0){
+                await this.transactions.recordUnmetered16(identity,frame.messageId,frame.payload,
+                  evidence.transactionId,evidence.connectorNumber);
+              } else if(!await this.transactions.recordFinalizedTelemetry16(identity,
+                frame.messageId,frame.payload,evidence.transactionId,evidence.connectorNumber,
+                evidence.telemetry)) {
+                await this.transactions.recordMeterEvidence(identity, frame.messageId,
+                  frame.action, frame.payload, {
+                    protocolTransactionId: evidence.transactionId,
+                    connectorNumber: evidence.connectorNumber, samples: evidence.samples,
+                    telemetry:evidence.telemetry,
+                  });
+              }
             }
             const payload = {};
             this.schemas.validate(identity.version, frame.action, 'Response', payload);

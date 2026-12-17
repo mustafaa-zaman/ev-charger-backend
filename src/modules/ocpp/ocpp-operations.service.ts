@@ -42,7 +42,32 @@ export async function countOpenOcppCommands(tx:Prisma.TransactionClient) {
         AND EXISTS (SELECT 1 FROM outbox_events r
           WHERE r.aggregate_type='CHARGER_COMMAND' AND r.aggregate_id=c.id
             AND r.event_type='CHARGING_RECONCILIATION_RESOLVED'
-            AND r.payload->>'reason'='REMOTE_START_NEVER_SENT'))`;
+            AND r.payload->>'reason'='REMOTE_START_NEVER_SENT'))
+      AND NOT (c.status='UNKNOWN' AND c.command_type='REMOTE_START'
+        AND EXISTS (SELECT 1 FROM charging_sessions s
+          JOIN outbox_events a ON a.aggregate_type='CHARGER_COMMAND'
+            AND a.aggregate_id=c.id
+            AND a.event_type='OCPP_COMMAND_RECONCILIATION_REQUIRED'
+          JOIN outbox_events r ON r.aggregate_type=a.aggregate_type
+            AND r.aggregate_id=a.aggregate_id
+            AND r.event_type='CHARGING_RECONCILIATION_RESOLVED'
+            AND r.payload->>'alertId'=a.id::text
+          WHERE s.id=c.charging_session_id AND s.status IN ('CANCELLED','FAILED')
+            AND s.protocol_transaction_id IS NULL
+            AND NOT EXISTS (SELECT 1 FROM charging_session_events e
+              WHERE e.charging_session_id=s.id AND e.event_type='TRANSACTION_STARTED')
+            AND NOT EXISTS (SELECT 1 FROM outbox_events open_alert
+              WHERE open_alert.aggregate_type='CHARGER_COMMAND'
+                AND open_alert.aggregate_id=c.id
+                AND open_alert.event_type='OCPP_COMMAND_RECONCILIATION_REQUIRED'
+                AND NOT EXISTS (SELECT 1 FROM outbox_events closed
+                  WHERE closed.aggregate_type=open_alert.aggregate_type
+                    AND closed.aggregate_id=open_alert.aggregate_id
+                    AND closed.event_type='CHARGING_RECONCILIATION_RESOLVED'
+                    AND closed.payload->>'alertId'=open_alert.id::text))
+            AND ((r.payload->>'reason'='CUSTOMER_CANCELLED_BEFORE_SEND'
+                AND c.sent_at IS NULL AND c.acknowledged_at IS NULL)
+              OR r.payload->>'reason'='OPERATOR_VERIFIED_NO_TRANSACTION')))`;
   return {pendingCommands:Number(row?.pending??0n),unknownCommands:Number(row?.unknown??0n)};
 }
 

@@ -205,6 +205,7 @@ const { ReservationsService } = await import('../dist/modules/reservations/reser
 const { OcppCustomerStartService } = await import('../dist/modules/ocpp/ocpp-customer-start.service.js');
 const { OcppCustomerStopService } = await import('../dist/modules/ocpp/ocpp-customer-stop.service.js');
 const { OcppPendingStartService } = await import('../dist/modules/ocpp/ocpp-pending-start.service.js');
+const { OcppOperationsService } = await import('../dist/modules/ocpp/ocpp-operations.service.js');
 const { OcppOperatorService } = await import('../dist/modules/ocpp/ocpp-operator.service.js');
 const { OcppCommandOutbox, encryptToken } = await import('../dist/modules/ocpp/ocpp-command-outbox.service.js');
 const { OcppDeviceRepository } = await import('../dist/modules/ocpp/ocpp-device.repository.js');
@@ -1678,12 +1679,22 @@ try {
     if(version==='1.6J'){
       assert.equal((await exchange(dynamic,[2,'timeout-preparing-16',
         'StatusNotification',status(2,'Preparing',new Date().toISOString())]))[0],3);
+      // Simulate a charger clock behind the CSMS receipt clock. The preceding
+      // Available has already passed the ACK deadline, but Preparing was only
+      // just received; a drifted reportedAt cannot make that timeout expire.
+      await owner.query(`WITH drifted AS (
+        UPDATE connector_status_history SET recorded_at=created_at-interval '30 seconds'
+        WHERE id=(SELECT id FROM connector_status_history WHERE connector_id=$1
+          AND status='PREPARING' ORDER BY created_at DESC LIMIT 1)
+        RETURNING recorded_at)
+        UPDATE connectors SET last_status_at=(SELECT recorded_at FROM drifted)
+        WHERE id=$1`,[secondConnector.id]);
     }
     assert.equal((await exchange(dynamic,[2,`timeout-available-${version}`,
       'StatusNotification',status(2,'Available',new Date().toISOString())]))[0],3);
     if(version==='1.6J'){
       assert.equal(await app.get(OcppPendingStartService).recoverTimedOut(),0,
-        'Preparing starts the 1.6J cable timeout; immediate Available is not enough');
+        'a drifted Preparing clock cannot bypass the server receipt timeout');
       await new Promise(resolve=>setTimeout(resolve,2_100));
       assert.equal((await exchange(dynamic,[2,'timeout-late-available-16',
         'StatusNotification',status(2,'Available',new Date().toISOString())]))[0],3);
@@ -1752,16 +1763,25 @@ try {
       'fixture-charger-screen-no-transaction',observedAt),{code:'RECOVERY_NOT_VERIFIED'});
     assert.equal((await changeRecoveryEpoch(null)).rowCount,1);
     const operatorAlert=randomUUID();
+    await owner.query(`UPDATE charger_commands SET status='UNKNOWN' WHERE id=$1`,
+      [operatorStart.commandId]);
     await owner.query(`INSERT INTO outbox_events(id,aggregate_type,aggregate_id,
       event_type,payload,occurred_at) VALUES($1,'CHARGER_COMMAND',$2,
       'OCPP_COMMAND_RECONCILIATION_REQUIRED','{}',now())`,
     [operatorAlert,operatorStart.commandId]);
+    const operatorUnknownBefore=(await app.get(OcppOperationsService).snapshot()).unknownCommands;
     assert.equal((await app.get(OcppPendingStartService).operatorResolve(
       adminId,operatorStart.sessionId,'fixture-charger-screen-no-transaction',
       observedAt)).status,'CANCELLED');
     assert.equal((await owner.query(`SELECT count(*)::int AS n FROM outbox_events
       WHERE aggregate_id=$1 AND event_type='CHARGING_RECONCILIATION_RESOLVED'
         AND payload->>'alertId'=$2`,[operatorStart.commandId,operatorAlert])).rows[0].n,1);
+    assert.equal((await app.get(OcppOperationsService).snapshot()).unknownCommands,
+      operatorUnknownBefore-1,'verified no-transaction closure removes the exact UNKNOWN command');
+    // Preserve the pre-existing delayed-evidence fixture's ACK state after
+    // testing the operational UNKNOWN counter in isolation.
+    await owner.query(`UPDATE charger_commands SET status='ACKNOWLEDGED' WHERE id=$1`,
+      [operatorStart.commandId]);
     const lateCommand=operatorFrame[3] as Record<string,unknown>;
     const lateTransactionId=`late-${version}-${fixture}`;
     const latePayload=version==='1.6J'?{
@@ -1916,11 +1936,24 @@ try {
     const unsentStart=await app.get(OcppCustomerStartService).requestStart(customer,{
       connectorId:secondConnector.id,
       idempotencyKey:`cancel-unsent-${version.replaceAll('.','')}-${fixture}`});
+    await owner.query(`UPDATE charger_commands SET status='UNKNOWN',
+      error_code='EXPIRED_BEFORE_SEND' WHERE id=$1`,[unsentStart.commandId]);
+    const unsentAlert=randomUUID();
+    await owner.query(`INSERT INTO outbox_events(id,aggregate_type,aggregate_id,
+      event_type,payload,occurred_at) VALUES($1,'CHARGER_COMMAND',$2,
+      'OCPP_COMMAND_RECONCILIATION_REQUIRED','{}',now())`,
+    [unsentAlert,unsentStart.commandId]);
+    const cancelUnknownBefore=(await app.get(OcppOperationsService).snapshot()).unknownCommands;
     assert.equal((await app.get(OcppPendingStartService).cancelCustomer(
       customer,unsentStart.sessionId)).status,'CANCELLED');
     assert.deepEqual((await owner.query(`SELECT status,error_code,sent_at
       FROM charger_commands WHERE id=$1`,[unsentStart.commandId])).rows[0],{
-        status:'REJECTED',error_code:'CUSTOMER_CANCELLED_BEFORE_SEND',sent_at:null});
+        status:'UNKNOWN',error_code:'EXPIRED_BEFORE_SEND',sent_at:null});
+    assert.equal((await app.get(OcppOperationsService).snapshot()).unknownCommands,
+      cancelUnknownBefore-1,'proven-unsent cancellation removes the exact UNKNOWN command');
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM outbox_events
+      WHERE aggregate_id=$1 AND event_type='CHARGING_RECONCILIATION_RESOLVED'
+        AND payload->>'alertId'=$2`,[unsentStart.commandId,unsentAlert])).rows[0].n,1);
     assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
       [unsentStart.sessionId])).rows[0].status,'CANCELLED');
     const racingStart=await app.get(OcppCustomerStartService).requestStart(customer,{
@@ -3276,8 +3309,9 @@ try {
     if(length>36)assert.equal(result[2],'ProtocolError');
   }
   const missingStartMeter={connectorId:1,transactionId:-1,
-    meterValue:[{timestamp:new Date().toISOString(),sampledValue:[{value:'458.1',
-      measurand:'Energy.Active.Import.Register',unit:'Wh'}]}]};
+    meterValue:[{timestamp:new Date().toISOString(),sampledValue:[
+      {value:'458.1',measurand:'Energy.Active.Import.Register',unit:'Wh',location:'Outlet'},
+      {value:'459.2',measurand:'Energy.Active.Import.Register',unit:'Wh',location:'Inlet'}]}]};
   assert.equal((await exchange(v16,[2,'no-start-conf-meter','MeterValues',missingStartMeter]))[0],3);
   assert.equal((await exchange(v16,[2,'no-start-conf-stop','StopTransaction',{
     transactionId:-1,meterStop:458,timestamp:new Date().toISOString()}]))[0],3);
