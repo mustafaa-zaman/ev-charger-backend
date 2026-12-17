@@ -33,12 +33,33 @@ test('1.6 MeterValues selects only cumulative energy and retains transaction ide
   assert.deepEqual(event.samples.map((v) => v.meterWh.toString()), ['1250']);
   assert.deepEqual(event.telemetry.map(v=>[v.measurand,v.value.toString(),v.unit]),
     [['Power.Active.Import','20','W']]);
-  assert.equal(normalizeMeterValues16({connectorId:0,meterValue:[]}).connectorNumber,0);
-  assert.equal(normalizeMeterValues16({connectorId:1,meterValue:[]}).transactionId,undefined);
+  assert.equal(normalizeMeterValues16({connectorId:0,meterValue:[{
+    timestamp:'2026-11-23T00:00:00Z',sampledValue:[{value:'1'}]}]}).connectorNumber,0);
+  assert.equal(normalizeMeterValues16({connectorId:1,meterValue:[{
+    timestamp:'2026-11-23T00:00:00Z',sampledValue:[{value:'1'}]}]}).transactionId,undefined);
+  assert.throws(() => normalizeMeterValues16({connectorId:1,meterValue:[]}),
+    InvalidMeterEvidenceError);
+  assert.throws(() => normalizeMeterValues16({connectorId:1,transactionId:-1,
+    meterValue:[{timestamp:'2026-11-23T00:00:00Z',sampledValue:[]}]}),
+  InvalidMeterEvidenceError);
   assert.throws(() => normalizeMeterValues16({ connectorId: -1, meterValue: [] }),
     InvalidMeterEvidenceError);
   assert.throws(() => normalizeMeterValues16({ connectorId: 1,transactionId:0,meterValue: [] }),
     InvalidMeterEvidenceError);
+});
+
+test('multiple meter locations select the unique Outlet register without adding energy',()=>{
+  const timestamp='2026-11-23T00:00:00Z';
+  const readings=(sampledValue:Array<{value:string;location?:string}>)=>
+    normalizeMeterValues16({connectorId:1,transactionId:42,
+      meterValue:[{timestamp,sampledValue}]});
+  assert.deepEqual(readings([{value:'100',location:'Inlet'},
+    {value:'101',location:'Outlet'},{value:'102',location:'Cable'}])
+    .samples.map(sample=>sample.meterWh.toString()),['101']);
+  assert.deepEqual(readings([{value:'100',location:'Inlet'},
+    {value:'102',location:'Cable'}]).samples,[]);
+  assert.throws(()=>readings([{value:'101',location:'Outlet'},
+    {value:'102'}]),InvalidMeterEvidenceError);
 });
 
 test('electrical telemetry is unit-normalized and rejects unverified units',()=>{

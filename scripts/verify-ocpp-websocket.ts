@@ -1677,18 +1677,11 @@ try {
     assert.equal(await app.get(OcppPendingStartService).recoverTimedOut(),0,
       'a late receipt of pre-ACK status cannot release a session');
     if(version==='1.6J'){
+      const driftedAt=new Date(delayedStatusAt.getTime()-1_000).toISOString();
       assert.equal((await exchange(dynamic,[2,'timeout-preparing-16',
-        'StatusNotification',status(2,'Preparing',new Date().toISOString())]))[0],3);
-      // Simulate a charger clock behind the CSMS receipt clock. The preceding
-      // Available has already passed the ACK deadline, but Preparing was only
-      // just received; a drifted reportedAt cannot make that timeout expire.
-      await owner.query(`WITH drifted AS (
-        UPDATE connector_status_history SET recorded_at=created_at-interval '30 seconds'
-        WHERE id=(SELECT id FROM connector_status_history WHERE connector_id=$1
-          AND status='PREPARING' ORDER BY created_at DESC LIMIT 1)
-        RETURNING recorded_at)
-        UPDATE connectors SET last_status_at=(SELECT recorded_at FROM drifted)
-        WHERE id=$1`,[secondConnector.id]);
+        'StatusNotification',status(2,'Preparing',driftedAt)]))[0],3);
+      assert.equal((await exchange(dynamic,[2,'timeout-preparing-repeat-16',
+        'StatusNotification',status(2,'Preparing',driftedAt)]))[0],3);
     }
     assert.equal((await exchange(dynamic,[2,`timeout-available-${version}`,
       'StatusNotification',status(2,'Available',new Date().toISOString())]))[0],3);
@@ -1697,6 +1690,16 @@ try {
         'a drifted Preparing clock cannot bypass the server receipt timeout');
       await new Promise(resolve=>setTimeout(resolve,2_100));
       assert.equal((await exchange(dynamic,[2,'timeout-late-available-16',
+        'StatusNotification',status(2,'Available',new Date().toISOString())]))[0],3);
+      // A distinct new Preparing transition after Available restarts the
+      // observed cable timer; another Available immediately is insufficient.
+      assert.equal((await exchange(dynamic,[2,'timeout-new-preparing-16',
+        'StatusNotification',status(2,'Preparing',new Date().toISOString())]))[0],3);
+      assert.equal((await exchange(dynamic,[2,'timeout-new-available-16',
+        'StatusNotification',status(2,'Available',new Date().toISOString())]))[0],3);
+      assert.equal(await app.get(OcppPendingStartService).recoverTimedOut(),0);
+      await new Promise(resolve=>setTimeout(resolve,2_100));
+      assert.equal((await exchange(dynamic,[2,'timeout-new-late-available-16',
         'StatusNotification',status(2,'Available',new Date().toISOString())]))[0],3);
     }
     const changeRecoveryEpoch = async (epoch: string | null) => owner.query(`
@@ -1719,6 +1722,48 @@ try {
     assert.equal((await owner.query(`SELECT count(*)::int AS n FROM outbox_events
       WHERE aggregate_id=$1 AND event_type='CHARGING_RECONCILIATION_RESOLVED'`,
       [timedStart.sessionId])).rows[0].n,1);
+
+    if(version==='1.6J'){
+      const driftStart=await app.get(OcppCustomerStartService).requestStart(customer,{
+        connectorId:secondConnector.id,idempotencyKey:`clock-drift-${fixture}`});
+      const driftCall=once(dynamic,'message');
+      const driftDispatch=app.get(OcppCommandOutbox).dispatch(driftStart.commandId);
+      const driftFrame=JSON.parse((await driftCall)[0].toString()) as unknown[];
+      dynamic.send(JSON.stringify([3,driftFrame[1],{status:'Accepted'}]));
+      await driftDispatch;
+      await owner.query(`UPDATE charger_commands SET command_payload=jsonb_set(
+        command_payload,'{connectionTimeoutSeconds}','10'::jsonb) WHERE id=$1`,
+      [driftStart.commandId]);
+      await owner.query(`UPDATE charging_devices SET vendor_configuration=jsonb_set(
+        vendor_configuration,'{ocppConnectionTimeout,seconds}','10'::jsonb) WHERE id=$1`,
+      [registered.id]);
+      const started=performance.now();
+      const at=async(ms:number)=>new Promise<void>(resolve=>setTimeout(resolve,
+        Math.max(0,ms-(performance.now()-started))));
+      await at(7_000);
+      const availableAt=new Date();
+      assert.equal((await exchange(dynamic,[2,'drift-available-7s','StatusNotification',
+        status(2,'Available',availableAt.toISOString())]))[0],3);
+      await at(8_000);
+      const preparingAt=new Date(availableAt.getTime()-1_000).toISOString();
+      assert.equal((await exchange(dynamic,[2,'drift-preparing-8s','StatusNotification',
+        status(2,'Preparing',preparingAt)]))[0],3);
+      await at(9_000);
+      assert.equal((await exchange(dynamic,[2,'drift-repeat-9s','StatusNotification',
+        status(2,'Preparing',preparingAt)]))[0],3);
+      await at(11_000);
+      assert.equal((await exchange(dynamic,[2,'drift-available-11s','StatusNotification',
+        status(2,'Available',new Date().toISOString())]))[0],3);
+      assert.equal(await app.get(OcppPendingStartService).recoverTimedOut(),0,
+        'Available at 11 seconds cannot release a start after Preparing arrived at 8 seconds');
+      await at(18_500);
+      assert.equal((await exchange(dynamic,[2,'drift-available-18s','StatusNotification',
+        status(2,'Available',new Date().toISOString())]))[0],3);
+      assert.equal(await app.get(OcppPendingStartService).recoverTimedOut(),1,
+        'repeated Preparing must not restart the same continuous timer');
+      assert.equal((await owner.query(`SELECT status FROM charging_sessions WHERE id=$1`,
+        [driftStart.sessionId])).rows[0].status,'FAILED');
+    }
 
     const failedObservedAt=await fixtureRecoveryObservation();
     await new Promise(resolve=>setTimeout(resolve,5));
@@ -1878,6 +1923,35 @@ try {
     await refreshAvailable(`late-new-start-available-${version}`);
     await app.get(OcppPendingStartService).operatorResolve(adminId,operatorStart.sessionId,
       'fixture-new-start-after-cancel-no-transaction',newStartObservedAt);
+    const sendingStart=await app.get(OcppCustomerStartService).requestStart(customer,{
+      connectorId:secondConnector.id,
+      idempotencyKey:`sending-recovery-${version.replaceAll('.','')}-${fixture}`});
+    const sendingCall=once(dynamic,'message');
+    const sendingDispatch=app.get(OcppCommandOutbox).dispatch(sendingStart.commandId);
+    const sendingFrame=JSON.parse((await sendingCall)[0].toString()) as unknown[];
+    assert.equal(sendingFrame[0],2);
+    const sentMarker=(await owner.query(`SELECT status,sent_at FROM charger_commands WHERE id=$1`,
+      [sendingStart.commandId])).rows[0];
+    assert.equal(sentMarker.status,'SENDING');
+    assert.ok(sentMarker.sent_at);
+    const sendingObservedAt=await fixtureRecoveryObservation();
+    await refreshAvailable(`sending-recovery-available-${version}`);
+    assert.equal((await pending.operatorResolve(adminId,sendingStart.sessionId,
+      'fixture-sending-command-no-transaction',sendingObservedAt)).status,'CANCELLED');
+    dynamic.send(JSON.stringify([3,sendingFrame[1],{status:'Accepted'}]));
+    await sendingDispatch;
+    await app.get(OcppCommandOutbox).reconcileExpired();
+    assert.deepEqual((await owner.query(`SELECT status,error_code FROM charger_commands
+      WHERE id=$1`,[sendingStart.commandId])).rows[0],{
+        status:'UNKNOWN',error_code:'OPERATOR_VERIFIED_NO_TRANSACTION'});
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM outbox_events alert
+      WHERE alert.aggregate_type='CHARGER_COMMAND' AND alert.aggregate_id=$1
+        AND alert.event_type='OCPP_COMMAND_RECONCILIATION_REQUIRED'
+        AND EXISTS (SELECT 1 FROM outbox_events resolved WHERE
+          resolved.aggregate_type=alert.aggregate_type AND resolved.aggregate_id=alert.aggregate_id
+          AND resolved.event_type='CHARGING_RECONCILIATION_RESOLVED'
+          AND resolved.payload->>'alertId'=alert.id::text)`,
+    [sendingStart.commandId])).rows[0].n,1);
     const bookedStart=await app.get(OcppCustomerStartService).requestStart(customer,{
       connectorId:secondConnector.id,
       idempotencyKey:`booked-late-${version.replaceAll('.','')}-${fixture}`});
@@ -3311,8 +3385,16 @@ try {
   const missingStartMeter={connectorId:1,transactionId:-1,
     meterValue:[{timestamp:new Date().toISOString(),sampledValue:[
       {value:'458.1',measurand:'Energy.Active.Import.Register',unit:'Wh',location:'Outlet'},
-      {value:'459.2',measurand:'Energy.Active.Import.Register',unit:'Wh',location:'Inlet'}]}]};
+      {value:'459.2',measurand:'Energy.Active.Import.Register',unit:'Wh',location:'Inlet'},
+      {value:'460.3',measurand:'Energy.Active.Import.Register',unit:'Wh',location:'Cable'}]}]};
   assert.equal((await exchange(v16,[2,'no-start-conf-meter','MeterValues',missingStartMeter]))[0],3);
+  for(const [id,payload] of [
+    ['minus-one-negative-connector',{...missingStartMeter,connectorId:-1}],
+    ['minus-one-empty-meter',{...missingStartMeter,meterValue:[]}],
+    ['minus-one-empty-samples',{...missingStartMeter,meterValue:[{
+      timestamp:new Date().toISOString(),sampledValue:[]}]}],
+  ] as const)assert.equal((await exchange(v16,[2,id,'MeterValues',payload]))[2],
+    'PropertyConstraintViolation');
   assert.equal((await exchange(v16,[2,'no-start-conf-stop','StopTransaction',{
     transactionId:-1,meterStop:458,timestamp:new Date().toISOString()}]))[0],3);
   assert.equal((await owner.query(`SELECT count(*)::int AS n FROM charger_events
@@ -3342,6 +3424,16 @@ try {
   assert.equal((await exchange(v16,meter16))[0],3);
   assert.equal((await owner.query(`SELECT count(*)::int AS count FROM meter_values
     WHERE charging_session_id=$1`,[activeSession16])).rows[0].count,1);
+  assert.equal((await exchange(v16,[2,'assigned-multiple-locations-16','MeterValues',{
+    connectorId:1,transactionId:42,meterValue:[{timestamp:new Date().toISOString(),
+      sampledValue:[
+        {value:'1600',unit:'Wh',location:'Outlet'},
+        {value:'1650',unit:'Wh',location:'Inlet'},
+        {value:'1700',unit:'Wh',location:'Cable'},
+      ]}],
+  }]))[0],3);
+  assert.equal((await owner.query(`SELECT count(*)::int AS count FROM meter_values
+    WHERE charging_session_id=$1`,[activeSession16])).rows[0].count,2);
   assert.equal((await exchange(v16,[2,'decrease-meter-16','MeterValues',{
     connectorId:1,transactionId:42,meterValue:[{timestamp:new Date().toISOString(),
       sampledValue:[{value:'100',unit:'Wh'}]}],
