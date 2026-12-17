@@ -3,7 +3,7 @@ import type { Prisma } from '../../generated/prisma/client.js';
 import { ApiException } from '../../common/api-exception.js';
 import { PrismaService } from '../../database/prisma.service.js';
 import { lockDeviceLifecycle, lockLeaseGeneration } from './device-lifecycle-lock.js';
-import { currentAvailableConnectorReceipt } from './connector-start-eligibility.js';
+import { currentAvailableConnectorReceipt, currentAvailableAfterStartTimeout } from './connector-start-eligibility.js';
 import { connectionTimeoutMatches, pendingStartDeadline } from './pending-start-timeout.js';
 
 type Tx=Prisma.TransactionClient;
@@ -37,6 +37,22 @@ export class OcppPendingStartService {
       event_type:'CHARGING_RECONCILIATION_RESOLVED',
       payload:{sessionId,reason,alertId:alert.id},occurred_at:new Date(),
     }});
+  }
+
+  private async resolveStartCommandAlerts(tx:Tx,sessionId:string,reason:string):Promise<void>{
+    await tx.$executeRaw`
+      INSERT INTO outbox_events(id,aggregate_type,aggregate_id,event_type,payload,occurred_at)
+      SELECT gen_random_uuid(),a.aggregate_type,a.aggregate_id,
+        'CHARGING_RECONCILIATION_RESOLVED',
+        jsonb_build_object('alertId',a.id,'commandId',c.id,
+          'sessionId',${sessionId}::uuid,'reason',${reason}::text),clock_timestamp()
+      FROM charger_commands c JOIN outbox_events a ON
+        a.aggregate_type='CHARGER_COMMAND' AND a.aggregate_id=c.id
+        AND a.event_type='OCPP_COMMAND_RECONCILIATION_REQUIRED'
+      WHERE c.charging_session_id=${sessionId}::uuid AND c.command_type='REMOTE_START'
+        AND NOT EXISTS (SELECT 1 FROM outbox_events r WHERE r.aggregate_type=a.aggregate_type
+          AND r.aggregate_id=a.aggregate_id AND r.event_type='CHARGING_RECONCILIATION_RESOLVED'
+          AND r.payload->>'alertId'=a.id::text)`;
   }
 
   private async finalize(tx:Tx,session:{id:string;organization_id:string;
@@ -109,6 +125,7 @@ export class OcppPendingStartService {
           charging_session_id:sessionId,event_type:'TRANSACTION_STARTED'},select:{id:true}});
         if(!physical){
           await this.finalize(tx,session,'CANCELLED','CUSTOMER_CANCELLED_BEFORE_START','APP');
+          await this.resolveStartCommandAlerts(tx,sessionId,'CUSTOMER_CANCELLED_BEFORE_SEND');
           return {sessionId,status:'CANCELLED',pendingStartDeadline:null};
         }
       }
@@ -156,8 +173,7 @@ export class OcppPendingStartService {
           AND (d.vendor_configuration->'ocppConnectionTimeout'->>'verifiedAt')=
             (cmd.command_payload->>'connectionTimeoutVerifiedAt')
           AND d.last_connected_at<=cmd.sent_at
-          AND ${currentAvailableConnectorReceipt}>=cmd.acknowledged_at +
-            ((cmd.command_payload->>'connectionTimeoutSeconds')::integer * interval '1 second')
+          AND ${currentAvailableAfterStartTimeout}
           THEN 0 ELSE 1 END,s.created_at,s.id LIMIT ${limit}`);
     let recovered=0;
     for(const candidate of candidates){
@@ -194,8 +210,7 @@ export class OcppPendingStartService {
             !connectionTimeoutMatches(device.vendor_configuration,device.last_connected_at,
               payload.connectionTimeoutSeconds,payload.connectionTimeoutVerifiedAt))return false;
         const [closing]=await tx.$queryRaw<Array<{eligible:boolean}>>`
-          SELECT c.current_status='AVAILABLE' AND ${currentAvailableConnectorReceipt} >=
-            cmd.acknowledged_at + (${payload.connectionTimeoutSeconds}::integer * interval '1 second')
+          SELECT c.current_status='AVAILABLE' AND ${currentAvailableAfterStartTimeout}
             AS eligible
           FROM connectors c JOIN charging_devices d ON d.id=c.charging_device_id
           JOIN charger_commands cmd ON cmd.id=${command.id}::uuid
@@ -299,6 +314,7 @@ export class OcppPendingStartService {
       else await this.resolveAlert(tx,sessionId,
         session.status==='FAILED'?'OPERATOR_VERIFIED_HISTORICAL_FAILURE':
           'OPERATOR_VERIFIED_HISTORICAL_CANCEL');
+      await this.resolveStartCommandAlerts(tx,sessionId,'OPERATOR_VERIFIED_NO_TRANSACTION');
       await tx.chargerEvent.updateMany({where:{
         charging_device_id:session.charging_device_id,action:'LateStartIncident',
         processing_status:'PENDING',

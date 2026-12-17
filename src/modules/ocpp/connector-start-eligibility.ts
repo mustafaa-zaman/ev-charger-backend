@@ -5,7 +5,7 @@ export const OCPP_STATUS_EPOCH_PREFIX = 'ocpp-epoch:';
 /** The accepted status row and its receipt time for connector c and device d.
  * Pre-epoch rows retain their connection-time check. */
 const latestConnectorStatusReceipt = Prisma.sql`
-  SELECT h.status,h.created_at,CASE WHEN h.info LIKE ${OCPP_STATUS_EPOCH_PREFIX + '%'}
+  SELECT h.status,h.created_at,h.recorded_at,CASE WHEN h.info LIKE ${OCPP_STATUS_EPOCH_PREFIX + '%'}
       THEN (h.info=${OCPP_STATUS_EPOCH_PREFIX} || lease.epoch::text) IS TRUE
       ELSE h.created_at>=d.last_connected_at END AS is_current
     FROM connector_status_history h
@@ -27,6 +27,27 @@ export const currentConnectorStatusEvidence = Prisma.sql`
 export const currentAvailableConnectorReceipt = Prisma.sql`
   (SELECT receipt.created_at FROM (${latestConnectorStatusReceipt}) receipt
     WHERE receipt.is_current AND receipt.status='AVAILABLE')`;
+
+/** A queued frame can arrive after the timeout while describing an earlier
+ * physical state. For 1.6J, an observed Preparing transition starts the
+ * cable-connection clock; ACK is only a fallback when no such frame exists. */
+export const currentAvailableAfterStartTimeout = Prisma.sql`
+  (${currentAvailableConnectorReceipt} >= cmd.acknowledged_at +
+    ((cmd.command_payload->>'connectionTimeoutSeconds')::integer * interval '1 second')
+   AND EXISTS (SELECT 1 FROM (${latestConnectorStatusReceipt}) available
+     WHERE available.is_current AND available.status='AVAILABLE'
+       AND available.recorded_at >= COALESCE(
+         (SELECT max(preparing.recorded_at) +
+           ((cmd.command_payload->>'connectionTimeoutSeconds')::integer * interval '1 second')
+          FROM connector_status_history preparing
+          JOIN ocpp_connection_leases lease ON lease.charging_device_id=d.id
+            AND lease.expires_at>clock_timestamp()
+          WHERE preparing.connector_id=c.id AND preparing.status='PREPARING'
+            AND preparing.source='OCPP' AND preparing.recorded_at>=cmd.sent_at
+            AND preparing.info=${OCPP_STATUS_EPOCH_PREFIX} || lease.epoch::text
+            AND d.protocol_version='1.6J'),
+         cmd.acknowledged_at +
+           ((cmd.command_payload->>'connectionTimeoutSeconds')::integer * interval '1 second'))))`;
 
 export const currentUnavailableConnectorReceipt = Prisma.sql`
   (SELECT receipt.created_at FROM (${latestConnectorStatusReceipt}) receipt

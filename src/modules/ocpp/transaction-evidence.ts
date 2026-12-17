@@ -221,7 +221,8 @@ export function normalizeMeterValues16(payload: {
     throw new InvalidMeterEvidenceError('Invalid connector identity');
   }
   if (payload.transactionId !== undefined &&
-      (!Number.isSafeInteger(payload.transactionId) || payload.transactionId < 1)) {
+      (!Number.isSafeInteger(payload.transactionId) ||
+        (payload.transactionId < 1 && payload.transactionId !== -1))) {
     throw new InvalidMeterEvidenceError('Invalid protocol transaction ID');
   }
   const samples: PhysicalMeterSample[] = [], telemetry:VerifiedTelemetrySample[]=[];

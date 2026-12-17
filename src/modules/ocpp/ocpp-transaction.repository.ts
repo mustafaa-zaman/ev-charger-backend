@@ -295,7 +295,7 @@ export class OcppTransactionRepository {
    * customer transaction identity. Retain the protected charger audit only. */
   async recordUnattributed16(identity:ChargerIdentity,messageId:string,raw:unknown,
     transactionId?:string):Promise<void>{
-    if(transactionId){
+    if(transactionId && transactionId!=='-1'){
       const owned=await this.prisma.withPlatformTransaction(tx=>tx.chargingSession.findMany({
         where:{organization_id:identity.organizationId,charging_device_id:identity.id,
           protocol_transaction_id:transactionId},select:{id:true},take:2,
@@ -304,6 +304,12 @@ export class OcppTransactionRepository {
         'Unknown station-level transaction identity');
     }
     await this.recordUnattributedMeter(identity,messageId,raw);
+  }
+
+  /** -1 means StartTransaction.conf was not received. Preserve authenticated
+   * terminal evidence without assigning it to a customer or settling billing. */
+  async recordUnattributedStop16(identity:ChargerIdentity,messageId:string,raw:unknown):Promise<void>{
+    await this.recordUnattributedMeter(identity,messageId,raw,'StopTransaction');
   }
 
   async recordUnmetered16(identity:ChargerIdentity,messageId:string,raw:unknown,
@@ -321,13 +327,13 @@ export class OcppTransactionRepository {
   }
 
   private async recordUnattributedMeter(identity:ChargerIdentity,messageId:string,
-    raw:unknown):Promise<void>{
+    raw:unknown,action='MeterValues'):Promise<void>{
     await this.prisma.withPlatformTransaction(async tx=>{
       await fenceOcppEvidence(tx,identity.id,identity.connectionEpoch);
       await tx.$queryRaw`SELECT 1 FROM (SELECT pg_advisory_xact_lock(
-        hashtextextended(${identity.id+':MeterValues:'+messageId},0))) AS locked`;
+        hashtextextended(${identity.id+':'+action+':'+messageId},0))) AS locked`;
       const previous=await tx.chargerEvent.findFirst({where:{
-        charging_device_id:identity.id,action:'MeterValues',
+        charging_device_id:identity.id,action,
         message_id:messageId,direction:'IN',
       },select:{payload:true}});
       const audit=sanitizedOcppAudit(raw,identity.id);
@@ -340,7 +346,7 @@ export class OcppTransactionRepository {
       }
       await tx.chargerEvent.create({data:{
         organization_id:identity.organizationId,charging_device_id:identity.id,
-        protocol_version:identity.version,action:'MeterValues',
+        protocol_version:identity.version,action,
         message_id:messageId,direction:'IN',payload:audit,
         received_at:new Date(),processed_at:new Date(),processing_status:'PROCESSED',
       }});

@@ -1150,6 +1150,14 @@ try{
       assert.equal((await owner.query(`SELECT count(*)::int AS n FROM outbox_events
         WHERE aggregate_id=$1 AND event_type='RESERVATION_RECONCILIATION_REQUIRED'`,
       [booking.bookingId])).rows[0].n,1);
+      assert.equal(await reservations.reconcile(),1);
+      assert.equal((await owner.query('SELECT status FROM reservations WHERE id=$1',
+        [booking.bookingId])).rows[0].status,'EXPIRED');
+      assert.equal((await owner.query(`SELECT count(*)::int AS n FROM outbox_events r
+        JOIN outbox_events a ON a.id::text=r.payload->>'alertId'
+        WHERE a.aggregate_id=$1 AND a.event_type='RESERVATION_RECONCILIATION_REQUIRED'
+          AND r.event_type='CHARGING_RECONCILIATION_RESOLVED'`,
+      [booking.bookingId])).rows[0].n,1);
     }
     for(const versionIndex of [0,1]){
       const booking=await pendingReplyBooking(20+versionIndex,versionIndex);
@@ -1174,6 +1182,19 @@ try{
         WHERE reservation_id=$1 AND event_type='CHARGER_REPLY_UNRESOLVED'`,
       [booking.bookingId])).rows[0].n,1);
       assert.equal(await reservations.reconcile(),0);
+      if(versionIndex===1){
+        const leaseEpoch=BigInt((await owner.query(`SELECT epoch::text FROM ocpp_connection_leases
+          WHERE charging_device_id=$1`,[devices[versionIndex]])).rows[0].epoch);
+        await statusRepository.recordReservationStatus({id:devices[versionIndex]!,organizationId:org,
+          version:'2.0.1',protocol:'ocpp2.0.1',connectionEpoch:leaseEpoch},
+        `post-accept-removal-${versionIndex}`,{
+          reservationId:booking.ocppId,reservationUpdateStatus:'Removed'});
+        assert.equal(await reservations.reconcile(),1);
+        assert.equal((await owner.query('SELECT status FROM reservations WHERE id=$1',
+          [booking.bookingId])).rows[0].status,'EXPIRED');
+        assert.equal((await owner.query(`SELECT count(*)::int AS n FROM invoices
+          WHERE reservation_id=$1`,[booking.bookingId])).rows[0].n,0);
+      }
       for(const state of ['REJECTED','UNKNOWN'] as const){
         const unsent=await pendingReplyBooking(30+versionIndex*2+
           (state==='UNKNOWN'?1:0),versionIndex);
@@ -1198,6 +1219,34 @@ try{
       }
     }
     console.log('PASS both versions reject first post-window acceptance and release only proven-unsent bookings');
+    for(const versionIndex of [0,1]){
+      const skipped=versionIndex===0?0:40;
+      const candidates=[];
+      for(let i=0;i<skipped+41;i++){
+        const booking=await pendingReplyBooking(1000+versionIndex*100+i,versionIndex);
+        await owner.query(`UPDATE charger_commands SET status=$2,error_code=$3
+          WHERE id=$1`,[booking.commandId,i%2?'UNKNOWN':'REJECTED',
+          i%2?'EXPIRED_BEFORE_SEND':'COMMAND_PRECONDITION_CHANGED']);
+        if(i<skipped)await owner.query(`INSERT INTO reservation_events(
+          id,reservation_id,event_type,previous_status,new_status,event_data,occurred_at)
+          VALUES($1,$2,'CHARGER_REPLY_UNRESOLVED','PENDING','PENDING','{}',now())`,
+        [randomUUID(),booking.bookingId]);
+        else candidates.push(booking);
+      }
+      assert.equal(await reservations.reconcile(40),40);
+      assert.equal(await reservations.reconcile(40),1);
+      assert.equal((await owner.query(`SELECT count(*)::int AS n FROM reservations
+        WHERE id=ANY($1::uuid[]) AND status='EXPIRED'`,
+      [candidates.map(b=>b.bookingId)])).rows[0].n,41);
+      assert.equal((await owner.query(`SELECT count(*)::int AS n FROM charging_tokens
+        WHERE id=ANY($1::uuid[]) AND status='REVOKED'`,
+      [candidates.map(b=>b.tokenId)])).rows[0].n,41);
+      if(skipped)assert.equal((await owner.query(`SELECT count(*)::int AS n FROM reservations
+        WHERE status='PENDING' AND reservation_code LIKE 'late-reply-%'
+          AND id NOT IN (SELECT unnest($1::uuid[]))`,
+      [candidates.map(b=>b.bookingId)])).rows[0].n>=40,true);
+    }
+    console.log('PASS 41+ and 81+ reservation batches skip ambiguous conflicts without starving eligible bookings');
     const capabilityBooking=await pendingReplyBooking(7);
     const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
     const delayed=new OcppCommandOutbox(prisma,{

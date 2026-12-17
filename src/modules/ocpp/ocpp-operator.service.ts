@@ -629,6 +629,8 @@ export class OcppOperatorService {
       await lockDeviceLifecycle(tx,d);
       await fenceOcppEvidence(tx,d,epoch);
       const data=row.command_payload as Prepared;
+      if(row.protocol_version==='1.6J' && data.action==='TriggerMessage' &&
+          wire.requestedMessage==='BootNotification')return false;
       if(data.diagnosticDestination?.expiresAt&&Date.parse(data.diagnosticDestination.expiresAt)<=Date.now())return false;
       if(data.diagnosticProbe&&(!await this.openDiagnostic(tx,d,data.diagnosticProbe.operationId)||
         row.protocol_version!=='1.6J'||row.command_type!=='OPERATOR_TRIGGER'||data.action!=='TriggerMessage'||

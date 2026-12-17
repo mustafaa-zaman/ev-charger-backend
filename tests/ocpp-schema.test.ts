@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { readdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { OcppFrameError, OcppPayloadError, OcppSchemaValidator,
+import { OcppCallIdError, OcppFrameError, OcppPayloadError, OcppSchemaValidator,
   OcppUnsupportedActionError, parseOcppFrame } from '../src/modules/ocpp/schema-validator.js';
 
 const schemas = new OcppSchemaValidator();
@@ -18,6 +18,10 @@ test('OCPP-J envelope accepts only correctly shaped CALL, CALLRESULT and CALLERR
     '[3,"id",[]]', '[4,"id","Error","description",null]']) {
     assert.throws(() => parseOcppFrame(raw), OcppFrameError);
   }
+  assert.equal(parseOcppFrame(JSON.stringify([2,'a'.repeat(36),'Heartbeat',{}])).type,'CALL');
+  assert.throws(()=>parseOcppFrame(JSON.stringify([2,'a'.repeat(37),'Heartbeat',{}])),
+    OcppCallIdError);
+  assert.throws(()=>parseOcppFrame(JSON.stringify([3,'a'.repeat(37),{}])),OcppFrameError);
 });
 
 test('official 1.6J draft-04 request and response schemas reject wrong payloads', () => {

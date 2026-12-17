@@ -82,7 +82,10 @@ test('recovery ordering does not hide a newer eligible candidate behind 40 stale
   const source=readFileSync(new URL('../src/modules/ocpp/ocpp-pending-start.service.ts',import.meta.url),'utf8');
   assert.match(source,/ORDER BY CASE WHEN c\.current_status='AVAILABLE'/);
   assert.match(source,/d\.vendor_configuration->'ocppConnectionTimeout'/);
-  assert.match(source,/\$\{currentAvailableConnectorReceipt\}>=cmd\.acknowledged_at/);
+  assert.match(source,/\$\{currentAvailableAfterStartTimeout\}/);
+  const evidence=readFileSync(new URL('../src/modules/ocpp/connector-start-eligibility.ts',import.meta.url),'utf8');
+  assert.match(evidence,/available\.recorded_at >= COALESCE/);
+  assert.match(evidence,/preparing\.status='PREPARING'/);
 });
 
 test('independent recovery failures leave subsequent work and heartbeat running',async()=>{

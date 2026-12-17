@@ -10,7 +10,7 @@ import type { TLSSocket } from 'node:tls';
 import { Injectable, Logger, OnModuleDestroy } from '@nestjs/common';
 import WebSocket, { WebSocketServer, type RawData } from 'ws';
 import { env } from '../../config/env.js';
-import { OcppFrameError, OcppPayloadError, OcppSchemaValidator,
+import { OcppCallIdError, OcppFrameError, OcppPayloadError, OcppSchemaValidator,
   OcppUnsupportedActionError, parseOcppFrame, type OcppVersion } from './schema-validator.js';
 import { OcppDeviceRepository, type InventoryReportPart } from './ocpp-device.repository.js';
 import { MAX_ACTIVE_CHARGER_CREDENTIALS, verifyChargerPassword } from './charger-password.js';
@@ -498,6 +498,11 @@ export class OcppGatewayService implements OnModuleDestroy {
         let frame;
         try { frame = parseOcppFrame(raw); }
         catch (error) {
+          if(error instanceof OcppCallIdError){
+            this.send(ws,JSON.stringify([4,error.messageId,'ProtocolError',
+              'Message ID exceeds 36 characters',{}]));
+            return;
+          }
           if (error instanceof OcppFrameError) {
             this.logger.warn({message:'Invalid OCPP frame',...charger,
               errorCode:'INVALID_FRAME'});
@@ -645,13 +650,16 @@ export class OcppGatewayService implements OnModuleDestroy {
             this.schemas.validate(identity.version, frame.action, 'Response', payload);
             response = JSON.stringify([3, frame.messageId, payload]);
           } else if (protocolReady && identity.version === '1.6J' && frame.action === 'StopTransaction') {
-            const payload = await this.lifecycle.stop16(identity, frame.messageId,
-              frame.payload as Parameters<OcppLifecycleService['stop16']>[2]);
+            const stop=frame.payload as Parameters<OcppLifecycleService['stop16']>[2];
+            const payload=stop.transactionId===-1
+              ? (await this.transactions.recordUnattributedStop16(identity,frame.messageId,frame.payload),{})
+              : await this.lifecycle.stop16(identity, frame.messageId,stop);
             this.schemas.validate(identity.version, frame.action, 'Response', payload);
             response = JSON.stringify([3, frame.messageId, payload]);
           } else if (protocolReady && identity.version === '1.6J' && frame.action === 'MeterValues') {
             const evidence = normalizeMeterValues16(frame.payload as Parameters<typeof normalizeMeterValues16>[0]);
-            if (!evidence.transactionId || evidence.connectorNumber === 0) {
+            if (!evidence.transactionId || evidence.transactionId==='-1' ||
+                evidence.connectorNumber === 0) {
               await this.transactions.recordUnattributed16(identity,frame.messageId,
                 frame.payload,evidence.transactionId);
             } else if(evidence.samples.length===0&&evidence.telemetry.length===0){

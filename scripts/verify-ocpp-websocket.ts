@@ -35,6 +35,19 @@ async function fixtureReceiptTime():Promise<Date>{
   }
   throw new Error('Disposable PostgreSQL clock did not advance past observation');
 }
+async function fixtureRecoveryObservation():Promise<Date>{
+  const observed=await fixtureReceiptTime();
+  // The disposable Docker clock has stepped backwards by about two seconds
+  // during these tests. Leave a margin while preserving the event order.
+  for(let attempt=0;attempt<160;attempt++){
+    const ready=(await owner.query<{ready:boolean}>(
+      "SELECT clock_timestamp()>=$1::timestamptz+interval '3 seconds' AS ready",
+      [observed])).rows[0]?.ready;
+    if(ready)return observed;
+    await new Promise(resolve=>setTimeout(resolve,50));
+  }
+  throw new Error('Disposable recovery observation clock did not advance');
+}
 await owner.query('GRANT USAGE ON SCHEMA public TO ev_charger_app');
 await owner.query('GRANT SELECT,INSERT,UPDATE,DELETE ON ALL TABLES IN SCHEMA public TO ev_charger_app');
 
@@ -509,12 +522,15 @@ try {
       ? {connectorId:port,errorCode:'NoError',status:state,timestamp:stamp}
       : {evseId:1,connectorId:port,connectorStatus:state,timestamp:stamp};
     const refreshAvailable=async(messageId:string)=>{
+      const wireId=messageId.length>25
+        ?`${messageId.slice(0,16)}-${createHash('sha256').update(messageId).digest('hex').slice(0,8)}`
+        :messageId;
       await new Promise(resolve=>setTimeout(resolve,5));
-      assert.equal((await exchange(dynamic,[2,`${messageId}-transition`,
+      assert.equal((await exchange(dynamic,[2,`${wireId}-transition`,
         'StatusNotification',status(2,version==='1.6J'?'Preparing':'Occupied',
           new Date().toISOString())]))[0],3);
       await new Promise(resolve=>setTimeout(resolve,5));
-      assert.equal((await exchange(dynamic,[2,messageId,'StatusNotification',
+      assert.equal((await exchange(dynamic,[2,wireId,'StatusNotification',
         status(2,'Available',new Date().toISOString())]))[0],3);
     };
     const stamp=(offset:number)=>new Date(Date.now()+offset).toISOString();
@@ -698,7 +714,7 @@ try {
           timestamp:reverseAt}]))[0],3);
       assert.equal(await eligible(),false,
         'an equal-time fault must veto a healthy frame regardless of arrival order');
-      assert.equal((await exchange(dynamic,[2,'fresh-controller-reverse-recovered-16',
+      assert.equal((await exchange(dynamic,[2,'fresh-controller-recovered-16',
         'StatusNotification',{connectorId:0,status:'Available',errorCode:'NoError',
           timestamp:new Date(Date.parse(reverseAt)+1000).toISOString()}]))[0],3);
       assert.equal(await eligible(),true);
@@ -828,7 +844,10 @@ try {
       'CANCELLATION_PENDING');
     const pendingView=await app.get(ChargingService).get(customer,started.sessionId);
     assert.equal(pendingView.cancellationStatus,'PENDING');
-    assert.ok(pendingView.pendingStartDeadline instanceof Date);
+    const timeoutSnapshot=(await owner.query(`SELECT command_payload->>'connectionTimeoutSeconds' AS seconds
+      FROM charger_commands WHERE id=$1`,[started.commandId])).rows[0].seconds;
+    assert.equal(pendingView.pendingStartDeadline instanceof Date,timeoutSnapshot!==null,
+      'the API may expose a deadline only when the charger timeout was verified');
     assert.equal(await pending.recoverTimedOut(),0);
     assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
       [started.sessionId])).rows[0].status,'START_REQUESTED');
@@ -1469,7 +1488,7 @@ try {
       const accepted=await exchange(dynamic,frame);
       assert.equal(accepted[0],3);
       assert.deepEqual(await exchange(dynamic,frame),accepted);
-      assert.equal((await exchange(dynamic,[2,'fresh-integer-stop-replay-without-samples',
+      assert.equal((await exchange(dynamic,[2,'fresh-integer-stop-replay',
         'StopTransaction',stopEnvelope]))[0],3);
       assert.equal((await owner.query(`SELECT count(*)::int AS n FROM charging_session_events
         WHERE charging_session_id=$1 AND event_type='TRANSACTION_ENDED'`,[started.sessionId])).rows[0].n,1);
@@ -1651,8 +1670,24 @@ try {
       WHERE charging_device_id=$1 AND message_id=$2`,
     [registered.id,`timeout-queued-available-${version}`])).rows[0].received_at.getTime()<
     timedAcknowledgedAt.getTime()+2_000);
+    assert.equal((await exchange(dynamic,[2,`timeout-stale-${version}`,
+      'StatusNotification',status(2,'Available',
+        new Date(timedAcknowledgedAt.getTime()-5_000).toISOString())]))[0],3);
+    assert.equal(await app.get(OcppPendingStartService).recoverTimedOut(),0,
+      'a late receipt of pre-ACK status cannot release a session');
+    if(version==='1.6J'){
+      assert.equal((await exchange(dynamic,[2,'timeout-preparing-16',
+        'StatusNotification',status(2,'Preparing',new Date().toISOString())]))[0],3);
+    }
     assert.equal((await exchange(dynamic,[2,`timeout-available-${version}`,
       'StatusNotification',status(2,'Available',new Date().toISOString())]))[0],3);
+    if(version==='1.6J'){
+      assert.equal(await app.get(OcppPendingStartService).recoverTimedOut(),0,
+        'Preparing starts the 1.6J cable timeout; immediate Available is not enough');
+      await new Promise(resolve=>setTimeout(resolve,2_100));
+      assert.equal((await exchange(dynamic,[2,'timeout-late-available-16',
+        'StatusNotification',status(2,'Available',new Date().toISOString())]))[0],3);
+    }
     const changeRecoveryEpoch = async (epoch: string | null) => owner.query(`
       UPDATE connector_status_history h
       SET info='ocpp-epoch:'||COALESCE($2::text,l.epoch::text)
@@ -1674,7 +1709,7 @@ try {
       WHERE aggregate_id=$1 AND event_type='CHARGING_RECONCILIATION_RESOLVED'`,
       [timedStart.sessionId])).rows[0].n,1);
 
-    const failedObservedAt=await fixtureReceiptTime();
+    const failedObservedAt=await fixtureRecoveryObservation();
     await new Promise(resolve=>setTimeout(resolve,5));
     assert.equal((await exchange(dynamic,[2,`failed-reconcile-available-${version}`,
       'StatusNotification',status(2,'Available',new Date().toISOString())]))[0],3);
@@ -1706,7 +1741,7 @@ try {
     const operatorFrame=JSON.parse((await operatorCall)[0].toString()) as unknown[];
     dynamic.send(JSON.stringify([3,operatorFrame[1],{status:'Accepted'}]));
     await operatorDispatch;
-    const observedAt=await fixtureReceiptTime();
+    const observedAt=await fixtureRecoveryObservation();
     await assert.rejects(app.get(OcppPendingStartService).operatorResolve(
       adminId,operatorStart.sessionId,'fixture-charger-screen-no-transaction',
       observedAt),{code:'RECOVERY_NOT_VERIFIED'});
@@ -1716,9 +1751,17 @@ try {
     await assert.rejects(pending.operatorResolve(adminId,operatorStart.sessionId,
       'fixture-charger-screen-no-transaction',observedAt),{code:'RECOVERY_NOT_VERIFIED'});
     assert.equal((await changeRecoveryEpoch(null)).rowCount,1);
+    const operatorAlert=randomUUID();
+    await owner.query(`INSERT INTO outbox_events(id,aggregate_type,aggregate_id,
+      event_type,payload,occurred_at) VALUES($1,'CHARGER_COMMAND',$2,
+      'OCPP_COMMAND_RECONCILIATION_REQUIRED','{}',now())`,
+    [operatorAlert,operatorStart.commandId]);
     assert.equal((await app.get(OcppPendingStartService).operatorResolve(
       adminId,operatorStart.sessionId,'fixture-charger-screen-no-transaction',
       observedAt)).status,'CANCELLED');
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM outbox_events
+      WHERE aggregate_id=$1 AND event_type='CHARGING_RECONCILIATION_RESOLVED'
+        AND payload->>'alertId'=$2`,[operatorStart.commandId,operatorAlert])).rows[0].n,1);
     const lateCommand=operatorFrame[3] as Record<string,unknown>;
     const lateTransactionId=`late-${version}-${fixture}`;
     const latePayload=version==='1.6J'?{
@@ -1748,11 +1791,19 @@ try {
     const rawToken=version==='1.6J'?lateCommand.idTag:
       (lateCommand.idToken as {idToken:string}).idToken;
     assert.equal(JSON.stringify(incidentPayload).includes(String(rawToken)),false);
+    const cancelAlert=randomUUID();
+    await owner.query(`INSERT INTO outbox_events(id,aggregate_type,aggregate_id,
+      event_type,payload,occurred_at) VALUES($1,'CHARGER_COMMAND',$2,
+      'OCPP_COMMAND_RECONCILIATION_REQUIRED','{}',now())`,
+    [cancelAlert,contender.commandId]);
     assert.equal((await pending.cancelCustomer(customer,contender.sessionId)).status,
       'CANCELLED');
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM outbox_events
+      WHERE aggregate_id=$1 AND event_type='CHARGING_RECONCILIATION_RESOLVED'
+        AND payload->>'alertId'=$2`,[contender.commandId,cancelAlert])).rows[0].n,1);
     assert.equal((await app.get(ChargingService).resolveQr(customer,issued.code)).canStart,
       false);
-    const incidentObservedAt=await fixtureReceiptTime();
+    const incidentObservedAt=await fixtureRecoveryObservation();
     await refreshAvailable(`late-incident-available-${version}`);
     assert.equal((await pending.operatorResolve(adminId,operatorStart.sessionId,
       'fixture-late-incident-no-transaction',incidentObservedAt)).status,'CANCELLED');
@@ -1761,7 +1812,7 @@ try {
         AND processing_status='PENDING'`,[registered.id])).rows[0].n,0);
     // A newer unresolved incident cannot be cleared by the Available frame
     // that preceded it; only a fresh server-received frame may resolve it.
-    const historicalIncidentObservedAt=await fixtureReceiptTime();
+    const historicalIncidentObservedAt=await fixtureRecoveryObservation();
     await owner.query(`INSERT INTO charger_events(id,organization_id,charging_device_id,
       protocol_version,action,message_id,direction,payload,received_at,processing_status,error)
       VALUES($1,$2,$3,$4,'LateStartIncident',$5,'IN',jsonb_build_object(
@@ -1803,7 +1854,7 @@ try {
     assert.equal((await owner.query(`SELECT count(*)::int AS n FROM charger_events
       WHERE charging_device_id=$1 AND action='LateStartIncident'
         AND processing_status='PENDING'`,[registered.id])).rows[0].n,1);
-    const newStartObservedAt=await fixtureReceiptTime();
+    const newStartObservedAt=await fixtureRecoveryObservation();
     await refreshAvailable(`late-new-start-available-${version}`);
     await app.get(OcppPendingStartService).operatorResolve(adminId,operatorStart.sessionId,
       'fixture-new-start-after-cancel-no-transaction',newStartObservedAt);
@@ -1827,7 +1878,7 @@ try {
     await bookedDispatch;
     assert.equal((await pending.cancelCustomer(customer,bookedStart.sessionId)).status,
       'CANCELLATION_PENDING');
-    const bookedObservedAt=await fixtureReceiptTime();
+    const bookedObservedAt=await fixtureRecoveryObservation();
     await refreshAvailable(`booked-available-${version}`);
     assert.equal((await pending.operatorResolve(adminId,bookedStart.sessionId,
       'fixture-booked-no-transaction',bookedObservedAt)).status,'CANCELLED');
@@ -1856,7 +1907,7 @@ try {
     assert.equal((await owner.query(`SELECT count(*)::int AS n FROM charging_session_events
       WHERE charging_session_id=$1 AND event_type='TRANSACTION_STARTED'`,
     [bookedStart.sessionId])).rows[0].n,0);
-    const bookedLateObservedAt=await fixtureReceiptTime();
+    const bookedLateObservedAt=await fixtureRecoveryObservation();
     await refreshAvailable(`booked-late-clear-${version}`);
     await pending.operatorResolve(adminId,bookedStart.sessionId,
       'fixture-booked-late-no-transaction',bookedLateObservedAt);
@@ -2005,7 +2056,7 @@ try {
           await closed;
         }
         dynamic=await opened(connect(identity,protocol,registered.password));
-        assert.equal((await exchange(dynamic,[2,`final-${change}-reauth-${version}`,'Heartbeat',{}]))[0],3);
+        assert.equal((await exchange(dynamic,[2,`final-${createHash('sha256').update(change).digest('hex').slice(0,8)}-reauth-${version}`,'Heartbeat',{}]))[0],3);
         await refreshAvailable(`final-${change}-available-${version}`);
       }
       console.log(`PASS ${version} start checks ${change} at the final socket boundary`);
@@ -2288,7 +2339,9 @@ try {
     const firstMessage=once(ws,'message',{signal:AbortSignal.timeout(5_000)});
     const heldCommand=gateway.sendCommand(unit.id,version,configAction,configPayload,5_000);
     const heldRejected=assert.rejects(heldCommand);
-    const firstRead=JSON.parse((await firstMessage)[0].toString()) as unknown[];
+    const firstRead=JSON.parse((await firstMessage.catch(error=>{
+      throw new Error(`${version} held configuration CALL was not sent`,{cause:error});
+    }))[0].toString()) as unknown[];
     assert.equal(firstRead[2],configAction);
     const oldSocketActions:string[]=[];
     const observeOld=(data:WebSocket.RawData)=>{
@@ -2759,6 +2812,14 @@ try {
     const spareConnector=await config.addConnector(adminId,unit.id,{evseId:spareEvse.id,
       connectorNumber:version==='1.6J'?2:1,standard:'IEC_62196_T2',powerType:'AC_3_PHASE'});
     await available('spare-initial-status',2);
+    if(version==='1.6J'){
+      const before=(await owner.query(`SELECT count(*)::int AS n FROM charger_commands
+        WHERE charging_device_id=$1 AND command_type='OPERATOR_TRIGGER'`,[unit.id])).rows[0].n;
+      await assert.rejects(ops.enqueue(adminId,unit.id,'TRIGGER','accepted-boot-trigger',
+        {message:'BootNotification'}),/BootNotification/);
+      assert.equal((await owner.query(`SELECT count(*)::int AS n FROM charger_commands
+        WHERE charging_device_id=$1 AND command_type='OPERATOR_TRIGGER'`,[unit.id])).rows[0].n,before);
+    }
     const sibling=version==='2.0.1'?await config.addConnector(adminId,unit.id,{evseId:evse.id,
       connectorNumber:2,standard:'IEC_62196_T2',powerType:'AC_3_PHASE'}):undefined;
     if(sibling)await portStatus('sibling-initial-status','Available',1,2);
@@ -3208,6 +3269,24 @@ try {
   assert.equal((await exchange(v16,[2,'boot-16','Heartbeat',{}]))[2],'ProtocolError');
   assert.equal((await exchange(v16,[2,'bad-16','BootNotification',{chargePointVendor:'Fixture'}]))[2],'FormationViolation');
   assert.equal((await exchange(v16,[2,'heart-16','Heartbeat',{}]))[0],3);
+  for(const length of [36,37,100]){
+    const id='m'.repeat(length);
+    const result=await exchange(v16,[2,id,'Heartbeat',{}]);
+    assert.equal(result[0],length===36?3:4);
+    if(length>36)assert.equal(result[2],'ProtocolError');
+  }
+  const missingStartMeter={connectorId:1,transactionId:-1,
+    meterValue:[{timestamp:new Date().toISOString(),sampledValue:[{value:'458.1',
+      measurand:'Energy.Active.Import.Register',unit:'Wh'}]}]};
+  assert.equal((await exchange(v16,[2,'no-start-conf-meter','MeterValues',missingStartMeter]))[0],3);
+  assert.equal((await exchange(v16,[2,'no-start-conf-stop','StopTransaction',{
+    transactionId:-1,meterStop:458,timestamp:new Date().toISOString()}]))[0],3);
+  assert.equal((await owner.query(`SELECT count(*)::int AS n FROM charger_events
+    WHERE charging_device_id=$1 AND message_id IN ('no-start-conf-meter','no-start-conf-stop')`,
+  [device16])).rows[0].n,2);
+  assert.equal((await owner.query(`SELECT count(*)::int AS n FROM charging_session_events
+    WHERE charging_session_id=$1 AND event_type='TRANSACTION_ENDED'`,
+  [activeSession16])).rows[0].n,0);
   assert.equal((await exchange(v16,[2,'status-16','StatusNotification',
     {connectorId:1,errorCode:'NoError',status:'Available'}]))[0],3);
   assert.equal((await exchange(v16,[2,'stale-16','StatusNotification',
@@ -3407,6 +3486,12 @@ try {
   assert.equal((boot201[2] as {status:string}).status,'Accepted');
   await verifySecurityAndVendorResponses(v201, device201, '2.0.1');
   assert.equal((await exchange(v201,[2,'heart-201','Heartbeat',{}]))[0],3);
+  for(const length of [36,37,100]){
+    const id='n'.repeat(length);
+    const result=await exchange(v201,[2,id,'Heartbeat',{}]);
+    assert.equal(result[0],length===36?3:4);
+    if(length>36)assert.equal(result[2],'ProtocolError');
+  }
   const customData = { vendorId: 'test-vendor', fixtureData: 'conformance-test' };
   assert.equal((await exchange(v201,[2,'status-201','StatusNotification',
     {evseId:1,connectorId:1,connectorStatus:'Occupied',timestamp:new Date().toISOString(),

@@ -11,6 +11,9 @@ export type OcppFrame =
   | { type: 'CALLERROR'; messageId: string; code: string; description: string; details: object };
 
 export class OcppFrameError extends Error {}
+export class OcppCallIdError extends OcppFrameError {
+  constructor(readonly messageId:string){super('OCPP message ID exceeds 36 characters');}
+}
 export class OcppUnsupportedActionError extends Error {}
 export class OcppPayloadError extends Error {}
 
@@ -30,6 +33,12 @@ export function parseOcppFrame(raw: string): OcppFrame {
     throw new OcppFrameError('Invalid OCPP frame envelope');
   }
   const messageId = value[1];
+  if(messageId.length>36){
+    if(value[0]===2 && value.length===4 && typeof value[2]==='string' &&
+        actionPattern.test(value[2]) && isObject(value[3]))
+      throw new OcppCallIdError(messageId);
+    throw new OcppFrameError('OCPP message ID exceeds 36 characters');
+  }
   if (value[0] === 2 && value.length === 4 && typeof value[2] === 'string' &&
       actionPattern.test(value[2]) && isObject(value[3])) {
     return { type: 'CALL', messageId, action: value[2], payload: value[3] };

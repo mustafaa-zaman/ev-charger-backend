@@ -263,6 +263,8 @@ export function operatorRequest(kind:OperatorKind, version:OcppVersion, deviceId
     }
     case 'TRIGGER':{
       const b=parseOperatorInput(kind,input);
+      if(legacy&&b.message==='BootNotification')
+        fail('An accepted OCPP 1.6J charger cannot be asked to trigger BootNotification');
       if(!legacy&&b.message==='DiagnosticsStatusNotification')fail('This diagnostic status observation requires OCPP 1.6J');
       if(legacy&&(b.connectorId!==undefined||['SignChargingStationCertificate','TransactionEvent'].includes(b.message)))
         fail('The requested trigger or scope requires OCPP 2.0.1');

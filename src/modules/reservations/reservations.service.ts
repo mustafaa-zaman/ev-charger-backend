@@ -508,13 +508,28 @@ export class ReservationsService {
    * an UNKNOWN transport command; overdue unconfirmed slots simply expire.
    */
   async reconcile(limit=50):Promise<number>{
+    // Filter already closed and ambiguous bookings before LIMIT. Otherwise a
+    // fixed prefix of old commands starves the next eligible reservation.
     const neverSent=await this.prisma.withPlatformTransaction(tx=>
-      tx.chargerCommand.findMany({where:{command_type:'RESERVE',sent_at:null,
-        acknowledged_at:null,completed_at:null,OR:[
-          {status:'REJECTED',error_code:'COMMAND_PRECONDITION_CHANGED'},
-          {status:'UNKNOWN',error_code:'EXPIRED_BEFORE_SEND'},
-        ]},select:{id:true,charging_device_id:true,command_payload:true},
-        orderBy:[{requested_at:'asc'},{id:'asc'}],take:limit}));
+      tx.$queryRaw<Array<{id:string;charging_device_id:string;command_payload:Prisma.JsonValue}>>`
+        SELECT c.id,c.charging_device_id,c.command_payload
+        FROM charger_commands c JOIN reservations b ON b.id::text=c.command_payload->>'reservationId'
+        WHERE c.command_type='RESERVE' AND c.sent_at IS NULL
+          AND c.acknowledged_at IS NULL AND c.completed_at IS NULL
+          AND ((c.status='REJECTED' AND c.error_code='COMMAND_PRECONDITION_CHANGED')
+            OR (c.status='UNKNOWN' AND c.error_code='EXPIRED_BEFORE_SEND'))
+          AND b.status='PENDING' AND b.charging_device_id=c.charging_device_id
+          AND NOT EXISTS (SELECT 1 FROM charger_commands other
+            WHERE other.charging_device_id=c.charging_device_id AND other.command_type='RESERVE'
+              AND other.id<>c.id AND other.command_payload->>'reservationId'=b.id::text)
+          AND NOT EXISTS (SELECT 1 FROM charging_sessions s WHERE s.reservation_id=b.id)
+          AND NOT EXISTS (SELECT 1 FROM reservation_events e WHERE e.reservation_id=b.id
+            AND e.event_type IN ('CHARGER_ACCEPTED','CHARGER_RESERVATION_REMOVED',
+              'CHARGER_RESERVATION_EXPIRED','CHARGER_REPLY_UNRESOLVED'))
+          AND NOT EXISTS (SELECT 1 FROM charger_events e
+            WHERE e.charging_device_id=c.charging_device_id AND e.action='ReservationStatusUpdate'
+              AND e.payload->>'reservationId'=b.policy_snapshot->>'ocppReservationId')
+        ORDER BY c.requested_at,c.id LIMIT ${limit}`);
     let released=0;
     for(const command of neverSent){
       const reservationId=(command.command_payload as {reservationId?:unknown}).reservationId;
@@ -570,6 +585,83 @@ export class ReservationsService {
         return true;
       });
       if(changed)released++;
+    }
+    // An uncertain ReserveNow is closed only when the authenticated charger
+    // subsequently reports that the exact reservation ID was removed/expired.
+    // The report cannot decide fee treatment; leave any issued invoice alone.
+    const removed=await this.prisma.withPlatformTransaction(tx=>tx.$queryRaw<Array<{
+      id:string;charging_device_id:string;command_id:string}>>`
+      SELECT b.id,b.charging_device_id,c.id AS command_id FROM reservations b
+      JOIN charger_commands c ON c.charging_device_id=b.charging_device_id
+        AND c.command_type='RESERVE' AND c.command_payload->>'reservationId'=b.id::text
+        AND c.status IN ('ACKNOWLEDGED','UNKNOWN')
+        AND (c.sent_at IS NOT NULL OR c.acknowledged_at IS NOT NULL)
+      WHERE b.status='PENDING'
+        AND EXISTS (SELECT 1 FROM outbox_events a WHERE a.aggregate_type='RESERVATION'
+          AND a.aggregate_id=b.id AND a.event_type='RESERVATION_RECONCILIATION_REQUIRED'
+          AND NOT EXISTS (SELECT 1 FROM outbox_events r WHERE r.aggregate_type=a.aggregate_type
+            AND r.aggregate_id=a.aggregate_id AND r.event_type='CHARGING_RECONCILIATION_RESOLVED'
+            AND r.payload->>'alertId'=a.id::text))
+        AND EXISTS (SELECT 1 FROM charger_events e WHERE e.charging_device_id=b.charging_device_id
+          AND e.action='ReservationStatusUpdate' AND e.direction='IN'
+          AND e.processing_status='PROCESSED'
+          AND e.payload->>'reservationId'=b.policy_snapshot->>'ocppReservationId'
+          AND e.payload->>'reservationUpdateStatus' IN ('Removed','Expired')
+          AND e.payload->>'result'='MATCHED')
+      ORDER BY c.requested_at,c.id LIMIT ${limit}`);
+    let removedCount=0;
+    for(const item of removed){
+      const closed=await this.prisma.withPlatformTransaction(async tx=>{
+        await lockDeviceLifecycle(tx,item.charging_device_id);
+        await tx.$queryRaw`SELECT id FROM reservations WHERE id=${item.id}::uuid FOR UPDATE`;
+        await tx.$queryRaw`SELECT id FROM charger_commands WHERE id=${item.command_id}::uuid FOR UPDATE`;
+        const booking=await tx.reservation.findUnique({where:{id:item.id},select:{
+          status:true,charging_device_id:true,policy_snapshot:true}});
+        const command=await tx.chargerCommand.findUnique({where:{id:item.command_id},
+          select:{sent_at:true,acknowledged_at:true,status:true,
+            command_type:true,charging_device_id:true}});
+        if(!booking||booking.status!=='PENDING'||booking.charging_device_id!==item.charging_device_id||
+            !command||!['ACKNOWLEDGED','UNKNOWN'].includes(command.status)||
+            (!command.sent_at&&!command.acknowledged_at)||command.command_type!=='RESERVE'||
+            command.charging_device_id!==item.charging_device_id)return false;
+        const snapshot=booking.policy_snapshot as {ocppReservationId?:number;chargingTokenId?:string};
+        const report=await tx.chargerEvent.findFirst({where:{
+          charging_device_id:item.charging_device_id,action:'ReservationStatusUpdate',
+          direction:'IN',processing_status:'PROCESSED',
+          AND:[{payload:{path:['reservationId'],equals:snapshot.ocppReservationId}},
+            {payload:{path:['result'],equals:'MATCHED'}},
+            {OR:[{payload:{path:['reservationUpdateStatus'],equals:'Removed'}},
+              {payload:{path:['reservationUpdateStatus'],equals:'Expired'}}]}],
+        },select:{id:true}});
+        if(!report||await tx.chargingSession.findFirst({where:{reservation_id:item.id},select:{id:true}})||
+            await tx.invoice.findFirst({where:{reservation_id:item.id},select:{id:true}}))return false;
+        const alert=await tx.outboxEvent.findFirst({where:{aggregate_type:'RESERVATION',
+          aggregate_id:item.id,event_type:'RESERVATION_RECONCILIATION_REQUIRED'},
+          select:{id:true}});
+        if(!alert)return false;
+        const now=new Date();
+        await tx.reservation.update({where:{id:item.id},data:{status:'EXPIRED'}});
+        if(snapshot.chargingTokenId)await tx.chargingToken.updateMany({where:{
+          id:snapshot.chargingTokenId,status:'ACTIVE'},data:{status:'REVOKED'}});
+        await tx.reservationEvent.create({data:{reservation_id:item.id,event_type:'EXPIRED',
+          previous_status:'PENDING',new_status:'EXPIRED',occurred_at:now,
+          event_data:{reason:'CHARGER_CONFIRMED_RESERVATION_REMOVAL',commandId:item.command_id,
+            chargerEventId:report.id}}});
+        await tx.outboxEvent.create({data:{aggregate_type:'RESERVATION',aggregate_id:item.id,
+          event_type:'RESERVATION_EXPIRED',payload:{reservationId:item.id},occurred_at:now}});
+        await tx.$executeRaw`
+          INSERT INTO outbox_events(id,aggregate_type,aggregate_id,event_type,payload,occurred_at)
+          SELECT gen_random_uuid(),a.aggregate_type,a.aggregate_id,'CHARGING_RECONCILIATION_RESOLVED',
+            jsonb_build_object('alertId',a.id,'reservationId',${item.id}::uuid,
+              'reason','CHARGER_CONFIRMED_RESERVATION_REMOVAL'),clock_timestamp()
+          FROM outbox_events a WHERE a.aggregate_type='RESERVATION' AND a.aggregate_id=${item.id}::uuid
+            AND a.event_type='RESERVATION_RECONCILIATION_REQUIRED'
+            AND NOT EXISTS (SELECT 1 FROM outbox_events r WHERE r.aggregate_type=a.aggregate_type
+              AND r.aggregate_id=a.aggregate_id AND r.event_type='CHARGING_RECONCILIATION_RESOLVED'
+              AND r.payload->>'alertId'=a.id::text)`;
+        return true;
+      });
+      if(closed)removedCount++;
     }
     const now=new Date();
     const due=await this.prisma.withPlatformTransaction(tx=>
@@ -662,7 +754,7 @@ export class ReservationsService {
       });
       if(changed)completed++;
     }
-    return released+completed;
+    return released+removedCount+completed;
   }
 
   async cancel(userId:string,id:string){
