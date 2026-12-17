@@ -52,6 +52,51 @@ export class ChargingReconciliationService {
             AND r.payload->>'alertId'=a.id::text)`;
   }
 
+  private async resolveStartCommandAlerts(tx:Prisma.TransactionClient,
+    commandIds:string[],reason:'TRANSACTION_STARTED'|'REMOTE_START_NEVER_SENT'):Promise<void>{
+    if(!commandIds.length)return;
+    await tx.$executeRaw`
+      INSERT INTO outbox_events(id,aggregate_type,aggregate_id,event_type,payload,occurred_at)
+      SELECT gen_random_uuid(),a.aggregate_type,a.aggregate_id,'CHARGING_RECONCILIATION_RESOLVED',
+        jsonb_build_object('alertId',a.id,'commandId',c.id,
+          'sessionId',c.charging_session_id,'reason',${reason}::text),clock_timestamp()
+      FROM charger_commands c JOIN outbox_events a ON
+        a.aggregate_type='CHARGER_COMMAND' AND a.aggregate_id=c.id
+        AND a.event_type='OCPP_COMMAND_RECONCILIATION_REQUIRED'
+      WHERE c.id IN (${Prisma.join(commandIds.map(id=>Prisma.sql`${id}::uuid`))})
+        AND NOT EXISTS (SELECT 1 FROM outbox_events r
+          WHERE r.aggregate_type=a.aggregate_type AND r.aggregate_id=a.aggregate_id
+            AND r.event_type='CHARGING_RECONCILIATION_RESOLVED'
+            AND r.payload->>'alertId'=a.id::text)`;
+  }
+
+  async resolveStartedCommandAlerts(limit=40):Promise<void>{
+    if(!Number.isInteger(limit)||limit<1||limit>100)
+      throw new RangeError('Started command alert batch size must be 1-100');
+    await this.prisma.withPlatformTransaction(async tx=>{
+      const commands=await tx.$queryRaw<Array<{id:string}>>`
+        SELECT c.id FROM charger_commands c JOIN charging_sessions s
+          ON s.id=c.charging_session_id AND s.organization_id=c.organization_id
+          AND s.charging_device_id=c.charging_device_id
+        WHERE c.command_type='REMOTE_START' AND c.status='UNKNOWN'
+          AND c.sent_at IS NOT NULL AND s.protocol_transaction_id IS NOT NULL
+          AND s.status IN ('CHARGING','STOP_REQUESTED','COMPLETED')
+          AND EXISTS (SELECT 1 FROM charging_session_events e
+            WHERE e.charging_session_id=s.id AND e.organization_id=s.organization_id
+              AND e.event_type='TRANSACTION_STARTED'
+              AND e.event_data->>'protocolTransactionId'=s.protocol_transaction_id)
+          AND EXISTS (SELECT 1 FROM outbox_events a
+            WHERE a.aggregate_type='CHARGER_COMMAND' AND a.aggregate_id=c.id
+              AND a.event_type='OCPP_COMMAND_RECONCILIATION_REQUIRED'
+              AND NOT EXISTS (SELECT 1 FROM outbox_events r
+                WHERE r.aggregate_type=a.aggregate_type AND r.aggregate_id=a.aggregate_id
+                  AND r.event_type='CHARGING_RECONCILIATION_RESOLVED'
+                  AND r.payload->>'alertId'=a.id::text))
+        ORDER BY c.updated_at,c.id LIMIT ${limit} FOR UPDATE OF s SKIP LOCKED`;
+      await this.resolveStartCommandAlerts(tx,commands.map(row=>row.id),'TRANSACTION_STARTED');
+    });
+  }
+
   async resolveCompletedStopAlerts(limit=40):Promise<void>{
     if (!Number.isInteger(limit) || limit<1 || limit>100)
       throw new RangeError('Completed stop alert batch size must be 1-100');
@@ -117,7 +162,7 @@ export class ChargingReconciliationService {
           select:{id:true,organization_id:true,status:true,updated_at:true,
             protocol_transaction_id:true,charging_token_id:true,authorization_id:true,
             reservation_id:true,
-            charger_commands:{select:{status:true,error_code:true,command_type:true,
+            charger_commands:{select:{id:true,status:true,error_code:true,command_type:true,
               sent_at:true,acknowledged_at:true,completed_at:true}},
           }});
         if (!session || session.status !== 'START_REQUESTED' ||
@@ -163,6 +208,8 @@ export class ChargingReconciliationService {
         }});
         await this.resolveSessionAlert(tx,id,'REMOTE_START_NEVER_SENT',
           'COMMAND_OUTCOME_UNCONFIRMED');
+        await this.resolveStartCommandAlerts(tx,commands.map(command=>command.id),
+          'REMOTE_START_NEVER_SENT');
         return true;
       });
       if (changed) recovered++;

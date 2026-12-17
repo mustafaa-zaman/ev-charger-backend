@@ -124,7 +124,7 @@ try {
     const { OcppCommandOutbox: StopOutbox } =
       await import('../dist/modules/ocpp/ocpp-command-outbox.service.js');
     const stopOutbox=new StopOutbox(prisma,{} as never,{} as never);
-    await owner.query("UPDATE charger_commands SET expires_at=now()-interval '1 second' WHERE id=$1",
+    await owner.query("UPDATE charger_commands SET expires_at=now()-interval '5 minutes' WHERE id=$1",
       [retry.commandId]);
     assert.equal(await stopOutbox.reconcileExpired(),1);
     await owner.query("UPDATE charger_commands SET sent_at=now() WHERE id=$1",[retry.commandId]);
@@ -170,7 +170,7 @@ try {
     assert.equal(stopAck.outcome,'ACCEPTED');
     assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',[ids.session])).rows[0].status,
       'STOP_REQUESTED'); // ACK alone cannot finish physical charging.
-    await owner.query("UPDATE charger_commands SET expires_at=now()-interval '1 second' WHERE id=$1",
+    await owner.query("UPDATE charger_commands SET expires_at=now()-interval '5 minutes' WHERE id=$1",
       [finalStop.commandId]);
     assert.equal(await stopOutbox.reconcileExpired(),1);
     await simulator.finish(port,2350n,'EVDisconnected');
@@ -495,6 +495,17 @@ try {
         AND payload->>'reason'='TRANSACTION_STARTED'`,[initiated.commandId])).rows[0].n,1);
     assert.equal((await owner.query(`SELECT status FROM charger_commands WHERE id=$1`,
       [initiated.commandId])).rows[0].status,'UNKNOWN');
+    const lateAlert=randomUUID();
+    await owner.query(`INSERT INTO outbox_events(id,aggregate_type,aggregate_id,event_type,
+      payload,occurred_at) VALUES($1,'CHARGER_COMMAND',$2,
+      'OCPP_COMMAND_RECONCILIATION_REQUIRED',$3::jsonb,now())`,
+    [lateAlert,initiated.commandId,JSON.stringify({commandId:initiated.commandId,
+      reason:'SENDING_STALE'})]);
+    await reconciliation.resolveStartedCommandAlerts();
+    await reconciliation.resolveStartedCommandAlerts();
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM outbox_events
+      WHERE aggregate_id=$1 AND event_type='CHARGING_RECONCILIATION_RESOLVED'
+        AND payload->>'alertId'=$2`,[initiated.commandId,lateAlert])).rows[0].n,1);
     await store.ingest({sessionId:initiated.sessionId,port:freePort,
       eventKey:'pilot-physical-meter-1',occurredAt:new Date(),source:'OCPP_1_6J',
       type:'METER_READING',protocolTransactionId:'1002',meterWh:'1450'});
@@ -593,6 +604,9 @@ try {
         '{"reason":"METER_EVIDENCE_UNCONFIRMED"}'::jsonb,now()+interval '1 millisecond')
       RETURNING id`,[neverSent.sessionId])).rows[0].id;
     assert.equal(await reconciliation.recoverNeverSent(),1);
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM outbox_events
+      WHERE aggregate_id=$1 AND event_type='CHARGING_RECONCILIATION_RESOLVED'
+        AND payload->>'reason'='REMOTE_START_NEVER_SENT'`,[neverSent.commandId])).rows[0].n,1);
     const alertResolution=(await owner.query(`SELECT payload->>'alertId' AS id
       FROM outbox_events WHERE aggregate_type='CHARGING_SESSION' AND aggregate_id=$1
         AND event_type='CHARGING_RECONCILIATION_RESOLVED'`,[neverSent.sessionId]))

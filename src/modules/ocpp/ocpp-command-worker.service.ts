@@ -113,6 +113,9 @@ export class OcppCommandWorker implements OnModuleInit, OnModuleDestroy {
     try {
       await this.leases.reapExpired(100);
       await this.outbox.reconcileExpired();
+      try { await this.sessions.resolveStartedCommandAlerts(40); }
+      catch(error){this.logger.error({message:'Started command alert recovery failed',
+        errorType:error instanceof Error?error.name:'UnknownError'});}
       await this.sessions.reconcileRejected(40);
       await this.sessions.recoverNeverSent(40);
       try {

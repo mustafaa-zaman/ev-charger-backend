@@ -149,7 +149,8 @@ process.env.OCPP_OCMF_TRUST = JSON.stringify([device16,device201].map(deviceId =
 })));
 function fixtureSignedMeter(start:number,end:number,startedAt:Date,endedAt:Date,withPublicKey=false) {
   const tm=(t:Date)=>t.toISOString().replace('.',',').replace('Z','+0000 R');
-  const payload = JSON.stringify({FV:'1.0',MS:fixtureMeterSerial,PG:'T1',IS:true,ID:authorizedToken,
+  const payload = JSON.stringify({FV:'1.0',MS:fixtureMeterSerial,PG:'T1',IS:true,
+    IT:'CENTRAL',ID:authorizedToken,
     RD:[{TX:'B',RV:start,RI:'1-b:1.8.0',RU:'Wh',TM:tm(startedAt),ST:'G'},
       {TX:'E',RV:end,TM:tm(endedAt)}]});
   const signature = sign('sha256',Buffer.from(payload),meterKey.privateKey).toString('hex');
@@ -739,11 +740,35 @@ try {
       const profile={connectorId:2,chargingProfileId:25,stackLevel:0,
         chargingProfilePurpose:'TxProfile' as const,chargingProfileKind:'Relative' as const,
         chargingRateUnit:'A' as const,duration:600,periods:[{startPeriod:0,limit:16}]};
+      const expired={chargingProfileId:24,stackLevel:0,
+        chargingProfilePurpose:'TxProfile',chargingProfileKind:'Relative',
+        validTo:new Date(Date.now()-60_000).toISOString(),chargingSchedule:{
+          duration:600,chargingRateUnit:'A',chargingSchedulePeriod:[{startPeriod:0,limit:16}]}};
+      await owner.query(`UPDATE charging_devices SET vendor_configuration=jsonb_set(
+        vendor_configuration,'{ocppNextStartProfiles}',
+        jsonb_build_object('2',$2::jsonb),true) WHERE id=$1`,
+      [registered.id,JSON.stringify(expired)]);
+      assert.equal((await app.get(ChargingService).resolveQr(customer,issued.code)).reasonCode,
+        'CHARGER_PROFILE_INVALID');
+      await assert.rejects(app.get(OcppCustomerStartService).requestStart(customer,{
+        connectorId:secondConnector.id,idempotencyKey:`expired-staged-${fixture}`}),
+      {code:'CHARGER_PROFILE_INVALID'});
+      const replacementBooking=randomUUID();
+      await owner.query(`INSERT INTO reservations(id,organization_id,user_id,station_id,
+        charging_device_id,evse_id,connector_id,reservation_code,status,
+        starts_at,ends_at,policy_snapshot,currency)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8,'CONFIRMED',now()+interval '2 days',
+          now()+interval '2 days 20 minutes','{}','INR')`,
+      [replacementBooking,organization,customer,station,registered.id,freshEvse.id,
+        freshConnector.id,`profile-replacement-${fixture}`]);
       await assert.rejects(app.get(OcppOperatorService).stageStartProfile(adminId,registered.id,
         'invalid-next-profile',{...profile,periods:[{startPeriod:0,limit:16.25}]}),
       {code:'INVALID_OCPP_OPERATOR_REQUEST'});
       await app.get(OcppOperatorService).stageStartProfile(adminId,registered.id,
         'next-start-fixture',profile);
+      await owner.query("UPDATE reservations SET status='EXPIRED' WHERE id=$1",[replacementBooking]);
+      assert.equal((await app.get(ChargingService).resolveQr(customer,issued.code)).canStart,true);
+      console.log('PASS 1.6J QR and Start reject expired staged profile; authorized replacement preserves booking safety');
     }
     const started=await app.get(OcppCustomerStartService).requestStart(customer,{
       connectorId:secondConnector.id,idempotencyKey:`fresh-start-${version.replaceAll('.','')}`});
@@ -881,10 +906,16 @@ try {
     const transactions=app.get(OcppTransactionRepository);
     const recordMeter=transactions.recordMeterEvidence.bind(transactions);
     const oldMeterId=`replaced-meter-${version}`;
+    const successorMeterId=`successor-meter-${version}`;
+    let transientSuccessor=true;
     const heldMeter=Promise.withResolvers<void>();
     const resumeMeter=Promise.withResolvers<void>();
     const staleResult=Promise.withResolvers<unknown>();
     transactions.recordMeterEvidence=async (...args)=>{
+      if(args[1]===successorMeterId&&transientSuccessor){
+        transientSuccessor=false;
+        throw new Error('Synthetic pre-commit meter storage failure');
+      }
       if(args[1]!==oldMeterId)return recordMeter(...args);
       heldMeter.resolve();
       await resumeMeter.promise;
@@ -908,16 +939,31 @@ try {
         throw new Error('Old meter did not reach the persistence boundary');
       })]);
       dynamic=await opened(connect(identity,protocol,registered.password));
+      const connectedAt=(await owner.query<{last_connected_at:Date}>(
+        'SELECT last_connected_at FROM charging_devices WHERE id=$1',
+        [registered.id])).rows[0]!.last_connected_at;
+      for(let attempt=0;attempt<120;attempt++){
+        const passed=(await owner.query<{passed:boolean}>(
+          "SELECT clock_timestamp()>=$1::timestamptz+interval '300 milliseconds' AS passed",
+          [connectedAt])).rows[0]!.passed;
+        if(passed)break;
+        if(attempt===119)throw new Error('Disposable reconnect clock did not advance');
+        await new Promise(resolve=>setTimeout(resolve,50));
+      }
       await displaced;
       resumeMeter.resolve();
       assert.ok(await staleResult.promise instanceof StaleOcppConnectionError);
-      assert.equal((await exchange(dynamic,[2,`successor-meter-${version}`,meterAction,meterPayload]))[0],3);
+      const meterFrame=[2,successorMeterId,meterAction,meterPayload];
+      assert.equal((await exchange(dynamic,meterFrame))[2],'InternalError');
+      assert.equal((await exchange(dynamic,meterFrame))[0],3);
+      assert.equal((await exchange(dynamic,[2,successorMeterId,meterAction,
+        {...meterPayload,invalidRetry:true}]))[2],'ProtocolError');
       assert.equal((await owner.query(`SELECT last_heartbeat_at>=last_connected_at AS recent
         FROM charging_devices WHERE id=$1`,[registered.id])).rows[0].recent,true);
       const audit=(await owner.query(`SELECT message_id FROM charger_events
         WHERE charging_device_id=$1 AND message_id=ANY($2::text[])`,
-      [registered.id,[oldMeterId,`successor-meter-${version}`]])).rows;
-      assert.deepEqual(audit,[{message_id:`successor-meter-${version}`}]);
+      [registered.id,[oldMeterId,successorMeterId]])).rows;
+      assert.deepEqual(audit,[{message_id:successorMeterId}]);
     }finally{
       resumeMeter.resolve();
       transactions.recordMeterEvidence=recordMeter;
@@ -1134,12 +1180,12 @@ try {
     assert.equal((acceptedAuth[2] as {idTagInfo?:{status:string};
       idTokenInfo?:{status:string}}).idTagInfo?.status ??
       (acceptedAuth[2] as {idTokenInfo:{status:string}}).idTokenInfo.status,'Accepted');
-    const recoveredStartAt=new Date().toISOString();
+    const recoveredStartAt=(await fixtureReceiptTime()).toISOString();
     const recoveredStart=version==='1.6J'
       ? await exchange(dynamic,[2,`delayed-start-${version}`,'StartTransaction',{
         connectorId:delayedPort,idTag:delayedToken,meterStart:458,timestamp:recoveredStartAt}])
       : await exchange(dynamic,[2,`delayed-start-${version}`,'TransactionEvent',{
-        eventType:'Started',timestamp:new Date().toISOString(),
+        eventType:'Started',timestamp:recoveredStartAt,
         offline:true,triggerReason:'RemoteStart',seqNo:0,
         transactionInfo:{transactionId:`d-${fixture}`,
           remoteStartId:delayedCall[3].remoteStartId},
@@ -1175,7 +1221,21 @@ try {
     const recoveryProtocolTransaction=version==='1.6J'
       ? (recoveredStart[2] as {transactionId:number}).transactionId:undefined;
     async function recoverFractionalStop16(){
-      const sampleAt=new Date();
+      const startedAt=(await owner.query<{started_at:Date}>(
+        'SELECT started_at FROM charging_sessions WHERE id=$1',
+        [delayed.sessionId])).rows[0]!.started_at;
+      // The disposable Docker clock may step backwards during CI. Keep the
+      // synthetic meter sequence after the persisted transaction start and
+      // wait for the server receipt clock to pass its terminal timestamp.
+      const sampleAt=new Date(startedAt.getTime()+500);
+      for(let attempt=0;attempt<120;attempt++){
+        const passed=(await owner.query<{passed:boolean}>(
+          "SELECT clock_timestamp()>=$1::timestamptz+interval '300 milliseconds' AS passed",
+          [new Date(sampleAt.getTime()+3)])).rows[0]!.passed;
+        if(passed)break;
+        if(attempt===119)throw new Error('Disposable database receipt clock did not advance');
+        await new Promise(resolve=>setTimeout(resolve,50));
+      }
       const endSampleAt=new Date(sampleAt.getTime()+1).toISOString();
       const endedAt=new Date(sampleAt.getTime()+2).toISOString();
       function sample(timestamp:string,value:string,context:string){
@@ -1216,12 +1276,28 @@ try {
       console.log('PASS 1.6J buffered integer stop with precise 458.1 Wh boundary, replay and one invoice');
       return reply;
     }
+    let endAt201:string|undefined;
+    if(version==='2.0.1'){
+      const startedAt=(await owner.query<{started_at:Date}>(
+        'SELECT started_at FROM charging_sessions WHERE id=$1',
+        [delayed.sessionId])).rows[0]!.started_at;
+      const target=new Date(startedAt.getTime()+500);
+      for(let attempt=0;attempt<120;attempt++){
+        const passed=(await owner.query<{passed:boolean}>(
+          "SELECT clock_timestamp()>=$1::timestamptz+interval '300 milliseconds' AS passed",
+          [target])).rows[0]!.passed;
+        if(passed)break;
+        if(attempt===119)throw new Error('Disposable transaction clock did not advance');
+        await new Promise(resolve=>setTimeout(resolve,50));
+      }
+      endAt201=target.toISOString();
+    }
     const recoveredEnd=version==='1.6J'
       ? await recoverFractionalStop16()
       : await exchange(dynamic,[2,`delayed-end-${version}`,'TransactionEvent',{
-        eventType:'Ended',timestamp:new Date().toISOString(),triggerReason:'EVDeparted',
+        eventType:'Ended',timestamp:endAt201,triggerReason:'EVDeparted',
         seqNo:1,transactionInfo:{transactionId:`d-${fixture}`},
-        evse:{id:3,connectorId:1},meterValue:[{timestamp:new Date().toISOString(),
+        evse:{id:3,connectorId:1},meterValue:[{timestamp:endAt201,
           sampledValue:[{value:500,context:'Transaction.End'}]}],
       }]);
     assert.equal(recoveredEnd[0],3);
@@ -1702,6 +1778,16 @@ try {
     await assert.rejects(pending.operatorResolve(adminId,operatorStart.sessionId,
       'fixture-historical-available',historicalIncidentObservedAt),
       {code:'RECOVERY_NOT_VERIFIED'});
+    // A local Docker clock step can put a synthetic observation ahead of the
+    // next receipt. Wait for a safe margin before the fresh status evidence.
+    for(let attempt=0;attempt<160;attempt++){
+      const passed=(await owner.query<{passed:boolean}>(
+        "SELECT clock_timestamp()>=$1::timestamptz+interval '3 seconds' AS passed",
+        [historicalIncidentObservedAt])).rows[0]!.passed;
+      if(passed)break;
+      if(attempt===159)throw new Error('Disposable recovery clock did not advance');
+      await new Promise(resolve=>setTimeout(resolve,50));
+    }
     await refreshAvailable(`late-historical-fresh-${version}`);
     assert.equal((await pending.operatorResolve(adminId,operatorStart.sessionId,
       'fixture-historical-available-fresh',historicalIncidentObservedAt)).status,'CANCELLED');
@@ -2145,6 +2231,86 @@ try {
       assert.equal(await dispatch,true);
       return {frame,queued};
     };
+    const leaseEpoch=BigInt((await owner.query(`SELECT epoch::text FROM ocpp_connection_leases
+      WHERE charging_device_id=$1`,[unit.id])).rows[0].epoch);
+    const staleProbe=await app.get(OcppDeviceRepository).connectionTimeoutProbeStartedAt(
+      unit.id,leaseEpoch);
+    await owner.query(`UPDATE charging_devices SET vendor_configuration=jsonb_set(
+      vendor_configuration,'{ocppConnectionTimeout}',
+      jsonb_build_object('seconds',1,'verifiedAt',to_jsonb(clock_timestamp())),true)
+      WHERE id=$1`,[unit.id]);
+    const readback=Promise.withResolvers<void>();
+    const readbackListener=(data:WebSocket.RawData)=>{
+      const frame=JSON.parse(data.toString()) as [number,string,string,Record<string,unknown>];
+      if(frame[0]!==2||frame[2]!==
+          (version==='1.6J'?'GetConfiguration':'GetVariables'))return;
+      ws.send(JSON.stringify([3,frame[1],version==='1.6J'?
+        {configurationKey:[{key:'ConnectionTimeOut',readonly:false,value:'45'}]}:
+        {getVariableResult:[{component:{name:'TxCtrlr'},
+          variable:{name:'EVConnectionTimeout'},attributeStatus:'Accepted',attributeValue:'45'}]}]));
+      readback.resolve();
+    };
+    ws.on('message',readbackListener);
+    try{
+      await issue('CONFIG_WRITE',{key:'ConnectionTimeOut',value:45},
+        `timeout-write-${version.replaceAll('.','')}`,
+        version==='1.6J'?{status:'Accepted'}:{setVariableResult:[{
+          component:{name:'TxCtrlr'},variable:{name:'EVConnectionTimeout'},
+          attributeStatus:'Accepted'}]},async()=>{
+          const old=(await owner.query(`SELECT vendor_configuration->'ocppConnectionTimeout' AS proof
+            FROM charging_devices WHERE id=$1`,[unit.id])).rows[0].proof;
+          assert.equal(old,null);
+          assert.equal(await app.get(OcppDeviceRepository).recordConnectionTimeout(
+            unit.id,leaseEpoch,1,staleProbe),false);
+        });
+      await Promise.race([readback.promise,new Promise((_,reject)=>setTimeout(()=>reject(
+        new Error('Timeout readback not sent')),5_000))]);
+      for(let attempt=0;attempt<100;attempt++){
+        const value=(await owner.query(`SELECT vendor_configuration->'ocppConnectionTimeout'->>'seconds' AS seconds
+          FROM charging_devices WHERE id=$1`,[unit.id])).rows[0].seconds;
+        if(value==='45')break;
+        if(attempt===99)throw new Error('Fresh timeout readback was not persisted');
+        await new Promise(resolve=>setTimeout(resolve,25));
+      }
+    }finally{ws.off('message',readbackListener);}
+    console.log(`PASS ${version} timeout write invalidates stale proof and requires current readback`);
+    if(!gateway.isLocalChargerReady(unit.id,version)){
+      ws=await opened(connect(name,protocol,unit.password));
+      assert.equal((await exchange(ws,[2,`timeout-probe-reconnect-${version}`,
+        'Heartbeat',{}]))[0],3);
+      assert.equal(gateway.isLocalChargerReady(unit.id,version),true);
+    }
+    const configAction=version==='1.6J'?'GetConfiguration':'GetVariables';
+    // Hold the router queue with a request the simulator does not auto-answer;
+    // its built-in timeout discovery responder must not clear this slot.
+    const configPayload=version==='1.6J'?{key:['TransactionMessageAttempts']}:{getVariableData:[{
+      component:{name:'AuthCtrlr'},variable:{name:'LocalAuthorizeOffline'},attributeType:'Actual'}]};
+    const firstMessage=once(ws,'message',{signal:AbortSignal.timeout(5_000)});
+    const heldCommand=gateway.sendCommand(unit.id,version,configAction,configPayload,5_000);
+    const heldRejected=assert.rejects(heldCommand);
+    const firstRead=JSON.parse((await firstMessage)[0].toString()) as unknown[];
+    assert.equal(firstRead[2],configAction);
+    const oldSocketActions:string[]=[];
+    const observeOld=(data:WebSocket.RawData)=>{
+      const frame=JSON.parse(data.toString()) as unknown[];
+      if(frame[0]===2)oldSocketActions.push(String(frame[2]));
+    };
+    ws.on('message',observeOld);
+    const queuedProbe=(gateway as unknown as {discoverConnectionTimeout:(
+      identity:{id:string;version:'1.6J'|'2.0.1';credentialId:string},
+      socket:WebSocket,defer:boolean)=>Promise<boolean>}).discoverConnectionTimeout(
+      {id:unit.id,version,credentialId:credential.id},ws,false);
+    await new Promise(resolve=>setTimeout(resolve,25));
+    const oldSocket=ws;
+    const oldClosed=once(oldSocket,'close');
+    oldSocket.terminate();await oldClosed;
+    ws=await opened(connect(name,protocol,unit.password));
+    await heldRejected;
+    await queuedProbe;
+    oldSocket.off('message',observeOld);
+    assert.deepEqual(oldSocketActions,[]);
+    assert.equal((await exchange(ws,[2,`timeout-handover-heart-${version}`,'Heartbeat',{}]))[0],3);
+    console.log(`PASS ${version} queued timeout discovery cannot write on replaced socket`);
     const offlineKeys=['LocalAuthorizeOffline','LocalPreAuthorize','AllowOfflineTxForUnknownId'];
     const offlineVariables=['LocalAuthorizeOffline','LocalPreAuthorize','OfflineTxForUnknownIdEnabled']
       .map(name=>({component:{name:'AuthCtrlr'},variable:{name}}));
@@ -2394,6 +2560,16 @@ try {
     assert.equal(terminal.errorCode,'OPERATOR_DEVICE_REPORTED_FAILURE');
     assert.deepEqual(terminal.completedAt,failedAt);
     assert.equal(terminal.events.filter(e=>(e.data as {status?:string}).status==='Accepted').length,1);
+    const firmwareSentAt=(await owner.query<{sent_at:Date}>(
+      'SELECT sent_at FROM charger_commands WHERE id=$1',[failedId])).rows[0]!.sent_at;
+    for(let attempt=0;attempt<160;attempt++){
+      const passed=(await owner.query<{passed:boolean}>(
+        "SELECT clock_timestamp()>=$1::timestamptz+interval '3 seconds' AS passed",
+        [firmwareSentAt])).rows[0]!.passed;
+      if(passed)break;
+      if(attempt===159)throw new Error('Disposable firmware recovery clock did not advance');
+      await new Promise(resolve=>setTimeout(resolve,50));
+    }
     const observedAt=(await fixtureReceiptTime()).toISOString();
     const verification={observedAt,evidenceReference:'fixture-firmware-recovery',firmwareVersion:'safe-1.0',
       verifiedNoPendingUpdate:true};
@@ -3619,22 +3795,43 @@ try {
   }]))[0],4);
   assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
     [meterlessSession])).rows[0].status,'START_REQUESTED');
+  const optionalCommandId=randomUUID();
   await owner.query(`INSERT INTO charger_commands(id,organization_id,charging_device_id,
     charging_session_id,command_type,protocol_version,command_payload,status,
     idempotency_key,requested_at,expires_at,sent_at) VALUES($1,$2,$3,$4,'REMOTE_START',
     '2.0.1','{}','ACKNOWLEDGED',$5,now()-interval '5 seconds',
     now()+interval '1 minute',now()-interval '2 seconds')`,
-  [randomUUID(),organization,device201,meterlessSession,`optional-start-proof-${fixture}`]);
+  [optionalCommandId,organization,device201,meterlessSession,`optional-start-proof-${fixture}`]);
+  const optionalSentAt=(await owner.query<{sent_at:Date}>(
+    'SELECT sent_at FROM charger_commands WHERE id=$1',[optionalCommandId])).rows[0]!.sent_at;
+  const optionalStartAt=new Date(optionalSentAt.getTime()+500);
+  for(let attempt=0;attempt<120;attempt++){
+    const passed=(await owner.query<{passed:boolean}>(
+      "SELECT clock_timestamp()>=$1::timestamptz+interval '300 milliseconds' AS passed",
+      [optionalStartAt])).rows[0]!.passed;
+    if(passed)break;
+    if(attempt===119)throw new Error('Disposable optional-start clock did not advance');
+    await new Promise(resolve=>setTimeout(resolve,50));
+  }
   const optionalStart=await exchange(v201,[2,'optional-start-201','TransactionEvent',{
-    eventType:'Started',timestamp:new Date().toISOString(),
+    eventType:'Started',timestamp:optionalStartAt.toISOString(),
     triggerReason:'CablePluggedIn',seqNo:0,
     transactionInfo:{transactionId:'tx-optional-201'},
   }]);
   assert.equal(optionalStart[0],3);
   assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
     [meterlessSession])).rows[0].status,'CHARGING');
+  const optionalEndAt=new Date(optionalStartAt.getTime()+500);
+  for(let attempt=0;attempt<120;attempt++){
+    const passed=(await owner.query<{passed:boolean}>(
+      "SELECT clock_timestamp()>=$1::timestamptz+interval '300 milliseconds' AS passed",
+      [optionalEndAt])).rows[0]!.passed;
+    if(passed)break;
+    if(attempt===119)throw new Error('Disposable optional-end clock did not advance');
+    await new Promise(resolve=>setTimeout(resolve,50));
+  }
   const optionalEndPayload={
-    eventType:'Ended',timestamp:new Date(Date.now()+1000).toISOString(),
+    eventType:'Ended',timestamp:optionalEndAt.toISOString(),
     triggerReason:'EVDeparted',seqNo:1,
     transactionInfo:{transactionId:'tx-optional-201'},
   };

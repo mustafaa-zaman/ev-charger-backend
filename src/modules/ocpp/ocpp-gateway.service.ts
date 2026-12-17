@@ -49,7 +49,7 @@ const RECONNECT_PROGRESS_ACTIONS = new Set([
 ]);
 const RETRYABLE_PROGRESS_ACTIONS = new Set([
   ...RECONNECT_PROGRESS_ACTIONS,'SecurityEventNotification','NotifyEvent',
-  'NotifyReport','SignCertificate',
+  'NotifyReport','SignCertificate','MeterValues',
 ]);
 type AuthenticatedCharger = ChargerIdentity & {
   credentialId:string;chargePointIdentity:string;hadPriorConnection:boolean
@@ -826,7 +826,7 @@ export class OcppGatewayService implements OnModuleDestroy {
           retryableCall=code==='InternalError'&&(stop16||
             identity.version==='1.6J'&&frame.action==='StartTransaction'||
             identity.version==='2.0.1'&&frame.action==='TransactionEvent'&&
-            ['Started','Ended'].includes(String((frame.payload as {eventType?:unknown}).eventType))||
+            ['Started','Updated','Ended'].includes(String((frame.payload as {eventType?:unknown}).eventType))||
             RETRYABLE_PROGRESS_ACTIONS.has(frame.action));
           if (code === 'InternalError' && ['SecurityEventNotification', 'NotifyEvent', 'NotifyReport'].includes(frame.action)) {
             // The station may replay an unconfirmed event after storage recovers.
@@ -897,7 +897,14 @@ export class OcppGatewayService implements OnModuleDestroy {
     });
   }
 
-  private async discoverConnectionTimeout(identity:AuthenticatedCharger,
+  async refreshConnectionTimeout(deviceId:string,version:OcppVersion):Promise<boolean>{
+    const ws=this.connections.get(deviceId),epoch=this.connectionEpochs.get(deviceId);
+    const credentialId=this.connectionCredentials.get(deviceId);
+    if(!ws||epoch===undefined||!credentialId||!this.commands.readyOn(deviceId,version,ws))return false;
+    return this.discoverConnectionTimeout({id:deviceId,version,credentialId},ws,true);
+  }
+
+  private async discoverConnectionTimeout(identity:Pick<AuthenticatedCharger,'id'|'version'|'credentialId'>,
     ws:WebSocket,deferForPhysicalWork:boolean):Promise<boolean>{
     const epoch=this.connectionEpochs.get(identity.id);
     if(epoch===undefined || this.connections.get(identity.id)!==ws ||
@@ -917,13 +924,24 @@ export class OcppGatewayService implements OnModuleDestroy {
           this.connectionEpochs.get(identity.id)!==epoch ||
           this.leases.localEpoch(identity.id)!==epoch ||
           ws.readyState!==WebSocket.OPEN)return true;
+      const probeStartedAt=await this.devices.connectionTimeoutProbeStartedAt(identity.id,epoch);
       const response=await this.commands.sendCommand(identity.id,identity.version,
-        action,payload,deferForPhysicalWork?1_000:10_000);
+        action,payload,deferForPhysicalWork?1_000:10_000,undefined,
+        async()=>this.connections.get(identity.id)===ws&&
+          this.connectionEpochs.get(identity.id)===epoch&&
+          this.connectionCredentials.get(identity.id)===identity.credentialId&&
+          this.leases.localEpoch(identity.id)===epoch&&
+          await this.leases.valid(identity.id,epoch),
+        ()=>this.connections.get(identity.id)===ws&&
+          this.connectionEpochs.get(identity.id)===epoch&&
+          this.connectionCredentials.get(identity.id)===identity.credentialId&&
+          this.leases.localEpoch(identity.id)===epoch&&
+          ws.readyState===WebSocket.OPEN);
       const seconds=reportedConnectionTimeout(identity.version,response);
       if(seconds===null || this.connections.get(identity.id)!==ws ||
           this.connectionEpochs.get(identity.id)!==epoch ||
           this.leases.localEpoch(identity.id)!==epoch)return true;
-      if(await this.devices.recordConnectionTimeout(identity.id,epoch,seconds))
+      if(await this.devices.recordConnectionTimeout(identity.id,epoch,seconds,probeStartedAt))
         this.logger.log({message:'Charger connection timeout verified',
           chargerId:identity.id,protocolVersion:identity.version,seconds});
     }catch(error){

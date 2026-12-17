@@ -52,6 +52,11 @@ const safeStatus=(value:unknown)=>typeof value==='string'&&/^[A-Za-z]{1,40}$/.te
 const safeValue=(input:unknown)=>typeof input==='string'&&/^(?:\d{1,6}|(?:Energy\.Active\.Import\.Register|Power\.Active\.Import|Voltage|Current\.Import|SoC)(?:,(?:Energy\.Active\.Import\.Register|Power\.Active\.Import|Voltage|Current\.Import|SoC))*)$/.test(input)
   ?input:undefined;
 const safeBoolean=(input:unknown)=>input==='true'||input==='false'?input:undefined;
+const writesConnectionTimeout=(version:string,wire:Record<string,unknown>)=>
+  version==='1.6J'&&wire.key==='ConnectionTimeOut'||
+  version==='2.0.1'&&Array.isArray(wire.setVariableData)&&
+    (wire.setVariableData as Array<VariableTarget201>)[0]?.component.name==='TxCtrlr'&&
+    (wire.setVariableData as Array<VariableTarget201>)[0]?.variable.name==='EVConnectionTimeout';
 const fileTransferProtocols=(input:unknown)=>typeof input==='string'&&
   /^(?:FTP|FTPS|HTTP|HTTPS)(?:\s*,\s*(?:FTP|FTPS|HTTP|HTTPS))*$/.test(input)
   ?input.split(',').map(x=>x.trim()).join(','):undefined;
@@ -80,14 +85,15 @@ function publicCertificateHash(value:unknown){
 export class OcppOperatorService {
   constructor(private readonly prisma:PrismaService,private readonly admission:OcppAdmissionState){}
 
-  private async assertIdle(tx:Tx,deviceId:string,canSchedule=false) {
+  private async assertIdle(tx:Tx,deviceId:string,canSchedule=false,
+    allowConfirmedBookings=false) {
     const [blocked]=await tx.$queryRaw<Array<{busy:boolean}>>`
       SELECT (${canSchedule
         ?unsafeScheduledControlSessions(Prisma.sql`${deviceId}::uuid`)
         :Prisma.sql`EXISTS (SELECT 1 FROM charging_sessions WHERE charging_device_id=${deviceId}::uuid
           AND status IN (${Prisma.join(activeSessions)}))`})
         OR EXISTS (SELECT 1 FROM reservations WHERE charging_device_id=${deviceId}::uuid
-          AND status IN (${Prisma.join(activeBookings)}))
+          AND status IN (${Prisma.join(allowConfirmedBookings?['PENDING','ACTIVE']:activeBookings)}))
         OR EXISTS (SELECT 1 FROM charger_events WHERE charging_device_id=${deviceId}::uuid
           AND action='LateStartIncident' AND processing_status='PENDING') AS busy`;
     if(blocked?.busy!==false)throw new ApiException('OCPP_CHARGER_BUSY',
@@ -278,7 +284,7 @@ export class OcppOperatorService {
         protocol_version:true,commissioned_at:true,security_profile:true}});
       if(device?.protocol_version!=='1.6J'||!device.commissioned_at||device.security_profile!==2)
         throw new ApiException('OCPP_CHARGER_NOT_READY','Commissioned OCPP 1.6J charger required',409);
-      await this.assertIdle(tx,deviceId);
+      await this.assertIdle(tx,deviceId,false,true);
       await this.validatePort(tx,deviceId,'1.6J','PROFILE_SET',config);
       const connector=String(config.connectorId);
       await tx.$executeRaw`UPDATE charging_devices SET vendor_configuration=jsonb_set(vendor_configuration,
@@ -533,8 +539,11 @@ export class OcppOperatorService {
     let result:Result;
     let errorCode:string|undefined;
     let conclusiveCallError=false;
+    let timeoutWrite=false;
     try {
       const wire=JSON.parse(decryptToken(data.encryptedWire,row.id+':'+deviceId)) as Record<string,unknown>;
+      timeoutWrite=row.command_type==='OPERATOR_CONFIG_WRITE'&&
+        writesConnectionTimeout(row.protocol_version,wire);
       const reply=await gateway.sendCommand(deviceId,row.protocol_version as OcppVersion,data.action,wire,
         row.command_type==='OPERATOR_PROFILE_TX'||data.canSchedule?1_000:8_000,{
         commandId:row.id,dispatchDeadlineMs:row.expires_at?.getTime(),
@@ -606,6 +615,10 @@ export class OcppOperatorService {
           occurred_at:now}});
       if(scheduled)await completeScheduledControls(tx,deviceId);
     });
+    // A RebootRequired or uncertain write may not be active on this socket.
+    // Reconnect discovery will establish the new effective value.
+    if(timeoutWrite&&result.status==='Accepted')
+      void gateway.refreshConnectionTimeout(deviceId,row.protocol_version as OcppVersion);
     return true;
   }
 
@@ -663,6 +676,15 @@ export class OcppOperatorService {
           AND k.revoked_at IS NULL AND (k.valid_from IS NULL OR k.valid_from<=clock_timestamp())
           AND (k.valid_until IS NULL OR k.valid_until>clock_timestamp())`;
       if(!changed)return false;
+      if(row.command_type==='OPERATOR_CONFIG_WRITE'&&
+          writesConnectionTimeout(row.protocol_version,wire)){
+        // The write may reach the station after this marker commits. Remove
+        // old timeout proof before the socket write, including uncertain ACKs.
+        await tx.$executeRaw`UPDATE charging_devices SET vendor_configuration=jsonb_set(
+          vendor_configuration - 'ocppConnectionTimeout',
+          '{ocppConnectionTimeoutInvalidatedAt}',to_jsonb(clock_timestamp()),true)
+          WHERE id=${d}::uuid`;
+      }
       if(data.credentialId){
         const staged=await tx.chargerCredential.updateMany({where:{id:data.credentialId,
           charging_device_id:d,revoked_at:null,valid_from:{gt:new Date()}},data:{valid_from:new Date()}});

@@ -27,7 +27,22 @@ export async function countOpenOcppCommands(tx:Prisma.TransactionClient) {
           AND r.payload->>'alertId'=a.id::text
           AND r.payload->>'reason'='TRANSACTION_STARTED'
           WHERE a.aggregate_type='CHARGER_COMMAND' AND a.aggregate_id=c.id
-            AND a.event_type='OCPP_COMMAND_RECONCILIATION_REQUIRED'))`;
+            AND a.event_type='OCPP_COMMAND_RECONCILIATION_REQUIRED'))
+      AND NOT (c.status='UNKNOWN' AND c.command_type='RESERVE'
+        AND c.sent_at IS NULL AND c.acknowledged_at IS NULL AND c.completed_at IS NULL
+        AND EXISTS (SELECT 1 FROM outbox_events a JOIN outbox_events r ON
+          r.aggregate_type=a.aggregate_type AND r.aggregate_id=a.aggregate_id
+          AND r.event_type='CHARGING_RECONCILIATION_RESOLVED'
+          AND r.payload->>'alertId'=a.id::text
+          AND r.payload->>'reason'='RESERVE_COMMAND_PROVEN_NOT_SENT'
+          WHERE a.aggregate_type='CHARGER_COMMAND' AND a.aggregate_id=c.id
+            AND a.event_type='OCPP_COMMAND_RECONCILIATION_REQUIRED'))
+      AND NOT (c.status='UNKNOWN' AND c.command_type='REMOTE_START'
+        AND c.sent_at IS NULL AND c.acknowledged_at IS NULL AND c.completed_at IS NULL
+        AND EXISTS (SELECT 1 FROM outbox_events r
+          WHERE r.aggregate_type='CHARGER_COMMAND' AND r.aggregate_id=c.id
+            AND r.event_type='CHARGING_RECONCILIATION_RESOLVED'
+            AND r.payload->>'reason'='REMOTE_START_NEVER_SENT'))`;
   return {pendingCommands:Number(row?.pending??0n),unknownCommands:Number(row?.unknown??0n)};
 }
 

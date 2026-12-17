@@ -119,12 +119,22 @@ export class OcppDeviceRepository {
                 ...(active?{sessionId:active.id,requiresReconciliation:true}:{})},occurred_at:now}});
             const invoice=await tx.invoice.findFirst({where:{reservation_id:reservationId,
               status:{in:['ISSUED','PARTIALLY_PAID','PAID']}},select:{id:true}});
-            if(active||invoice||booking.status==='PENDING'||booking.status==='NO_SHOW')
-              await tx.outboxEvent.create({data:{aggregate_type:'RESERVATION',
-              aggregate_id:reservationId,event_type:'RESERVATION_RECONCILIATION_REQUIRED',
-              payload:{reservationId,reason:active?'PHYSICAL_SESSION_UNRESOLVED':
+            if(active||invoice||booking.status==='PENDING'||booking.status==='NO_SHOW'){
+              const reason=active?'PHYSICAL_SESSION_UNRESOLVED':
                 booking.status==='PENDING'?'RESERVE_COMMAND_UNRESOLVED':
-                  'CHARGER_REMOVAL_FINANCE_REVIEW'},occurred_at:now}});
+                  'CHARGER_REMOVAL_FINANCE_REVIEW';
+              const existing=await tx.outboxEvent.findFirst({where:{
+                aggregate_type:'RESERVATION',aggregate_id:reservationId,
+                event_type:'RESERVATION_RECONCILIATION_REQUIRED',
+                payload:{path:['reason'],equals:reason}},orderBy:{occurred_at:'desc'},select:{id:true}});
+              const resolved=existing&&await tx.outboxEvent.findFirst({where:{
+                aggregate_type:'RESERVATION',aggregate_id:reservationId,
+                event_type:'CHARGING_RECONCILIATION_RESOLVED',
+                payload:{path:['alertId'],equals:existing.id}},select:{id:true}});
+              if(!existing||resolved)await tx.outboxEvent.create({data:{aggregate_type:'RESERVATION',
+                aggregate_id:reservationId,event_type:'RESERVATION_RECONCILIATION_REQUIRED',
+                payload:{reservationId,reason},occurred_at:now}});
+            }
           }
           result=recorded?'REPLAY':hadActive?'PHYSICAL_SESSION_UNRESOLVED':'MATCHED';
         }
@@ -278,7 +288,17 @@ export class OcppDeviceRepository {
     });
   }
 
-  async recordConnectionTimeout(deviceId:string,epoch:bigint,seconds:number):Promise<boolean>{
+  async connectionTimeoutProbeStartedAt(deviceId:string,epoch:bigint):Promise<Date>{
+    return this.prisma.withPlatformTransaction(async tx=>{
+      await fenceOcppEvidence(tx,deviceId,epoch);
+      const [clock]=await tx.$queryRaw<Array<{startedAt:Date}>>`
+        SELECT clock_timestamp() AS "startedAt"`;
+      return clock!.startedAt;
+    });
+  }
+
+  async recordConnectionTimeout(deviceId:string,epoch:bigint,seconds:number,
+    probeStartedAt:Date):Promise<boolean>{
     return this.prisma.withPlatformTransaction(async tx=>{
       await fenceOcppEvidence(tx,deviceId,epoch);
       return await tx.$executeRaw`
@@ -287,7 +307,10 @@ export class OcppDeviceRepository {
           d.vendor_configuration,'{ocppConnectionTimeout}',
           jsonb_build_object('seconds',${seconds}::integer, 'verifiedAt',
             to_char(receipt.verified_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')),true)
-        FROM receipt WHERE d.id=${deviceId}::uuid AND d.last_connected_at<=receipt.verified_at`===1;
+        FROM receipt WHERE d.id=${deviceId}::uuid AND d.last_connected_at<=receipt.verified_at
+          AND (d.vendor_configuration->>'ocppConnectionTimeoutInvalidatedAt' IS NULL OR
+            (d.vendor_configuration->>'ocppConnectionTimeoutInvalidatedAt')::timestamptz
+              < ${probeStartedAt}::timestamptz)`===1;
     });
   }
 
@@ -359,6 +382,7 @@ export class OcppDeviceRepository {
           !device.last_heartbeat_at||
           now.getTime()-device.last_heartbeat_at.getTime()>180_000)return false;
       let profileValidUntil:Date|null=null;
+      let reservationValidUntil:Date|null=null;
       const finalize=async(eligible:boolean)=>{
         if(!eligible)return false;
         if(!options?.markDispatch)return true;
@@ -371,6 +395,8 @@ export class OcppDeviceRepository {
               AND c.acknowledged_at IS NULL AND c.completed_at IS NULL AND c.expires_at>clock_timestamp()
               AND (${profileValidUntil}::timestamptz IS NULL OR
                 ${profileValidUntil}::timestamptz>clock_timestamp())
+              AND (${reservationValidUntil}::timestamptz IS NULL OR
+                ${reservationValidUntil}::timestamptz>clock_timestamp())
               AND EXISTS (SELECT 1 FROM ocpp_connection_leases l
                 WHERE l.charging_device_id=${deviceId}::uuid AND l.epoch=${fence.epoch}
                   AND l.expires_at>clock_timestamp())
@@ -387,10 +413,13 @@ export class OcppDeviceRepository {
                     WHERE b.id=s.reservation_id AND b.status='CONFIRMED'
                       AND b.ends_at>clock_timestamp())))`===1;
         }
-        const marked=await tx.chargerCommand.updateMany({where:{id:commandId,
-          status:'SENDING',sent_at:null,expires_at:{gt:new Date()}},
-          data:{sent_at:new Date()}});
-        return marked.count===1;
+        return await tx.$executeRaw`
+          UPDATE charger_commands SET sent_at=clock_timestamp(),updated_at=clock_timestamp()
+          WHERE id=${commandId}::uuid AND status='SENDING' AND sent_at IS NULL
+            AND acknowledged_at IS NULL AND completed_at IS NULL
+            AND expires_at>clock_timestamp()
+            AND (${reservationValidUntil}::timestamptz IS NULL OR
+              ${reservationValidUntil}::timestamptz>clock_timestamp())`===1;
       };
       if(action==='RemoteStartTransaction'||action==='RequestStartTransaction'){
         if(command.command_type!=='REMOTE_START'||!command.charging_session_id)return false;
@@ -483,6 +512,7 @@ export class OcppDeviceRepository {
             connector_number:true,current_status:true,last_status_at:true,
             evse:{select:{evse_numeric_id:true,status:true}}}},
         }});
+      reservationValidUntil=reservation?.ends_at??null;
       const removed=await tx.reservationEvent.findFirst({where:{
         reservation_id:payload.reservationId,event_type:{in:[
           'CHARGER_RESERVATION_REMOVED','CHARGER_RESERVATION_EXPIRED']},

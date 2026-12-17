@@ -92,6 +92,8 @@ test('independent recovery failures leave subsequent work and heartbeat running'
     {reconcileExpired:step('commands.reconcile'),
       drainLocalPending:step('commands.dispatch')} as never,
     {reconcileRejected:step('sessions.rejected'),
+      resolveStartedCommandAlerts:async()=>{called.push('starts.resolveAlerts');
+        throw new Error('start alert fixture');},
       recoverNeverSent:step('sessions.unsent'),scan:step('sessions.scan'),
       recoverMissingMeters:step('meters.reconcile'),
       resolveCompletedStopAlerts:step('stops.resolveAlerts')} as never,
@@ -106,7 +108,8 @@ test('independent recovery failures leave subsequent work and heartbeat running'
     {recoverTimedOut:async()=>{called.push('pending.recover');
       throw new Error('fixture failure');}} as never);
   await worker.tick();
-  assert.deepEqual(called,['commands.dispatch','leases.reap','commands.reconcile','sessions.rejected',
+  assert.deepEqual(called,['commands.dispatch','leases.reap','commands.reconcile','starts.resolveAlerts',
+    'sessions.rejected',
     'sessions.unsent','pending.recover','sessions.scan',
     'meters.reconcile','gateway.reconcile','invoices.recover',
     'reservations.reconcile','stops.resolveAlerts','worker.heartbeat']);

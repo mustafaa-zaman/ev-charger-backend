@@ -153,6 +153,9 @@ export function signedMeterTransactionBinding(raw:unknown,deviceId:string,trust:
   const readings:Reading[]=[];
   let invalidRegister=false;
   let invalidEnvelope=false;
+  let identificationType:string|undefined;
+  let formatVersion:string|undefined;
+  let firstPage=true;
   for(const {envelope} of envelopes(raw)){
     const authenticated:Reading[]=[];
     let matchingTransaction=false;
@@ -161,6 +164,16 @@ export function signedMeterTransactionBinding(raw:unknown,deviceId:string,trust:
       if(connectorId!==session.connectorId || payload.IS!==true || typeof payload.ID!=='string' ||
           createHash('sha256').update(payload.ID).digest('hex')!==session.tokenHash ||
           typeof payload.PG!=='string'||!/^T(?:0|[1-9][0-9]{0,19})$/.test(payload.PG))return;
+      const type=payload.IT,version=payload.FV;
+      if(typeof type!=='string'||!new Set(['ISO14443','ISO15693','EMAID','EVCCID',
+        'EVCOID','ISO7812','CARD_TXN_NR','CENTRAL','CENTRAL_1','CENTRAL_2',
+        'LOCAL','LOCAL_1','LOCAL_2','PHONE_NUMBER','KEY_CODE']).has(type)||
+          version!==undefined&&(typeof version!=='string'||
+            !/^(?:0\.[45]|1\.\d+)$/.test(version))||
+          !firstPage&&(identificationType!==type||formatVersion!==version))return;
+      firstPage=false;
+      identificationType=type;
+      formatVersion=version as string|undefined;
       matchingTransaction=true;
       let ri:unknown,ru:unknown,quality:unknown, state:unknown,errorFlags:unknown;
       for(const [ordinal,rawReading] of (payload.RD as unknown[]).entries()){

@@ -11,6 +11,7 @@ import type { ChargingListQueryDto } from './charging.dto.js';
 import { AuthService } from '../auth/auth.service.js';
 import { ChargingTariffSnapshotService } from './charging-tariff-snapshot.service.js';
 import { connectorStartEligible } from '../ocpp/connector-start-eligibility.js';
+import { assertRemoteStartProfile16 } from '../ocpp/ocpp-operator-commands.js';
 import { OcppAdmissionState } from '../ocpp/ocpp-admission-state.js';
 import { pendingStartDeadline } from '../ocpp/pending-start-timeout.js';
 import { Prisma } from '../../generated/prisma/client.js';
@@ -129,7 +130,7 @@ export class ChargingService {
         const device=await tx.chargingDevice.findUnique({ where: { id: port.charging_device_id },
             select: { commissioned_at: true, security_profile: true,
               connection_status: true, last_heartbeat_at: true, protocol_version: true,
-              last_connected_at:true,
+              last_connected_at:true,vendor_configuration:true,
               charger_capabilities: { where: {
                 capability_key: {in:['remoteStart','remoteStop']}, is_supported: true,
                 verified_at: { not: null } }, select: { id: true } },
@@ -179,6 +180,19 @@ export class ChargingService {
           !!booked,device.last_connected_at)) continue;
 
         if (!await this.admission.activeForNewWork(tx,port.charging_device_id)) continue;
+
+        if(device.protocol_version==='1.6J'){
+          const staged=(device.vendor_configuration as {
+            ocppNextStartProfiles?:Record<string,unknown>
+          }).ocppNextStartProfiles?.[String(port.connector_number)];
+          if(staged){
+            try{assertRemoteStartProfile16(port.connector_number,staged);}
+            catch(error){
+              if(error instanceof ApiException){reasonCode='CHARGER_PROFILE_INVALID';continue;}
+              throw error;
+            }
+          }
+        }
 
         if (booked) {
           const snapshot = booked.policy_snapshot as { chargingTokenId?: string };

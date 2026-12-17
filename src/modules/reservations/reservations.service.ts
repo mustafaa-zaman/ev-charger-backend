@@ -424,7 +424,8 @@ export class ReservationsService {
         'CANCELLATION_ACCEPTED','CANCELLATION_REJECTED','CANCELLED_BEFORE_SEND',
         'NO_SHOW','EXPIRED',
       ]}},{event_type:{in:['CHARGER_RESERVATION_REMOVED',
-        'CHARGER_RESERVATION_EXPIRED']},new_status:{in:['CANCELLED','EXPIRED']}}]},
+        'CHARGER_RESERVATION_EXPIRED']},previous_status:'CONFIRMED',
+        new_status:{in:['CANCELLED','EXPIRED']}}]},
       select:{id:true,reservation_id:true,event_type:true,new_status:true,occurred_at:true},
       orderBy:[{occurred_at:'desc'},{id:'desc'}],take:bounded,
     }));
@@ -507,6 +508,69 @@ export class ReservationsService {
    * an UNKNOWN transport command; overdue unconfirmed slots simply expire.
    */
   async reconcile(limit=50):Promise<number>{
+    const neverSent=await this.prisma.withPlatformTransaction(tx=>
+      tx.chargerCommand.findMany({where:{command_type:'RESERVE',sent_at:null,
+        acknowledged_at:null,completed_at:null,OR:[
+          {status:'REJECTED',error_code:'COMMAND_PRECONDITION_CHANGED'},
+          {status:'UNKNOWN',error_code:'EXPIRED_BEFORE_SEND'},
+        ]},select:{id:true,charging_device_id:true,command_payload:true},
+        orderBy:[{requested_at:'asc'},{id:'asc'}],take:limit}));
+    let released=0;
+    for(const command of neverSent){
+      const reservationId=(command.command_payload as {reservationId?:unknown}).reservationId;
+      if(typeof reservationId!=='string'||
+          !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(reservationId))continue;
+      const changed=await this.prisma.withPlatformTransaction(async tx=>{
+        await lockDeviceLifecycle(tx,command.charging_device_id);
+        await tx.$queryRaw`SELECT id FROM reservations WHERE id=${reservationId}::uuid FOR UPDATE`;
+        await tx.$queryRaw`SELECT id FROM charger_commands WHERE id=${command.id}::uuid FOR UPDATE`;
+        const booking=await tx.reservation.findUnique({where:{id:reservationId},select:{
+          status:true,charging_device_id:true,policy_snapshot:true}});
+        const current=await tx.chargerCommand.findUnique({where:{id:command.id},select:{
+          status:true,error_code:true,sent_at:true,acknowledged_at:true,completed_at:true}});
+        if(!booking||booking.status!=='PENDING'||
+            booking.charging_device_id!==command.charging_device_id||!current||
+            current.sent_at||current.acknowledged_at||current.completed_at||
+            !(current.status==='REJECTED'&&current.error_code==='COMMAND_PRECONDITION_CHANGED'||
+              current.status==='UNKNOWN'&&current.error_code==='EXPIRED_BEFORE_SEND'))return false;
+        const snapshot=booking.policy_snapshot as {chargingTokenId?:string;ocppReservationId?:number};
+        if(!Number.isSafeInteger(snapshot.ocppReservationId))return false;
+        const other=await tx.chargerCommand.findFirst({where:{charging_device_id:command.charging_device_id,
+            command_type:'RESERVE',id:{not:command.id},command_payload:{path:['reservationId'],equals:reservationId}},
+            select:{id:true}});
+        const physical=await tx.chargerEvent.findFirst({where:{charging_device_id:command.charging_device_id,
+            action:'ReservationStatusUpdate',payload:{path:['reservationId'],equals:snapshot.ocppReservationId}},
+            select:{id:true}});
+        const session=await tx.chargingSession.findFirst({where:{reservation_id:reservationId},select:{id:true}});
+        const unresolved=await tx.reservationEvent.findFirst({where:{reservation_id:reservationId,event_type:{in:[
+            'CHARGER_ACCEPTED','CHARGER_RESERVATION_REMOVED','CHARGER_RESERVATION_EXPIRED',
+            'CHARGER_REPLY_UNRESOLVED']}},select:{id:true}});
+        if(other||physical||session||unresolved)return false;
+        const now=new Date();
+        await tx.reservation.update({where:{id:reservationId},data:{status:'EXPIRED'}});
+        if(snapshot.chargingTokenId)await tx.chargingToken.updateMany({where:{
+          id:snapshot.chargingTokenId,status:'ACTIVE'},data:{status:'REVOKED'}});
+        await tx.reservationEvent.create({data:{reservation_id:reservationId,
+          event_type:'EXPIRED',previous_status:'PENDING',new_status:'EXPIRED',
+          event_data:{reason:'RESERVE_COMMAND_PROVEN_NOT_SENT',commandId:command.id},occurred_at:now}});
+        await tx.outboxEvent.create({data:{aggregate_type:'RESERVATION',aggregate_id:reservationId,
+          event_type:'RESERVATION_EXPIRED',payload:{reservationId,commandId:command.id},occurred_at:now}});
+        await tx.$executeRaw`
+          INSERT INTO outbox_events(id,aggregate_type,aggregate_id,event_type,payload,occurred_at)
+          SELECT gen_random_uuid(),a.aggregate_type,a.aggregate_id,'CHARGING_RECONCILIATION_RESOLVED',
+            jsonb_build_object('alertId',a.id,'reservationId',${reservationId}::uuid,
+              'reason','RESERVE_COMMAND_PROVEN_NOT_SENT'),clock_timestamp()
+          FROM outbox_events a WHERE a.aggregate_type='CHARGER_COMMAND'
+            AND a.aggregate_id=${command.id}::uuid
+            AND a.event_type='OCPP_COMMAND_RECONCILIATION_REQUIRED'
+            AND NOT EXISTS (SELECT 1 FROM outbox_events r
+              WHERE r.aggregate_type=a.aggregate_type AND r.aggregate_id=a.aggregate_id
+                AND r.event_type='CHARGING_RECONCILIATION_RESOLVED'
+                AND r.payload->>'alertId'=a.id::text)`;
+        return true;
+      });
+      if(changed)released++;
+    }
     const now=new Date();
     const due=await this.prisma.withPlatformTransaction(tx=>
       tx.reservation.findMany({where:{
@@ -598,7 +662,7 @@ export class ReservationsService {
       });
       if(changed)completed++;
     }
-    return completed;
+    return released+completed;
   }
 
   async cancel(userId:string,id:string){

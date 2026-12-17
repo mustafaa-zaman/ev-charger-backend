@@ -1019,6 +1019,16 @@ try{
       WHERE invoice_id=$1`,[removedInvoice])).rows[0].n,0);
     assert.equal((await reservations.notifications(user)).some(event=>
       event.reservation_id===removedId&&event.event_type==='CHARGER_RESERVATION_REMOVED'),true);
+    await statusRepository.recordReservationStatus(identity,'later-expiry-after-removal',{
+      reservationId:ocppReservationId,reservationUpdateStatus:'Expired'});
+    assert.equal((await reservations.notifications(user)).filter(event=>
+      event.reservation_id===removedId&&event.event_type.startsWith('CHARGER_RESERVATION_')).length,1);
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM outbox_events
+      WHERE aggregate_id=$1 AND event_type='RESERVATION_RECONCILIATION_REQUIRED'`,
+    [removedId])).rows[0].n,1);
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM reservation_events
+      WHERE reservation_id=$1 AND event_type IN ('CHARGER_RESERVATION_REMOVED',
+        'CHARGER_RESERVATION_EXPIRED')`,[removedId])).rows[0].n,2);
     await reservations.reconcile();
     assert.equal((await owner.query('SELECT status FROM reservations WHERE id=$1',
       [removedId])).rows[0].status,'CANCELLED');
@@ -1091,7 +1101,7 @@ try{
       WHERE reservation_id=$1 AND event_type='CHARGER_RESERVATION_REMOVED'`,
     [racingReservation])).rows[0].n,1);
     const {encryptToken}=await import('../dist/modules/ocpp/ocpp-command-outbox.service.js');
-    const pendingReplyBooking=async(day:number)=>{
+    const pendingReplyBooking=async(day:number,versionIndex=1)=>{
       const bookingId=randomUUID(),commandId=randomUUID(),tokenId=randomUUID();
       const rawToken=randomBytes(10).toString('hex'),ocppId=720000+day;
       await owner.query(`INSERT INTO charging_tokens(id,user_id,token_uid_hash,token_type,
@@ -1104,20 +1114,21 @@ try{
         starts_at,ends_at,policy_snapshot,reservation_fee,currency)
         VALUES($1,$2,$3,$4,$5,$6,$7,$8,'PENDING',now()+($9::integer*interval '1 day'),
           now()+($9::integer*interval '1 day')+interval '20 minutes',$10::jsonb,42,'INR')`,
-      [bookingId,org,user,stations[1],devices[1],evses[1],connectors[1],
+      [bookingId,org,user,stations[versionIndex],devices[versionIndex],
+        evses[versionIndex],connectors[versionIndex],
         'late-reply-'+bookingId.slice(0,8),day,
         JSON.stringify({ocppReservationId:ocppId,chargingTokenId:tokenId})]);
       await owner.query(`INSERT INTO charger_commands(id,organization_id,charging_device_id,
         command_type,protocol_version,command_payload,status,idempotency_key,
         requested_by_user_id,requested_at,expires_at)
-        VALUES($1,$2,$3,'RESERVE','2.0.1',$4::jsonb,'PENDING',$5,$6,now(),
+        VALUES($1,$2,$3,'RESERVE',$7,$4::jsonb,'PENDING',$5,$6,now(),
           now()+interval '1 minute')`,
-      [commandId,org,devices[1],JSON.stringify({action:'ReserveNow',reservationId:bookingId,
-        ocppReservationId:ocppId,connectorNumber:1,evseNumericId:1,
+      [commandId,org,devices[versionIndex],JSON.stringify({action:'ReserveNow',reservationId:bookingId,
+        ocppReservationId:ocppId,connectorNumber:1,evseNumericId:versionIndex?1:null,
         expiresAt:new Date(Date.now()+day*86400000+20*60000).toISOString(),
         encryptedToken:encryptToken(rawToken,commandId+':'+bookingId)}),
-        'RESERVE:'+bookingId,user]);
-      return {bookingId,commandId,ocppId};
+        'RESERVE:'+bookingId,user,versionIndex?'2.0.1':'1.6J']);
+      return {bookingId,commandId,ocppId,tokenId};
     };
     for(const [day,notification] of [[5,'Removed'],[6,'Expired']] as const){
       const booking=await pendingReplyBooking(day);
@@ -1140,6 +1151,53 @@ try{
         WHERE aggregate_id=$1 AND event_type='RESERVATION_RECONCILIATION_REQUIRED'`,
       [booking.bookingId])).rows[0].n,1);
     }
+    for(const versionIndex of [0,1]){
+      const booking=await pendingReplyBooking(20+versionIndex,versionIndex);
+      const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+      const delayed=new OcppCommandOutbox(prisma,{
+        ...gateway,sendCommand:async()=>{entered.resolve();await release.promise;
+          return {status:'Accepted'};},
+      } as never,{} as never);
+      const dispatch=delayed.dispatch(booking.commandId);
+      await entered.promise;
+      await owner.query(`UPDATE reservations SET starts_at=clock_timestamp()-interval '10 seconds',
+        ends_at=clock_timestamp()+interval '800 milliseconds'
+        WHERE id=$1`,[booking.bookingId]);
+      await new Promise(resolve=>setTimeout(resolve,950));
+      release.resolve();
+      await dispatch;
+      assert.equal((await owner.query('SELECT status FROM reservations WHERE id=$1',
+        [booking.bookingId])).rows[0].status,'PENDING');
+      assert.equal((await owner.query(`SELECT count(*)::int AS n FROM invoices
+        WHERE reservation_id=$1`,[booking.bookingId])).rows[0].n,0);
+      assert.equal((await owner.query(`SELECT count(*)::int AS n FROM reservation_events
+        WHERE reservation_id=$1 AND event_type='CHARGER_REPLY_UNRESOLVED'`,
+      [booking.bookingId])).rows[0].n,1);
+      assert.equal(await reservations.reconcile(),0);
+      for(const state of ['REJECTED','UNKNOWN'] as const){
+        const unsent=await pendingReplyBooking(30+versionIndex*2+
+          (state==='UNKNOWN'?1:0),versionIndex);
+        await owner.query(`UPDATE charger_commands SET status=$2,error_code=$3
+          WHERE id=$1`,[unsent.commandId,state,state==='UNKNOWN'?
+            'EXPIRED_BEFORE_SEND':'COMMAND_PRECONDITION_CHANGED']);
+        if(state==='UNKNOWN')await owner.query(`INSERT INTO outbox_events(
+          id,aggregate_type,aggregate_id,event_type,payload,occurred_at)
+          VALUES($1,'CHARGER_COMMAND',$2,'OCPP_COMMAND_RECONCILIATION_REQUIRED',
+            $3::jsonb,now())`,[randomUUID(),unsent.commandId,
+            JSON.stringify({commandId:unsent.commandId,reason:'EXPIRED_BEFORE_SEND'})]);
+        assert.equal(await reservations.reconcile(),1);
+        assert.equal(await reservations.reconcile(),0);
+        assert.equal((await owner.query('SELECT status FROM reservations WHERE id=$1',
+          [unsent.bookingId])).rows[0].status,'EXPIRED');
+        assert.equal((await owner.query('SELECT status FROM charging_tokens WHERE id=$1',
+          [unsent.tokenId])).rows[0].status,'REVOKED');
+        assert.equal((await owner.query(`SELECT count(*)::int AS n FROM reservation_events
+          WHERE reservation_id=$1 AND event_type='EXPIRED'`,[unsent.bookingId])).rows[0].n,1);
+        assert.equal((await owner.query(`SELECT count(*)::int AS n FROM invoices
+          WHERE reservation_id=$1`,[unsent.bookingId])).rows[0].n,0);
+      }
+    }
+    console.log('PASS both versions reject first post-window acceptance and release only proven-unsent bookings');
     const capabilityBooking=await pendingReplyBooking(7);
     const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
     const delayed=new OcppCommandOutbox(prisma,{

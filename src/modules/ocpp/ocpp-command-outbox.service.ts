@@ -640,7 +640,7 @@ export class OcppCommandOutbox {
       await tx.chargerCommand.update({where:{id:commandId},data:{
         status:'SENDING',sent_at:row.command_type==='RESERVE'?null:new Date(),
       }});
-      return true;
+      return reservation.ends_at;
     });
     if(!claimed)return false;
     let gatewayInvoked=false;
@@ -660,13 +660,16 @@ export class OcppCommandOutbox {
         wire={reservationId:payload.ocppReservationId};
       }
       const remaining=row.expires_at?.getTime()??0;
+      const reserveDeadline=row.command_type==='RESERVE'?
+        Math.min(remaining,claimed.getTime()):remaining;
       const dispatchTimeout=row.command_type==='RESERVE'?
-        Math.min(15_000,remaining-Date.now()):15_000;
+        Math.min(15_000,reserveDeadline-Date.now()):15_000;
       if(dispatchTimeout<50)throw new OcppCommandNotSentError(
         'Reservation command expired before socket dispatch');
       gatewayInvoked=true;
       const result=await this.gateway.sendCommand(row.charging_device_id,version,
-        payload.action,wire,dispatchTimeout,{commandId});
+        payload.action,wire,dispatchTimeout,{commandId,
+          ...(row.command_type==='RESERVE'?{dispatchDeadlineMs:reserveDeadline}:{})});
       responseReceived?.();
       const accepted=result.status==='Accepted';
       await this.prisma.withPlatformTransaction(async tx=>{
@@ -675,7 +678,7 @@ export class OcppCommandOutbox {
         const reservation=await tx.reservation.findUnique({
           where:{id:payload.reservationId},
           select:{id:true,user_id:true,organization_id:true,status:true,
-            reservation_fee:true,currency:true,policy_snapshot:true},
+            station_id:true,ends_at:true,reservation_fee:true,currency:true,policy_snapshot:true},
         });
         const updated=await tx.chargerCommand.updateMany({
           where:{id:commandId,status:'SENDING'},data:{
@@ -694,20 +697,39 @@ export class OcppCommandOutbox {
           capability_key:{in:['remoteStart','remoteStop','reserveNow','cancelReservation']},
           is_supported:true,verified_at:{not:null},
         }}):4;
+        const [{replyAt}]=await tx.$queryRaw<Array<{replyAt:Date}>>`
+          SELECT clock_timestamp() AS "replyAt"`;
+        const tokenId=(reservation.policy_snapshot as {chargingTokenId?:unknown}).chargingTokenId;
+        const token=booking&&accepted&&typeof tokenId==='string'?
+          await tx.chargingToken.findUnique({where:{id:tokenId},select:{
+            user_id:true,issuer_organization_id:true,status:true,valid_from:true,valid_until:true}}):null;
+        const station=booking&&accepted?await tx.station.findUnique({
+          where:{id:reservation.station_id},select:{status:true,
+            organization:{select:{status:true}}}}):null;
+        const customerEligible=!booking||!accepted||!!token&&
+          token.user_id===reservation.user_id&&
+          token.issuer_organization_id===reservation.organization_id&&
+          token.status==='ACTIVE'&&(!token.valid_from||token.valid_from<=replyAt)&&
+          (!token.valid_until||token.valid_until>replyAt)&&
+          station?.status==='ACTIVE'&&station.organization.status==='ACTIVE';
+        const withinWindow=reservation.ends_at>replyAt;
         const mayTransition=booking ? reservation.status==='PENDING' &&
-          !stationChange && (!accepted || capabilities===4) :
+          !stationChange && (!accepted || capabilities===4&&withinWindow&&customerEligible) :
           ['CONFIRMED','NO_SHOW'].includes(reservation.status) && !stationChange;
         if(!mayTransition){
-          if(booking && accepted && reservation.status==='PENDING' &&
-              !stationChange && capabilities!==4)
+          if(booking && accepted && reservation.status==='PENDING' && !stationChange)
             await tx.reservationEvent.create({data:{reservation_id:reservation.id,
               event_type:'CHARGER_REPLY_UNRESOLVED',previous_status:'PENDING',
-              new_status:'PENDING',event_data:{commandId,reason:'CAPABILITY_CHANGED'},
+              new_status:'PENDING',event_data:{commandId,reason:!withinWindow?
+                'WINDOW_ENDED_BEFORE_ACCEPTANCE':capabilities!==4?'CAPABILITY_CHANGED':
+                'CUSTOMER_ELIGIBILITY_CHANGED'},
               occurred_at:new Date()}});
           if(!stationChange)await tx.outboxEvent.create({data:{aggregate_type:'RESERVATION',
             aggregate_id:reservation.id,event_type:'RESERVATION_RECONCILIATION_REQUIRED',
             payload:{reservationId:reservation.id,commandId,
-              reason:capabilities!==4?'CAPABILITY_CHANGED':'TERMINAL_BOOKING_PRECEDES_REPLY'},
+              reason:!withinWindow?'WINDOW_ENDED_BEFORE_ACCEPTANCE':
+                capabilities!==4?'CAPABILITY_CHANGED':!customerEligible?
+                  'CUSTOMER_ELIGIBILITY_CHANGED':'TERMINAL_BOOKING_PRECEDES_REPLY'},
             occurred_at:new Date()}});
           return;
         }
