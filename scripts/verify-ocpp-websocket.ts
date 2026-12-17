@@ -1379,7 +1379,7 @@ try {
     const stopped=await app.get(OcppCustomerStopService).requestStop(customer,
       started.sessionId,`fresh-stop-${version.replaceAll('.','')}`);
     const outboundStop=once(dynamic,'message');
-    const dispatchStop=app.get(OcppCommandOutbox).drainLocalPending(1).then(count=>assert.equal(count,1));
+    const dispatchStop=app.get(OcppCommandOutbox).dispatch(stopped.commandId);
     const stopCall=JSON.parse((await outboundStop)[0].toString()) as [number,string,string,unknown];
     assert.equal(stopCall[2],version==='1.6J'?'RemoteStopTransaction':'RequestStopTransaction');
     dynamic.send(JSON.stringify([3,stopCall[1],{status:'Accepted'}]));
@@ -1554,6 +1554,27 @@ try {
       [started.sessionId])).rows[0].status,'COMPLETED');
     if(version==='2.0.1')await app.get(AdminActionsService).organizationStatus(adminId,organization,'ACTIVE');
     if(version==='1.6J'){
+      const operator=app.get(OcppOperatorService);
+      const diagnosticHold=(await owner.query<{id:string}>(`INSERT INTO charger_commands
+        (id,organization_id,charging_device_id,command_type,protocol_version,command_payload,
+          status,idempotency_key,requested_by_user_id,requested_at,sent_at,acknowledged_at,expires_at)
+        VALUES (gen_random_uuid(),$1,$2,'OPERATOR_DIAGNOSTICS','1.6J','{}'::jsonb,
+          'ACKNOWLEDGED',$3,$4,now(),now(),now(),now()+interval '1 minute') RETURNING id`,
+        [organization,registered.id,`fixture-idle-diagnostic-${fixture}`,adminId])).rows[0]!.id;
+      try {
+        const probe=await operator.enqueue(adminId,registered.id,'TRIGGER',
+          `idle-status-diagnostic-${fixture}`,{message:'StatusNotification',port:2});
+        const outbound=once(dynamic,'message');
+        const dispatched=app.get(OcppCommandOutbox).drainLocalPending(1);
+        const frame=JSON.parse((await outbound)[0].toString()) as unknown[];
+        assert.deepEqual(frame.slice(2),['TriggerMessage',
+          {requestedMessage:'StatusNotification',connectorId:2}]);
+        dynamic.send(JSON.stringify([3,frame[1],{status:'Accepted'}]));
+        assert.equal(await dispatched,1);
+        assert.equal((await operator.status(adminId,registered.id,probe.operationId)).status,'ACKNOWLEDGED');
+      } finally {
+        await owner.query("UPDATE charger_commands SET completed_at=now() WHERE id=$1",[diagnosticHold]);
+      }
       const beforeLate=(await owner.query(`SELECT count(*)::int AS n FROM meter_values
         WHERE charging_session_id=$1`,[started.sessionId])).rows[0].n;
       assert.equal((await exchange(dynamic,[2,'fresh-poststop-meter-16','MeterValues',{

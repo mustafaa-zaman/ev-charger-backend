@@ -159,13 +159,13 @@ export class OcppOperatorService {
         SELECT s.id,s.started_at FROM charging_sessions s WHERE s.charging_device_id=${deviceId}::uuid
           AND ${canObserveStop16(Prisma.sql`s.charging_device_id`,Prisma.sql`s.id::text`,Prisma.sql`${recoveryPort}`)}`:[];
       if(kind!=='PROFILE_TX'&&!recovery)await this.assertIdle(tx,deviceId,canSchedule||observeTransaction);
-      const stopStatusProbe=!!recovery&&kind==='TRIGGER'&&
+      const statusProbe=kind==='TRIGGER'&&
         (trigger?.message==='StatusNotification'||trigger?.message==='MeterValues');
       const [earlier]=await tx.$queryRaw<Array<{busy:boolean}>>`
         SELECT EXISTS (SELECT 1 FROM charger_commands c
           WHERE c.charging_device_id=${deviceId}::uuid AND left(c.command_type,9)='OPERATOR_'
             AND c.id IS DISTINCT FROM ${diagnosticProbe?.operationId??null}::uuid
-            AND NOT (${stopStatusProbe} AND c.command_type='OPERATOR_DIAGNOSTICS'
+            AND NOT (${statusProbe} AND c.command_type='OPERATOR_DIAGNOSTICS'
               AND c.status='ACKNOWLEDGED' AND c.sent_at IS NOT NULL AND c.completed_at IS NULL)
             AND (c.status IN ('PENDING','SENDING') OR (${operatorRecoveryHold})
               OR (c.command_type IN ('OPERATOR_LOG','OPERATOR_DIAGNOSTICS')
