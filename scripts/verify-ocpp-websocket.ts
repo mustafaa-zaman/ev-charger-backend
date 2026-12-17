@@ -1698,7 +1698,17 @@ try {
       assert.equal((await exchange(dynamic,[2,'timeout-new-available-16',
         'StatusNotification',status(2,'Available',new Date().toISOString())]))[0],3);
       assert.equal(await app.get(OcppPendingStartService).recoverTimedOut(),0);
-      await new Promise(resolve=>setTimeout(resolve,2_100));
+      // Use the database receipt clock that the recovery predicate reads.
+      // The local Docker clock can lag the test process after a time step.
+      for(let attempt=0;attempt<160;attempt++){
+        const ready=(await owner.query<{ready:boolean}>(`
+          SELECT clock_timestamp()>=max(created_at)+interval '2 seconds' AS ready
+          FROM connector_status_history WHERE connector_id=$1 AND status='PREPARING'
+            AND source IN ('OCPP','OCPP_STALE')`,[secondConnector.id])).rows[0]?.ready;
+        if(ready)break;
+        if(attempt===159)throw new Error('Disposable Preparing receipt clock did not advance');
+        await new Promise(resolve=>setTimeout(resolve,50));
+      }
       assert.equal((await exchange(dynamic,[2,'timeout-new-late-available-16',
         'StatusNotification',status(2,'Available',new Date().toISOString())]))[0],3);
     }
