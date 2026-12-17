@@ -10,6 +10,7 @@ import type { TLSSocket } from 'node:tls';
 import { Injectable, Logger, OnModuleDestroy } from '@nestjs/common';
 import WebSocket, { WebSocketServer, type RawData } from 'ws';
 import { env } from '../../config/env.js';
+import { UNMANAGED_201_NOTIFICATIONS } from './ocpp-unmanaged-notifications.js';
 import { OcppCallIdError, OcppFrameError, OcppPayloadError, OcppSchemaValidator,
   OcppUnsupportedActionError, parseOcppFrame, type OcppVersion } from './schema-validator.js';
 import { OcppDeviceRepository, type InventoryReportPart } from './ocpp-device.repository.js';
@@ -627,6 +628,13 @@ export class OcppGatewayService implements OnModuleDestroy {
             await this.devices.recordReservationStatus(identity,frame.messageId,
               frame.payload as {reservationId:number;reservationUpdateStatus:'Expired'|'Removed'});
             response=JSON.stringify([3,frame.messageId,{}]);
+          } else if (protocolReady && identity.version === '2.0.1' &&
+              Object.hasOwn(UNMANAGED_201_NOTIFICATIONS, frame.action)) {
+            const payload = UNMANAGED_201_NOTIFICATIONS[frame.action]!;
+            this.schemas.validate(identity.version, frame.action, 'Response', payload);
+            await this.devices.recordUnmanagedNotification(identity, frame.messageId,
+              frame.action, frame.payload);
+            response = JSON.stringify([3, frame.messageId, payload]);
           } else if (frame.action === 'SecurityEventNotification' || frame.action === 'DataTransfer') {
             if (!booted && !canResume) {
               response = JSON.stringify([4, frame.messageId, 'ProtocolError', 'BootNotification required', {}]);

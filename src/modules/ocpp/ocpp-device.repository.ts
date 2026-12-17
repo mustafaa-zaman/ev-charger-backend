@@ -797,6 +797,30 @@ export class OcppDeviceRepository {
     });
   }
 
+  /** Audit an authenticated notification the CSMS does not act on. Only a
+   * canonical digest and a numeric request id are kept: bodies can carry vehicle
+   * identifiers, certificates or free text. */
+  async recordUnmanagedNotification(identity: ChargerIdentity, messageId: string,
+    action: string, payload: unknown): Promise<void> {
+    const fingerprint = canonicalOcppFingerprint(payload);
+    const requestId = (payload as { requestId?: unknown })?.requestId;
+    const event = this.event(identity, action, diagnosticId(messageId)!, {
+      fingerprint,
+      ...(Number.isSafeInteger(requestId) ? { requestId } : {}),
+    });
+    await this.prisma.withPlatformTransaction(async tx => {
+      await fenceOcppEvidence(tx, identity.id, identity.connectionEpoch);
+      await tx.$queryRaw`SELECT 1 FROM (SELECT pg_advisory_xact_lock(hashtextextended(
+        ${`${identity.id}:notification:${action}:${event.message_id}`}, 0))) AS locked`;
+      const prior = await tx.chargerEvent.findFirst({ where: {
+        organization_id: identity.organizationId, charging_device_id: identity.id,
+        protocol_version: identity.version, direction: 'IN', action,
+        message_id: event.message_id,
+      }, select: { id: true } });
+      if (!prior) await tx.chargerEvent.create({ data: event });
+    });
+  }
+
   /** Protected transaction audit. No raw charger idTag/idToken is stored. */
   async recordTransaction(identity: ChargerIdentity, action:string,
     messageId:string, raw:unknown, fromPending=false,
