@@ -3,7 +3,8 @@ import { performance } from 'node:perf_hooks';
 import { OcppCommandNotSentError, OcppCommandPreconditionError, OcppCommandRouter,
   type OcppCommandTrace } from './ocpp-command-router.js';
 import { diagnosticAction, diagnosticCode, diagnosticId, diagnosticPort,
-  diagnosticDatabaseCodes, diagnosticStopBoundary, diagnosticUntrustedIdentity } from './ocpp-diagnostics.js';
+  diagnosticDatabaseCodes, diagnosticStopBoundary, diagnosticUntrustedIdentity,
+  traceOcppSocket } from './ocpp-diagnostics.js';
 import type { Server as HttpServer, IncomingMessage } from 'node:http';
 import type { Duplex } from 'node:stream';
 import type { TLSSocket } from 'node:tls';
@@ -344,6 +345,7 @@ export class OcppGatewayService implements OnModuleDestroy {
     let outstandingPing:{nonce:Buffer;sentAt:number}|undefined;
     let lastActivityPersistedAt = -Infinity;
     const charger={chargerId:identity.id,chargePointIdentity:identity.chargePointIdentity};
+    traceOcppSocket(ws,entry=>this.logger.log({message:'OCPP socket event',...charger,...entry}));
     const noteTransportActivity=()=>{
       lastTransportActivityAt=Date.now();
       outstandingPing=undefined;

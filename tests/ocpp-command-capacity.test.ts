@@ -14,7 +14,7 @@ import { DatabaseAdmission, DatabaseCapacityError, withDatabaseWorkload } from
   '../src/database/database-admission.js';
 import { HealthController } from '../src/modules/health/health.controller.js';
 import { diagnosticAction, diagnosticCode, diagnosticId, diagnosticPort,
-  diagnosticUntrustedIdentity } from
+  diagnosticUntrustedIdentity,traceOcppSocket } from
   '../src/modules/ocpp/ocpp-diagnostics.js';
 
 test('station-level trigger scope: 1.6J connectorId 0 is valid, 2.0.1 rejects it',()=>{
@@ -855,4 +855,35 @@ test('a probe waits for a slow charger but yields to any queued command',async t
   assert.ok(Date.now()-released<1_000);
   reply(5,{status:'Accepted'});
   assert.deepEqual(await secondStop,{status:'Accepted'});
+});
+
+test('every socket event and frame is logged, with credentials left out',()=>{
+  class Socket extends EventEmitter{readonly sent:string[]=[];send(frame:string){this.sent.push(frame);}}
+  const socket=new Socket(),entries:Array<Record<string,unknown>>=[];
+  traceOcppSocket(socket as never,entry=>entries.push(entry));
+  const receive=(frame:unknown)=>socket.emit('message',Buffer.from(JSON.stringify(frame)));
+  receive([2,'1','StopTransaction',{transactionId:4,meterStop:458,idTag:'PRIVATE-TAG',reason:'Remote'}]);
+  socket.send(JSON.stringify([3,'1',{idTagInfo:{status:'Accepted',parentIdTag:'PRIVATE-PARENT'}}]));
+  socket.send(JSON.stringify([2,'2','ChangeConfiguration',{key:'AuthorizationKey',value:'PRIVATE-KEY'}]));
+  socket.send(JSON.stringify([2,'3','SetVariables',{setVariableData:[{attributeValue:'PRIVATE-PASS',
+    component:{name:'SecurityCtrlr'},variable:{name:'BasicAuthPassword'}}]}]));
+  socket.send(JSON.stringify([2,'4','SetNetworkProfile',{connectionData:{
+    apn:{apnPassword:'PRIVATE-APN',simPin:1234},vpn:{key:'PRIVATE-VPN'}}}]));
+  receive([2,'5','DataTransfer',{vendorId:'VendorX',data:'free text'}]);
+  socket.emit('message',Buffer.from('PRIVATE-garbage'));
+  for(const [name,value] of [['ping'],['pong'],['close',1006],['error',new Error('PRIVATE')],
+    ['unexpected-event']] as const){
+    if(name==='error')socket.once('error',()=>{});
+    socket.emit(name,value);
+  }
+  const logged=JSON.stringify(entries);
+  assert.equal(logged.includes('PRIVATE'),false,logged);
+  assert.equal(logged.includes('1234'),false);
+  assert.match(logged,/"meterStop":458/);
+  assert.match(logged,/"vendorId":"VendorX","data":"free text"/);
+  assert.deepEqual(entries.filter(e=>e.event!=='newListener').map(e=>e.event),
+    ['message','send','send','send','send','message','message','ping','pong','close','error',
+      'unexpected-event']);
+  assert.equal(entries.find(e=>e.event==='close')!.closeCode,1006);
+  assert.equal(socket.sent.length,4);
 });
