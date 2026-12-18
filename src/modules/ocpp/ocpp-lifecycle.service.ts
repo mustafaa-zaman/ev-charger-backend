@@ -400,8 +400,11 @@ export class OcppLifecycleService {
       idTagInfo:{status:stoppingTokenAccepted?'Accepted' as const:'Invalid' as const},
     };
     const startedAt=session.started_at;
-    if(!startedAt||endedAt<startedAt)
+    if(!startedAt||endedAt<startedAt){
+      // Acknowledged but never settled: flag it before the charger is answered.
+      await this.transactions.flagStopBeforeStart(identity,session.id);
       throw new UnmatchedChargingEvidenceError('End predates start','STOP_BEFORE_START');
+    }
     const requestFingerprint=canonicalOcppFingerprint(payload);
     const termination={
       eventKey:`${identity.id}:StopTransaction:${messageId}`,

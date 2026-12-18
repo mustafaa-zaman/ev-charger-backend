@@ -1702,6 +1702,24 @@ try {
       {value:'7',measurand:'Power.Active.Import',unit:'kW'},
     ]}],
   };
+  // A Stop dated before its start is acknowledged, flagged once and never settled.
+  const earlyStop16={transactionId:transaction16,meterStop:1450,reason:'Local',
+    timestamp:new Date(Date.parse(beginAt16)-60_000).toISOString()};
+  const untouched16=()=>owner.query(`SELECT s.status,s.stopped_at,s.energy_kwh,s.end_meter_wh,
+    (SELECT count(*)::int FROM meter_values m WHERE m.charging_session_id=s.id) AS meters,
+    (SELECT count(*)::int FROM charging_session_events e WHERE e.charging_session_id=s.id) AS events
+    FROM charging_sessions s WHERE s.id=$1`,[session16]).then(result=>result.rows[0]);
+  const beforeEarly16=await untouched16();
+  assert.equal(beforeEarly16.status,'CHARGING');
+  for(const id of ['stop-early-16','stop-early-16','stop-early-resent-16'])
+    assert.deepEqual(await exchange(resumed16,[2,id,'StopTransaction',earlyStop16]),[3,id,{}]);
+  assert.deepEqual(await untouched16(),beforeEarly16);
+  const earlyAlerts16=()=>owner.query(`SELECT count(*)::int AS raised,count(r.id)::int AS resolved
+    FROM outbox_events a LEFT JOIN outbox_events r ON r.aggregate_id=a.aggregate_id
+      AND r.event_type='CHARGING_RECONCILIATION_RESOLVED' AND r.payload->>'alertId'=a.id::text
+    WHERE a.aggregate_id=$1 AND a.event_type='CHARGING_RECONCILIATION_REQUIRED'
+      AND a.payload->>'reason'='STOP_BEFORE_START'`,[session16]).then(result=>result.rows[0]);
+  assert.deepEqual(await earlyAlerts16(),{raised:1,resolved:0});
   const interrupted16 = once(resumed16,'close');
   resumed16.terminate();
   await interrupted16;
@@ -1715,6 +1733,8 @@ try {
     [session16])).rows[0];
   assert.equal(ended16.status,'COMPLETED');
   assert.equal(Number(ended16.energy),1.25);
+  assert.deepEqual(await earlyAlerts16(),{raised:1,resolved:1});
+  console.log('PASS 1.6J Stop before start raises one alert and leaves billing evidence untouched');
   assert.equal((await owner.query(`SELECT count(*)::int AS count FROM meter_values
     WHERE charging_session_id=$1`,[session16])).rows[0].count,3);
   assert.equal((await exchange(resumed16,[2,'stop-repeated-16','StopTransaction',

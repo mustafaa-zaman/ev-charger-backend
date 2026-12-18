@@ -57,6 +57,31 @@ export class OcppTransactionRepository {
     });
   }
 
+  /** A Stop dated before its start cannot close or price the session. Raise the
+   * session's reconciliation alert, once, without touching the session itself. */
+  async flagStopBeforeStart(identity:ChargerIdentity,sessionId:string):Promise<void>{
+    await this.prisma.withPlatformTransaction(async tx=>{
+      await lockDeviceLifecycle(tx,identity.id);
+      await fenceOcppEvidence(tx,identity.id,identity.connectionEpoch);
+      await tx.$queryRaw`SELECT id FROM charging_sessions WHERE id=${sessionId}::uuid FOR UPDATE`;
+      await tx.$executeRaw`
+        INSERT INTO outbox_events(id,aggregate_type,aggregate_id,event_type,payload,occurred_at)
+        SELECT gen_random_uuid(),'CHARGING_SESSION',s.id,'CHARGING_RECONCILIATION_REQUIRED',
+          jsonb_build_object('sessionId',s.id,'status',s.status,'reason','STOP_BEFORE_START'),
+          clock_timestamp()
+        FROM charging_sessions s
+        WHERE s.id=${sessionId}::uuid AND s.status IN ('CHARGING','STOP_REQUESTED')
+          AND NOT EXISTS (SELECT 1 FROM outbox_events a
+            WHERE a.aggregate_type='CHARGING_SESSION' AND a.aggregate_id=s.id
+              AND a.event_type='CHARGING_RECONCILIATION_REQUIRED'
+              AND (a.payload->>'reason'='STOP_BEFORE_START' OR NOT EXISTS (
+                SELECT 1 FROM outbox_events r
+                WHERE r.aggregate_type=a.aggregate_type AND r.aggregate_id=a.aggregate_id
+                  AND r.event_type='CHARGING_RECONCILIATION_RESOLVED'
+                  AND r.payload->>'alertId'=a.id::text)))`;
+    });
+  }
+
   /** Persist authenticated but unowned 2.0.1 evidence until Started establishes
    * the pre-authorized session. A wrong port on an existing transaction is not staged. */
   async stageUnmatched201(identity:ChargerIdentity,messageId:string,raw:unknown,
