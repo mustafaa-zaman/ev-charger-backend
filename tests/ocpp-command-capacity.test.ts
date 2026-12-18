@@ -365,12 +365,12 @@ test('expired credentials reject new commands as proven unsent before router dis
 test('gateway classifies a router preflight rejection as unsent',async()=>{
   const devices={connectionAuthorized:async()=>true,
     commandTargetHardwareReady:async()=>true};
-  const leases={localEpoch:()=>1n,valid:async()=>true};
   const gateway=new OcppGatewayService(devices as never,undefined as never,
-    undefined as never,leases as never,undefined as never,undefined as never);
-  bindReadyFixture(gateway,fakeSocket(),'valid-credential');
+    undefined as never,undefined as never,undefined as never,undefined as never);
+  const internals=gateway as unknown as {connectionCredentials:Map<string,string>};
+  internals.connectionCredentials.set('charger','valid-credential');
   await assert.rejects(gateway.sendCommand('charger','1.6J',
-    'UnknownAction',{},15_000),OcppCommandNotSentError);
+    'RemoteStartTransaction',{idTag:'test'},15_000),OcppCommandNotSentError);
 });
 
 test('queued physical work dispatches after occupancy clears only while admission remains valid',async()=>{
