@@ -364,8 +364,10 @@ export class ChargingService {
   }
   async live(userId: string, id: string, accessToken: string,
     signal: AbortSignal): Promise<Observable<MessageEvent>> {
-    // The ownership guard handles the HTTP admission. Re-read current evidence
-    // after verifying access for the first emission and every subsequent poll.
+    // A failure here rejects before Nest sends the SSE headers, so the client gets
+    // a normal HTTP error. The same snapshot is then the first emission.
+    let initial:Awaited<ReturnType<ChargingService['liveSnapshot']>>|null=
+      await withDatabaseWorkload('sse',()=>this.liveSnapshot(userId,id));
     return new Observable<MessageEvent>((subscriber) => {
       if (signal.aborted) { subscriber.complete(); return; }
       let active = true;
@@ -375,11 +377,12 @@ export class ChargingService {
         if (!active || busy) return;
         busy = true;
         try {
-          const snapshot=await withDatabaseWorkload('sse',async()=>{
+          const snapshot=initial??await withDatabaseWorkload('sse',async()=>{
             const auth=await this.auth.verifyAccess(accessToken);
             if(auth.userId!==userId)return null;
             return this.liveSnapshot(userId,id);
           });
+          initial=null;
           if(!snapshot){subscriber.complete();return;}
           if (!active) return;
           const encoded = JSON.stringify(snapshot);

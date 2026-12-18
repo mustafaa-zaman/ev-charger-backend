@@ -1823,7 +1823,8 @@ try {
     end:Boundary16,billed:[startWh:number,endWh:number]|undefined]>=[
     ['stop-rounded-up',1451,undefined,['1450.7','Wh'],[200,1451]],
     ['stop-rounded-down',1450,undefined,['1450.7','Wh'],[200,1450.7]],
-    ['conflicting-lower-end',1451,undefined,['900','Wh'],undefined],
+    ['stop-coarse-kwh',1452,undefined,['1.45','kWh'],[200,1452]],
+    ['stop-lower-end',1451,undefined,['900','Wh'],[200,1451]],
     ['conflicting-higher-end',1451,undefined,['1460','Wh'],undefined],
     ['conflicting-begin',1451,['150','Wh'],['1451','Wh'],undefined],
   ];

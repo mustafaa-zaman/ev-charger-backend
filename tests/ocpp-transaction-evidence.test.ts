@@ -197,9 +197,9 @@ test('1.6 whole-Wh registers match a fractional sample in either rounding direct
   assert.equal(boundary('Started','200.4','200'),'200.4');
   assert.equal(boundary('Ended','1450.7','1450'),'1450.7');
   assert.equal(boundary('Ended','1451','1451'),'1451');
-  // Rounded up: the integer meterStop stays the billing register.
-  assert.equal(boundary('Ended','1450.7','1451'),undefined);
-  for(const [type,wh,whole] of [['Ended','1449.7','1451'],['Ended','1450','1451'],
-    ['Ended','900','1451'],['Ended','1452.2','1451'],['Started','150','200']] as const)
+  // At or below meterStop: the integer meterStop stays the billing register.
+  for(const [wh,whole] of [['1450.7','1451'],['1450','1452'],['900','1451']] as const)
+    assert.equal(boundary('Ended',wh,whole),undefined,`${wh} / ${whole}`);
+  for(const [type,wh,whole] of [['Ended','1452.2','1451'],['Started','150','200']] as const)
     assert.throws(()=>boundary(type,wh,whole),InvalidMeterEvidenceError,`${wh} / ${whole}`);
 });

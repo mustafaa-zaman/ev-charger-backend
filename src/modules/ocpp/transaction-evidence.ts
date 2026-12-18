@@ -79,9 +79,9 @@ export function preciseBoundary16(samples:PhysicalMeterSample[],eventType:'Start
   const precise=explicitTransactionBoundary(samples,eventType,eventAt);
   if(!precise)return undefined;
   if(precise.meterWh.floor().eq(wholeWh))return precise;
-  // meterStop is an integer, so a fractional closing register may also arrive
-  // rounded up. The required integer register is then billed, as without a sample.
-  if(eventType==='Ended'&&precise.meterWh.ceil().eq(wholeWh))return undefined;
+  // meterStop is the required Wh register at the end of the transaction. A closing
+  // sample below it is kept as evidence, and the integer register is billed.
+  if(eventType==='Ended'&&precise.meterWh.lt(wholeWh))return undefined;
   throw new InvalidMeterEvidenceError('Embedded boundary conflicts with OCPP 1.6 whole Wh');
 }
 
