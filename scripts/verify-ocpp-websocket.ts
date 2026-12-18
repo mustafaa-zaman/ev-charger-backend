@@ -2068,11 +2068,23 @@ try {
   await owner.query('UPDATE charging_sessions SET reservation_id=$1 WHERE id=$2',
     [reservation201,session201]);
   const timestamp201 = new Date().toISOString();
-  assertRefusedStart(await exchange(v201,[2,'wrong-remote-id-201','TransactionEvent',{
+  const refusedStart201={
     eventType:'Started',timestamp:timestamp201,triggerReason:'RemoteStart',seqNo:0,
     transactionInfo:{transactionId:'tx-wrong-201',remoteStartId:78},evse:{id:2,connectorId:1},
     idToken:{idToken:authorizedToken,type:'Central'},
-  }]));
+  };
+  assertRefusedStart(await exchange(v201,[2,'wrong-remote-id-201','TransactionEvent',refusedStart201]));
+  // E01.FR.12: a resent refused start gets the same schema-valid status, while the
+  // internal reason stays in the single stored audit row and is never sent.
+  const refusedAudit201=()=>owner.query(`SELECT message_id,processing_status,payload FROM charger_events
+    WHERE charging_device_id=$1 AND action='TransactionEvent'
+      AND payload->'frame'->'transactionInfo'->>'transactionId'='tx-wrong-201'`,[device201]);
+  const refusedBefore201=(await refusedAudit201()).rows;
+  assert.equal(refusedBefore201.length,1);
+  assert.equal(refusedBefore201[0].processing_status,'REJECTED');
+  assert.equal(typeof refusedBefore201[0].payload.response.diagnosticReason,'string');
+  assertRefusedStart(await exchange(v201,[2,'wrong-remote-id-replay-201','TransactionEvent',refusedStart201]));
+  assert.deepEqual((await refusedAudit201()).rows,refusedBefore201);
   const invalidStart201={
     eventType:'Started',timestamp:timestamp201,triggerReason:'RemoteStart',seqNo:0,
     transactionInfo:{transactionId:'tx-invalid-token-201',remoteStartId:77},
