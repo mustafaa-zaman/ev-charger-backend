@@ -816,7 +816,10 @@ test('upgrade diagnostics identify auth and subprotocol failures without logging
   assert.equal(JSON.stringify(events).includes('private'),false);
 });
 
-test('a probe waits for a slow charger but yields to any queued command',async()=>{
+test('a probe waits for a slow charger but yields to any queued command',async t=>{
+  // The router's timers are unref'd; without a socket the test must keep the process alive itself.
+  const alive=setInterval(()=>{},1_000);
+  t.after(()=>clearInterval(alive));
   class Socket extends EventEmitter{
     readyState:number=WebSocket.OPEN;readonly sent:string[]=[];
     send(frame:string){this.sent.push(frame);}
