@@ -1768,7 +1768,8 @@ try {
     [randomUUID(),timedStart.sessionId,new Date()]);
     const leaseEpoch=BigInt((await owner.query(`SELECT epoch::text FROM ocpp_connection_leases
       WHERE charging_device_id=$1`,[registered.id])).rows[0].epoch);
-    const delayedStatusAt=new Date();
+    // A charger clock slightly behind: stamps fall before ACK plus timeout.
+    const delayedStatusAt=new Date(timedAcknowledgedAt.getTime()+500);
     await app.get(OcppDeviceRepository).recordStatus({id:registered.id,organizationId:organization,
       version,protocol:version==='1.6J'?'ocpp1.6':'ocpp2.0.1',connectionEpoch:leaseEpoch},
     `timeout-queued-available-${version}`,status(2,'Available',delayedStatusAt.toISOString()),{
@@ -1794,7 +1795,8 @@ try {
         'StatusNotification',status(2,'Preparing',driftedAt)]))[0],3);
     }
     assert.equal((await exchange(dynamic,[2,`timeout-available-${version}`,
-      'StatusNotification',status(2,'Available',new Date().toISOString())]))[0],3);
+      'StatusNotification',status(2,'Available',version==='1.6J'?new Date().toISOString():
+        new Date(timedAcknowledgedAt.getTime()+1_000).toISOString())]))[0],3);
     if(version==='1.6J'){
       assert.equal(await app.get(OcppPendingStartService).recoverTimedOut(),0,
         'a drifted Preparing clock cannot bypass the server receipt timeout');

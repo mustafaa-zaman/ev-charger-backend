@@ -67,8 +67,13 @@ export const currentAvailableAfterStartTimeout = Prisma.sql`
         ((cmd.command_payload->>'connectionTimeoutSeconds')::integer * interval '1 second')
       AND available.created_at >= COALESCE(preparing.created_at,cmd.acknowledged_at) +
         ((cmd.command_payload->>'connectionTimeoutSeconds')::integer * interval '1 second')
-      AND available.recorded_at >= COALESCE(preparing.recorded_at,cmd.acknowledged_at) +
-        ((cmd.command_payload->>'connectionTimeoutSeconds')::integer * interval '1 second'))`;
+      -- Without Preparing: the charger started its timer when the command
+      -- arrived, before our ACK. Allow 10 s of clock lag, never pre-send.
+      AND available.recorded_at >= COALESCE(preparing.recorded_at +
+        ((cmd.command_payload->>'connectionTimeoutSeconds')::integer * interval '1 second'),
+        GREATEST(date_trunc('second',cmd.sent_at), cmd.sent_at +
+          (((cmd.command_payload->>'connectionTimeoutSeconds')::integer - 10) *
+            interval '1 second'))))`;
 
 export const currentUnavailableConnectorReceipt = Prisma.sql`
   (SELECT receipt.created_at FROM (${latestConnectorStatusReceipt}) receipt
