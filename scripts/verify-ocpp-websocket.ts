@@ -10,6 +10,7 @@ import WebSocket from 'ws';
 import { Test } from '@nestjs/testing';
 import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
 import { makeStationCertificates } from './ocpp-certificate-fixture.js';
+import { verifyReusedMessageIds } from './ocpp-message-id-reuse.js';
 import { hashChargerPassword, verifyChargerPassword } from '../src/modules/ocpp/charger-password.js';
 
 if (!/^ev_charger_ocpp_verify(?:_[a-z0-9]+)?$/.test(process.env.DB_VERIFY_DATABASE ?? '')) {
@@ -5045,6 +5046,7 @@ try {
   const oversizedClosed = once(oversized,'close');
   oversized.send('x'.repeat(65 * 1024));
   assert.equal((await oversizedClosed)[0],1009);
+  await verifyReusedMessageIds(owner,url,fixtureSecret,await hashChargerPassword(fixtureSecret));
   await app.close();
   appClosed = true;
   const disconnected = await owner.query(`SELECT connection_status FROM charging_devices WHERE id IN ($1,$2)`,

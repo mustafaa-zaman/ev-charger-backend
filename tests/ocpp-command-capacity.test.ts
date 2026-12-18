@@ -815,3 +815,41 @@ test('upgrade diagnostics identify auth and subprotocol failures without logging
   assert.equal(JSON.stringify(events).includes('SECRET_MUST_NOT_APPEAR'),false);
   assert.equal(JSON.stringify(events).includes('private'),false);
 });
+
+test('a probe waits for a slow charger but yields to any queued command',async()=>{
+  class Socket extends EventEmitter{
+    readyState:number=WebSocket.OPEN;readonly sent:string[]=[];
+    send(frame:string){this.sent.push(frame);}
+    close(){}
+  }
+  const router=new OcppCommandRouter(new OcppSchemaValidator());
+  const socket=new Socket();
+  router.connected('device','1.6J',socket as unknown as WebSocket);
+  router.bootAccepted('device',socket as unknown as WebSocket);
+  const probe=()=>router.sendCommand('device','1.6J','GetConfiguration',{key:['ConnectionTimeOut']},
+    2_000,undefined,undefined,undefined,100);
+  const stop=()=>router.sendCommand('device','1.6J','RemoteStopTransaction',{transactionId:1},2_000);
+  const reply=(index:number,payload:Record<string,unknown>)=>router.receiveResponse('device',
+    socket as unknown as WebSocket,{type:'CALLRESULT',
+      messageId:(JSON.parse(socket.sent[index]!) as string[])[1]!,payload});
+  const wait=(ms:number)=>new Promise(resolve=>setTimeout(resolve,ms));
+  // Alone, the probe keeps waiting well past the yield bound and accepts the late answer.
+  const alone=probe();await wait(250);
+  assert.equal(reply(0,{configurationKey:[]}),true);
+  assert.deepEqual(await alone,{configurationKey:[]});
+  // A Stop queued behind it is held for at most the yield bound, not the response wait.
+  const blocked=assert.rejects(probe(),/timed out/);await wait(10);
+  const queuedAt=Date.now(),stopped=stop();
+  await blocked;await wait(10);
+  assert.equal(socket.sent.length,3);
+  assert.ok(Date.now()-queuedAt<1_000);
+  reply(2,{status:'Accepted'});
+  assert.deepEqual(await stopped,{status:'Accepted'});
+  // A command already waiting when the probe is written also shortens the wait.
+  const firstStop=stop(),waiting=assert.rejects(probe(),/timed out/),secondStop=stop();
+  await wait(10);const released=Date.now();reply(3,{status:'Accepted'});
+  await firstStop;await waiting;await wait(10);
+  assert.ok(Date.now()-released<1_000);
+  reply(5,{status:'Accepted'});
+  assert.deepEqual(await secondStop,{status:'Accepted'});
+});

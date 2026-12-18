@@ -339,3 +339,20 @@ start now receives `Invalid`, and may stop or de-energise the transaction accord
 A refused stop that matches an active session is kept as a `REJECTED` charger event and in the log.
 It raises no new reconciliation alert, as before. A 1.6J `MeterValues` that carries a refused
 transaction ID is still rejected.
+
+## Reused message IDs and the connection-timeout probe (STOSHI-TEST, 2026-12-18)
+
+The pilot charger restarts its message IDs after every reboot. The OCPP-J 1.6 errata (2025-04, §3.1)
+and OCPP 2.0.1 Part 4 require IDs to be unique across a station's connections, so this is charger
+non-conformance, but new evidence was being rejected as a replay.
+
+| Area | Behaviour now |
+| --- | --- |
+| Same ID, different content (`StartTransaction`, `StopTransaction`, `MeterValues`, `TransactionEvent`) | Evidence is stored under a key derived from the content. The reply carries the charger's ID. |
+| Same ID, same content | Resolves to the same key: the original answer, one session, one end, one invoice accrual. |
+| Same ID, another reading for an instant already recorded for that transaction | Refused as before; nothing is stored against the session. |
+| `StartTransaction` resent with only a new timestamp while its session runs | `InternalError` as before; no second session. |
+| `ConnectionTimeOut` / `EVConnectionTimeout` probe | Waits up to 10 s while no command is queued. Once one is queued it gives up 1 s (resumed connection) or 5 s (after boot) after it was sent. |
+
+Unchanged: other message types still identify a replay by message ID; no schema, API or environment
+change. Retest the queued transaction 4 stop on the physical charger before release.

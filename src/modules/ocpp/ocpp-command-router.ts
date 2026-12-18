@@ -51,6 +51,8 @@ interface PendingCommand {
   timeout: ReturnType<typeof setTimeout>;
   resolve(value: Record<string, unknown>): void;
   reject(reason: Error): void;
+  /** Shortens the response wait to `yieldAfterMs` once another command is queued behind. */
+  yield?(): void;
 }
 
 interface QueuedCommand {
@@ -64,6 +66,7 @@ interface QueuedCommand {
   reject(reason: Error): void;
   beforeSend?: () => Promise<boolean>;
   canWrite?: () => boolean;
+  yieldAfterMs?: number;
 }
 
 interface ConnectionState {
@@ -133,7 +136,7 @@ export class OcppCommandRouter {
   sendCommand(deviceId: string, version: OcppVersion, action: string,
     payload: Record<string, unknown>, timeoutMs = DEFAULT_TIMEOUT_MS,
     trace?:OcppCommandTrace,beforeSend?:()=>Promise<boolean>,
-    canWrite?:()=>boolean): Promise<Record<string, unknown>> {
+    canWrite?:()=>boolean,yieldAfterMs?:number): Promise<Record<string, unknown>> {
     const state = this.states.get(deviceId);
     if (!state || !state.booted || state.version !== version || state.socket.readyState !== WebSocket.OPEN) {
       throw new OcppCommandUnavailableError('Charger is not ready for commands');
@@ -162,7 +165,9 @@ export class OcppCommandRouter {
         reject(new OcppCommandNotSentError('Charger command expired in queue before sending'));
       },timeoutMs);
       timeout.unref();
-      state.queue.push({id:messageId,action,frame,timeoutMs,timeout,resolve,reject,trace,beforeSend,canWrite});
+      state.queue.push({id:messageId,action,frame,timeoutMs,timeout,resolve,reject,trace,beforeSend,canWrite,
+        yieldAfterMs});
+      for(const pending of state.pending.values())pending.yield?.();
       void this.pump(state);
     });
   }
@@ -211,7 +216,7 @@ export class OcppCommandRouter {
       void this.pump(state);
       return;
     }
-    const timeout=setTimeout(()=>{
+    const expire=()=>{
       if(!state.pending.delete(job.id))return;
       this.rememberExpired(state,job.id);
       this.logger.warn({message:'OCPP command response timed out',chargerId:state.deviceId,
@@ -219,11 +224,24 @@ export class OcppCommandRouter {
         ocppMessageId:diagnosticId(job.id),action:job.action,errorCode:'RESPONSE_TIMEOUT'});
       job.reject(new OcppCommandTimeoutError('Charger command timed out; physical outcome is unknown'));
       void this.pump(state);
-    },job.timeoutMs);
-    timeout.unref();
-    state.pending.set(job.id,{action:job.action,timeout,resolve:job.resolve,reject:job.reject,
-      trace:job.trace});
+    };
     const dispatchAt=Date.now();
+    const timeout=setTimeout(expire,job.timeoutMs);
+    timeout.unref();
+    const pending:PendingCommand={action:job.action,timeout,resolve:job.resolve,reject:job.reject,
+      trace:job.trace};
+    if(job.yieldAfterMs!==undefined){
+      const yieldAfterMs=job.yieldAfterMs;
+      pending.yield=()=>{
+        pending.yield=undefined;
+        clearTimeout(pending.timeout);
+        pending.timeout=setTimeout(expire,
+          Math.max(0,Math.min(yieldAfterMs,job.timeoutMs)-(Date.now()-dispatchAt)));
+        pending.timeout.unref();
+      };
+    }
+    state.pending.set(job.id,pending);
+    if(state.queue.length)pending.yield?.();
     this.logger.log({message:'OCPP command dispatching',chargerId:state.deviceId,
       commandId:job.trace?.commandId,sessionId:job.trace?.sessionId,
       ocppMessageId:diagnosticId(job.id),action:job.action,

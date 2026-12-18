@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { CUSTOMER_INFO_MAX_REPORT_EVENTS, customerReportSeqInRange } from './ocpp-customer-information.js';
 import { Injectable } from '@nestjs/common';
 import { performance } from 'node:perf_hooks';
@@ -59,6 +60,19 @@ const SECURITY_EVENT_TYPES = new Set([
   'InvalidTLSVersion', 'InvalidTLSCipherSuite', 'MaintenanceLoginAccepted',
   'MaintenanceLoginFailed', 'DiscardedRenewedClientCertificate',
 ]);
+
+type SampledFrame={transactionId?:number;transactionInfo?:{transactionId?:string};
+  meterValue?:Array<{timestamp:string;sampledValue?:unknown}>};
+
+/** Two readings of one transaction for the same instant that do not agree. */
+function conflictingSamples(stored:unknown,incoming:unknown):boolean{
+  const a=stored as SampledFrame|undefined,b=incoming as SampledFrame|undefined;
+  const transaction=(frame?:SampledFrame)=>frame?.transactionId??frame?.transactionInfo?.transactionId;
+  if(transaction(a)===undefined||transaction(a)!==transaction(b))return false;
+  return !!a!.meterValue?.some(old=>b!.meterValue?.some(next=>
+    Date.parse(old.timestamp)===Date.parse(next.timestamp)&&
+    canonicalOcppFingerprint(old.sampledValue)!==canonicalOcppFingerprint(next.sampledValue)));
+}
 
 @Injectable()
 export class OcppDeviceRepository {
@@ -922,6 +936,49 @@ export class OcppDeviceRepository {
         ...(status==='REJECTED'?{error:'INVALID_OR_UNAUTHORIZED_TRANSACTION_EVIDENCE'}:
           status==='PENDING'?{error:'QUARANTINED_TERMINAL_EVIDENCE'}:{}),
       }});
+    });
+  }
+
+  /** The key under which a transaction frame's evidence is stored. The wire reply keeps the
+   * charger's message ID. OCPP-J errata 2025-04 §3.1 forbids reusing an ID after a reconnect,
+   * but a charger that does so must not have new evidence mistaken for a replay: different
+   * content gets a key derived from it, and identical content keeps resolving to the same key.
+   * Where reuse cannot be told apart from conflicting evidence, the wire ID is kept, so the
+   * existing replay checks refuse it. */
+  async evidenceMessageId(identity:ChargerIdentity,action:string,messageId:string,raw:unknown):Promise<string>{
+    const audit=sanitizedOcppAudit(raw,identity.id) as
+      {fingerprint:string;canonicalFingerprint:string;frame?:unknown};
+    const derived=`${messageId}~${audit.canonicalFingerprint.slice(-32)}`;
+    return this.prisma.withPlatformTransaction(async tx=>{
+      // Earlier frames with this wire ID are stored under it or under a key derived from it.
+      const sameWireId=(key:string|null|undefined)=>key===messageId||!!key?.startsWith(`${messageId}~`);
+      const rows=(await tx.chargerEvent.findMany({where:{organization_id:identity.organizationId,
+        charging_device_id:identity.id,action,direction:'IN',
+        OR:[{message_id:messageId},{message_id:{startsWith:`${messageId}~`}}]},
+        select:{message_id:true,payload:true}})).filter(row=>sameWireId(row.message_id));
+      if(rows.some(row=>row.message_id===derived))return derived;
+      const stored=rows.map(row=>row.payload as
+        {fingerprint?:string;canonicalFingerprint?:string;frame?:unknown});
+      if(!stored.length||stored.some(old=>old.canonicalFingerprint===audit.canonicalFingerprint||
+          old.fingerprint===audit.fingerprint))return messageId;
+      if(stored.some(old=>conflictingSamples(old.frame,audit.frame)))return messageId;
+      if(action!=='StartTransaction')return derived;
+      // A start resent with only a new timestamp, while its session is still running, is not
+      // a new transaction: keep its original key so the replay check refuses it as before.
+      const start=raw as {connectorId:number;idTag:string;meterStart:number};
+      const running=await tx.chargingSessionEvent.findMany({where:{
+        organization_id:identity.organizationId,event_type:'TRANSACTION_STARTED',
+        charging_session:{charging_device_id:identity.id,status:{in:['CHARGING','STOP_REQUESTED']},
+          connector:{connector_number:start.connectorId},
+          charging_token:{token_uid_hash:createHash('sha256').update(start.idTag).digest('hex')}},
+      },select:{event_data:true}});
+      const prefix=`${identity.id}:StartTransaction:`;
+      for(const event of running){
+        const data=event.event_data as {eventKey?:string;meterWh?:string};
+        const key=data.eventKey?.startsWith(prefix)?data.eventKey.slice(prefix.length):undefined;
+        if(sameWireId(key)&&data.meterWh===String(start.meterStart))return key!;
+      }
+      return derived;
     });
   }
 
