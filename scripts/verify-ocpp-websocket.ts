@@ -3860,8 +3860,8 @@ try {
           [cid,grpDevice.organization_id,grpDevice.station_id,unit.id,id]);
           return {id,cid};};
         // A wallet-validated online session: its APP token plus the owner's RFID card.
-        const openSession=async(evseNo:number,start:boolean)=>{
-          const user=await mkUser(),port=await portOf(evseNo);
+        const openSession=async(evseNo:number,start:boolean,sameUser?:string)=>{
+          const user=sameUser??await mkUser(),port=await portOf(evseNo);
           const app=`grpA${evseNo}-${fx}`,card=`grpB${evseNo}-${fx}`,txn=`grp-tx${evseNo}-${fx}`;
           const tokenId=await tokenRow(user,app,'APP');
           await tokenRow(user,card,'RFID');
@@ -3879,14 +3879,21 @@ try {
         // Group-ID (C09): same tenant and account.
         const g1=await openSession(91,false);
         const group={idToken:accountGroupId(grpDevice.organization_id,g1.user),type:'Central'};
-        assert.deepEqual(await authorizeInfo(g1.card),{status:'Accepted',groupIdToken:group});
+        assert.deepEqual(await authorizeInfo(g1.card),{status:'Invalid'});
+        assert.deepEqual(await authorizeInfo(g1.app),{status:'Accepted',groupIdToken:group});
         // The group token never starts: Started with the card is refused and the session stays unstarted.
         assert.notEqual((await txEvent(startBody(g1.txn,91,g1.card))).idTokenInfo?.status,'Accepted');
         assert.equal(await status(g1.session),'START_REQUESTED');
         assert.deepEqual((await txEvent(startBody(g1.txn,91,g1.app))).idTokenInfo,{status:'Accepted',groupIdToken:group});
         assert.equal(await status(g1.session),'CHARGING');
+        // A replayed or second Started with the card is never accepted, even once charging.
+        assert.notEqual((await txEvent(startBody(g1.txn,91,g1.card))).idTokenInfo?.status,'Accepted');
+        assert.deepEqual(await authorizeInfo(g1.card),{status:'Accepted',groupIdToken:group});
+        // Many more tokens on the account must not push the card or session token out of the lookup.
+        for(let i=0;i<25;i++)await tokenRow(g1.user,`grpMany${i}-${fx}`,'APP');
+        assert.deepEqual(await authorizeInfo(g1.app),{status:'Accepted',groupIdToken:group});
         assert.deepEqual((await txEvent(stopBody(g1.txn,91,g1.card))).idTokenInfo,{status:'Accepted',groupIdToken:group});
-        console.log('PASS 2.0.1 TC_C_39_CSMS same-account RFID group is returned and authorizes only the stop');
+        console.log('PASS 2.0.1 TC_C_39_CSMS (steps 4, 7, 9) same-account RFID group is stop-only, never before a session has started');
         // Negative group cases.
         const stranger=await mkUser(),strangerCard=`grpX-${fx}`;
         await tokenRow(stranger,strangerCard,'RFID');
@@ -3933,6 +3940,24 @@ try {
         // TC_C_49: after a verified master authorization the session's own token also receives the group.
         assert.deepEqual((await txEvent(claim(g2.txn,92,g2.app))).idTokenInfo,{status:'Accepted',groupIdToken:master});
         assert.equal(await status(g2.session),'COMPLETED');
+        // The earlier authorization dies with the token it was granted to.
+        const g4=await openSession(94,true);
+        await owner.query(`UPDATE charger_capabilities SET configuration=$2 WHERE charging_device_id=$1 AND capability_key='masterPass'`,
+          [unit.id,JSON.stringify({groupIdToken:`MASTER-${fx}`,tokens:[{hash:sha(`other-${fx}`),validUntil:new Date(Date.now()+3_600_000).toISOString()}]})]);
+        assert.notEqual((await txEvent(claim(g4.txn,94,g4.app))).idTokenInfo?.groupIdToken?.idToken,master.idToken);
+        await owner.query(`UPDATE charger_capabilities SET configuration=$2 WHERE charging_device_id=$1 AND capability_key='masterPass'`,
+          [unit.id,JSON.stringify({groupIdToken:`MASTER-${fx}`,tokens:[{hash:sha(masterToken),validUntil:new Date(Date.now()+3_600_000).toISOString()}]})]);
+        // A reconnect ends the master authorization; the new socket has to authorize again.
+        assert.equal((await authorizeInfo(masterToken)).status,'Accepted');
+        const dropped=once(ws,'close');ws.terminate();await dropped;
+        ws=await opened(connect(name,protocol,newPassword));
+        assert.equal((await exchange(ws,[2,`grp-reconnect-${fx}`,'Heartbeat',{}]))[0],3);
+        const g5=await openSession(95,true);
+        assert.notEqual((await txEvent(claim(g5.txn,95,g5.app))).idTokenInfo?.groupIdToken?.idToken,master.idToken);
+        // Two stoppable sessions of one account on this charger do not lock out its card.
+        const g6=await openSession(96,true);
+        await openSession(97,true,g6.user);
+        assert.equal((await authorizeInfo(g6.card)).status,'Accepted');
         // Charger isolation: without this charger's configuration the same token is unknown.
         await owner.query("DELETE FROM charger_capabilities WHERE charging_device_id=$1 AND capability_key='masterPass'",[unit.id]);
         assert.deepEqual(await authorizeInfo(masterToken),{status:'Invalid'});
@@ -4357,9 +4382,13 @@ try {
     [device201])).rows[0].count,3);
 
 
+  // The fixture customer now holds organization-issued RFID cards (SendLocalList cases above),
+  // so every Accepted answer for that account must carry exactly its C09 group.
+  const {accountGroupId:customerGroupId}=await import('../dist/modules/ocpp/ocpp-group-id.js');
+  const customerAccepted={status:'Accepted',groupIdToken:{idToken:customerGroupId(organization,customer),type:'Central'}};
   assert.deepEqual((await exchange(v201,[2,'authorize-good-201','Authorize',{
     idToken:{idToken:authorizedToken,type:'Central'},
-  }]))[2],{idTokenInfo:{status:'Accepted'}});
+  }]))[2],{idTokenInfo:customerAccepted});
   const cacheToken=`unknown-cache-${fixture}`;
   const cachedAuthorization={
     eventType:'Updated',timestamp:new Date().toISOString(),triggerReason:'Authorized',seqNo:0,
@@ -4393,7 +4422,7 @@ try {
   for(const index of [1,5]){
     assert.deepEqual((await exchange(v201,[2,`authorize-evse-${index+3}-201`,'Authorize',{
       idToken:{idToken:extra201Tokens[index]!,type:'Central'},
-    }]))[2],{idTokenInfo:{status:'Accepted'}});
+    }]))[2],{idTokenInfo:customerAccepted});
   }
   await owner.query("UPDATE charging_sessions SET status='FAILED' WHERE id=ANY($1::uuid[])",
     [extra201Sessions.slice(3)]);
@@ -4569,7 +4598,7 @@ try {
     meterValue:[{timestamp:timestamp201,sampledValue:[{value:100,context:'Transaction.Begin'}]}],
   }]);
   assert.equal(started201[0],3);
-  assert.deepEqual(started201[2],{idTokenInfo:{status:'Accepted'}});
+  assert.deepEqual(started201[2],{idTokenInfo:customerAccepted});
   assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
     [session201])).rows[0].status,'CHARGING');
   assert.equal((await owner.query('SELECT status FROM reservations WHERE id=$1',
@@ -4588,7 +4617,7 @@ try {
       evse:{id:2,connectorId:1},idToken:{idToken:authorizedToken,type:'Central'},
       meterValue:[{timestamp:timestamp201,
         sampledValue:[{value:100,context:'Transaction.Begin'}]}],
-    }]))[2],{idTokenInfo:{status:'Accepted'}});
+    }]))[2],{idTokenInfo:customerAccepted});
   assert.equal((await owner.query(`SELECT last_seq_no FROM ocpp201_transaction_sequences
     WHERE charging_device_id=$1 AND transaction_id='tx-authorized-201'`,
   [device201])).rows[0].last_seq_no,0);
@@ -4616,9 +4645,9 @@ try {
     ...update201,evse:{id:1,connectorId:1},
   }]))[2],'PropertyConstraintViolation');
   assert.deepEqual((await exchange(v201,[2,'updated-missing-port','TransactionEvent',
-    update201]))[2],{idTokenInfo:{status:'Accepted'}});
+    update201]))[2],{idTokenInfo:customerAccepted});
   assert.deepEqual((await exchange(v201,[2,'updated-replayed','TransactionEvent',
-    update201]))[2],{idTokenInfo:{status:'Accepted'}});
+    update201]))[2],{idTokenInfo:customerAccepted});
   assert.equal((await exchange(v201,[2,'updated-reordered','TransactionEvent',
     Object.fromEntries(Object.entries(update201).reverse())]))[0],3);
   assert.equal((await exchange(v201,[2,'updated-conflicting-sequence','TransactionEvent',

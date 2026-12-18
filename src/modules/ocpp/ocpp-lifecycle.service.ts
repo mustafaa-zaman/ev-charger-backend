@@ -249,35 +249,48 @@ export class OcppLifecycleService {
     return 'Invalid';
   }
 
-  /** Master Pass tokens are charger-specific data in the existing capability row. */
+  /** Master Pass tokens are charger-specific data in the existing capability row. They are
+   * honoured only on a connection whose credential is currently fully authorized. */
   private async masterPass(identity: ChargerIdentity): Promise<MasterPassConfig | null> {
     const row = await this.prisma.withPlatformTransaction(tx => tx.chargerCapability.findFirst({
       where: { charging_device_id: identity.id, capability_key: 'masterPass', is_supported: true,
         verified_at: { not: null } }, select: { configuration: true } }));
-    return row ? parseMasterPass(row.configuration) : null;
+    const config = row ? parseMasterPass(row.configuration) : null;
+    if (!config || !identity.credentialId || identity.connectionEpoch === undefined ||
+        !await this.devices?.connectionAuthorized(identity.id, identity.credentialId)) return null;
+    return config;
   }
 
   /** An account has a group only when it holds a standing RFID card next to another active
    * token of the same tenant. App session tokens alone never form a group, so ordinary
-   * online sessions keep their original wire responses. */
+   * online sessions keep their original wire responses. Every lookup is an exact existence
+   * check, so the answer does not depend on how many tokens the account holds. */
   private async accountGroup(identity: ChargerIdentity, userId: string, ownHash: string,
       at: Date): Promise<IdTokenInfo['groupIdToken']> {
-    const tokens = await this.prisma.withPlatformTransaction(tx => tx.chargingToken.findMany({ where: {
+    const eligible = {
       user_id: userId, status: 'ACTIVE', token_type: { in: ['APP', 'RFID', 'OTHER'] },
       OR: [{ issuer_organization_id: null }, { issuer_organization_id: identity.organizationId }],
       AND: [{ OR: [{ valid_from: null }, { valid_from: { lte: at } }] },
         { OR: [{ valid_until: null }, { valid_until: { gt: at } }] }],
-    }, select: { token_uid_hash: true, token_type: true }, take: 20 }));
-    return tokens.length >= 2 && tokens.some(t => t.token_uid_hash === ownHash) &&
-      tokens.some(t => t.token_type === 'RFID')
-      ? { idToken: accountGroupId(identity.organizationId, userId), type: 'Central' } : undefined;
+    } satisfies Prisma.ChargingTokenWhereInput;
+    return this.prisma.withPlatformTransaction(async tx => {
+      // Card first: an account without one (ordinary app charging) costs a single query.
+      const card = await tx.chargingToken.findFirst({
+        where: { ...eligible, token_type: 'RFID' }, select: { id: true } });
+      if (!card) return undefined;
+      const own = await tx.chargingToken.findFirst({
+        where: { ...eligible, token_uid_hash: ownHash }, select: { token_type: true } });
+      if (!own || own.token_type === 'RFID' && !await tx.chargingToken.findFirst({
+        where: { ...eligible, token_uid_hash: { not: ownHash } }, select: { id: true } })) return undefined;
+      return { idToken: accountGroupId(identity.organizationId, userId), type: 'Central' as const };
+    });
   }
 
   /** A different valid token of the session owner may only stop. It never starts, and
    * the session's own wallet-validated authorization must still be current. */
   private async accountStopAllowed(identity: ChargerIdentity, session: SessionMatch,
       tokenHash: string, at: Date): Promise<boolean> {
-    if (!session.charging_token || !['START_REQUESTED', 'CHARGING', 'STOP_REQUESTED'].includes(session.status) ||
+    if (!session.charging_token || !['CHARGING', 'STOP_REQUESTED'].includes(session.status) ||
         session.organization_id !== identity.organizationId ||
         !this.authorizedDigest(session, session.charging_token.token_uid_hash, 'APP', at)) return false;
     const token = await this.prisma.withPlatformTransaction(tx => tx.chargingToken.findUnique({
@@ -286,37 +299,45 @@ export class OcppLifecycleService {
     return !!token && token.user_id === session.user_id && token.status === 'ACTIVE' &&
       token.token_type === 'RFID' &&
       (token.issuer_organization_id === null || token.issuer_organization_id === identity.organizationId) &&
-      (!token.valid_from || token.valid_from <= at) && (!token.valid_until || token.valid_until > at) &&
-      (session.status !== 'START_REQUESTED' || await this.startAdmissionAllowed(identity, session));
+      (!token.valid_from || token.valid_from <= at) && (!token.valid_until || token.valid_until > at);
   }
 
-  private readonly masterAuthorized = new Map<string, { epoch: bigint | undefined; until: number }>();
-  private masterWindowActive(identity: ChargerIdentity): boolean {
+  /** The last master token authorized per charger, bound to that connection and credential. */
+  private readonly masterAuthorized = new Map<string, { epoch: bigint; credentialId: string;
+    hash: string; groupIdToken: string; until: number }>();
+
+  /** The earlier master Authorize still counts only while the same connection, credential,
+   * group and token are all current. */
+  private masterWindowActive(identity: ChargerIdentity, config: MasterPassConfig): boolean {
     const entry = this.masterAuthorized.get(identity.id);
-    return !!entry && entry.epoch === identity.connectionEpoch && entry.until > Date.now();
+    return !!entry && entry.epoch === identity.connectionEpoch && entry.credentialId === identity.credentialId &&
+      entry.until > Date.now() && entry.groupIdToken === config.groupIdToken &&
+      masterPassTokenValid(config, entry.hash, new Date());
   }
 
   /** OCPP 2.0.1 Authorize (C01, C09, C16): online authorization only. */
   async authorizeInfo201(identity: ChargerIdentity, token: TokenIdentity): Promise<IdTokenInfo> {
     if (!token.value || !TOKEN_TYPES.includes(token.type)) return { status: 'Invalid' };
     const at = new Date(), hash = createHash('sha256').update(token.value).digest('hex');
-    const master = await this.masterPass(identity);
-    if (master && masterPassTokenValid(master, hash, at)) {
-      this.masterAuthorized.set(identity.id, { epoch: identity.connectionEpoch, until: Date.now() + MASTER_PASS_WINDOW_MS });
-      return { status: 'Accepted', groupIdToken: { idToken: master.groupIdToken, type: 'Central' } };
-    }
     const owned = await this.matches(identity, { states: ['START_REQUESTED', 'CHARGING', 'STOP_REQUESTED'], tokenHash: hash });
     if (owned.length === 1 && this.authorized(owned[0]!, token, at) &&
         (owned[0]!.status !== 'START_REQUESTED' || await this.startAdmissionAllowed(identity, owned[0]!))) {
       const group = await this.accountGroup(identity, owned[0]!.user_id, hash, at);
       return { status: 'Accepted', ...(group ? { groupIdToken: group } : {}) };
     }
+    const master = await this.masterPass(identity);
+    if (master && masterPassTokenValid(master, hash, at)) {
+      this.masterAuthorized.set(identity.id, { epoch: identity.connectionEpoch!,
+        credentialId: identity.credentialId!, hash, groupIdToken: master.groupIdToken,
+        until: Date.now() + MASTER_PASS_WINDOW_MS });
+      return { status: 'Accepted', groupIdToken: { idToken: master.groupIdToken, type: 'Central' } };
+    }
     const row = await this.prisma.withPlatformTransaction(tx => tx.chargingToken.findUnique({
       where: { token_uid_hash: hash }, select: { user_id: true } }));
     if (!row) return { status: 'Invalid' };
-    const sessions = await this.matches(identity, { states: ['START_REQUESTED', 'CHARGING', 'STOP_REQUESTED'],
-      userId: row.user_id });
-    if (sessions.length === 1 && await this.accountStopAllowed(identity, sessions[0]!, hash, at)) {
+    // Another token of the account may only stop, so a session that has not started never counts.
+    for (const session of await this.matches(identity, { states: ['CHARGING', 'STOP_REQUESTED'], userId: row.user_id })) {
+      if (!await this.accountStopAllowed(identity, session, hash, at)) continue;
       const group = await this.accountGroup(identity, row.user_id, hash, at);
       if (group) return { status: 'Accepted', groupIdToken: group };
     }
@@ -334,22 +355,21 @@ export class OcppLifecycleService {
     });
     if (sessions.length !== 1) return { status: 'Invalid' };
     return this.transactionTokenInfo(identity, sessions[0]!, token.value ? createHash('sha256')
-      .update(token.value).digest('hex') : '', this.authorized(sessions[0]!, token, at), at, false);
+      .update(token.value).digest('hex') : '', this.authorized(sessions[0]!, token, at), at);
   }
 
   /** The response to a token presented in a TransactionEvent, with the C09/C16 group. */
   private async transactionTokenInfo(identity: ChargerIdentity, session: SessionMatch, hash: string,
-      own: boolean, at: Date, masterStop: boolean): Promise<IdTokenInfo> {
-    if (masterStop) {
+      own: boolean, at: Date, event: { starting?: boolean; masterStop?: boolean } = {}): Promise<IdTokenInfo> {
+    if (event.masterStop) {
       const master = await this.masterPass(identity);
       // A claimed stoppedReason is never proof: either the presented token is a valid master
       // token for this charger, or a master token was authorized on this same connection.
-      if (master && (masterPassTokenValid(master, hash, at) || own && this.masterWindowActive(identity)))
+      if (master && (masterPassTokenValid(master, hash, new Date()) || own && this.masterWindowActive(identity, master)))
         return { status: 'Accepted', groupIdToken: { idToken: master.groupIdToken, type: 'Central' } };
     }
     if (!hash) return { status: 'Invalid' };
-    if (own || ['CHARGING', 'STOP_REQUESTED'].includes(session.status) &&
-        await this.accountStopAllowed(identity, session, hash, at)) {
+    if (own || !event.starting && await this.accountStopAllowed(identity, session, hash, at)) {
       const group = await this.accountGroup(identity, session.user_id, hash, at);
       return { status: 'Accepted', ...(group ? { groupIdToken: group } : {}) };
     }
@@ -854,8 +874,9 @@ export class OcppLifecycleService {
       idTokenInfo: ['CANCELLED','FAILED'].includes(session.status)
         ? { status: tokenStatus ? 'Accepted' as const : 'Invalid' as const }
         : await this.transactionTokenInfo(identity, session, suppliedHash, tokenStatus,
-          startedOrEndedAt, (payload as { transactionInfo?: { stoppedReason?: string } })
-            .transactionInfo?.stoppedReason === 'MasterPass' && normalized.eventType === 'Ended'),
+          startedOrEndedAt, { starting: normalized.eventType === 'Started',
+            masterStop: normalized.eventType === 'Ended' && (payload as { transactionInfo?: { stoppedReason?: string } })
+              .transactionInfo?.stoppedReason === 'MasterPass' }),
     };
     const evidence: ChargerEvidence = {
       eventKey: `${identity.id}:TransactionEvent:${messageId}`,
