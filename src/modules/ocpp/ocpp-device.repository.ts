@@ -832,6 +832,7 @@ export class OcppDeviceRepository {
         organization_id: identity.organizationId, charging_device_id: identity.id,
         protocol_version: identity.version, direction: 'IN', action,
         message_id: event.message_id,
+        payload: { path: ['fingerprint'], equals: fingerprint },
       }, select: { id: true } });
       if (!prior) await tx.chargerEvent.create({ data: event });
     });

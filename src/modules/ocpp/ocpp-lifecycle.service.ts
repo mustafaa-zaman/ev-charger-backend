@@ -431,6 +431,26 @@ export class OcppLifecycleService {
       throw new OcppLifecycleRejectedError('Reported reservation does not match the authorized session');
   }
 
+  /** A StartTransaction resent under the same wire ID with only a new charger timestamp while
+   * its transaction runs. The audit frame keeps every field except the idTag, which is stored
+   * redacted; the session's token hash is checked by the caller. */
+  private async sameStartExceptTimestamp(identity: ChargerIdentity, messageId: string,
+    payload: Record<string, unknown>): Promise<boolean> {
+    const audit = await this.prisma.withPlatformTransaction(tx => tx.chargerEvent.findFirst({
+      where: { charging_device_id: identity.id, organization_id: identity.organizationId,
+        action: 'StartTransaction', message_id: messageId, direction: 'IN' },
+      select: { payload: true } }));
+    const stored = (audit?.payload as { frame?: Record<string, unknown> } | undefined)?.frame;
+    if (!stored || typeof stored !== 'object') return false;
+    const withoutTime = (value: Record<string, unknown>) => {
+      const copy = { ...value };
+      delete copy.timestamp;
+      return copy;
+    };
+    return canonicalOcppFingerprint(withoutTime(stored)) ===
+      canonicalOcppFingerprint(withoutTime({ ...payload, idTag: '[REDACTED]' }));
+  }
+
   async start16(identity: ChargerIdentity, messageId: string, payload: {
     connectorId: number; idTag: string; meterStart: number; timestamp: string;
     reservationId?: number;
@@ -470,7 +490,8 @@ export class OcppLifecycleService {
           !['CHARGING','STOP_REQUESTED','COMPLETED'].includes(session.status) ||
           !session.protocol_transaction_id || original.meterWh!==meterWh ||
           session.charging_token?.token_uid_hash !== createHash('sha256').update(payload.idTag).digest('hex') ||
-          storedFingerprint!==requestFingerprint) {
+          (storedFingerprint!==requestFingerprint &&
+            !await this.sameStartExceptTimestamp(identity,messageId,payload))) {
         throw new OcppLifecycleRejectedError('Start replay does not match the original transaction');
       }
       const transactionId = Number(session.protocol_transaction_id);

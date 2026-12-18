@@ -75,6 +75,7 @@ jobs:
       - run: node --import tsx --test tests/ocpp16-transaction-id.test.ts
       - run: node --import tsx --test tests/reservation-weekday.test.ts
       - run: node --import tsx --test tests/ocpp-command-capacity.test.ts
+      - run: node --import tsx --test tests/ocpp-start-replay-notifications.test.ts
       - run: node --import tsx --test tests/ocpp-customer-information.test.ts
       - run: node --import tsx --test tests/ocpp-unmanaged-notifications.test.ts
       - run: node --import tsx --test tests/ocpp-certification-operations.test.ts
