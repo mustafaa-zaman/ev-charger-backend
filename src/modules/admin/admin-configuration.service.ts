@@ -177,7 +177,7 @@ export class AdminConfigurationService {
   }
   async provisionCharger(actor:string,b:AdminChargerCreateDto){
     const generated=!b.password;
-    const password=b.password??generateChargerPassword();
+    const password=b.password??generateChargerPassword(b.protocolVersion);
     const hash=await hashChargerPassword(password);
     try{return await this.prisma.withVerifiedPlatformTransaction(actor,async tx=>{
       const station=await tx.station.findUnique({where:{id:b.stationId},
@@ -224,18 +224,27 @@ export class AdminConfigurationService {
         'Finish or reconcile hardware-backed reservations before changing credentials',409);
   }
   private activeCredentialCount(tx:Prisma.TransactionClient,id:string,now:Date){
+    // A staged device-side rotation occupies a future active slot. Reserving
+    // it here prevents a parallel Super Admin provision from exceeding the
+    // gateway's active credential limit when the staged key is activated.
     return tx.chargerCredential.count({where:{charging_device_id:id,
       credential_type:'BASIC_AUTH',revoked_at:null,
-      OR:[{valid_from:null},{valid_from:{lte:now}}],
       AND:[{OR:[{valid_until:null},{valid_until:{gt:now}}]}]}});
+  }
+  /** scrypt is slow on purpose, so it runs before the transaction and its device lock. */
+  private async newCredential(actor:string,id:string,supplied?:string){
+    const device=await this.prisma.withVerifiedPlatformTransaction(actor,tx=>
+      tx.chargingDevice.findUnique({where:{id},select:{protocol_version:true}}));
+    if(!device)throw new ApiException('CHARGER_NOT_FOUND','Charger missing',404);
+    const password=supplied??generateChargerPassword(device.protocol_version);
+    return {password,hash:await hashChargerPassword(password)};
   }
   async provisionCredential(actor:string,id:string,b:AdminChargerCredentialDto){
     const generated=!b.password;
-    const password=b.password??generateChargerPassword();
-    const hash=await hashChargerPassword(password);
     const until=b.validUntil?new Date(b.validUntil):null;
     if(until&&(!Number.isFinite(until.getTime())||until<=new Date()))
       throw new ApiException('INVALID_CREDENTIAL_EXPIRY','Expiry must be in the future',400);
+    const {password,hash}=await this.newCredential(actor,id,b.password);
     return this.prisma.withVerifiedPlatformTransaction(actor,async tx=>{
       await lockDeviceLifecycle(tx,id);
       const device=await tx.chargingDevice.findUnique({where:{id},select:{
@@ -265,11 +274,10 @@ export class AdminConfigurationService {
   }
   async rotateCredential(actor:string,id:string,credentialId:string,b:AdminChargerCredentialDto){
     const generated=!b.password;
-    const password=b.password??generateChargerPassword();
-    const hash=await hashChargerPassword(password);
     const until=b.validUntil?new Date(b.validUntil):null;
     if(until&&(!Number.isFinite(until.getTime())||until<=new Date()))
       throw new ApiException('INVALID_CREDENTIAL_EXPIRY','Expiry must be in the future',400);
+    const {password,hash}=await this.newCredential(actor,id,b.password);
     return this.prisma.withVerifiedPlatformTransaction(actor,async tx=>{
       await lockDeviceLifecycle(tx,id);
       const device=await tx.chargingDevice.findUnique({where:{id},select:{
@@ -351,6 +359,9 @@ export class AdminConfigurationService {
   }
   async capability(actor:string,deviceId:string,b:AdminHardwareCapabilityDto){
     return this.prisma.withVerifiedPlatformTransaction(actor,async tx=>{
+      if(['immediateReset','remoteStart','remoteStop','reserveNow',
+        'cancelReservation'].includes(b.capabilityKey))
+        await lockDeviceLifecycle(tx,deviceId);
       const device=await tx.chargingDevice.findUnique({where:{id:deviceId},
         select:{organization_id:true}});
       if(!device)throw new ApiException('CHARGER_NOT_FOUND','Charger missing',404);

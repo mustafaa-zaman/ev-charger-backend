@@ -2,7 +2,8 @@ import { Injectable } from '@nestjs/common';
 import type { Prisma } from '../../generated/prisma/client.js';
 import { ApiException } from '../../common/api-exception.js';
 import { PrismaService } from '../../database/prisma.service.js';
-import { lockDeviceLifecycle } from './device-lifecycle-lock.js';
+import { lockDeviceLifecycle, lockLeaseGeneration } from './device-lifecycle-lock.js';
+import { currentAvailableConnectorReceipt, currentAvailableAfterStartTimeout } from './connector-start-eligibility.js';
 import { connectionTimeoutMatches, pendingStartDeadline } from './pending-start-timeout.js';
 
 type Tx=Prisma.TransactionClient;
@@ -36,6 +37,22 @@ export class OcppPendingStartService {
       event_type:'CHARGING_RECONCILIATION_RESOLVED',
       payload:{sessionId,reason,alertId:alert.id},occurred_at:new Date(),
     }});
+  }
+
+  private async resolveStartCommandAlerts(tx:Tx,sessionId:string,reason:string):Promise<void>{
+    await tx.$executeRaw`
+      INSERT INTO outbox_events(id,aggregate_type,aggregate_id,event_type,payload,occurred_at)
+      SELECT gen_random_uuid(),a.aggregate_type,a.aggregate_id,
+        'CHARGING_RECONCILIATION_RESOLVED',
+        jsonb_build_object('alertId',a.id,'commandId',c.id,
+          'sessionId',${sessionId}::uuid,'reason',${reason}::text),clock_timestamp()
+      FROM charger_commands c JOIN outbox_events a ON
+        a.aggregate_type='CHARGER_COMMAND' AND a.aggregate_id=c.id
+        AND a.event_type='OCPP_COMMAND_RECONCILIATION_REQUIRED'
+      WHERE c.charging_session_id=${sessionId}::uuid AND c.command_type='REMOTE_START'
+        AND NOT EXISTS (SELECT 1 FROM outbox_events r WHERE r.aggregate_type=a.aggregate_type
+          AND r.aggregate_id=a.aggregate_id AND r.event_type='CHARGING_RECONCILIATION_RESOLVED'
+          AND r.payload->>'alertId'=a.id::text)`;
   }
 
   private async finalize(tx:Tx,session:{id:string;organization_id:string;
@@ -108,6 +125,7 @@ export class OcppPendingStartService {
           charging_session_id:sessionId,event_type:'TRANSACTION_STARTED'},select:{id:true}});
         if(!physical){
           await this.finalize(tx,session,'CANCELLED','CUSTOMER_CANCELLED_BEFORE_START','APP');
+          await this.resolveStartCommandAlerts(tx,sessionId,'CUSTOMER_CANCELLED_BEFORE_SEND');
           return {sessionId,status:'CANCELLED',pendingStartDeadline:null};
         }
       }
@@ -132,34 +150,30 @@ export class OcppPendingStartService {
     const candidates=await this.prisma.withPlatformTransaction(tx=>
       tx.$queryRaw<Array<{id:string;charging_device_id:string}>>`
         SELECT s.id,s.charging_device_id FROM charging_sessions s
-        JOIN charger_commands c ON c.charging_session_id=s.id
-        JOIN connectors p ON p.id=s.connector_id
+        JOIN charger_commands cmd ON cmd.charging_session_id=s.id
+        JOIN connectors c ON c.id=s.connector_id
         JOIN charging_devices d ON d.id=s.charging_device_id
         WHERE s.status='START_REQUESTED' AND s.protocol_transaction_id IS NULL
-          AND c.command_type='REMOTE_START' AND c.status='ACKNOWLEDGED'
-          AND c.acknowledged_at IS NOT NULL
-          AND c.acknowledged_at + (CASE
-            WHEN (c.command_payload->>'connectionTimeoutSeconds') ~ '^[1-9][0-9]{0,4}$'
-            THEN (c.command_payload->>'connectionTimeoutSeconds')::integer
+          AND cmd.command_type='REMOTE_START' AND cmd.status='ACKNOWLEDGED'
+          AND cmd.acknowledged_at IS NOT NULL
+          AND cmd.acknowledged_at + (CASE
+            WHEN (cmd.command_payload->>'connectionTimeoutSeconds') ~ '^[1-9][0-9]{0,4}$'
+            THEN (cmd.command_payload->>'connectionTimeoutSeconds')::integer
             ELSE 0 END * interval '1 second')<=now()
-          AND (c.command_payload->>'connectionTimeoutSeconds') ~ '^[1-9][0-9]{0,4}$'
-          AND (CASE WHEN (c.command_payload->>'connectionTimeoutSeconds') ~
-            '^[1-9][0-9]{0,4}$' THEN (c.command_payload->>'connectionTimeoutSeconds')::integer
+          AND (cmd.command_payload->>'connectionTimeoutSeconds') ~ '^[1-9][0-9]{0,4}$'
+          AND (CASE WHEN (cmd.command_payload->>'connectionTimeoutSeconds') ~
+            '^[1-9][0-9]{0,4}$' THEN (cmd.command_payload->>'connectionTimeoutSeconds')::integer
             ELSE 0 END) BETWEEN 1 AND 86400
-        ORDER BY CASE WHEN p.current_status='AVAILABLE'
+        ORDER BY CASE WHEN c.current_status='AVAILABLE'
           AND d.connection_status='CONNECTED'
           AND d.last_connected_at IS NOT NULL
           AND d.last_heartbeat_at>now()-interval '180 seconds'
           AND (d.vendor_configuration->'ocppConnectionTimeout'->>'seconds')=
-            (c.command_payload->>'connectionTimeoutSeconds')
+            (cmd.command_payload->>'connectionTimeoutSeconds')
           AND (d.vendor_configuration->'ocppConnectionTimeout'->>'verifiedAt')=
-            (c.command_payload->>'connectionTimeoutVerifiedAt')
-          AND d.last_connected_at<=c.acknowledged_at
-          AND EXISTS (SELECT 1 FROM connector_status_history h
-            WHERE h.connector_id=p.id AND h.status='AVAILABLE' AND h.source='OCPP'
-              AND h.recorded_at=p.last_status_at
-              AND h.created_at>=c.acknowledged_at +
-                ((c.command_payload->>'connectionTimeoutSeconds')::integer * interval '1 second'))
+            (cmd.command_payload->>'connectionTimeoutVerifiedAt')
+          AND d.last_connected_at<=cmd.sent_at
+          AND ${currentAvailableAfterStartTimeout}
           THEN 0 ELSE 1 END,s.created_at,s.id LIMIT ${limit}`);
     let recovered=0;
     for(const candidate of candidates){
@@ -180,6 +194,9 @@ export class OcppPendingStartService {
         if(!command)return false;
         const deadline=this.deadline(command);
         if(!deadline || deadline>new Date())return false;
+        await lockLeaseGeneration(tx,session.charging_device_id);
+        await tx.$queryRaw`SELECT epoch FROM ocpp_connection_leases
+          WHERE charging_device_id=${session.charging_device_id}::uuid FOR SHARE`;
         const device=await tx.chargingDevice.findUnique({where:{id:session.charging_device_id},
           select:{connection_status:true,last_connected_at:true,last_heartbeat_at:true,
             vendor_configuration:true}});
@@ -192,17 +209,13 @@ export class OcppPendingStartService {
             typeof payload.connectionTimeoutSeconds!=='number'||
             !connectionTimeoutMatches(device.vendor_configuration,device.last_connected_at,
               payload.connectionTimeoutSeconds,payload.connectionTimeoutVerifiedAt))return false;
-        const port=await tx.connector.findUnique({where:{id:session.connector_id},
-          select:{current_status:true,last_status_at:true}});
-        if(port?.current_status!=='AVAILABLE'||!port.last_status_at)return false;
-        const closing=await tx.connectorStatusHistory.findFirst({where:{
-          connector_id:session.connector_id,status:'AVAILABLE',source:'OCPP',
-          // created_at is the CSMS receive clock. Charger timestamps can be
-          // ahead or behind; they must never make a deadline elapse early.
-          created_at:{gte:deadline}},
-          orderBy:{created_at:'desc'},select:{id:true,recorded_at:true}});
-        if(!closing || closing.recorded_at.getTime()!==
-            port.last_status_at.getTime())return false;
+        const [closing]=await tx.$queryRaw<Array<{eligible:boolean}>>`
+          SELECT c.current_status='AVAILABLE' AND ${currentAvailableAfterStartTimeout}
+            AS eligible
+          FROM connectors c JOIN charging_devices d ON d.id=c.charging_device_id
+          JOIN charger_commands cmd ON cmd.id=${command.id}::uuid
+          WHERE c.id=${session.connector_id}::uuid AND d.id=${session.charging_device_id}::uuid`;
+        if(closing?.eligible!==true)return false;
         const physical=await tx.chargingSessionEvent.findFirst({where:{
           charging_session_id:session.id,event_type:'TRANSACTION_STARTED'},
           select:{id:true}});
@@ -224,10 +237,14 @@ export class OcppPendingStartService {
    * exists. The guard and platform transaction verify SUPER_ADMIN separately. */
   async operatorResolve(actorId:string,sessionId:string,
     evidenceReference:string,observedAt:Date):Promise<{sessionId:string;status:'CANCELLED'|'FAILED'}>{
-    if(!evidenceReference.trim() || !Number.isFinite(observedAt.getTime()) ||
-        observedAt>new Date())throw new ApiException('INVALID_RECOVERY_EVIDENCE',
+    if(!evidenceReference.trim() || !Number.isFinite(observedAt.getTime()))
+      throw new ApiException('INVALID_RECOVERY_EVIDENCE',
       'Verified charger evidence reference and time required',400);
     return this.prisma.withVerifiedPlatformTransaction(actorId,async tx=>{
+      const [receipt]=await tx.$queryRaw<Array<{valid:boolean}>>`
+        SELECT ${observedAt}::timestamptz<=clock_timestamp() AS valid`;
+      if(receipt?.valid!==true)throw new ApiException('INVALID_RECOVERY_EVIDENCE',
+        'Verified charger evidence reference and time required',400);
       const initial=await tx.chargingSession.findUnique({where:{id:sessionId},
         select:{charging_device_id:true}});
       if(!initial)throw new ApiException('CHARGING_SESSION_NOT_FOUND',
@@ -264,44 +281,81 @@ export class OcppPendingStartService {
             'No unresolved late-start incident for failed session',409);
         }
       }
-      const command=await tx.chargerCommand.findFirst({where:{
-        charging_session_id:sessionId,command_type:'REMOTE_START',sent_at:{not:null}},
-        select:{sent_at:true},orderBy:{requested_at:'desc'}});
-      const port=await tx.connector.findUnique({where:{id:session.connector_id},
-        select:{current_status:true,last_status_at:true}});
-      const device=await tx.chargingDevice.findUnique({where:{id:session.charging_device_id},
-        select:{connection_status:true,last_connected_at:true}});
+      // A worker can still be awaiting the CALL response. Lock its durable
+      // command before observing the physical no-transaction evidence so a
+      // stale worker cannot create an unresolved alert after this closure.
+      const commands=await tx.$queryRaw<Array<{id:string;status:string;sent_at:Date}>>`
+        SELECT id,status,sent_at FROM charger_commands
+        WHERE charging_session_id=${sessionId}::uuid AND command_type='REMOTE_START'
+          AND sent_at IS NOT NULL
+        ORDER BY requested_at DESC,id DESC FOR UPDATE`;
+      const command=commands.length===1?commands[0]:undefined;
+      await lockLeaseGeneration(tx,session.charging_device_id);
+      await tx.$queryRaw`SELECT epoch FROM ocpp_connection_leases
+        WHERE charging_device_id=${session.charging_device_id}::uuid FOR SHARE`;
       const physical=await tx.chargingSessionEvent.findFirst({where:{
         charging_session_id:sessionId,event_type:'TRANSACTION_STARTED'},select:{id:true}});
       const active=await tx.chargingSession.findFirst({where:{
         evse_id:session.evse_id,id:{not:sessionId},
         status:{in:['PENDING','START_REQUESTED','CHARGING','STOP_REQUESTED']}},
         select:{id:true}});
-      const latestIncident=await tx.chargerEvent.findFirst({where:{
-        charging_device_id:session.charging_device_id,action:'LateStartIncident',
-        processing_status:'PENDING',AND:[{payload:{path:['sessionId'],equals:sessionId}},
-          {payload:{path:['connectorId'],equals:session.connector_id}}]},
-        orderBy:{received_at:'desc'},select:{received_at:true}});
-      const currentStatus=device?.last_connected_at ?
-        await tx.connectorStatusHistory.findFirst({where:{
-          connector_id:session.connector_id,status:'AVAILABLE',source:'OCPP',
-          created_at:{gte:device.last_connected_at}},
-          orderBy:{created_at:'desc'},
-          select:{id:true,recorded_at:true,created_at:true}}):null;
-      if(!command?.sent_at||observedAt<command.sent_at||!device ||
-          device.connection_status!=='CONNECTED'||
-          !device.last_connected_at||!port ||port.current_status!=='AVAILABLE'||
-          !port.last_status_at||physical||active||!currentStatus ||
-          currentStatus.created_at<observedAt ||
-          (latestIncident && currentStatus.created_at<latestIncident.received_at) ||
-          currentStatus.recorded_at.getTime()!==port.last_status_at.getTime())
+      const [currentStatus]=await tx.$queryRaw<Array<{eligible:boolean;received_at:Date|null}>>`
+        SELECT receipt.received_at,c.current_status='AVAILABLE' AND d.connection_status='CONNECTED' AND
+          receipt.received_at >= ${observedAt}::timestamptz AND NOT EXISTS (
+            SELECT 1 FROM charger_events e
+            WHERE e.charging_device_id=d.id AND e.action='LateStartIncident'
+              AND e.processing_status='PENDING'
+              AND e.payload->>'sessionId'=${sessionId} AND e.payload->>'connectorId'=c.id::text
+              AND e.received_at>receipt.received_at
+          ) AS eligible
+        FROM connectors c JOIN charging_devices d ON d.id=c.charging_device_id
+        CROSS JOIN LATERAL (SELECT ${currentAvailableConnectorReceipt} AS received_at) receipt
+        WHERE c.id=${session.connector_id}::uuid AND d.id=${session.charging_device_id}::uuid`;
+      if(!command?.sent_at||observedAt<command.sent_at||physical||active||
+          currentStatus?.eligible!==true||!currentStatus.received_at)
         throw new ApiException('RECOVERY_NOT_VERIFIED',
           'Charger must confirm no active transaction on this connector',409);
+      if(command.status==='SENDING'){
+        const changed=await tx.chargerCommand.updateMany({where:{id:command.id,
+          status:'SENDING',sent_at:{not:null}},data:{status:'UNKNOWN',
+          error_code:'OPERATOR_VERIFIED_NO_TRANSACTION'}});
+        if(changed.count!==1)throw new ApiException('START_OUTCOME_CHANGED',
+          'Command outcome changed during reconciliation',409);
+        await tx.outboxEvent.create({data:{aggregate_type:'CHARGER_COMMAND',
+          aggregate_id:command.id,event_type:'OCPP_COMMAND_RECONCILIATION_REQUIRED',
+          payload:{commandId:command.id,reason:'OPERATOR_VERIFIED_NO_TRANSACTION'},
+          occurred_at:new Date()}});
+      }
       if(session.status==='START_REQUESTED')
         await this.finalize(tx,session,'CANCELLED','OPERATOR_VERIFIED_NO_TRANSACTION','SYSTEM');
       else await this.resolveAlert(tx,sessionId,
         session.status==='FAILED'?'OPERATOR_VERIFIED_HISTORICAL_FAILURE':
           'OPERATOR_VERIFIED_HISTORICAL_CANCEL');
+      // Distinct delayed OCPP message IDs each have an immutable alert. The
+      // verified no-transaction observation covers this incident set only.
+      await tx.$executeRaw`
+        INSERT INTO outbox_events(id,aggregate_type,aggregate_id,event_type,payload,occurred_at)
+        SELECT gen_random_uuid(),a.aggregate_type,a.aggregate_id,
+          'CHARGING_RECONCILIATION_RESOLVED',
+          jsonb_build_object('alertId',a.id,'sessionId',${sessionId}::uuid,
+            'messageId',e.message_id,'reason','OPERATOR_VERIFIED_NO_TRANSACTION'),clock_timestamp()
+        FROM outbox_events a JOIN charger_events e ON
+          e.charging_device_id=${session.charging_device_id}::uuid
+          AND e.action='LateStartIncident' AND e.processing_status='PENDING'
+          AND e.message_id=a.payload->>'messageId'
+          AND e.payload->>'sessionId'=${sessionId}
+          AND e.payload->>'connectorId'=${session.connector_id}
+        WHERE a.aggregate_type='CHARGING_SESSION' AND a.aggregate_id=${sessionId}::uuid
+          AND a.event_type='CHARGING_RECONCILIATION_REQUIRED'
+          AND a.payload->>'reason'='LATE_PHYSICAL_START_UNRESOLVED'
+          AND a.payload->>'chargerId'=${session.charging_device_id}
+          AND a.payload->>'connectorId'=${session.connector_id}
+          AND e.received_at<=${currentStatus.received_at!}::timestamptz
+          AND NOT EXISTS (SELECT 1 FROM outbox_events r
+            WHERE r.aggregate_type=a.aggregate_type AND r.aggregate_id=a.aggregate_id
+              AND r.event_type='CHARGING_RECONCILIATION_RESOLVED'
+              AND r.payload->>'alertId'=a.id::text)`;
+      await this.resolveStartCommandAlerts(tx,sessionId,'OPERATOR_VERIFIED_NO_TRANSACTION');
       await tx.chargerEvent.updateMany({where:{
         charging_device_id:session.charging_device_id,action:'LateStartIncident',
         processing_status:'PENDING',

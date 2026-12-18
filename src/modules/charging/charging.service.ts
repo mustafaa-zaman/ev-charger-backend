@@ -1,15 +1,18 @@
 import { createHash } from 'node:crypto';
-import { findRelevantChargingReservations } from '../reservations/charging-reservation-lookup.js';
+import { findRelevantChargingReservations, findUnresolvedReservationCancellation } from '../reservations/charging-reservation-lookup.js';
 import { effectiveReservationPolicy } from '../reservations/reservations.service.js';
 import { Inject, Injectable, Logger, type MessageEvent } from '@nestjs/common';
 import { Observable } from 'rxjs';
 import { ApiException } from '../../common/api-exception.js';
 import { paginated } from '../../common/api-response.js';
 import { PrismaService } from '../../database/prisma.service.js';
+import { withDatabaseWorkload } from '../../database/database-admission.js';
 import type { ChargingListQueryDto } from './charging.dto.js';
 import { AuthService } from '../auth/auth.service.js';
 import { ChargingTariffSnapshotService } from './charging-tariff-snapshot.service.js';
 import { connectorStartEligible } from '../ocpp/connector-start-eligibility.js';
+import { assertRemoteStartProfile16 } from '../ocpp/ocpp-operator-commands.js';
+import { OcppAdmissionState } from '../ocpp/ocpp-admission-state.js';
 import { pendingStartDeadline } from '../ocpp/pending-start-timeout.js';
 import { Prisma } from '../../generated/prisma/client.js';
 import { quoteChargingSession, type BillableComponent } from './charging-billing.js';
@@ -20,6 +23,8 @@ const sessionSelect = { id: true, station_id: true, connector_id: true,
 } as const;
 type Progress={command?:{sent_at:Date|null;acknowledged_at:Date|null;
   command_payload:unknown};cancellationRequested:boolean};
+type LiveMeter = {kind:'energy'|'power'|'voltage'|'current';id:string;measured_at:Date;
+  measurand:string;value:Prisma.Decimal;unit:string;source_protocol:string|null};
 function session(r: { id: string; station_id: string; connector_id: string;
   vehicle_id: string | null; status: string; started_at: Date | null;
   stopped_at: Date | null; energy_kwh: { toString(): string } | null;
@@ -44,7 +49,8 @@ export class ChargingService {
   private readonly logger = new Logger(ChargingService.name);
   constructor(@Inject(PrismaService) private readonly prisma: PrismaService,
     @Inject(AuthService) private readonly auth: AuthService,
-    @Inject(ChargingTariffSnapshotService) private readonly tariffs: ChargingTariffSnapshotService) {}
+    @Inject(ChargingTariffSnapshotService) private readonly tariffs: ChargingTariffSnapshotService,
+    @Inject(OcppAdmissionState) private readonly admission: OcppAdmissionState) {}
   private async progress(userId:string,ids:string[]):Promise<Map<string,Progress>>{
     const result=new Map<string,Progress>();
     if(!ids.length)return result;
@@ -124,9 +130,9 @@ export class ChargingService {
         const device=await tx.chargingDevice.findUnique({ where: { id: port.charging_device_id },
             select: { commissioned_at: true, security_profile: true,
               connection_status: true, last_heartbeat_at: true, protocol_version: true,
-              last_connected_at:true,
+              last_connected_at:true,vendor_configuration:true,
               charger_capabilities: { where: {
-                capability_key: 'remoteStart', is_supported: true,
+                capability_key: {in:['remoteStart','remoteStop']}, is_supported: true,
                 verified_at: { not: null } }, select: { id: true } },
             },
           });
@@ -139,7 +145,7 @@ export class ChargingService {
           device.connection_status !== 'CONNECTED' || !device.last_heartbeat_at ||
           now.getTime() - device.last_heartbeat_at.getTime() >= 180_000 ||
           !['1.6J', '2.0.1'].includes(device.protocol_version) ||
-          !device.charger_capabilities.length || active) continue;
+          device.charger_capabilities.length!==2 || active) continue;
 
         // Never offer immediate start against a near-future reservation,
         // including a reservation owned by this customer before its start.
@@ -165,8 +171,28 @@ export class ChargingService {
           continue;
         }
 
+        if (booked && await findUnresolvedReservationCancellation(tx,port.charging_device_id,booked.id)) {
+          reasonCode = 'RESERVATION_CANCELLATION_PENDING';
+          continue;
+        }
+
         if (!await connectorStartEligible(tx,port,device.protocol_version,
           !!booked,device.last_connected_at)) continue;
+
+        if (!await this.admission.activeForNewWork(tx,port.charging_device_id)) continue;
+
+        if(device.protocol_version==='1.6J'){
+          const staged=(device.vendor_configuration as {
+            ocppNextStartProfiles?:Record<string,unknown>
+          }).ocppNextStartProfiles?.[String(port.connector_number)];
+          if(staged){
+            try{assertRemoteStartProfile16(port.connector_number,staged);}
+            catch(error){
+              if(error instanceof ApiException){reasonCode='CHARGER_PROFILE_INVALID';continue;}
+              throw error;
+            }
+          }
+        }
 
         if (booked) {
           const snapshot = booked.policy_snapshot as { chargingTokenId?: string };
@@ -213,17 +239,19 @@ export class ChargingService {
       'Charging stop is disabled until a charger target is approved', 503);
   }
   async list(userId: string, query: ChargingListQueryDto) {
-    return this.prisma.withRlsContext({ userId }, async (tx) => {
+    const {rows,total}=await this.prisma.withRlsContext({ userId }, async (tx) => {
       const where = { user_id: userId };
       const total = await tx.chargingSession.count({ where });
       const rows = await tx.chargingSession.findMany({ where, select: sessionSelect,
         orderBy: [{ created_at: 'desc' }, { id: 'asc' }],
         skip: (query.page-1)*query.limit, take: query.limit });
-      const progress=await this.progress(userId,rows.filter(row=>
-        row.status==='START_REQUESTED').map(row=>row.id));
-      return paginated(rows.map(row=>session(row,progress.get(row.id))),
-        query.page, query.limit, total);
+      return {rows,total};
     });
+    // Command progress has a separate authorization context. Release the
+    // customer checkout before acquiring the platform transaction.
+    const progress=await this.progress(userId,rows.filter(row=>
+      row.status==='START_REQUESTED').map(row=>row.id));
+    return paginated(rows.map(row=>session(row,progress.get(row.id))),query.page,query.limit,total);
   }
   async get(userId: string, id: string) {
     const snapshot=await this.liveSnapshot(userId,id);
@@ -260,6 +288,12 @@ export class ChargingService {
         occurredAt: event.occurred_at, source: event.source })), query.page, query.limit, total);
     });
   }
+  async assertLiveSessionOwner(userId:string,id:string):Promise<void>{
+    const found=await withDatabaseWorkload('sse',()=>this.prisma.withRlsContext({userId},tx=>
+      tx.chargingSession.findFirst({where:{id,user_id:userId},select:{id:true}})));
+    if(!found)throw new ApiException('CHARGING_SESSION_NOT_FOUND','Charging session not found',404);
+  }
+
   private async liveSnapshot(userId: string, id: string) {
     // Connector discovery RLS can hide a private or suspended station.
     // Read configuration through the owner-scoped metadata query and keep
@@ -273,37 +307,51 @@ export class ChargingService {
       const row = await tx.chargingSession.findFirst({ where: { id, user_id: userId },
         select:{...sessionSelect,start_meter_wh:true} });
       if (!row) throw new ApiException('CHARGING_SESSION_NOT_FOUND', 'Charging session not found', 404);
-      const meter = await tx.meterValue.findFirst({ where: { charging_session_id: id,
-        measurand: {in: ['Energy.Active.Import.Register','ENERGY_ACTIVE_IMPORT_REGISTER']} },
-        select: { id: true, measured_at: true, measurand: true, value: true, unit: true,
-          source_protocol: true }, orderBy: [{ measured_at: 'desc' }, { id: 'desc' }] });
-      const electricalSelect={measured_at:true,value:true} as const;
       const singlePhase=metadata.connector_id===row.connector_id&&metadata.connector.power_type==='AC_1_PHASE';
-      const electricalWindow={gte:row.started_at??row.created_at,lte:row.stopped_at??new Date()};
-      const power=await tx.meterValue.findFirst({where:{charging_session_id:id,
-        measurand:'Power.Active.Import',unit:'W',phase:null,value:{gte:0},measured_at:electricalWindow},
-        select:electricalSelect,orderBy:[{measured_at:'desc'},{id:'desc'}]});
-      const voltage=await tx.meterValue.findFirst({where:{charging_session_id:id,
-        measurand:'Voltage',unit:'V',value:{gte:0},measured_at:electricalWindow,
-        OR:[{phase:null},...(singlePhase?[{phase:'L1'},{phase:'L1-N'}]:[])]},
-        select:electricalSelect,orderBy:[{measured_at:'desc'},{id:'desc'}]});
-      const current=await tx.meterValue.findFirst({where:{charging_session_id:id,
-        measurand:'Current.Import',unit:'A',value:{gte:0},measured_at:electricalWindow,
-        OR:[{phase:null},...(singlePhase?[{phase:'L1'}]:[])]},
-        select:electricalSelect,orderBy:[{measured_at:'desc'},{id:'desc'}]});
-      return {row,meter,power,voltage,current};
+      const from=row.started_at??row.created_at,until=row.stopped_at??new Date();
+      // Keep each indexed latest-row lookup independent. The legacy energy
+      // register deliberately retains its original unbounded time window.
+      const meters=await tx.$queryRaw<LiveMeter[]>`
+        (SELECT 'energy' AS kind,id,measured_at,measurand,value,unit,source_protocol
+          FROM meter_values WHERE charging_session_id=${id}::uuid
+            AND measurand IN ('Energy.Active.Import.Register','ENERGY_ACTIVE_IMPORT_REGISTER')
+          ORDER BY measured_at DESC,id DESC LIMIT 1)
+        UNION ALL
+        (SELECT 'power',id,measured_at,measurand,value,unit,source_protocol
+          FROM meter_values WHERE charging_session_id=${id}::uuid
+            AND measurand='Power.Active.Import' AND unit='W' AND phase IS NULL AND value>=0
+            AND measured_at BETWEEN ${from} AND ${until}
+          ORDER BY measured_at DESC,id DESC LIMIT 1)
+        UNION ALL
+        (SELECT 'voltage',id,measured_at,measurand,value,unit,source_protocol
+          FROM meter_values WHERE charging_session_id=${id}::uuid
+            AND measurand='Voltage' AND unit='V' AND (phase IS NULL OR
+              (${singlePhase} AND phase IN ('L1','L1-N'))) AND value>=0
+            AND measured_at BETWEEN ${from} AND ${until}
+          ORDER BY measured_at DESC,id DESC LIMIT 1)
+        UNION ALL
+        (SELECT 'current',id,measured_at,measurand,value,unit,source_protocol
+          FROM meter_values WHERE charging_session_id=${id}::uuid
+            AND measurand='Current.Import' AND unit='A' AND (phase IS NULL OR
+              (${singlePhase} AND phase='L1')) AND value>=0
+            AND measured_at BETWEEN ${from} AND ${until}
+          ORDER BY measured_at DESC,id DESC LIMIT 1)`;
+      return {row,meter:meters.find(m=>m.kind==='energy'),power:meters.find(m=>m.kind==='power'),
+        voltage:meters.find(m=>m.kind==='voltage'),current:meters.find(m=>m.kind==='current')};
     });
     const progress=await this.progress(userId,owned.row.status==='START_REQUESTED'?[id]:[]);
     const tariff=metadata.session_tariff_snapshots[0];
     const {row,meter,power,voltage,current}=owned;
     const now=new Date();
-    const duration=row.duration_seconds??(row.started_at ?
+    const terminalWithoutEnd=['FAILED','CANCELLED'].includes(row.status) && !row.stopped_at;
+    const duration=row.duration_seconds??(row.started_at && !terminalWithoutEnd ?
       BigInt(Math.max(0,Math.floor(((row.stopped_at??now).getTime()-
         row.started_at.getTime())/1000))):null);
     const register=meter?.measurand.toUpperCase().replaceAll('.','_')===
       'ENERGY_ACTIVE_IMPORT_REGISTER'&&
       meter.unit.toLowerCase()==='wh' ? meter.value:null;
     const energyWh=row.energy_kwh!==null ? row.energy_kwh.mul(1000) :
+      row.status==='COMPLETED'?null:
       register!==null && register!==undefined && row.start_meter_wh!==null &&
         register.gte(row.start_meter_wh) ? register.minus(row.start_meter_wh):null;
     const raw=tariff?.snapshot as {source?:unknown;components?:unknown}|undefined;
@@ -341,7 +389,8 @@ export class ChargingService {
   }
   async live(userId: string, id: string, accessToken: string,
     signal: AbortSignal): Promise<Observable<MessageEvent>> {
-    await this.liveSnapshot(userId, id);
+    // The ownership guard handles the HTTP admission. Re-read current evidence
+    // after verifying access for the first emission and every subsequent poll.
     return new Observable<MessageEvent>((subscriber) => {
       if (signal.aborted) { subscriber.complete(); return; }
       let active = true;
@@ -351,9 +400,12 @@ export class ChargingService {
         if (!active || busy) return;
         busy = true;
         try {
-          const auth = await this.auth.verifyAccess(accessToken);
-          if (auth.userId !== userId) { subscriber.complete(); return; }
-          const snapshot = await this.liveSnapshot(userId, id);
+          const snapshot=await withDatabaseWorkload('sse',async()=>{
+            const auth=await this.auth.verifyAccess(accessToken);
+            if(auth.userId!==userId)return null;
+            return this.liveSnapshot(userId,id);
+          });
+          if(!snapshot){subscriber.complete();return;}
           if (!active) return;
           const encoded = JSON.stringify(snapshot);
           if (encoded !== previous) {

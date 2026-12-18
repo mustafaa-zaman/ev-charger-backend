@@ -1,0 +1,9 @@
+node_modules/
+dist/
+coverage/
+src/generated/
+**/ocpp-schemas/
+**/schemas/ocpp*/
+ocpp/schemas/
+package-lock.json
+prisma/migrations/

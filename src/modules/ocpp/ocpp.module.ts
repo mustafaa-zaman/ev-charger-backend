@@ -1,4 +1,5 @@
 import { Module } from '@nestjs/common';
+import { OcppOperatorService } from './ocpp-operator.service.js';
 import { OcppGatewayService } from './ocpp-gateway.service.js';
 import { OcppDeviceRepository } from './ocpp-device.repository.js';
 import { OcppTransactionRepository } from './ocpp-transaction.repository.js';
@@ -15,5 +16,5 @@ import { OcppCustomerStopController } from './ocpp-customer-stop.controller.js';
 import { ChargingModule } from '../charging/charging.module.js';
 import { ReservationsModule } from '../reservations/reservations.module.js';
 
-@Module({ imports: [ChargingModule, ReservationsModule], controllers:[OcppCustomerStopController], providers: [OcppDeviceRepository, OcppTransactionRepository, OcppLifecycleService, OcppCommandOutbox, OcppCommandWorker, OcppConnectionLeaseService, Ocpp201SequenceService, OcppOperationsService, OcppCustomerStopService, OcppCustomerStartService, OcppPendingStartService, OcppGatewayService], exports: [OcppGatewayService] })
+@Module({ imports: [ChargingModule, ReservationsModule], controllers:[OcppCustomerStopController], providers: [OcppOperatorService, OcppDeviceRepository, OcppTransactionRepository, OcppLifecycleService, OcppCommandOutbox, OcppCommandWorker, OcppConnectionLeaseService, Ocpp201SequenceService, OcppOperationsService, OcppCustomerStopService, OcppCustomerStartService, OcppPendingStartService, OcppGatewayService], exports: [OcppGatewayService, OcppOperatorService] })
 export class OcppModule {}

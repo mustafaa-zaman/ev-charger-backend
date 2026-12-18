@@ -8,6 +8,17 @@ import { boundarySampleWithinEvent, MAX_METER_CLOCK_SKEW_MS, type PhysicalMeterS
   type VerifiedTelemetrySample } from './transaction-evidence.js';
 
 export class UnmatchedTransactionEvidenceError extends Error {}
+export class ContradictoryMeterHistoryError extends UnmatchedTransactionEvidenceError {}
+const invalidTokenResponse = {idTokenInfo:{status:'Invalid'}} as const;
+
+type Unmatched201Outcome = boolean|'INVALID_TOKEN';
+
+function unmatched201Outcome(row:{processing_status:string;payload:unknown}):Unmatched201Outcome {
+  if(row.processing_status==='PENDING')return true;
+  const stored=row.payload as {response?:{idTokenInfo?:{status?:string}}};
+  return row.processing_status==='REJECTED'&&stored.response?.idTokenInfo?.status==='Invalid'
+    ?'INVALID_TOKEN':false;
+}
 
 export interface MeterEvidenceBatch {
   protocolTransactionId: string;
@@ -28,7 +39,7 @@ export class OcppTransactionRepository {
     await this.prisma.withPlatformTransaction(async tx=>{
       await lockDeviceLifecycle(tx,identity.id);
       await fenceOcppEvidence(tx,identity.id,identity.connectionEpoch);
-      const audit=sanitizedOcppAudit(raw) as Record<string,unknown>;
+      const audit=sanitizedOcppAudit(raw,identity.id) as Record<string,unknown>;
       const connector=await tx.connector.findUnique({where:{id:connectorId},
         select:{evse_id:true}});
       const prior=await tx.chargerEvent.findFirst({where:{
@@ -39,27 +50,30 @@ export class OcppTransactionRepository {
           throw new UnmatchedTransactionEvidenceError('Late start message conflict');
         return;
       }
+      const [receipt]=await tx.$queryRaw<Array<{received_at:Date}>>`
+        SELECT clock_timestamp() AS received_at`;
       await tx.chargerEvent.create({data:{
         organization_id:identity.organizationId,charging_device_id:identity.id,
         protocol_version:identity.version,action:'LateStartIncident',
         message_id:messageId,direction:'IN',
         payload:{...audit,sessionId,connectorId,evseId:connector?.evse_id} as Prisma.InputJsonValue,
-        received_at:new Date(),processing_status:'PENDING',
+        received_at:receipt!.received_at,processing_status:'PENDING',
         error:'LATE_PHYSICAL_START_UNRESOLVED',
       }});
       await tx.outboxEvent.create({data:{
         aggregate_type:'CHARGING_SESSION',aggregate_id:sessionId,
         event_type:'CHARGING_RECONCILIATION_REQUIRED',
         payload:{sessionId,reason:'LATE_PHYSICAL_START_UNRESOLVED',
-          chargerId:identity.id,connectorId,messageId},occurred_at:new Date(),
+          chargerId:identity.id,connectorId,messageId},occurred_at:receipt!.received_at,
       }});
     });
   }
 
   /** Persist authenticated but unowned 2.0.1 evidence until Started establishes
-   * the pre-authorized session. A wrong port on an existing transaction is not staged. */
+   * the session. An unknown cached token on a meterless pre-session update
+   * gets an explicit refusal. A wrong port on an existing transaction fails. */
   async stageUnmatched201(identity:ChargerIdentity,messageId:string,raw:unknown,
-    transactionId:string):Promise<boolean>{
+    transactionId:string):Promise<Unmatched201Outcome>{
     const seqNo=(raw as {seqNo?:unknown})?.seqNo;
     if(!Number.isSafeInteger(seqNo) || (seqNo as number)<0)
       throw new UnmatchedTransactionEvidenceError('Invalid pending sequence');
@@ -72,7 +86,9 @@ export class OcppTransactionRepository {
       if(owned)return false;
       await tx.$queryRaw`SELECT 1 FROM (SELECT pg_advisory_xact_lock(
         hashtextextended(${identity.organizationId+':'+identity.id+':pending201:'+transactionId+':'+seqNo},0))) AS locked`;
-      const audit=sanitizedOcppAudit(raw) as {fingerprint:string;canonicalFingerprint:string};
+      const audit=sanitizedOcppAudit(raw,identity.id) as {
+        fingerprint:string;canonicalFingerprint:string;credential?:{tokenHash:string};
+      };
       const sequenceRows=await tx.chargerEvent.findMany({where:{
         organization_id:identity.organizationId,charging_device_id:identity.id,
         action:'TransactionEvent',direction:'IN',
@@ -86,7 +102,7 @@ export class OcppTransactionRepository {
         if(previous.canonicalFingerprint!==audit.canonicalFingerprint &&
             previous.fingerprint!==audit.fingerprint)
           throw new UnmatchedTransactionEvidenceError('Pending sequence payload conflict');
-        return sequenceRows[0]!.processing_status==='PENDING';
+        return unmatched201Outcome(sequenceRows[0]!);
       }
       const prior=await tx.chargerEvent.findFirst({where:{
         organization_id:identity.organizationId,charging_device_id:identity.id,
@@ -97,15 +113,32 @@ export class OcppTransactionRepository {
         if(original.canonicalFingerprint!==audit.canonicalFingerprint &&
             original.fingerprint!==audit.fingerprint)
           throw new UnmatchedTransactionEvidenceError('Pending event replay conflict');
-        return prior.processing_status==='PENDING';
+        return unmatched201Outcome(prior);
       }
+      const frame=raw as {eventType?:string;triggerReason?:string;meterValue?:unknown[];
+        transactionInfo?:{chargingState?:string}};
+      const chargingState=frame.transactionInfo?.chargingState;
+      const tokenHash=audit.credential?.tokenHash;
+      const preSessionAuthorization=tokenHash&&frame.eventType==='Updated'&&
+        frame.triggerReason==='Authorized'&&!frame.meterValue?.length&&
+        (chargingState===undefined||chargingState==='EVConnected');
+      // A known token on this charger could belong to evidence that arrived
+      // out of order. Keep that evidence pending until its physical match.
+      const candidate=preSessionAuthorization&&await tx.chargingAuthorization.findFirst({where:{
+        charging_device_id:identity.id,organization_id:identity.organizationId,
+        charging_token:{token_uid_hash:tokenHash},
+      },select:{id:true}});
+      const invalidToken=!!preSessionAuthorization&&!candidate;
       await tx.chargerEvent.create({data:{
         organization_id:identity.organizationId,charging_device_id:identity.id,
         protocol_version:identity.version,action:'TransactionEvent',message_id:messageId,
-        direction:'IN',payload:audit,received_at:new Date(),processing_status:'PENDING',
-        error:'WAITING_FOR_VERIFIED_STARTED',
+        direction:'IN',received_at:new Date(),
+        payload:invalidToken?{...audit,response:invalidTokenResponse}:audit,
+        processing_status:invalidToken?'REJECTED':'PENDING',
+        ...(invalidToken?{processed_at:new Date()}:{}),
+        error:invalidToken?'INVALID_CACHED_TOKEN':'WAITING_FOR_VERIFIED_STARTED',
       }});
-      return true;
+      return invalidToken?'INVALID_TOKEN':true;
     });
   }
 
@@ -211,7 +244,7 @@ export class OcppTransactionRepository {
         charging_device_id:identity.id,action:'TransactionEvent',
         message_id:messageId,direction:'IN',
       },select:{id:true,payload:true,processing_status:true}});
-      const audit={...(sanitizedOcppAudit(raw) as {fingerprint:string}),response};
+      const audit={...(sanitizedOcppAudit(raw,identity.id) as {fingerprint:string}),response};
       if(previous){
         if(fromPending){
           if(previous.processing_status==='PENDING')await tx.chargerEvent.update({
@@ -262,7 +295,7 @@ export class OcppTransactionRepository {
    * customer transaction identity. Retain the protected charger audit only. */
   async recordUnattributed16(identity:ChargerIdentity,messageId:string,raw:unknown,
     transactionId?:string):Promise<void>{
-    if(transactionId){
+    if(transactionId && transactionId!=='-1'){
       const owned=await this.prisma.withPlatformTransaction(tx=>tx.chargingSession.findMany({
         where:{organization_id:identity.organizationId,charging_device_id:identity.id,
           protocol_transaction_id:transactionId},select:{id:true},take:2,
@@ -271,6 +304,12 @@ export class OcppTransactionRepository {
         'Unknown station-level transaction identity');
     }
     await this.recordUnattributedMeter(identity,messageId,raw);
+  }
+
+  /** -1 means StartTransaction.conf was not received. Preserve authenticated
+   * terminal evidence without assigning it to a customer or settling billing. */
+  async recordUnattributedStop16(identity:ChargerIdentity,messageId:string,raw:unknown):Promise<void>{
+    await this.recordUnattributedMeter(identity,messageId,raw,'StopTransaction');
   }
 
   async recordUnmetered16(identity:ChargerIdentity,messageId:string,raw:unknown,
@@ -288,16 +327,16 @@ export class OcppTransactionRepository {
   }
 
   private async recordUnattributedMeter(identity:ChargerIdentity,messageId:string,
-    raw:unknown):Promise<void>{
+    raw:unknown,action='MeterValues'):Promise<void>{
     await this.prisma.withPlatformTransaction(async tx=>{
       await fenceOcppEvidence(tx,identity.id,identity.connectionEpoch);
       await tx.$queryRaw`SELECT 1 FROM (SELECT pg_advisory_xact_lock(
-        hashtextextended(${identity.id+':MeterValues:'+messageId},0))) AS locked`;
+        hashtextextended(${identity.id+':'+action+':'+messageId},0))) AS locked`;
       const previous=await tx.chargerEvent.findFirst({where:{
-        charging_device_id:identity.id,action:'MeterValues',
+        charging_device_id:identity.id,action,
         message_id:messageId,direction:'IN',
       },select:{payload:true}});
-      const audit=sanitizedOcppAudit(raw);
+      const audit=sanitizedOcppAudit(raw,identity.id);
       if(previous){
         if((previous.payload as {fingerprint?:string}).fingerprint !==
             (audit as {fingerprint:string}).fingerprint) {
@@ -307,7 +346,7 @@ export class OcppTransactionRepository {
       }
       await tx.chargerEvent.create({data:{
         organization_id:identity.organizationId,charging_device_id:identity.id,
-        protocol_version:identity.version,action:'MeterValues',
+        protocol_version:identity.version,action,
         message_id:messageId,direction:'IN',payload:audit,
         received_at:new Date(),processed_at:new Date(),processing_status:'PROCESSED',
       }});
@@ -344,7 +383,7 @@ export class OcppTransactionRepository {
       const previous=await tx.chargerEvent.findFirst({where:{
         charging_device_id:identity.id,action:'MeterValues',
         message_id:messageId,direction:'IN'},select:{payload:true}});
-      const audit=sanitizedOcppAudit(raw) as Record<string,unknown>;
+      const audit=sanitizedOcppAudit(raw,identity.id) as Record<string,unknown>;
       if(previous){
         if((previous.payload as {fingerprint?:string}).fingerprint!==audit.fingerprint)
           throw new UnmatchedTransactionEvidenceError('Late telemetry replay conflict');
@@ -434,11 +473,18 @@ export class OcppTransactionRepository {
           current.charging_device_id !== identity.id || current.connector_id !== connectorId) {
         throw new UnmatchedTransactionEvidenceError('Session changed during ingestion');
       }
-      const ordered = [...evidence.samples].sort((a, b) => a.reportedAt.getTime() - b.reportedAt.getTime());
+      const openingEvent=await tx.chargingSessionEvent.findFirst({where:{
+        charging_session_id:sessionId,event_type:'TRANSACTION_STARTED',
+      },orderBy:{occurred_at:'asc'},select:{source:true,event_data:true}});
+      const openingData=openingEvent?.event_data as {meterLocation?:unknown}|undefined;
+      const openingLocation=typeof openingData?.meterLocation==='string'?
+        openingData.meterLocation:openingEvent?.source==='OCPP_1_6J'?'Outlet':undefined;
+      // Keep every authenticated frame in charger_events, but only comparable
+      // registers may enter the session's monotonic and billing meter stream.
+      const ordered=evidence.samples.filter(sample=>!openingLocation||
+        (sample.location??'Outlet')===openingLocation)
+        .sort((a,b)=>a.reportedAt.getTime()-b.reportedAt.getTime());
       let previousBatch: PhysicalMeterSample | undefined;
-      const rawReadings=(raw as {meterValue?:Array<{
-        timestamp:string;sampledValue:Array<{context?:string;measurand?:string}>
-      }>}).meterValue??[];
       for (const sample of ordered) {
         if(sample.reportedAt.getTime()>Date.now()+MAX_METER_CLOCK_SKEW_MS)
           throw new UnmatchedTransactionEvidenceError('Future-dated meter sample');
@@ -446,9 +492,7 @@ export class OcppTransactionRepository {
           // A late frame cannot be interpreted as a closing register just
           // because it happens to be the latest reading. Only explicit
           // transaction boundary evidence can recover an invoice.
-          const context=rawReadings.find(v=>new Date(v.timestamp).getTime()===sample.reportedAt.getTime())
-            ?.sampledValue.find(v=>(v.measurand??'Energy.Active.Import.Register')===
-              'Energy.Active.Import.Register')?.context;
+          const context=sample.context;
           if(!['Transaction.Begin','Transaction.End'].includes(context??'') ||
             !current.started_at || !current.stopped_at ||
             !boundarySampleWithinEvent(sample.reportedAt,
@@ -469,7 +513,7 @@ export class OcppTransactionRepository {
           if (sample.meterWh.lt(lower) || (after && sample.meterWh.gt(after.value)) ||
               (previousBatch && (sample.reportedAt.getTime()===previousBatch.reportedAt.getTime()
                 ? !sample.meterWh.eq(previousBatch.meterWh) : sample.meterWh.lt(previousBatch.meterWh)))) {
-            throw new UnmatchedTransactionEvidenceError('Contradictory meter history');
+            throw new ContradictoryMeterHistoryError('Contradictory meter history');
           }
         }
         previousBatch=sample;
@@ -481,7 +525,7 @@ export class OcppTransactionRepository {
       }) : await tx.chargerEvent.create({ data: {
         organization_id: identity.organizationId, charging_device_id: identity.id,
         protocol_version: identity.version, action, message_id: messageId, direction: 'IN',
-        payload: {...(sanitizedOcppAudit(raw) as Record<string,unknown>),response} as Prisma.InputJsonValue,
+        payload: {...(sanitizedOcppAudit(raw,identity.id) as Record<string,unknown>),response} as Prisma.InputJsonValue,
         received_at: new Date(), processed_at: new Date(),
         processing_status: 'PROCESSED',
       } });
@@ -493,10 +537,7 @@ export class OcppTransactionRepository {
           evse_id: current.evse_id, connector_id: connectorId,
           measured_at: sample.reportedAt, measurand: 'Energy.Active.Import.Register',
           value: sample.meterWh.toString(), unit: 'Wh', source_protocol: identity.version,
-          context: sample.context ?? rawReadings.find(v=>
-            new Date(v.timestamp).getTime()===sample.reportedAt.getTime())
-            ?.sampledValue.find(v=>(v.measurand??'Energy.Active.Import.Register')===
-              'Energy.Active.Import.Register')?.context ?? null,
+          context: sample.context ?? null,
           phase: sample.phase ?? null,
           source_message_key: `${action}:${messageId}:${i}`, raw_event_id: event.id,
         } });

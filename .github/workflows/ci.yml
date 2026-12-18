@@ -59,6 +59,7 @@ jobs:
       - run: npm run generate
       - run: npm run typecheck
       - run: npm run lint
+      - run: npm run format:check -- .prettierrc.json src/database/database-admission.ts
       - run: npm run build
       - run: node --test tests/openapi-parameters.test.mjs
       - run: node scripts/verify-dev-startup.mjs
@@ -74,6 +75,12 @@ jobs:
       - run: node --import tsx --test tests/ocpp16-transaction-id.test.ts
       - run: node --import tsx --test tests/reservation-weekday.test.ts
       - run: node --import tsx --test tests/ocpp-command-capacity.test.ts
+      - run: node --import tsx --test tests/ocpp-start-replay-notifications.test.ts
+      - run: node --import tsx --test tests/ocpp-customer-information.test.ts
+      - run: node --import tsx --test tests/ocpp-unmanaged-notifications.test.ts
+      - run: node --import tsx --test tests/ocpp-certification-operations.test.ts
+      - run: node --import tsx --test tests/ocpp-group-id.test.ts
+      - run: node --import tsx --test tests/ocpp-authorization-queries.test.ts
       - run: node --import tsx --test tests/ocpp-transaction-evidence.test.ts
       - run: node --import tsx --test tests/pending-start-timeout.test.ts
       - run: npm run test:coverage

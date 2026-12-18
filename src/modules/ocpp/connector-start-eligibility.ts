@@ -1,4 +1,96 @@
-import type { Prisma } from '../../generated/prisma/client.js';
+import { Prisma } from '../../generated/prisma/client.js';
+
+export const OCPP_STATUS_EPOCH_PREFIX = 'ocpp-epoch:';
+
+/** The accepted status row and its receipt time for connector c and device d.
+ * Pre-epoch rows retain their connection-time check. */
+const latestConnectorStatusReceipt = Prisma.sql`
+  SELECT h.status,h.created_at,h.recorded_at,CASE WHEN h.info LIKE ${OCPP_STATUS_EPOCH_PREFIX + '%'}
+      THEN (h.info=${OCPP_STATUS_EPOCH_PREFIX} || lease.epoch::text) IS TRUE
+      ELSE h.created_at>=d.last_connected_at END AS is_current
+    FROM connector_status_history h
+    LEFT JOIN ocpp_connection_leases lease ON lease.charging_device_id=d.id
+      AND lease.expires_at>clock_timestamp()
+    WHERE h.connector_id=c.id AND h.recorded_at=c.last_status_at AND h.source='OCPP'
+    ORDER BY ((h.info=${OCPP_STATUS_EPOCH_PREFIX} || lease.epoch::text) IS TRUE) DESC,
+      (h.info LIKE ${OCPP_STATUS_EPOCH_PREFIX + '%'}) DESC NULLS LAST,
+      h.created_at DESC LIMIT 1`;
+
+export const currentConnectorStatusEvidence = Prisma.sql`
+  (COALESCE((SELECT receipt.is_current FROM (${latestConnectorStatusReceipt}) receipt),
+    c.last_status_at>=d.last_connected_at AND NOT EXISTS (
+      SELECT 1 FROM connector_status_history h WHERE h.connector_id=c.id
+    )))`;
+
+/** Automatic release needs the received frame itself. Connector projections
+ * without history cannot prove that Available arrived after a recovery deadline. */
+export const currentAvailableConnectorReceipt = Prisma.sql`
+  (SELECT receipt.created_at FROM (${latestConnectorStatusReceipt}) receipt
+    WHERE receipt.is_current AND receipt.status='AVAILABLE')`;
+
+/** A fresh Preparing report in the current uninterrupted run can supersede
+ * a clock-drifted earlier report. Repeats of the same charger timestamp use
+ * their first server receipt and cannot extend the timer. */
+const latestPreparingTransition = Prisma.sql`
+  SELECT min(h.created_at) AS created_at,latest.recorded_at FROM (
+    SELECT p.created_at,p.recorded_at,lease.epoch FROM connector_status_history p
+    JOIN ocpp_connection_leases lease ON lease.charging_device_id=d.id
+      AND lease.expires_at>clock_timestamp()
+    WHERE p.connector_id=c.id AND p.created_at>=cmd.sent_at
+      AND p.created_at<=available.created_at AND p.status='PREPARING'
+      AND p.source IN ('OCPP','OCPP_STALE')
+      AND p.info=${OCPP_STATUS_EPOCH_PREFIX} || lease.epoch::text
+      AND d.protocol_version='1.6J'
+    -- A replay received after a fresh Preparing must not replace the newer
+    -- charger transition. Equal charger timestamps retain the first receipt.
+    ORDER BY p.recorded_at DESC,p.created_at ASC LIMIT 1
+  ) latest JOIN connector_status_history h ON h.connector_id=c.id
+    AND h.status='PREPARING' AND h.source IN ('OCPP','OCPP_STALE')
+    AND h.info=${OCPP_STATUS_EPOCH_PREFIX} || latest.epoch::text
+    AND h.recorded_at=latest.recorded_at
+    AND h.created_at<=latest.created_at AND h.created_at>=cmd.sent_at
+    AND h.created_at>COALESCE((SELECT max(other.created_at)
+      FROM connector_status_history other WHERE other.connector_id=c.id
+        AND other.created_at<latest.created_at AND other.created_at>=cmd.sent_at
+        AND other.source IN ('OCPP','OCPP_STALE')
+        AND other.info=${OCPP_STATUS_EPOCH_PREFIX} || latest.epoch::text
+        AND other.status<>'PREPARING'),cmd.sent_at - interval '1 microsecond')
+  GROUP BY latest.recorded_at`;
+
+/** A queued frame can arrive after the timeout while describing an earlier
+ * physical state. Require both server receipt and charger chronology. */
+export const currentAvailableAfterStartTimeout = Prisma.sql`
+  EXISTS (SELECT 1 FROM (${latestConnectorStatusReceipt}) available
+    LEFT JOIN LATERAL (${latestPreparingTransition}) preparing ON true
+    WHERE available.is_current AND available.status='AVAILABLE'
+      AND available.created_at >= cmd.acknowledged_at +
+        ((cmd.command_payload->>'connectionTimeoutSeconds')::integer * interval '1 second')
+      AND available.created_at >= COALESCE(preparing.created_at,cmd.acknowledged_at) +
+        ((cmd.command_payload->>'connectionTimeoutSeconds')::integer * interval '1 second')
+      -- Without Preparing: the charger started its timer when the command
+      -- arrived, before our ACK. Allow 10 s of clock lag, never pre-send.
+      AND available.recorded_at >= COALESCE(preparing.recorded_at +
+        ((cmd.command_payload->>'connectionTimeoutSeconds')::integer * interval '1 second'),
+        GREATEST(date_trunc('second',cmd.sent_at), cmd.sent_at +
+          (((cmd.command_payload->>'connectionTimeoutSeconds')::integer - 10) *
+            interval '1 second'))))`;
+
+export const currentUnavailableConnectorReceipt = Prisma.sql`
+  (SELECT receipt.created_at FROM (${latestConnectorStatusReceipt}) receipt
+    WHERE receipt.is_current AND receipt.status='UNAVAILABLE')`;
+
+export const currentConnectorReceipt = Prisma.sql`
+  (SELECT receipt.created_at FROM (${latestConnectorStatusReceipt}) receipt WHERE receipt.is_current)`;
+
+/** Conflicting controller reports at one charger timestamp remain unsafe,
+ * regardless of transport receipt order. A later healthy report clears them. */
+export const controllerHardwareReady = Prisma.sql`
+  COALESCE((SELECT bool_and((e.payload->>'status'='AVAILABLE') IS TRUE) FROM charger_events e
+    WHERE e.charging_device_id=d.id AND e.action='ControllerStatus' AND e.direction='IN'
+      AND (e.payload->>'reportedAt')::timestamptz=(
+        SELECT max((latest.payload->>'reportedAt')::timestamptz) FROM charger_events latest
+        WHERE latest.charging_device_id=d.id AND latest.action='ControllerStatus'
+          AND latest.direction='IN')),true)`;
 
 type Port = { id:string; charging_device_id:string;
   evse_id?:string;
@@ -10,49 +102,36 @@ type Port = { id:string; charging_device_id:string;
 export async function connectorHardwareEvidenceSafe(tx:Prisma.TransactionClient,
   port:Port,version:string,connectedAt:Date|null,
   controllerCache?:Map<string,Promise<boolean>>):Promise<boolean>{
-  const incident=await tx.chargerEvent.findFirst({where:{
-    charging_device_id:port.charging_device_id,action:'LateStartIncident',
-    processing_status:'PENDING',OR:[
-      {payload:{path:['connectorId'],equals:port.id}},
-      ...(port.evse_id ? [{payload:{path:['evseId'],equals:port.evse_id}}] : []),
-    ],
-  },select:{id:true}});
-  if(incident)return false;
   if (!port.last_status_at || !connectedAt ||
       port.last_status_at.getTime()>Date.now()+60_000) return false;
-  // Charger timestamps order physical events; server receipt establishes that
-  // the accepted frame belongs to this connection despite clock skew.
-  const received=await tx.$queryRaw<Array<{created_at:Date}>>`
-    SELECT created_at FROM connector_status_history
-    WHERE connector_id=${port.id}::uuid AND recorded_at=${port.last_status_at}
-      AND source='OCPP'
-    ORDER BY created_at DESC LIMIT 1`;
-  if(received[0]) {
-    if(received[0].created_at<connectedAt)return false;
-  } else {
-    // Preserve the pre-existing direct-status fixture/legacy path only when
-    // this connector has never received a hardware status history row.
-    const history=await tx.$queryRaw<Array<{present:boolean}>>`
-      SELECT EXISTS (SELECT 1 FROM connector_status_history
-        WHERE connector_id=${port.id}::uuid) AS present`;
-    if(history[0]?.present || port.last_status_at<connectedAt)return false;
-  }
   if (['FAULTED','UNAVAILABLE'].includes(port.current_status) ||
       ['FAULTED','UNAVAILABLE'].includes(port.evse.status)) return false;
-  if (version==='1.6J') {
-    let ready=controllerCache?.get(port.charging_device_id);
-    if(!ready){
-      ready=tx.$queryRaw<Array<{status:string}>>`
-        SELECT payload->>'status' AS status FROM charger_events
-        WHERE charging_device_id=${port.charging_device_id}::uuid
-          AND action='ControllerStatus' AND direction='IN'
-        ORDER BY (payload->>'reportedAt')::timestamptz DESC, received_at DESC LIMIT 1`
-        .then(controller=>!controller[0]||controller[0].status==='AVAILABLE');
-      controllerCache?.set(port.charging_device_id,ready);
-    }
-    if(!await ready)return false;
+  const cachedController=version==='1.6J' ? controllerCache?.get(port.charging_device_id) : undefined;
+  const checkController=version==='1.6J' && !cachedController;
+  const controllerReady=checkController ? controllerHardwareReady : Prisma.sql`true`;
+  // Read the incident veto and current-epoch evidence in the same snapshot.
+  // Both checks are needed again at the command's final-send transaction.
+  const status=tx.$queryRaw<Array<{eligible:boolean;controller_ready:boolean}>>`
+    SELECT c.id IS NOT NULL AND ${currentConnectorStatusEvidence} AND NOT EXISTS (
+      SELECT 1 FROM charger_events e
+      WHERE e.charging_device_id=d.id AND e.action='LateStartIncident'
+        AND e.processing_status='PENDING'
+        AND (e.payload->'connectorId'=to_jsonb(c.id) OR
+          e.payload->'evseId'=to_jsonb(${port.evse_id ?? null}::uuid))
+    ) AS eligible, ${controllerReady} AS controller_ready
+    FROM charging_devices d LEFT JOIN connectors c ON c.charging_device_id=d.id AND c.id=${port.id}::uuid
+    WHERE d.id=${port.charging_device_id}::uuid`;
+  const results=Promise.resolve(status);
+  if (checkController && controllerCache) {
+    const projected=results.then(rows=>rows[0]?.controller_ready===true);
+    // This caller awaits the same query directly. Only concurrent callers
+    // reuse its projected result.
+    void projected.catch(()=>{});
+    controllerCache.set(port.charging_device_id,projected);
   }
-  return true;
+  const [evidence]=await results;
+  return evidence?.eligible===true &&
+    (cachedController ? await cachedController : evidence.controller_ready)===true;
 }
 
 /** Shared physical state veto for QR, admission, and the worker's final send gate. */

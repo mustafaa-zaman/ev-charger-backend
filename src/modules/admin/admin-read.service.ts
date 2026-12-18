@@ -1,14 +1,17 @@
 import { Injectable } from '@nestjs/common';
 import { ApiException } from '../../common/api-exception.js';
 import { paginated } from '../../common/api-response.js';
-import type { Prisma } from '../../generated/prisma/client.js';
+import { Prisma } from '../../generated/prisma/client.js';
 import { PrismaService } from '../../database/prisma.service.js';
 import type { AdminListQueryDto } from './admin.dto.js';
 import { organizationBillingSettings } from '../charging/billing-settings.js';
 import { effectiveReservationPolicy } from '../reservations/reservations.service.js';
-import { countOpenOcppCommands } from '../ocpp/ocpp-operations.service.js';
+import { countOpenOcppCommands, countOpenReconciliationAlerts } from '../ocpp/ocpp-operations.service.js';
+import { currentConnectorStatusEvidence } from '../ocpp/connector-start-eligibility.js';
 
 type Tx = Prisma.TransactionClient;
+type InventoryStatus = { requestId: number; requestedAt: string; completedAt: string|null;
+  status: string; parts: Array<{ sequence: number; generatedAt: string; items: Prisma.JsonValue }> };
 const page = (q: AdminListQueryDto) => ({ skip: (q.page - 1) * q.limit, take: q.limit });
 const order = (q: AdminListQueryDto): [{ created_at: 'asc' | 'desc' }, { id: 'asc' }] =>
   [{ created_at: q.sortOrder }, { id: 'asc' }];
@@ -222,16 +225,8 @@ export class AdminReadService {
         FROM ocpp_connection_leases
       `;
       const commands=await countOpenOcppCommands(tx);
-      const backlog=await tx.$queryRaw<Array<{total:bigint}>>`
-        SELECT count(*) AS total FROM outbox_events o
-        WHERE o.event_type IN ('OCPP_COMMAND_RECONCILIATION_REQUIRED',
-          'CHARGING_RECONCILIATION_REQUIRED') AND o.published_at IS NULL
-          AND NOT EXISTS (SELECT 1 FROM outbox_events resolved
-            WHERE resolved.aggregate_type=o.aggregate_type
-              AND resolved.aggregate_id=o.aggregate_id
-              AND resolved.event_type='CHARGING_RECONCILIATION_RESOLVED'
-              AND resolved.payload->>'alertId'=o.id::text)`;
-      const reconciliationBacklog=Number(backlog[0]?.total??0n);
+      const backlog=await countOpenReconciliationAlerts(tx);
+      const reconciliationBacklog=backlog.count;
       const activeSessions=await tx.chargingSession.count({where:{
         status:{in:['CHARGING','STOP_REQUESTED']}}});
       return {activeGatewayLeases:Number(rows[0]?.active ?? 0n),
@@ -370,11 +365,38 @@ export class AdminReadService {
             current_status: true, last_status_at: true } } } },
       } }), 'CHARGER_NOT_FOUND');
       const fresh = deviceStatus(r) === 'CONNECTED';
+      const evidence=fresh?await tx.$queryRaw<Array<{id:string;is_current:boolean}>>`
+        SELECT c.id,${currentConnectorStatusEvidence} AS is_current
+        FROM connectors c JOIN charging_devices d ON d.id=c.charging_device_id
+        WHERE d.id=${id}::uuid`:[];
+      const currentPorts=new Set(evidence.filter(port=>port.is_current).map(port=>port.id));
+      const [inventory] = await tx.$queryRaw<Array<{ inventory: InventoryStatus }>>`
+        WITH latest AS MATERIALIZED (
+          SELECT id,payload,received_at,processing_status,processed_at,error
+          FROM charger_events WHERE charging_device_id=${id}::uuid
+            AND action='GetBaseReport' AND direction='OUT' AND payload->>'reportBase'='FullInventory'
+          ORDER BY received_at DESC,id DESC LIMIT 1
+        ) SELECT jsonb_build_object('requestId',latest.payload->'requestId',
+          'requestedAt',latest.received_at,'completedAt',latest.processed_at,
+          'status',CASE WHEN latest.processing_status='PROCESSED' THEN 'COMPLETE'
+            WHEN latest.processing_status='REJECTED' THEN latest.error
+            WHEN (latest.payload->>'deadline')::timestamptz <= clock_timestamp() THEN 'INVENTORY_TIMEOUT'
+            WHEN NOT EXISTS (SELECT 1 FROM ocpp_connection_leases l
+              WHERE l.charging_device_id=${id}::uuid AND l.epoch::text=latest.payload->>'connectionEpoch'
+                AND l.expires_at > clock_timestamp()) THEN 'INVENTORY_INTERRUPTED'
+            ELSE 'PENDING' END,
+          'parts',COALESCE((SELECT jsonb_agg(jsonb_build_object('sequence',e.payload->'seqNo',
+            'generatedAt',e.payload->'generatedAt','items',e.payload->'items')
+            ORDER BY (e.payload->>'seqNo')::integer)
+            FROM charger_events e WHERE e.charging_device_id=${id}::uuid
+              AND e.action='NotifyReport' AND e.direction='IN' AND e.payload->>'reportId'=latest.id::text),
+            '[]'::jsonb)) AS inventory FROM latest`;
       return { id: r.id, connectionStatus: fresh ? 'CONNECTED' : 'UNKNOWN',
         lastHeartbeatAt: r.last_heartbeat_at, lastConnectedAt: r.last_connected_at,
+        ...(inventory ? { fullInventory: inventory.inventory } : {}),
         evses: r.evses.map((e) => ({ id: e.id, evseNumericId: e.evse_numeric_id,
           connectors: e.connectors.map((c) => ({ id: c.id, connectorNumber: c.connector_number,
-            status: fresh && c.last_status_at && Date.now() - c.last_status_at.getTime() <= 5 * 60_000
+            status: fresh && currentPorts.has(c.id)
               ? c.current_status : 'UNKNOWN', lastStatusAt: c.last_status_at })) })) };
     });
   }

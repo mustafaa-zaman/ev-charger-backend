@@ -48,10 +48,33 @@ export class ChargingDraftInvoiceService {
       }
       const existing = await tx.invoice.findFirst({
         where:{charging_session_id:sessionId},
-        select:{id:true,grand_total:true,currency:true},
+        select:{id:true,status:true,subtotal:true,tax_total:true,grand_total:true,currency:true},
       });
-      if (existing) return {invoiceId:existing.id,
+      if (existing && existing.status!=='DRAFT') return {invoiceId:existing.id,
         amount:existing.grand_total.toFixed(6),currency:existing.currency};
+      const boundaries=await tx.chargingSessionEvent.findMany({where:{
+        charging_session_id:sessionId,
+        event_type:{in:['TRANSACTION_STARTED','TRANSACTION_ENDED']},
+      },select:{event_type:true,source:true,event_data:true},orderBy:{occurred_at:'asc'}});
+      const opening=boundaries.find(row=>row.event_type==='TRANSACTION_STARTED');
+      const closing=boundaries.find(row=>row.event_type==='TRANSACTION_ENDED');
+      const recovered=await tx.chargingSessionEvent.findFirst({where:{
+        charging_session_id:sessionId,event_type:'METER_EVIDENCE_RECOVERED',
+      },select:{event_data:true}});
+      const recoveredLocation=(recovered?.event_data as {meterLocation?:unknown}|undefined)?.meterLocation;
+      const location=(row:typeof opening)=>{
+        const data=row?.event_data as {meterLocation?:unknown;meterLocationMismatch?:unknown}|undefined;
+        return data?.meterLocationMismatch===true?undefined:
+          typeof data?.meterLocation==='string'?data.meterLocation:
+            row?.source==='OCPP_1_6J'?'Outlet':undefined;
+      };
+      if((opening?.source==='OCPP_2_0_1'||opening?.source==='OCPP_1_6J'||
+          closing?.source==='OCPP_2_0_1'||closing?.source==='OCPP_1_6J')&&
+          ((!location(opening)||location(opening)!==location(closing)) &&
+           !(typeof recoveredLocation==='string' &&
+             (!location(opening)||location(opening)===recoveredLocation) &&
+             (!location(closing)||location(closing)===recoveredLocation))))
+        throw new UnbillableChargingSessionError('Opening and closing meter locations are not verified as the same register');
       const applied = await tx.sessionTariffSnapshot.findUnique({
         where:{charging_session_id:sessionId},
         select:{currency:true,snapshot:true},
@@ -68,6 +91,20 @@ export class ChargingDraftInvoiceService {
         currency:applied.currency,energyWh,
         durationSeconds:session.duration_seconds,components:parsed.data.components,
       });
+      if(existing){
+        const items=await tx.invoiceItem.findMany({where:{invoice_id:existing.id},
+          select:{item_type:true,unit_price:true,quantity:true,tax_amount:true,line_total:true}});
+        const actual=items.map(item=>[item.item_type,item.quantity.toString(),
+          item.unit_price.toFixed(6),item.tax_amount.toFixed(6),item.line_total.toFixed(6)].join(':')).sort();
+        const expected=quote.lines.map(line=>[line.type,line.quantity,
+          line.pricePerUnit,line.tax,line.total].join(':')).sort();
+        if(existing.currency!==quote.currency||existing.subtotal.toFixed(6)!==quote.subtotal||
+          existing.tax_total.toFixed(6)!==quote.taxTotal||
+          existing.grand_total.toFixed(6)!==quote.grandTotal||
+          JSON.stringify(actual)!==JSON.stringify(expected))
+          throw new UnbillableChargingSessionError('Existing draft invoice conflicts with verified meter or tariff evidence');
+        return {invoiceId:existing.id,amount:quote.grandTotal,currency:quote.currency};
+      }
       const invoice = await tx.invoice.create({data:{
         organization_id:session.organization_id,user_id:session.user_id,
         charging_session_id:session.id,

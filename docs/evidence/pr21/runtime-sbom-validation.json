@@ -1,0 +1,223 @@
+{
+  "status": "PASS",
+  "sourceCommit": "ec53e52418d7b0d2ac11ec44a7d1e1bb90a115c5",
+  "generatedAt": "2026-12-15T20:36:18.114Z",
+  "nodeVersion": "v24.24.0",
+  "npmVersion": "11.21.3",
+  "arboristVersion": "9.9.4",
+  "sourceHashes": {
+    "package.json": "56b84734d6b46eeaa14d43d4df686f335cd57226e9923e1f276140945475d2f7",
+    "package-lock.json": "0dd19ac1bfc45ea1c4b83ba28a80d4cedd864a2ff88bf98fc4479230538e6e3e"
+  },
+  "generatorSha256": "f1758e3802c09441b1976c47a8e8d36bd50b91c68c993976bd5535bf5db7e613",
+  "outputSha256": "69bb93f8e7f3b0030bd09138c7d325be981e4df06076faf31ef6c355da8b8e4f",
+  "bytes": 245803,
+  "directRuntimeDependencies": [
+    {
+      "name": "@fastify/helmet",
+      "version": "13.2.0",
+      "ref": "@fastify/helmet@13.2.0"
+    },
+    {
+      "name": "@fastify/static",
+      "version": "10.1.11",
+      "ref": "@fastify/static@10.1.11"
+    },
+    {
+      "name": "@fontsource/noto-naskh-arabic",
+      "version": "5.3.0",
+      "ref": "@fontsource/noto-naskh-arabic@5.3.0"
+    },
+    {
+      "name": "@fontsource/noto-sans",
+      "version": "5.3.0",
+      "ref": "@fontsource/noto-sans@5.3.0"
+    },
+    {
+      "name": "@nestjs/common",
+      "version": "12.5.1",
+      "ref": "@nestjs/common@12.5.1"
+    },
+    {
+      "name": "@nestjs/core",
+      "version": "12.5.1",
+      "ref": "@nestjs/core@12.5.1"
+    },
+    {
+      "name": "@nestjs/platform-fastify",
+      "version": "12.5.1",
+      "ref": "@nestjs/platform-fastify@12.5.1"
+    },
+    {
+      "name": "@nestjs/swagger",
+      "version": "12.1.2",
+      "ref": "@nestjs/swagger@12.1.2"
+    },
+    {
+      "name": "@nestjs/throttler",
+      "version": "6.8.0",
+      "ref": "@nestjs/throttler@6.8.0"
+    },
+    {
+      "name": "@prisma/adapter-pg",
+      "version": "7.10.1",
+      "ref": "@prisma/adapter-pg@7.10.1"
+    },
+    {
+      "name": "@prisma/client",
+      "version": "7.10.1",
+      "ref": "@prisma/client@7.10.1"
+    },
+    {
+      "name": "ajv",
+      "version": "8.20.0",
+      "ref": "ajv@8.20.0"
+    },
+    {
+      "name": "ajv-draft-04",
+      "version": "1.0.0",
+      "ref": "ajv-draft-04@1.0.0"
+    },
+    {
+      "name": "ajv-formats",
+      "version": "3.0.1",
+      "ref": "ajv-formats@3.0.1"
+    },
+    {
+      "name": "class-transformer",
+      "version": "0.5.1",
+      "ref": "class-transformer@0.5.1"
+    },
+    {
+      "name": "class-validator",
+      "version": "0.14.4",
+      "ref": "class-validator@0.14.4"
+    },
+    {
+      "name": "dotenv",
+      "version": "17.4.2",
+      "ref": "dotenv@17.4.2"
+    },
+    {
+      "name": "jose",
+      "version": "6.2.18",
+      "ref": "jose@6.2.18"
+    },
+    {
+      "name": "libphonenumber-js",
+      "version": "1.13.17",
+      "ref": "libphonenumber-js@1.13.17"
+    },
+    {
+      "name": "pdfkit",
+      "version": "0.17.2",
+      "ref": "pdfkit@0.17.2"
+    },
+    {
+      "name": "pg",
+      "version": "8.23.1",
+      "ref": "pg@8.23.1"
+    },
+    {
+      "name": "reflect-metadata",
+      "version": "0.2.2",
+      "ref": "reflect-metadata@0.2.2"
+    },
+    {
+      "name": "rxjs",
+      "version": "7.8.2",
+      "ref": "rxjs@7.8.2"
+    },
+    {
+      "name": "ws",
+      "version": "8.23.0",
+      "ref": "ws@8.23.0"
+    },
+    {
+      "name": "zod",
+      "version": "4.6.7",
+      "ref": "zod@4.6.7"
+    }
+  ],
+  "lockfilePackagesIncludingRoot": 401,
+  "runtimeLocationsIncludingRoot": 284,
+  "components": 282,
+  "dependencyEntriesIncludingRoot": 283,
+  "dependencyEdges": 441,
+  "scopedComponents": 86,
+  "omittedDevOnlyLocations": 117,
+  "absentOptionalDependencies": [
+    {
+      "from": "ws@8.23.0",
+      "name": "bufferutil",
+      "type": "peerOptional"
+    },
+    {
+      "from": "ws@8.23.0",
+      "name": "utf-8-validate",
+      "type": "peerOptional"
+    },
+    {
+      "from": "pg@8.23.1",
+      "name": "pg-native",
+      "type": "peerOptional"
+    },
+    {
+      "from": "prisma@7.10.1",
+      "name": "better-sqlite3",
+      "type": "peerOptional"
+    },
+    {
+      "from": "@radix-ui/react-toggle@1.1.10",
+      "name": "@types/react-dom",
+      "type": "peerOptional"
+    },
+    {
+      "from": "@radix-ui/react-primitive@2.1.3",
+      "name": "@types/react-dom",
+      "type": "peerOptional"
+    },
+    {
+      "from": "c12@3.3.4",
+      "name": "magicast",
+      "type": "peerOptional"
+    },
+    {
+      "from": "@nestjs/platform-fastify@12.5.1",
+      "name": "@fastify/multipart",
+      "type": "peerOptional"
+    },
+    {
+      "from": "@nestjs/platform-fastify@12.5.1",
+      "name": "@fastify/view",
+      "type": "peerOptional"
+    },
+    {
+      "from": "@nestjs/core@12.5.1",
+      "name": "@nestjs/microservices",
+      "type": "peerOptional"
+    },
+    {
+      "from": "@nestjs/core@12.5.1",
+      "name": "@nestjs/platform-express",
+      "type": "peerOptional"
+    },
+    {
+      "from": "@nestjs/core@12.5.1",
+      "name": "@nestjs/websockets",
+      "type": "peerOptional"
+    }
+  ],
+  "checks": {
+    "exactSourceHashes": true,
+    "sourceManifestsUnchanged": true,
+    "independentLockClosureMatchesArboristProduction": true,
+    "allRequiredEdgesPresentAndValid": true,
+    "all25RootDependenciesPresent": true,
+    "exactComponentNamesVersionsPurlsAndIntegrity": true,
+    "allResolvedDependencyEdgesMatch": true,
+    "noDanglingOrDuplicateReferences": true,
+    "globToMinimatchPresent": true
+  },
+  "limitation": "Pre-build lockfile inventory, not an observation of node_modules installed on the production host; no npm install, lifecycle scripts, vulnerability scan or production execution performed."
+}

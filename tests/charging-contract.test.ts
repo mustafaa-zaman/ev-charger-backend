@@ -3,11 +3,35 @@ import test from 'node:test';
 import type { ChargerEvidence, ChargingPort } from '../src/modules/charging/contract.js';
 import { decideChargingTransition } from '../src/modules/charging/lifecycle.js';
 import { SimulatorAdapter } from '../src/modules/charging/simulator.adapter.js';
+import { ChargingService } from '../src/modules/charging/charging.service.js';
 
 const port: ChargingPort = {
   organizationId: 'org', stationId: 'station', deviceId: 'device',
   evseId: 'evse', connectorId: 'connector',
 };
+
+test('charging history releases the customer transaction before reading pending command progress',async()=>{
+  let held=false;
+  const now=new Date();
+  const prisma={
+    withRlsContext:async(_scope:unknown,work:(tx:unknown)=>Promise<unknown>)=>{
+      held=true;
+      try{return await work({chargingSession:{count:async()=>1,findMany:async()=>[{
+        id:'session',status:'START_REQUESTED',created_at:now,started_at:null,stopped_at:null,
+        energy_kwh:null,duration_seconds:null,
+      }]}});}
+      finally{held=false;}
+    },
+    withPlatformTransaction:async(work:(tx:unknown)=>Promise<unknown>)=>{
+      assert.equal(held,false);
+      return work({chargerCommand:{findMany:async()=>[]},
+        chargingSessionEvent:{findMany:async()=>[{charging_session_id:'session'}]}});
+    },
+  };
+  const charging=new ChargingService(prisma as never,{} as never,{} as never,{} as never);
+  const history=await charging.list('user',{page:1,limit:10});
+  assert.equal(history.data[0]?.cancellationStatus,'PENDING');
+});
 
 test('acknowledgements never prove a physical start or stop', () => {
   assert.equal(decideChargingTransition('PENDING', { type: 'START_REQUESTED' }).status, 'START_REQUESTED');

@@ -66,6 +66,8 @@ try {
     credential_type,secret_reference,valid_from)
     VALUES($1,$2,'BASIC_AUTH',$3,now()-interval '1 minute')`,
   [admissionCredentialId,ids.device,await hashChargerPassword('charging-evidence-fixture')]);
+  await owner.query(`INSERT INTO ocpp_connection_leases(charging_device_id,owner_id,epoch,expires_at)
+    VALUES($1,$2,1,now()+interval '15 minutes')`,[ids.device,randomUUID()]);
   admission.bind(ids.device,admissionCredentialId,1n);
   try {
     const store = new ChargingEvidenceStore(prisma);
@@ -121,8 +123,8 @@ try {
     assert.equal(await rejected.reconcileRejected(),0); // older rejection cannot unwind newer retry.
     const { OcppCommandOutbox: StopOutbox } =
       await import('../dist/modules/ocpp/ocpp-command-outbox.service.js');
-    const stopOutbox=new StopOutbox(prisma,{} as never);
-    await owner.query("UPDATE charger_commands SET expires_at=now()-interval '1 second' WHERE id=$1",
+    const stopOutbox=new StopOutbox(prisma,{} as never,{} as never);
+    await owner.query("UPDATE charger_commands SET expires_at=now()-interval '5 minutes' WHERE id=$1",
       [retry.commandId]);
     assert.equal(await stopOutbox.reconcileExpired(),1);
     await owner.query("UPDATE charger_commands SET sent_at=now() WHERE id=$1",[retry.commandId]);
@@ -168,7 +170,7 @@ try {
     assert.equal(stopAck.outcome,'ACCEPTED');
     assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',[ids.session])).rows[0].status,
       'STOP_REQUESTED'); // ACK alone cannot finish physical charging.
-    await owner.query("UPDATE charger_commands SET expires_at=now()-interval '1 second' WHERE id=$1",
+    await owner.query("UPDATE charger_commands SET expires_at=now()-interval '5 minutes' WHERE id=$1",
       [finalStop.commandId]);
     assert.equal(await stopOutbox.reconcileExpired(),1);
     await simulator.finish(port,2350n,'EVDisconnected');
@@ -186,6 +188,32 @@ try {
       [finalStop.commandId])).rows[0].count,1);
     assert.equal((await owner.query('SELECT status FROM charger_commands WHERE id=$1',
       [finalStop.commandId])).rows[0].status,'UNKNOWN');
+    const historicalStop=randomUUID();
+    await owner.query(`INSERT INTO charger_commands(id,organization_id,charging_device_id,
+      charging_session_id,command_type,protocol_version,command_payload,status,
+      idempotency_key,requested_at,sent_at,error_code)
+      VALUES($1,$2,$3,$4,'REMOTE_STOP','1.6J',$5::jsonb,'UNKNOWN',$6,
+        now()-interval '2 minutes',now()-interval '1 minute','COMMAND_OUTCOME_UNKNOWN')`,
+    [historicalStop,ids.org,ids.device,ids.session,
+      JSON.stringify({protocolTransactionId:transaction}),`historical-stop-${historicalStop}`]);
+    const stopAlertIds=[] as string[];
+    for(const reason of ['COMMAND_TIMEOUT','CONNECTION_LOST']){
+      const alert=(await owner.query(`INSERT INTO outbox_events(id,aggregate_type,
+        aggregate_id,event_type,payload,occurred_at) VALUES(gen_random_uuid(),
+          'CHARGER_COMMAND',$1,'OCPP_COMMAND_RECONCILIATION_REQUIRED',$2::jsonb,now())
+        RETURNING id`,[historicalStop,JSON.stringify({reason})])).rows[0].id as string;
+      stopAlertIds.push(alert);
+    }
+    assert.equal((await operations.snapshot()).unknownCommands,1);
+    await Promise.all([rejected.resolveCompletedStopAlerts(),
+      new RejectRecovery(prisma).resolveCompletedStopAlerts()]);
+    assert.equal((await operations.snapshot()).unknownCommands,0);
+    const closed=(await owner.query(`SELECT payload->>'alertId' AS id FROM outbox_events
+      WHERE aggregate_id=$1 AND event_type='CHARGING_RECONCILIATION_RESOLVED'`,
+    [historicalStop])).rows.map((row:{id:string})=>row.id);
+    assert.deepEqual(new Set(closed),new Set(stopAlertIds));
+    assert.equal((await owner.query(`SELECT status FROM charger_commands WHERE id=$1`,
+      [historicalStop])).rows[0].status,'UNKNOWN');
     const final = (await owner.query(`SELECT status,energy_kwh::text AS energy,protocol_transaction_id,
       start_meter_wh::text AS initial,end_meter_wh::text AS final
       FROM charging_sessions WHERE id=$1`,[ids.session])).rows[0];
@@ -220,6 +248,14 @@ try {
     assert.equal(Number(draftRows.rows[0].total),15.75);
     assert.equal((await owner.query(`SELECT count(*)::int AS count FROM invoice_items
       WHERE invoice_id=$1`,[draft.invoiceId])).rows[0].count,1);
+    const draftItem=(await owner.query(`SELECT id,quantity::text AS quantity FROM invoice_items
+      WHERE invoice_id=$1`,[draft.invoiceId])).rows[0];
+    await owner.query(`UPDATE invoice_items SET quantity=quantity+1 WHERE id=$1`,[draftItem.id]);
+    await assert.rejects(invoices.prepare(ids.session),
+      /Existing draft invoice conflicts with verified meter or tariff evidence/);
+    await owner.query(`UPDATE invoice_items SET quantity=$2 WHERE id=$1`,
+      [draftItem.id,draftItem.quantity]);
+    assert.deepEqual(await invoices.prepare(ids.session),draft);
     assert.equal((await owner.query('SELECT count(*)::int AS count FROM payments')).rows[0].count,0);
     console.log('PASS idempotent draft billing from immutable snapshots without money movement');
     console.log('PASS simulator physical lifecycle persisted with financial separation');
@@ -277,7 +313,7 @@ try {
       sendCommand:async (_device:string,_version:string,action:string,payload:unknown)=>{
       calls.push({action,payload});return {status:'Accepted'};
     }};
-    const outbox=new OcppCommandOutbox(prisma,gateway as never);
+    const outbox=new OcppCommandOutbox(prisma,gateway as never,{} as never);
     const idempotencyKey='verified-outbox-123';
     const outboxInput={sessionId:commandSession,action:'REMOTE_START' as const,
       idempotencyKey,requestedByUserId:ids.user,token};
@@ -293,13 +329,23 @@ try {
     assert.equal(queued.status,'PENDING');
     assert.ok(!JSON.stringify(queued.command_payload).includes(token));
     await assert.rejects(outbox.enqueue({...outboxInput,token:'invalid-token'}));
-    await outbox.dispatch(commandId);
+    const dbBeforeAck=(await owner.query('SELECT clock_timestamp() AS at')).rows[0].at as Date;
+    const RealDate=globalThis.Date;
+    globalThis.Date=new Proxy(RealDate,{
+      construct(target,args){return Reflect.construct(target,args.length?args:[target.now()-350]);},
+      get(target,key,receiver){return key==='now'?()=>target.now()-350:
+        Reflect.get(target,key,receiver);},
+    });
+    try{await outbox.dispatch(commandId);}finally{globalThis.Date=RealDate;}
+    const dbAfterAck=(await owner.query('SELECT clock_timestamp() AS at')).rows[0].at as Date;
     assert.equal(calls.length,1);
     assert.equal(calls[0]?.action,'RemoteStartTransaction');
     assert.deepEqual(calls[0]?.payload,{idTag:token,connectorId:1});
-    const command=(await owner.query('SELECT status FROM charger_commands WHERE id=$1',
+    const command=(await owner.query('SELECT status,acknowledged_at FROM charger_commands WHERE id=$1',
       [commandId])).rows[0];
     assert.equal(command.status,'ACKNOWLEDGED');
+    assert.ok(command.acknowledged_at>=dbBeforeAck && command.acknowledged_at<=dbAfterAck,
+      'ACK must use the database clock shared with status receipt chronology');
     assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
       [commandSession])).rows[0].status,'START_REQUESTED');
     assert.equal((await owner.query(`SELECT count(*)::int AS count FROM outbox_events
@@ -335,6 +381,23 @@ try {
     assert.equal((await owner.query(`SELECT count(*)::int AS count FROM outbox_events
       WHERE aggregate_id=$1 AND event_type='OCPP_COMMAND_RECONCILIATION_REQUIRED'`,
       [staleCommand])).rows[0].count,1);
+    const dispatchedBeforeCrash=randomUUID();
+    await owner.query(`INSERT INTO charger_commands(
+      id,organization_id,charging_device_id,charging_session_id,command_type,
+      protocol_version,command_payload,status,idempotency_key,requested_by_user_id,
+      requested_at,sent_at,expires_at)
+      VALUES($1,$2,$3,$4,'REMOTE_START','1.6J','{}'::jsonb,'SENDING',
+        'crash-with-microsecond-marker',$5,now()-interval '80 seconds',
+        date_trunc('second',clock_timestamp())-interval '75 seconds'+interval '123456 microseconds',
+        now()-interval '1 second')`,[dispatchedBeforeCrash,ids.org,ids.device,commandSession,ids.user]);
+    assert.equal(await outbox.reconcileExpired(),1);
+    assert.deepEqual((await owner.query(`SELECT status,error_code,
+      to_char(sent_at,'US') AS micros FROM charger_commands WHERE id=$1`,
+    [dispatchedBeforeCrash])).rows[0],{status:'UNKNOWN',error_code:'SENDING_STALE',micros:'123456'});
+    assert.equal(await outbox.reconcileExpired(),0);
+    assert.equal((await owner.query(`SELECT count(*)::int AS count FROM outbox_events
+      WHERE aggregate_id=$1 AND event_type='OCPP_COMMAND_RECONCILIATION_REQUIRED'`,
+    [dispatchedBeforeCrash])).rows[0].count,1);
     assert.equal(calls.length,1);
     console.log('PASS expired pending commands become UNKNOWN without replay');
 
@@ -403,7 +466,7 @@ try {
         createHash('sha256').update(qrCode).digest('hex')]);
     const { ChargingService }=await import('../dist/modules/charging/charging.service.js');
     const qrResolved=await new ChargingService(prisma,{} as never,
-      new ChargingTariffSnapshotService()).resolveQr(ids.user,qrCode);
+      new ChargingTariffSnapshotService(),admission).resolveQr(ids.user,qrCode);
     assert.equal(qrResolved.connectorId,freeConnector);
     assert.equal(qrResolved.canStart,true);
     assert.equal(qrResolved.reasonCode,null);
@@ -447,10 +510,36 @@ try {
     assert.equal(expectedHash,storedHash);
     assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
       [initiated.sessionId])).rows[0].status,'START_REQUESTED');
+    // The simulator records its accepted wire call but does not write the
+    // gateway's PostgreSQL socket marker. Model that marker explicitly here.
+    await owner.query(`UPDATE charger_commands SET status='UNKNOWN',
+      error_code='SENDING_STALE',sent_at=clock_timestamp()
+      WHERE id=$1 AND status='ACKNOWLEDGED'`,[initiated.commandId]);
+    await owner.query(`INSERT INTO outbox_events(id,aggregate_type,aggregate_id,event_type,
+      payload,occurred_at) VALUES($1,'CHARGER_COMMAND',$2,
+      'OCPP_COMMAND_RECONCILIATION_REQUIRED',$3::jsonb,now())`,
+    [randomUUID(),initiated.commandId,JSON.stringify({commandId:initiated.commandId,
+      reason:'SENDING_STALE'})]);
     const freePort={...port,evseId:freeEvse,connectorId:freeConnector};
     await store.ingest({sessionId:initiated.sessionId,port:freePort,
       eventKey:'pilot-physical-begin-1',occurredAt:new Date(),source:'OCPP_1_6J',
       type:'TRANSACTION_STARTED',protocolTransactionId:'1002',meterWh:'0'});
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM outbox_events
+      WHERE aggregate_id=$1 AND event_type='CHARGING_RECONCILIATION_RESOLVED'
+        AND payload->>'reason'='TRANSACTION_STARTED'`,[initiated.commandId])).rows[0].n,1);
+    assert.equal((await owner.query(`SELECT status FROM charger_commands WHERE id=$1`,
+      [initiated.commandId])).rows[0].status,'UNKNOWN');
+    const lateAlert=randomUUID();
+    await owner.query(`INSERT INTO outbox_events(id,aggregate_type,aggregate_id,event_type,
+      payload,occurred_at) VALUES($1,'CHARGER_COMMAND',$2,
+      'OCPP_COMMAND_RECONCILIATION_REQUIRED',$3::jsonb,now())`,
+    [lateAlert,initiated.commandId,JSON.stringify({commandId:initiated.commandId,
+      reason:'SENDING_STALE'})]);
+    await reconciliation.resolveStartedCommandAlerts();
+    await reconciliation.resolveStartedCommandAlerts();
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM outbox_events
+      WHERE aggregate_id=$1 AND event_type='CHARGING_RECONCILIATION_RESOLVED'
+        AND payload->>'alertId'=$2`,[initiated.commandId,lateAlert])).rows[0].n,1);
     await store.ingest({sessionId:initiated.sessionId,port:freePort,
       eventKey:'pilot-physical-meter-1',occurredAt:new Date(),source:'OCPP_1_6J',
       type:'METER_READING',protocolTransactionId:'1002',meterWh:'1450'});
@@ -528,7 +617,37 @@ try {
     await owner.query(`UPDATE charging_sessions
       SET updated_at=now()-interval '3 minutes'
       WHERE id=$1`,[neverSent.sessionId]);
+    await owner.query(`UPDATE charger_commands SET acknowledged_at=now()
+      WHERE id=$1`,[neverSent.commandId]);
+    assert.equal(await reconciliation.recoverNeverSent(),0,
+      'a contradictory ACK marker must veto never-sent recovery');
+    assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
+      [neverSent.sessionId])).rows[0].status,'START_REQUESTED');
+    await owner.query(`UPDATE charger_commands SET acknowledged_at=NULL
+      WHERE id=$1`,[neverSent.commandId]);
+    const commandAlert=(await owner.query(`INSERT INTO outbox_events
+      (id,aggregate_type,aggregate_id,event_type,payload,occurred_at)
+      VALUES (gen_random_uuid(),'CHARGING_SESSION',$1,
+        'CHARGING_RECONCILIATION_REQUIRED',
+        '{"reason":"COMMAND_OUTCOME_UNCONFIRMED"}'::jsonb,now()) RETURNING id`,
+      [neverSent.sessionId])).rows[0].id;
+    const meterAlert=(await owner.query(`INSERT INTO outbox_events
+      (id,aggregate_type,aggregate_id,event_type,payload,occurred_at)
+      VALUES (gen_random_uuid(),'CHARGING_SESSION',$1,
+        'CHARGING_RECONCILIATION_REQUIRED',
+        '{"reason":"METER_EVIDENCE_UNCONFIRMED"}'::jsonb,now()+interval '1 millisecond')
+      RETURNING id`,[neverSent.sessionId])).rows[0].id;
     assert.equal(await reconciliation.recoverNeverSent(),1);
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM outbox_events
+      WHERE aggregate_id=$1 AND event_type='CHARGING_RECONCILIATION_RESOLVED'
+        AND payload->>'reason'='REMOTE_START_NEVER_SENT'`,[neverSent.commandId])).rows[0].n,1);
+    const alertResolution=(await owner.query(`SELECT payload->>'alertId' AS id
+      FROM outbox_events WHERE aggregate_type='CHARGING_SESSION' AND aggregate_id=$1
+        AND event_type='CHARGING_RECONCILIATION_RESOLVED'`,[neverSent.sessionId]))
+      .rows.map((row:{id:string})=>row.id);
+    assert.ok(alertResolution.includes(commandAlert));
+    assert.ok(!alertResolution.includes(meterAlert),
+      'a recovered start must not resolve an unrelated meter alert');
     assert.equal(await reconciliation.recoverNeverSent(),0);
     const recovered=(await owner.query(`SELECT s.status,t.status AS token_status
       FROM charging_sessions s JOIN charging_tokens t ON t.id=s.charging_token_id
@@ -595,6 +714,42 @@ try {
     assert.equal(await rejected.reconcileRejected(),0);
     assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
       [ambiguous.sessionId])).rows[0].status,'FAILED');
+    const rejectedAlert=(await owner.query(`INSERT INTO outbox_events(id,aggregate_type,
+      aggregate_id,event_type,payload,occurred_at)
+      VALUES(gen_random_uuid(),'CHARGER_COMMAND',$1,
+        'OCPP_COMMAND_RECONCILIATION_REQUIRED','{}'::jsonb,now()) RETURNING id`,
+    [ambiguous.commandId])).rows[0].id;
+    await rejected.resolveStartedCommandAlerts();
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM outbox_events
+      WHERE aggregate_type='CHARGER_COMMAND' AND aggregate_id=$1
+        AND event_type='CHARGING_RECONCILIATION_RESOLVED'
+        AND payload->>'alertId'=$2`,[ambiguous.commandId,rejectedAlert])).rows[0].n,1);
+    await rejected.resolveStartedCommandAlerts();
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM outbox_events
+      WHERE aggregate_type='CHARGER_COMMAND' AND aggregate_id=$1
+        AND event_type='CHARGING_RECONCILIATION_RESOLVED'`,
+    [ambiguous.commandId])).rows[0].n,1);
+    const lateIncident=randomUUID();
+    await owner.query(`INSERT INTO charger_events(id,organization_id,charging_device_id,
+      protocol_version,action,message_id,direction,payload,received_at,processing_status)
+      VALUES($1,$2,$3,'1.6J','LateStartIncident',$4,'IN',
+        jsonb_build_object('sessionId',$5::uuid),now(),'PENDING')`,
+    [lateIncident,ids.org,ids.device,`late-${lateIncident}`,ambiguous.sessionId]);
+    const heldAlert=(await owner.query(`INSERT INTO outbox_events(id,aggregate_type,
+      aggregate_id,event_type,payload,occurred_at)
+      VALUES(gen_random_uuid(),'CHARGER_COMMAND',$1,
+        'OCPP_COMMAND_RECONCILIATION_REQUIRED','{}'::jsonb,now()) RETURNING id`,
+    [ambiguous.commandId])).rows[0].id;
+    await rejected.resolveStartedCommandAlerts();
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM outbox_events
+      WHERE aggregate_id=$1 AND event_type='CHARGING_RECONCILIATION_RESOLVED'
+        AND payload->>'alertId'=$2`,[ambiguous.commandId,heldAlert])).rows[0].n,0);
+    await owner.query(`UPDATE charger_events SET processing_status='PROCESSED',processed_at=now()
+      WHERE id=$1`,[lateIncident]);
+    await rejected.resolveStartedCommandAlerts();
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM outbox_events
+      WHERE aggregate_id=$1 AND event_type='CHARGING_RECONCILIATION_RESOLVED'
+        AND payload->>'alertId'=$2`,[ambiguous.commandId,heldAlert])).rows[0].n,1);
     assert.equal(Number((await owner.query('SELECT count(*)::int AS count FROM payments')).rows[0].count),
       beforePayments);
     assert.equal(Number((await owner.query('SELECT count(*)::int AS count FROM invoices')).rows[0].count),
@@ -697,18 +852,18 @@ try {
     });
     const endRaw=meterRaw(gapEnd,1250,'Transaction.End');
     await meterRepo.recordMeterEvidence(gapIdentity,'late-end-201','TransactionEvent',
-      endRaw,{protocolTransactionId:gapTx,samples:[{reportedAt:gapEnd,meterWh:new Prisma.Decimal(1250)}]});
+      endRaw,{protocolTransactionId:gapTx,samples:[{reportedAt:gapEnd,meterWh:new Prisma.Decimal(1250),context:'Transaction.End'}]});
     assert.equal(await rejected.recoverMissingMeters(),0);
     assert.equal((await owner.query('SELECT count(*)::int AS count FROM invoices WHERE charging_session_id=$1',
       [gapSession])).rows[0].count,0);
     const badRaw=meterRaw(gapStart,200,'Sample.Periodic');
     await assert.rejects(meterRepo.recordMeterEvidence(
       gapIdentity,'unverified-boundary-201','TransactionEvent',badRaw,{
-        protocolTransactionId:gapTx,samples:[{reportedAt:gapStart,meterWh:new Prisma.Decimal(200)}],
+        protocolTransactionId:gapTx,samples:[{reportedAt:gapStart,meterWh:new Prisma.Decimal(200),context:'Sample.Periodic'}],
       }),/boundary evidence/);
     const beginRaw=meterRaw(gapStart,100,'Transaction.Begin');
     await meterRepo.recordMeterEvidence(gapIdentity,'late-begin-201','TransactionEvent',
-      beginRaw,{protocolTransactionId:gapTx,samples:[{reportedAt:gapStart,meterWh:new Prisma.Decimal(100)}]});
+      beginRaw,{protocolTransactionId:gapTx,samples:[{reportedAt:gapStart,meterWh:new Prisma.Decimal(100),context:'Transaction.Begin'}]});
     assert.equal(await rejected.recoverMissingMeters(),1);
     assert.equal(await rejected.recoverMissingMeters(),0);
     assert.equal((await operations.snapshot()).completedUnbilledMeterSessions,0);
@@ -799,7 +954,7 @@ try {
     ] as const){
       await meterRepo.recordMeterEvidence(gapIdentity,key,'TransactionEvent',
         fairMeter(at,wh,context),{protocolTransactionId:fairTx,
-          samples:[{reportedAt:at,meterWh:new Prisma.Decimal(wh)}]});
+          samples:[{reportedAt:at,meterWh:new Prisma.Decimal(wh),context}]});
     }
     const meterRace=await Promise.all([
       rejected.recoverMissingMeters(40),
@@ -830,6 +985,117 @@ try {
     assert.equal((await owner.query(`SELECT count(*)::int AS n FROM wallet_transactions
       WHERE charging_session_id=$1`,[fairSession])).rows[0].n,0);
     console.log('PASS 41 unresolved invoices defer durably across worker restart; valid invoice issued once');
+    const mixedSession=randomUUID(),mixedTx='mixed-register-201';
+    await owner.query(`INSERT INTO charging_sessions(id,organization_id,user_id,
+      station_id,charging_device_id,evse_id,connector_id,authorization_id,
+      status,start_source) VALUES($1,$2,$3,$4,$5,$6,$7,$8,'START_REQUESTED','APP')`,
+    [mixedSession,ids.org,ids.user,ids.station,ids.device,gapEvse,gapConnector,fairAuth]);
+    await owner.query(`INSERT INTO session_tariff_snapshots(id,organization_id,
+      charging_session_id,currency,snapshot,calculated_at)
+      VALUES($1,$2,$3,'INR',$4::jsonb,now())`,
+    [randomUUID(),ids.org,mixedSession,JSON.stringify(approvedSnapshot)]);
+    const mixedStart=new Date(Date.now()-4000),mixedEnd=new Date(Date.now()-1000);
+    await store.ingest({sessionId:mixedSession,port:gapPort,eventKey:'mixed-start',
+      occurredAt:mixedStart,source:'OCPP_2_0_1',type:'TRANSACTION_STARTED',
+      protocolTransactionId:mixedTx,meterWh:'1000',meterLocation:'Outlet'});
+    const inletRaw={eventType:'Updated',timestamp:new Date(mixedStart.getTime()+1000).toISOString(),
+      triggerReason:'MeterValuePeriodic',seqNo:2,transactionInfo:{transactionId:mixedTx},
+      meterValue:[{timestamp:new Date(mixedStart.getTime()+1000).toISOString(),
+        sampledValue:[{value:5000,measurand:'Energy.Active.Import.Register',
+          context:'Sample.Periodic',location:'Inlet'}]}]};
+    await meterRepo.recordMeterEvidence(gapIdentity,'mixed-inlet','TransactionEvent',inletRaw,{
+      protocolTransactionId:mixedTx,samples:[{reportedAt:new Date(mixedStart.getTime()+1000),
+        meterWh:new Prisma.Decimal(5000),context:'Sample.Periodic',location:'Inlet'}]});
+    await store.ingest({sessionId:mixedSession,port:gapPort,eventKey:'mixed-end',
+      occurredAt:mixedEnd,source:'OCPP_2_0_1',type:'TRANSACTION_ENDED',
+      protocolTransactionId:mixedTx,meterWh:'5100',meterLocation:'Inlet'});
+    const mixedState=(await owner.query(`SELECT status,energy_kwh,end_meter_wh
+      FROM charging_sessions WHERE id=$1`,[mixedSession])).rows[0];
+    assert.equal(mixedState.status,'COMPLETED');
+    assert.equal(mixedState.energy_kwh,null);
+    assert.equal(mixedState.end_meter_wh,null);
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM invoices
+      WHERE charging_session_id=$1`,[mixedSession])).rows[0].n,0);
+    const mixedMeterAlert=(await owner.query<{id:string}>(`SELECT id FROM outbox_events
+      WHERE aggregate_id=$1 AND event_type='CHARGING_METER_RECONCILIATION_REQUIRED'
+      ORDER BY occurred_at DESC LIMIT 1`,[mixedSession])).rows[0]?.id;
+    assert.ok(mixedMeterAlert);
+    const lateOutlet={eventType:'Updated',timestamp:mixedEnd.toISOString(),
+      triggerReason:'MeterValuePeriodic',seqNo:3,transactionInfo:{transactionId:mixedTx},
+      meterValue:[{timestamp:mixedEnd.toISOString(),sampledValue:[{
+        value:1100,measurand:'Energy.Active.Import.Register',
+        context:'Transaction.End',location:'Outlet'}]}]};
+    await meterRepo.recordMeterEvidence(gapIdentity,'mixed-outlet-end','TransactionEvent',
+      lateOutlet,{protocolTransactionId:mixedTx,samples:[{reportedAt:mixedEnd,
+        meterWh:new Prisma.Decimal(1100),context:'Transaction.End',location:'Outlet'}]});
+    assert.equal(await rejected.recoverMissingMeters(),1);
+    assert.equal((await accrual.accrue(mixedSession)).amount,'0.700000');
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM invoices
+      WHERE charging_session_id=$1`,[mixedSession])).rows[0].n,1);
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM outbox_events
+      WHERE aggregate_id=$1 AND event_type='CHARGING_RECONCILIATION_RESOLVED'
+        AND payload->>'alertId'=$2`,[mixedSession,mixedMeterAlert])).rows[0].n,1);
+    const lowerSession=randomUUID(),lowerTx='lower-alternate-register-201';
+    await owner.query(`INSERT INTO charging_sessions(id,organization_id,user_id,
+      station_id,charging_device_id,evse_id,connector_id,authorization_id,
+      status,start_source) VALUES($1,$2,$3,$4,$5,$6,$7,$8,'START_REQUESTED','APP')`,
+    [lowerSession,ids.org,ids.user,ids.station,ids.device,gapEvse,gapConnector,fairAuth]);
+    await store.ingest({sessionId:lowerSession,port:gapPort,eventKey:'lower-start',
+      occurredAt:mixedStart,source:'OCPP_2_0_1',type:'TRANSACTION_STARTED',
+      protocolTransactionId:lowerTx,meterWh:'5000',meterLocation:'Outlet'});
+    await store.ingest({sessionId:lowerSession,port:gapPort,eventKey:'lower-end',
+      occurredAt:mixedEnd,source:'OCPP_2_0_1',type:'TRANSACTION_ENDED',
+      protocolTransactionId:lowerTx,meterWh:'1100',meterLocation:'Inlet'});
+    const lowerState=(await owner.query(`SELECT status,energy_kwh,end_meter_wh
+      FROM charging_sessions WHERE id=$1`,[lowerSession])).rows[0];
+    assert.equal(lowerState.status,'COMPLETED');
+    assert.equal(lowerState.energy_kwh,null);
+    assert.equal(lowerState.end_meter_wh,null);
+    assert.equal((await owner.query(`SELECT payload->>'reason' AS reason FROM outbox_events
+      WHERE aggregate_id=$1 AND event_type='CHARGING_METER_RECONCILIATION_REQUIRED'`,
+    [lowerSession])).rows[0].reason,'METER_LOCATION_MISMATCH');
+    for(const [location,expectRejected] of [['Inlet',false],['Outlet',true]] as const){
+      const missingOpenSession=randomUUID(),missingOpenTx=`missing-open-${location}`;
+      await owner.query(`INSERT INTO charging_sessions(id,organization_id,user_id,
+        station_id,charging_device_id,evse_id,connector_id,authorization_id,
+        status,start_source) VALUES($1,$2,$3,$4,$5,$6,$7,$8,'START_REQUESTED','APP')`,
+      [missingOpenSession,ids.org,ids.user,ids.station,ids.device,gapEvse,gapConnector,fairAuth]);
+      await store.ingest({sessionId:missingOpenSession,port:gapPort,
+        eventKey:`missing-open-start-${location}`,occurredAt:mixedStart,
+        source:'OCPP_2_0_1',type:'TRANSACTION_STARTED',protocolTransactionId:missingOpenTx});
+      const periodicAt=new Date(mixedStart.getTime()+1000);
+      const periodicRaw={eventType:'Updated',timestamp:periodicAt.toISOString(),
+        triggerReason:'MeterValuePeriodic',seqNo:2,
+        transactionInfo:{transactionId:missingOpenTx},
+        meterValue:[{timestamp:periodicAt.toISOString(),sampledValue:[{
+          value:5050,measurand:'Energy.Active.Import.Register',
+          context:'Sample.Periodic',location}]}]};
+      await meterRepo.recordMeterEvidence(gapIdentity,`missing-open-periodic-${location}`,
+        'TransactionEvent',periodicRaw,{protocolTransactionId:missingOpenTx,
+          samples:[{reportedAt:periodicAt,meterWh:new Prisma.Decimal(5050),
+            context:'Sample.Periodic',location}]});
+      const end={sessionId:missingOpenSession,port:gapPort,
+        eventKey:`missing-open-end-${location}`,occurredAt:mixedEnd,
+        source:'OCPP_2_0_1' as const,type:'TRANSACTION_ENDED' as const,
+        protocolTransactionId:missingOpenTx,meterWh:'1100',meterLocation:'Outlet'};
+      if(expectRejected){
+        await assert.rejects(store.ingest(end),/Decreasing energy reading/);
+        await store.ingest({...end,eventKey:`missing-open-valid-end-${location}`,
+          meterWh:'5100'});
+      }else await store.ingest(end);
+      const state=(await owner.query(`SELECT status,start_meter_wh,end_meter_wh,energy_kwh
+        FROM charging_sessions WHERE id=$1`,[missingOpenSession])).rows[0];
+      assert.equal(state.status,'COMPLETED');
+      assert.equal(state.start_meter_wh,null);
+      assert.equal(state.energy_kwh,null);
+      assert.equal((await owner.query(`SELECT count(*)::int AS n FROM invoices
+        WHERE charging_session_id=$1`,[missingOpenSession])).rows[0].n,0);
+      assert.equal((await owner.query(`SELECT count(*)::int AS n FROM outbox_events
+        WHERE aggregate_id=$1 AND event_type='CHARGING_METER_RECONCILIATION_REQUIRED'`,
+      [missingOpenSession])).rows[0].n,1);
+    }
+    console.log('PASS missing opening with alternate periodic register completes unbilled; same-register decrease rejects');
+    console.log('PASS mixed Outlet/Inlet physical end holds billing; delayed matching register recovers one invoice');
     console.log('PASS delayed 2.0.1 boundary meters recover once; missing or periodic meters never bill');
     console.log('PASS concurrent start race: one winner and one customer EVSE_BUSY error');
     console.log('PASS never-sent deferred start auto-recovery and ambiguous outcome fencing');
@@ -869,7 +1135,7 @@ try {
       [randomUUID(),ids.org,ids.station,httpEvse,httpConnector,
         createHash('sha256').update(httpQr).digest('hex')]);
     assert.equal((await new ChargingService(prisma,{} as never,
-      new ChargingTariffSnapshotService()).resolveQr(ids.user,httpQr)).canStart,true);
+      new ChargingTariffSnapshotService(),admission).resolveQr(ids.user,httpQr)).canStart,true);
     const compatibleVehicle=randomUUID(),incompatibleVehicle=randomUUID();
     await owner.query(`INSERT INTO vehicles(id,user_id,brand,model) VALUES
       ($1,$3,'Test','Compatible'),($2,$3,'Test','Incompatible')`,
@@ -888,7 +1154,7 @@ try {
       import('../dist/modules/auth/auth.service.js'),
     ]);
     const module=await Test.createTestingModule({imports:[AppModule]})
-      .overrideProvider(OcppCommandWorker).useValue({})
+      .overrideProvider(OcppCommandWorker).useValue({notifyCommitted() {}})
       .overrideProvider(OTP_DELIVERY).useValue({send:async()=>{throw new Error('OTP not used')}})
       .compile();
     const app=module.createNestApplication<NestFastifyApplication>(new FastifyAdapter());
@@ -1062,7 +1328,11 @@ try {
         payload,received_at,processing_status)
         VALUES($1,$2,$3,'2.0.1','TransactionEvent',$4,'IN',$5::jsonb,
           now(),'PROCESSED')`,[rawId,ids.org,ids.device,randomUUID(),
-          JSON.stringify({frame:{transactionInfo:{transactionId:txId}}})]);
+          JSON.stringify({frame:{transactionInfo:{transactionId:txId},
+            meterValue:[{timestamp:at.toISOString(),sampledValue:[{
+              value:Number(value),measurand:'Energy.Active.Import.Register',
+              context,location:'Outlet',
+            }]}]}})]);
       await owner.query(`INSERT INTO meter_values(id,organization_id,
         charging_session_id,charging_device_id,station_id,evse_id,connector_id,
         measured_at,measurand,value,unit,context,source_protocol,raw_event_id)
@@ -1133,7 +1403,8 @@ try {
         charging_session_id,event_type,previous_status,new_status,source,
         occurred_at,event_data) VALUES($1,$2,$3,$4,'CHARGING','COMPLETED',
           'OCPP_2_0_1',$5,$6::jsonb)`,[randomUUID(),ids.org,sessionId,type,eventAt,
-          JSON.stringify({eventKey,type,protocolTransactionId:txId,meterWh:value})]);
+          JSON.stringify({eventKey,type,protocolTransactionId:txId,meterWh:value,
+            meterLocation:'Outlet'})]);
       await owner.query(`INSERT INTO meter_values(id,organization_id,
         charging_session_id,charging_device_id,station_id,evse_id,connector_id,
         measured_at,measurand,value,unit,source_protocol,source_message_key)
@@ -1201,6 +1472,97 @@ try {
       x.currency==='INR')?.amountDue??'0');
     assert.equal(dueAfterPartial.minus(dueBeforePartial).toFixed(6),'70.000000');
     console.log('PASS partial boundary recovery uses actual persisted meter chronology');
+
+    // Whole-Wh boundaries and last fractional readings from successful STOSHI-TEST
+    // sessions, plus an explicitly synthetic terminal boundary for the unresolved case.
+    const integerStops=[
+      {name:'dec10',opening:'42',last:'127.9',closing:'135',start:'2026-12-10T07:31:01Z',stop:'2026-12-10T07:37:22Z',
+        offsets:[-14_000],energy:'0.093000'},
+      {name:'dec15-delayed',opening:'135',last:'197.7',closing:'428',start:'2026-12-15T10:40:23Z',stop:'2026-12-15T11:00:55Z',
+        offsets:[-923_000],energy:'0.293000'},
+      {name:'dec15-remote',opening:'428',last:'450.6',closing:'458',start:'2026-12-15T12:17:12Z',stop:'2026-12-15T12:19:52Z',
+        offsets:[-27_000],energy:'0.030000'},
+      {name:'synthetic-458',opening:'458',last:'458.1',closing:'458',start:'2026-12-16T11:19:08Z',stop:'2026-12-16T11:19:49Z',
+        offsets:[-33_000,27_000,3_984_000],energy:'0.000000'},
+    ];
+    for(const sample of integerStops){
+      const endedAt=new Date(sample.stop);
+      const startedAt=new Date(sample.start);
+      const sessionId=randomUUID();
+      const protocolTransactionId=`whole-wh-${sample.name}`;
+      await owner.query(`INSERT INTO charging_sessions(
+        id,organization_id,user_id,station_id,charging_device_id,evse_id,connector_id,
+        authorization_id,status,start_source,protocol_transaction_id,started_at,start_meter_wh)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8,'STOP_REQUESTED','APP',$9,$10,$11)`,
+      [sessionId,ids.org,ids.user,ids.station,ids.device,gapEvse,gapConnector,gapAuth,
+        protocolTransactionId,startedAt,sample.opening]);
+      await owner.query(`INSERT INTO session_tariff_snapshots(
+        id,organization_id,charging_session_id,currency,snapshot,calculated_at)
+        VALUES($1,$2,$3,'INR',$4::jsonb,now())`,
+      [randomUUID(),ids.org,sessionId,JSON.stringify(approvedSnapshot)]);
+      await owner.query(`INSERT INTO charging_session_events(id,organization_id,
+        charging_session_id,event_type,previous_status,new_status,source,
+        occurred_at,event_data) VALUES($1,$2,$3,'TRANSACTION_STARTED',
+          'START_REQUESTED','CHARGING','OCPP_1_6J',$4,$5::jsonb)`,
+      [randomUUID(),ids.org,sessionId,startedAt,JSON.stringify({
+        eventKey:`${protocolTransactionId}:start`,type:'TRANSACTION_STARTED',
+        protocolTransactionId,meterWh:sample.opening,meterLocation:'Outlet',
+      })]);
+      const hardwarePort={...port,evseId:gapEvse,connectorId:gapConnector};
+      for(const offset of sample.offsets){
+        await store.ingest({eventKey:`${protocolTransactionId}:meter:${offset}`,
+          source:'OCPP_1_6J',type:'METER_READING',port:hardwarePort,sessionId,protocolTransactionId,
+          occurredAt:new Date(endedAt.getTime()+offset),meterWh:sample.last});
+      }
+      const terminal={eventKey:`${protocolTransactionId}:stop`,source:'OCPP_1_6J',
+        type:'TRANSACTION_ENDED',port:hardwarePort,sessionId,protocolTransactionId,
+        occurredAt:endedAt,meterWh:sample.closing,integerMeterStop16:true} as const;
+      await store.ingest(terminal);
+      await store.ingest(terminal);
+      const {rows:[row]}=await owner.query(`SELECT status,end_meter_wh::text AS closing,
+        energy_kwh::text AS energy,stopped_at FROM charging_sessions WHERE id=$1`,[sessionId]);
+      assert.deepEqual(row,{status:'COMPLETED',closing:Number(sample.closing).toFixed(6),
+        energy:sample.energy,stopped_at:endedAt});
+      const invoice=await accrual.accrue(sessionId);
+      assert.equal(invoice.amount,new Prisma.Decimal(sample.energy).times(7).toFixed(6));
+      assert.deepEqual(await accrual.accrue(sessionId),invoice);
+      assert.equal((await owner.query(`SELECT count(*)::int AS n FROM invoices WHERE charging_session_id=$1`,
+        [sessionId])).rows[0].n,1);
+      assert.equal((await owner.query(`SELECT count(*)::int AS n FROM wallet_transactions WHERE charging_session_id=$1`,
+        [sessionId])).rows[0].n,0);
+    }
+    console.log('PASS historical whole-Wh billing, buffered zero-energy fixture and idempotent invoices');
+    const precisionSession=randomUUID(),precisionTx='precision-hold-201';
+    const precisionStart=new Date(Date.now()-5000),precisionEnd=new Date(Date.now()-1000);
+    await owner.query(`INSERT INTO charging_sessions(
+      id,organization_id,user_id,station_id,charging_device_id,evse_id,connector_id,
+      authorization_id,status,start_source,protocol_transaction_id,started_at,start_meter_wh)
+      VALUES($1,$2,$3,$4,$5,$6,$7,$8,'STOP_REQUESTED','APP',$9,$10,100)`,
+    [precisionSession,ids.org,ids.user,ids.station,ids.device,gapEvse,gapConnector,gapAuth,
+      precisionTx,precisionStart]);
+    await owner.query(`INSERT INTO charging_session_events(id,organization_id,
+      charging_session_id,event_type,previous_status,new_status,source,
+      occurred_at,event_data) VALUES($1,$2,$3,'TRANSACTION_STARTED',
+        'START_REQUESTED','CHARGING','OCPP_2_0_1',$4,$5::jsonb)`,
+    [randomUUID(),ids.org,precisionSession,precisionStart,JSON.stringify({
+      eventKey:'precision-start-201',type:'TRANSACTION_STARTED',
+      protocolTransactionId:precisionTx,meterWh:'100',meterLocation:'Outlet',
+    })]);
+    await store.ingest({eventKey:'precision-end-201',source:'OCPP_2_0_1',
+      type:'TRANSACTION_ENDED',port:gapPort,sessionId:precisionSession,
+      protocolTransactionId:precisionTx,occurredAt:precisionEnd,meterWh:'100.0001'});
+    const precision=await owner.query(`SELECT status,start_meter_wh::text AS opening,
+      end_meter_wh::text AS closing,energy_kwh::text AS energy
+      FROM charging_sessions WHERE id=$1`,[precisionSession]);
+    assert.deepEqual(precision.rows[0],{status:'COMPLETED',opening:'100.000000',
+      closing:'100.000100',energy:null});
+    assert.equal((await owner.query(`SELECT payload->>'reason' AS reason FROM outbox_events
+      WHERE aggregate_id=$1 AND event_type='CHARGING_METER_RECONCILIATION_REQUIRED'`,
+    [precisionSession])).rows[0].reason,'UNSUPPORTED_METER_PRECISION');
+    assert.equal(await rejected.recoverMissingMeters(),0);
+    assert.equal((await owner.query(`SELECT count(*)::int AS count FROM invoices
+      WHERE charging_session_id=$1`,[precisionSession])).rows[0].count,0);
+    console.log('PASS precision-only completed meter hold remains visible and cannot bill automatically');
 
   } finally {
     await prisma.onApplicationShutdown();

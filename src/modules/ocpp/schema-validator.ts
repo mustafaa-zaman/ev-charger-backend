@@ -11,6 +11,11 @@ export type OcppFrame =
   | { type: 'CALLERROR'; messageId: string; code: string; description: string; details: object };
 
 export class OcppFrameError extends Error {}
+/** OCPP-J 4.1.3: a message type number outside 2, 3 and 4 is ignored, not answered. */
+export class OcppUnknownMessageTypeError extends OcppFrameError {}
+export class OcppCallIdError extends OcppFrameError {
+  constructor(readonly messageId:string){super('OCPP message ID exceeds 36 characters');}
+}
 export class OcppUnsupportedActionError extends Error {}
 export class OcppPayloadError extends Error {}
 
@@ -25,11 +30,18 @@ export function parseOcppFrame(raw: string): OcppFrame {
   let value: unknown;
   try { value = JSON.parse(raw); }
   catch { throw new OcppFrameError('Invalid OCPP JSON frame'); }
-  if (!Array.isArray(value) || ![2, 3, 4].includes(value[0]) ||
+  if (!Array.isArray(value) || !Number.isInteger(value[0]) ||
       typeof value[1] !== 'string' || !value[1] || value[1].length > 100) {
     throw new OcppFrameError('Invalid OCPP frame envelope');
   }
+  if (![2, 3, 4].includes(value[0])) throw new OcppUnknownMessageTypeError('Unknown OCPP message type');
   const messageId = value[1];
+  if(messageId.length>36){
+    if(value[0]===2 && value.length===4 && typeof value[2]==='string' &&
+        actionPattern.test(value[2]) && isObject(value[3]))
+      throw new OcppCallIdError(messageId);
+    throw new OcppFrameError('OCPP message ID exceeds 36 characters');
+  }
   if (value[0] === 2 && value.length === 4 && typeof value[2] === 'string' &&
       actionPattern.test(value[2]) && isObject(value[3])) {
     return { type: 'CALL', messageId, action: value[2], payload: value[3] };
@@ -66,7 +78,7 @@ export class OcppSchemaValidator {
         ? `${action}${direction === 'Request' ? '' : 'Response'}.json`
         : `${action}${direction}.json`;
       const path = join(schemaRoot, version === '1.6J' ? 'v16' : 'v201', filename);
-      let schema: object;
+      let schema: { $schema?: string };
       try { schema = JSON.parse(readFileSync(path, 'utf8')); }
       catch (error) {
         if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT') {
@@ -74,7 +86,8 @@ export class OcppSchemaValidator {
         }
         throw error;
       }
-      validator = (version === '1.6J' ? this.v16 : this.v201).compile(schema);
+      const draft04 = version === '1.6J' && schema.$schema !== 'http://json-schema.org/draft-06/schema#';
+      validator = (draft04 ? this.v16 : this.v201).compile(schema);
       this.compiled.set(key, validator);
     }
     if (!validator(payload)) throw new OcppPayloadError('Payload violates the official OCPP schema');

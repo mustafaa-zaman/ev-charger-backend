@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { createHash, generateKeyPairSync, sign } from 'node:crypto';
+import { loadOcmfTrust, signedMeterSignatureResults, signedMeterTransactionBinding }
+  from '../src/modules/ocpp/ocmf-signature.js';
 import {
   boundarySampleWithinEvent, boundarySamplesChronological, energyWh,
   InvalidMeterEvidenceError, normalizeMeterValues16, normalizeMeterValues201,
@@ -30,12 +33,41 @@ test('1.6 MeterValues selects only cumulative energy and retains transaction ide
   assert.deepEqual(event.samples.map((v) => v.meterWh.toString()), ['1250']);
   assert.deepEqual(event.telemetry.map(v=>[v.measurand,v.value.toString(),v.unit]),
     [['Power.Active.Import','20','W']]);
-  assert.equal(normalizeMeterValues16({connectorId:0,meterValue:[]}).connectorNumber,0);
-  assert.equal(normalizeMeterValues16({connectorId:1,meterValue:[]}).transactionId,undefined);
+  assert.equal(normalizeMeterValues16({connectorId:0,meterValue:[{
+    timestamp:'2026-11-23T00:00:00Z',sampledValue:[{value:'1'}]}]}).connectorNumber,0);
+  assert.equal(normalizeMeterValues16({connectorId:1,meterValue:[{
+    timestamp:'2026-11-23T00:00:00Z',sampledValue:[{value:'1'}]}]}).transactionId,undefined);
+  assert.throws(() => normalizeMeterValues16({connectorId:1,meterValue:[]}),
+    InvalidMeterEvidenceError);
+  assert.throws(() => normalizeMeterValues16({connectorId:1,transactionId:-1,
+    meterValue:[{timestamp:'2026-11-23T00:00:00Z',sampledValue:[]}]}),
+  InvalidMeterEvidenceError);
   assert.throws(() => normalizeMeterValues16({ connectorId: -1, meterValue: [] }),
     InvalidMeterEvidenceError);
   assert.throws(() => normalizeMeterValues16({ connectorId: 1,transactionId:0,meterValue: [] }),
     InvalidMeterEvidenceError);
+});
+
+test('multiple meter locations select the unique Outlet register without adding energy',()=>{
+  const timestamp='2026-11-23T00:00:00Z';
+  const readings=(sampledValue:Array<{value:string;location?:string}>)=>
+    normalizeMeterValues16({connectorId:1,transactionId:42,
+      meterValue:[{timestamp,sampledValue}]});
+  assert.deepEqual(readings([{value:'100',location:'Inlet'},
+    {value:'101',location:'Outlet'},{value:'102',location:'Cable'}])
+    .samples.map(sample=>sample.meterWh.toString()),['101']);
+  assert.deepEqual(readings([{value:'100',location:'Inlet'},
+    {value:'102',location:'Cable'}]).samples,[]);
+  assert.throws(()=>readings([{value:'101',location:'Outlet'},
+    {value:'102'}]),InvalidMeterEvidenceError);
+});
+
+test('2.0.1 explicit boundaries do not collapse different physical meter locations',()=>{
+  const at=new Date('2026-11-23T00:00:00Z');
+  assert.throws(()=>transactionBoundary201([
+    {reportedAt:at,meterWh:energyWh('1000'),context:'Transaction.End',location:'Outlet'},
+    {reportedAt:at,meterWh:energyWh('1000'),context:'Transaction.End',location:'Inlet'},
+  ],'Ended',at),InvalidMeterEvidenceError);
 });
 
 test('electrical telemetry is unit-normalized and rejects unverified units',()=>{
@@ -187,4 +219,102 @@ test('2.0.1 standalone MeterValues accepts EVSE 0 as non-session telemetry', () 
   assert.equal(measured.samples[0]!.meterWh.toString(),'1450');
   assert.throws(()=>normalizeMeterValues201({evseId:-1,meterValue:[]}),
     InvalidMeterEvidenceError);
+});
+
+test('OCMF verification requires the meter serial and binds the signed register to its authorized transaction',()=>{
+  const deviceId='10000000-1000-1000-1000-100000000001',connectorId='10000000-1000-1000-1000-100000000002';
+  const {privateKey,publicKey}=generateKeyPairSync('ec',{namedCurve:'prime256v1'});
+  const trust=loadOcmfTrust(JSON.stringify([{deviceId,connectorId,meterSerial:'fixture-01',
+    publicKeySpkiBase64:publicKey.export({type:'spki',format:'der'}).toString('base64')}]));
+  const opened='2026-12-10T12:15:00.000Z',closed='2026-12-10T12:23:00.000Z';
+  const tm=(timestamp:string)=>timestamp.replace('.',',').replace('Z','+0000 S');
+  const session={connectorId,tokenHash:createHash('sha256').update('session-credential').digest('hex'),
+    startedAt:new Date(opened),stoppedAt:new Date(closed),startWh:'100',stopWh:'250'};
+  const meterFrame=(serial:Record<string,string>,value:number,token='session-credential',stopAt=closed,
+    secondRegister?:string,exactEnd?:string)=>{
+    const payload=JSON.stringify({...serial,PG:'T13',IS:true,ID:token,IT:'CENTRAL',
+      RD:[{TX:'B',RV:100,RI:'1-b:1.8.0',RU:'Wh',ST:'G',TM:tm(opened)},
+        {TX:'E',RV:value,TM:tm(stopAt),...(secondRegister?{RI:secondRegister}:{})}]})
+      .replace(`"TX":"E","RV":${value}`,`"TX":"E","RV":${exactEnd??value}`);
+    const signature=sign('sha256',Buffer.from(payload),privateKey).toString('hex');
+    const signedMeterValue={encodingMethod:'OCMF',signingMethod:'',publicKey:'',
+      signedMeterData:Buffer.from(`OCMF|${payload}|${JSON.stringify({SD:signature})}`).toString('base64')};
+    return {meterValue:[{sampledValue:[{signedMeterValue}]}]};
+  };
+  assert.equal(signedMeterSignatureResults(meterFrame({GS:'fixture-01'},250),deviceId,trust)[0]?.status,
+    'INVALID_ENVELOPE');
+  assert.equal(signedMeterSignatureResults(meterFrame({GS:'fixture-01',MS:'wrong-meter'},250),deviceId,trust)[0]?.status,
+    'METER_KEY_NOT_TRUSTED');
+  assert.equal(signedMeterTransactionBinding(meterFrame({MS:'fixture-01'},250),deviceId,trust,session),
+    'TRANSACTION_REGISTER_VERIFIED');
+  assert.equal(signedMeterTransactionBinding(meterFrame({MS:'fixture-01'},251),deviceId,trust,session),
+    'REGISTER_OR_TRANSACTION_MISMATCH');
+  assert.equal(signedMeterTransactionBinding(meterFrame({MS:'fixture-01'},250,'wrong-customer'),deviceId,trust,session),
+    'SIGNED_BOUNDARIES_UNVERIFIED');
+  assert.equal(signedMeterTransactionBinding(meterFrame({MS:'fixture-01'},250,'session-credential',
+    '2026-12-10T12:21:00.000Z'),deviceId,trust,session),'REGISTER_OR_TRANSACTION_MISMATCH');
+  assert.equal(signedMeterTransactionBinding(meterFrame({MS:'fixture-01'},250,'session-credential',
+    closed,'1-b:2.8.0'),deviceId,trust,session),'SIGNED_BOUNDARIES_UNVERIFIED');
+  const rounded=meterFrame({MS:'fixture-01'},250,'session-credential',closed,undefined,'250.000000000000000001');
+  assert.equal(signedMeterSignatureResults(rounded,deviceId,trust)[0]?.status,'SIGNATURE_VERIFIED');
+  assert.equal(signedMeterTransactionBinding(rounded,deviceId,trust,session),'SIGNED_BOUNDARIES_UNVERIFIED');
+  const signedRecord=(page:string,readings:object[],identity='session-credential',
+    identificationType:string|undefined='CENTRAL',formatVersion:string|undefined='1.0')=>{
+    const payload=JSON.stringify({MS:'fixture-01',PG:page,IS:true,ID:identity,
+      ...(identificationType?{IT:identificationType}:{}),
+      ...(formatVersion?{FV:formatVersion}:{}),RD:readings});
+    const signature=sign('sha256',Buffer.from(payload),privateKey).toString('hex');
+    return {encodingMethod:'OCMF',signingMethod:'',publicKey:'',
+      signedMeterData:Buffer.from(`OCMF|${payload}|${JSON.stringify({SD:signature})}`).toString('base64')};
+  };
+  const beginning={TX:'B',RV:100,RI:'1-b:1.8.0',RU:'Wh',ST:'G',TM:tm(opened)};
+  const ending={TX:'E',RV:250,TM:tm(closed)};
+  const frame=(...records:object[])=>({meterValue:[{sampledValue:records.map(signedMeterValue=>
+    ({signedMeterValue}))}]});
+  assert.equal(signedMeterTransactionBinding(frame(signedRecord('T13',[
+    beginning,{TX:'C',RV:175,TM:tm('2026-12-10T12:19:00.000Z')},ending,
+  ])),deviceId,trust,session),'TRANSACTION_REGISTER_VERIFIED');
+  for(const identificationType of ['','DENIED','NONE'])
+    assert.equal(signedMeterTransactionBinding(frame(signedRecord('T13',[
+      beginning,ending],undefined,identificationType)),deviceId,trust,session),
+    'SIGNED_BOUNDARIES_UNVERIFIED');
+  assert.equal(signedMeterTransactionBinding(frame(signedRecord('T13',[beginning]),
+    signedRecord('T14',[ending],undefined,'LOCAL')),deviceId,trust,session),
+  'SIGNED_BOUNDARIES_UNVERIFIED');
+  assert.equal(signedMeterTransactionBinding(frame(signedRecord('T13',[beginning]),
+    signedRecord('T14',[ending],undefined,'CENTRAL','2.0')),deviceId,trust,session),
+  'SIGNED_BOUNDARIES_UNVERIFIED');
+  assert.equal(signedMeterTransactionBinding(frame(signedRecord('T13',[
+    beginning,{TX:'C',RV:175,EF:'E',TM:tm('2026-12-10T12:19:00.000Z')},
+    {...ending,EF:''},
+  ])),deviceId,trust,session),'SIGNED_BOUNDARIES_UNVERIFIED');
+  assert.equal(signedMeterTransactionBinding(frame(
+    signedRecord('T13',[beginning]),signedRecord('T13',[ending]),
+  ),deviceId,trust,session),'SIGNED_BOUNDARIES_UNVERIFIED');
+  const middle={TX:'C',RV:175,RI:'1-b:1.8.0',RU:'Wh',ST:'G',
+    TM:tm('2026-12-10T12:19:00.000Z')};
+  const last={...ending,RI:'1-b:1.8.0',RU:'Wh',ST:'G'};
+  assert.equal(signedMeterTransactionBinding(frame(
+    signedRecord('T1',[beginning]),signedRecord('T2',[middle]),signedRecord('T3',[last]),
+  ),deviceId,trust,session),'TRANSACTION_REGISTER_VERIFIED');
+  assert.equal(signedMeterTransactionBinding(frame(
+    signedRecord('T1',[beginning]),
+    signedRecord('T2',[{TX:'X',EF:'E'},{...middle,EF:''}]),
+    signedRecord('T3',[last]),
+  ),deviceId,trust,session),'SIGNED_BOUNDARIES_UNVERIFIED');
+  assert.equal(signedMeterTransactionBinding(frame(
+    signedRecord('T1',[beginning]),signedRecord('T3',[last]),
+  ),deviceId,trust,session),'SIGNED_BOUNDARIES_UNVERIFIED');
+  assert.equal(signedMeterTransactionBinding(frame(signedRecord('T13',[
+    beginning,{...middle,TX:'X'},ending,
+  ])),deviceId,trust,session),'SIGNED_BOUNDARIES_UNVERIFIED');
+  assert.equal(signedMeterTransactionBinding(frame(signedRecord('T13',[
+    beginning,{...middle,TM:tm('2026-12-10T12:20:00.000Z')},middle,ending,
+  ])),deviceId,trust,session),'REGISTER_OR_TRANSACTION_MISMATCH');
+  assert.equal(signedMeterTransactionBinding(frame(
+    signedRecord('T13',[beginning,ending]),signedRecord('T14',[middle],'different-customer'),
+  ),deviceId,trust,session),'SIGNED_BOUNDARIES_UNVERIFIED');
+  assert.equal(signedMeterTransactionBinding(frame(
+    signedRecord('T13',[beginning,ending]),signedRecord('T14',[middle]),
+  ),deviceId,trust,session),'SIGNED_BOUNDARIES_UNVERIFIED');
 });

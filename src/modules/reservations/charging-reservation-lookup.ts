@@ -10,6 +10,14 @@ import type { Prisma } from '../../generated/prisma/client.js';
  */
 export const CHARGING_RESERVATION_LOOKAHEAD_MS = 15 * 60_000;
 
+export function findUnresolvedReservationCancellation(tx: Prisma.TransactionClient,
+  deviceId: string, bookingId: string) {
+  const key='CANCEL_RES:'+bookingId;
+  return tx.chargerCommand.findFirst({where:{charging_device_id:deviceId,
+    command_type:'CANCEL_RESERVATION',status:{in:['PENDING','SENDING','ACKNOWLEDGED','UNKNOWN']},
+    OR:[{idempotency_key:key},{idempotency_key:{startsWith:key+':'}}]},select:{id:true}});
+}
+
 export function findRelevantChargingReservations(
   tx: Prisma.TransactionClient,
   evseId: string,

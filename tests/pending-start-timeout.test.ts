@@ -17,6 +17,23 @@ test('1.6J and 2.0.1 use only charger-reported connection timeouts',()=>{
     getVariableResult:[{attributeStatus:'UnknownVariable',attributeValue:'120',
       component:{name:'TxCtrlr'},variable:{name:'EVConnectionTimeout'}}]}),null);
   assert.equal(reportedConnectionTimeout('1.6J',{}),null);
+  assert.equal(reportedConnectionTimeout('1.6J',{
+    configurationKey:[{key:'ConnectionTimeOut',value:'1'},
+      {key:'ConnectionTimeOut',value:'45'}]}),null);
+  assert.equal(reportedConnectionTimeout('1.6J',{
+    configurationKey:[{key:'ConnectionTimeOut',value:'1'}],
+    unknownKey:['ConnectionTimeOut']}),null);
+  assert.equal(reportedConnectionTimeout('2.0.1',{
+    getVariableResult:[{attributeStatus:'Accepted',attributeValue:'1',
+      attributeType:'Target',component:{name:'TxCtrlr'},variable:{name:'EVConnectionTimeout'}},
+      {attributeStatus:'Accepted',attributeValue:'45',
+        component:{name:'TxCtrlr'},variable:{name:'EVConnectionTimeout'}}]}),null);
+  assert.equal(reportedConnectionTimeout('2.0.1',{
+    getVariableResult:[{attributeStatus:'Accepted',attributeValue:'1',
+      component:{name:'TxCtrlr',instance:'other'},variable:{name:'EVConnectionTimeout'}}]}),null);
+  assert.equal(reportedConnectionTimeout('2.0.1',{
+    getVariableResult:[{attributeStatus:'Accepted',attributeValue:'45',
+      component:{name:'txctrlr'},variable:{name:'evconnectiontimeout'}}]}),45);
 });
 
 test('reconnect invalidates cached timeout and absence never invents a deadline',()=>{
@@ -63,34 +80,45 @@ test('recovery ordering does not hide a newer eligible candidate behind 40 stale
   });
   assert.equal(ordered[0]!.id,'new-eligible');
   const source=readFileSync(new URL('../src/modules/ocpp/ocpp-pending-start.service.ts',import.meta.url),'utf8');
-  assert.match(source,/ORDER BY CASE WHEN p\.current_status='AVAILABLE'/);
+  assert.match(source,/ORDER BY CASE WHEN c\.current_status='AVAILABLE'/);
   assert.match(source,/d\.vendor_configuration->'ocppConnectionTimeout'/);
+  assert.match(source,/\$\{currentAvailableAfterStartTimeout\}/);
+  const evidence=readFileSync(new URL('../src/modules/ocpp/connector-start-eligibility.ts',import.meta.url),'utf8');
+  assert.match(evidence,/available\.recorded_at >= COALESCE/);
+  assert.match(evidence,/p\.status='PREPARING'/);
+  assert.match(evidence,/p\.created_at<=available\.created_at/);
+  assert.match(evidence,/other\.status<>'PREPARING'/);
+  assert.match(evidence,/GROUP BY latest\.recorded_at/);
 });
 
-test('pending-start recovery failure leaves existing worker operations running',async()=>{
+test('independent recovery failures leave subsequent work and heartbeat running',async()=>{
   const called:string[]=[];
   const step=(name:string)=>async()=>{called.push(name);return 0;};
   const worker=new OcppCommandWorker(
     {reconcileExpired:step('commands.reconcile'),
       drainLocalPending:step('commands.dispatch')} as never,
     {reconcileRejected:step('sessions.rejected'),
+      resolveStartedCommandAlerts:async()=>{called.push('starts.resolveAlerts');
+        throw new Error('start alert fixture');},
       recoverNeverSent:step('sessions.unsent'),scan:step('sessions.scan'),
       recoverMissingMeters:step('meters.reconcile'),
       resolveCompletedStopAlerts:step('stops.resolveAlerts')} as never,
-    {recoverMissing:step('invoices.recover')} as never,
-    {snapshot:async()=>({unknownCommands:0,expiredGatewayLeases:0,
+    {recoverMissing:async()=>{called.push('invoices.recover');throw new Error('invoice fixture');}} as never,
+    {snapshot:async()=>{called.push('worker.heartbeat');return {unknownCommands:0,expiredGatewayLeases:0,
       reconciliationBacklog:0,stalledChargingSessions:0,
-      completedUnbilledMeterSessions:0,completedUninvoicedSessions:0})} as never,
+      completedUnbilledMeterSessions:0,completedUninvoicedSessions:0};}} as never,
     {reapExpired:step('leases.reap')} as never,
     {reconcilePending201:step('gateway.reconcile')} as never,
-    {reconcile:step('reservations.reconcile'),remind:step('reservations.remind')} as never,
+    {reconcile:async()=>{called.push('reservations.reconcile');throw new Error('reservation fixture');},
+      remind:step('reservations.remind')} as never,
     {recoverTimedOut:async()=>{called.push('pending.recover');
       throw new Error('fixture failure');}} as never);
   await worker.tick();
-  assert.deepEqual(called,['commands.dispatch','leases.reap','commands.reconcile','sessions.rejected',
+  assert.deepEqual(called,['commands.dispatch','leases.reap','commands.reconcile','starts.resolveAlerts',
+    'sessions.rejected',
     'sessions.unsent','pending.recover','sessions.scan',
     'meters.reconcile','gateway.reconcile','invoices.recover',
-    'reservations.reconcile','reservations.remind','stops.resolveAlerts']);
+    'reservations.reconcile','stops.resolveAlerts','worker.heartbeat']);
   await worker.onModuleDestroy();
 });
 
@@ -111,4 +139,43 @@ test('an active maintenance pass cannot block the next dispatch scan',async()=>{
     release();
     await active;
   } finally { release(); await worker.onModuleDestroy(); }
+});
+
+test('commit hints coalesce during a busy scan and trigger one follow-up scan',async()=>{
+  const first=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+  const followUp=Promise.withResolvers<void>();
+  let scans=0;
+  const worker=new OcppCommandWorker({
+    drainLocalPending:async()=>{
+      if(++scans===1){first.resolve();await release.promise;}
+      else followUp.resolve();
+    },
+  } as never,{} as never,{} as never,{} as never,{
+    assertReady:async()=>{},
+  } as never,{} as never,{} as never,{} as never);
+  const previousEnabled=process.env.OCPP_COMMAND_WORKER_ENABLED;
+  const previousKey=process.env.OCPP_COMMAND_KEY_BASE64;
+  process.env.OCPP_COMMAND_WORKER_ENABLED='true';
+  process.env.OCPP_COMMAND_KEY_BASE64=Buffer.alloc(32).toString('base64');
+  const deadline=setTimeout(()=>followUp.reject(new Error('Wake did not run')),500);
+  try {
+    await worker.onModuleInit();
+    worker.notifyCommitted();
+    await Promise.race([first.promise,followUp.promise]);
+    worker.notifyCommitted();
+    worker.notifyCommitted();
+    assert.equal(scans,1);
+    release.resolve();
+    await followUp.promise;
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(scans,2);
+  } finally {
+    clearTimeout(deadline);
+    release.resolve();
+    await worker.onModuleDestroy();
+    if(previousEnabled===undefined)delete process.env.OCPP_COMMAND_WORKER_ENABLED;
+    else process.env.OCPP_COMMAND_WORKER_ENABLED=previousEnabled;
+    if(previousKey===undefined)delete process.env.OCPP_COMMAND_KEY_BASE64;
+    else process.env.OCPP_COMMAND_KEY_BASE64=previousKey;
+  }
 });
