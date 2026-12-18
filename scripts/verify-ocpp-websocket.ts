@@ -526,8 +526,11 @@ try {
         }],
       }]))[0],3);
     }else{
+      // A charger clock behind the server stamps its start before our dispatch time.
+      await owner.query(`UPDATE charger_commands SET sent_at=clock_timestamp()+interval '2 minutes'
+        WHERE charging_session_id=$1 AND command_type='REMOTE_START'`,[started.sessionId]);
       const physical=await exchange(dynamic,[2,'fresh-physical-start-201','TransactionEvent',{
-        eventType:'Started',timestamp:new Date().toISOString(),triggerReason:'RemoteStart',
+        eventType:'Started',timestamp:new Date().toISOString(),triggerReason:'RemoteStart',offline:true,
         seqNo:0,transactionInfo:{transactionId,remoteStartId:startCall[3].remoteStartId},
         evse:{id:1,connectorId:2},idToken:startCall[3].idToken,
         meterValue:[{timestamp:new Date().toISOString(),sampledValue:[{value:0,
@@ -1636,6 +1639,13 @@ try {
     connectorId:1,meterValue:[{timestamp:new Date().toISOString(),
       sampledValue:[{value:'1600',unit:'Wh'}]}],
   }]))[0],3);
+  assert.equal((await exchange(v16,[2,'unknown-transaction-meter-16','MeterValues',{
+    connectorId:1,transactionId:-1,meterValue:[{timestamp:new Date().toISOString(),sampledValue:[
+      {value:'9000',unit:'Wh',location:'Outlet'},{value:'9100',unit:'Wh',location:'Inlet'}]}],
+  }]))[0],3);
+  assert.equal((await owner.query(`SELECT count(*)::int AS count FROM charger_events
+    WHERE charging_device_id=$1 AND message_id='unknown-transaction-meter-16'`,
+    [device16])).rows[0].count,1);
   assert.equal((await owner.query(`SELECT count(*)::int AS count FROM meter_values
     WHERE charging_session_id=$1`,[activeSession16])).rows[0].count,unattributedBefore);
 

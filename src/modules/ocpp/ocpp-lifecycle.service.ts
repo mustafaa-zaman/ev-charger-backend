@@ -94,12 +94,10 @@ export class OcppLifecycleService {
     tokenHash?: string;
     remoteStartId?: number;
     requireDispatchedStart?: boolean;
-    dispatchedBy?: Date;
     states: string[];
   }): Promise<SessionMatch[]> {
     const startCommand=options.requireDispatchedStart||options.remoteStartId!==undefined
       ?{...dispatchedStart,
-        ...(options.dispatchedBy?{sent_at:{lte:options.dispatchedBy}}:{}),
         ...(options.remoteStartId!==undefined?{
           command_payload:{path:['remoteStartId'],equals:options.remoteStartId},
         }:{}),
@@ -594,7 +592,7 @@ export class OcppLifecycleService {
         states:['START_REQUESTED'],
         connectorNumber: normalized.connectorNumber,
         evseNumericId: normalized.evseNumericId,
-        ...(needsDispatch?{requireDispatchedStart:true,dispatchedBy:startedOrEndedAt}:{}),
+        ...(needsDispatch?{requireDispatchedStart:true}:{}),
         ...(normalized.remoteStartId !== undefined ? {remoteStartId:normalized.remoteStartId}:{}),
         ...(payload.idToken && normalized.remoteStartId===undefined ?
           {tokenHash:createHash('sha256').update(payload.idToken.idToken).digest('hex')}:{}),
@@ -609,7 +607,6 @@ export class OcppLifecycleService {
           ...(payload.idToken?{tokenHash:createHash('sha256')
             .update(payload.idToken.idToken).digest('hex')}:{}),
           requireDispatchedStart:true,
-          ...(payload.offline===true?{dispatchedBy:startedOrEndedAt}:{}),
         });
       session = this.one(candidates);
       const late=['CANCELLED','FAILED'].includes(session.status);

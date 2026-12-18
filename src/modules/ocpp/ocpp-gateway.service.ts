@@ -18,7 +18,7 @@ import type { ChargerIdentity } from './ocpp.types.js';
 import { normalizeStatus16 } from './ocpp16.adapter.js';
 import { normalizeStatus201 } from './ocpp201.adapter.js';
 import { InvalidStatusEvidenceError } from './status-evidence.js';
-import { InvalidMeterEvidenceError, normalizeMeterValues16, normalizeTransactionEvent201, normalizeMeterValues201 } from './transaction-evidence.js';
+import { InvalidMeterEvidenceError, normalizeMeterValues16, validateMeterValues16Envelope, normalizeTransactionEvent201, normalizeMeterValues201 } from './transaction-evidence.js';
 import { OcppTransactionRepository, UnmatchedTransactionEvidenceError } from './ocpp-transaction.repository.js';
 import { UnmatchedChargingEvidenceError } from '../charging/charging-evidence.store.js';
 import { OcppLifecycleService, OcppLifecycleRejectedError,
@@ -601,21 +601,29 @@ export class OcppGatewayService implements OnModuleDestroy {
             this.schemas.validate(identity.version, frame.action, 'Response', payload);
             response = JSON.stringify([3, frame.messageId, payload]);
           } else if (protocolReady && identity.version === '1.6J' && frame.action === 'MeterValues') {
-            const evidence = normalizeMeterValues16(frame.payload as Parameters<typeof normalizeMeterValues16>[0]);
-            if (!evidence.transactionId || evidence.connectorNumber === 0) {
-              await this.transactions.recordUnattributed16(identity,evidenceId,
-                frame.payload,evidence.transactionId);
-            } else if(evidence.samples.length===0&&evidence.telemetry.length===0){
-              await this.transactions.recordUnmetered16(identity,evidenceId,frame.payload,
-                evidence.transactionId,evidence.connectorNumber);
-            } else if(!await this.transactions.recordFinalizedTelemetry16(identity,
-              evidenceId,frame.payload,evidence.transactionId,evidence.connectorNumber,
-              evidence.telemetry)) {
-              await this.transactions.recordMeterEvidence(identity, evidenceId, frame.action, frame.payload, {
-                protocolTransactionId: evidence.transactionId,
-                connectorNumber: evidence.connectorNumber, samples: evidence.samples,
-                telemetry:evidence.telemetry,
-              });
+            const raw=frame.payload as Parameters<typeof normalizeMeterValues16>[0];
+            validateMeterValues16Envelope(raw);
+            // -1 names no transaction: keep the authenticated frame, and never
+            // read its registers as any customer's billing evidence.
+            if (raw.transactionId===-1) {
+              await this.transactions.recordUnattributed16(identity,evidenceId,frame.payload,'-1');
+            } else {
+              const evidence = normalizeMeterValues16(raw);
+              if (!evidence.transactionId || evidence.connectorNumber === 0) {
+                await this.transactions.recordUnattributed16(identity,evidenceId,
+                  frame.payload,evidence.transactionId);
+              } else if(evidence.samples.length===0&&evidence.telemetry.length===0){
+                await this.transactions.recordUnmetered16(identity,evidenceId,frame.payload,
+                  evidence.transactionId,evidence.connectorNumber);
+              } else if(!await this.transactions.recordFinalizedTelemetry16(identity,
+                evidenceId,frame.payload,evidence.transactionId,evidence.connectorNumber,
+                evidence.telemetry)) {
+                await this.transactions.recordMeterEvidence(identity, evidenceId, frame.action, frame.payload, {
+                  protocolTransactionId: evidence.transactionId,
+                  connectorNumber: evidence.connectorNumber, samples: evidence.samples,
+                  telemetry:evidence.telemetry,
+                });
+              }
             }
             const payload = {};
             this.schemas.validate(identity.version, frame.action, 'Response', payload);

@@ -1,5 +1,4 @@
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
-import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { OcppCommandOutbox } from './ocpp-command-outbox.service.js';
 import { ChargingReconciliationService } from '../charging/charging-reconciliation.service.js';
 import { ChargingInvoiceAccrualService } from '../charging/charging-invoice-accrual.service.js';
@@ -25,9 +24,6 @@ export class OcppCommandWorker implements OnModuleInit, OnModuleDestroy {
   private lastMaintenanceAt = -Infinity;
   private lastMetricsAt = 0;
   private lastDispatchScanDurationMs = 0;
-  private readonly eventLoopDelay=monitorEventLoopDelay({resolution:20});
-  private lastCpu=process.cpuUsage();
-  private lastCpuSampleAt=performance.now();
 
   constructor(private readonly outbox: OcppCommandOutbox,
     private readonly sessions: ChargingReconciliationService,
@@ -49,7 +45,6 @@ export class OcppCommandWorker implements OnModuleInit, OnModuleDestroy {
       throw new Error('Production OCPP worker requires a directly TLS-enabled WSS gateway');
     }
     await this.leases.assertReady();
-    this.eventLoopDelay.enable();
     this.logger.log('OCPP command worker enabled with Postgres-fenced local connection affinity');
     this.timer = setInterval(() => {
       void this.tick().catch((error: unknown) => {
@@ -143,16 +138,8 @@ export class OcppCommandWorker implements OnModuleInit, OnModuleDestroy {
       if (Date.now() - this.lastMetricsAt >= 60_000) {
         const stats = await this.operations.snapshot();
         this.lastMetricsAt = Date.now();
-        const cpu=process.cpuUsage(this.lastCpu);
-        const cpuElapsed=performance.now()-this.lastCpuSampleAt;
         const timings={maintenanceDurationMs:Math.round(performance.now()-started),
-          dispatchScanDurationMs:this.lastDispatchScanDurationMs,
-          eventLoopP99Ms:Math.round(this.eventLoopDelay.percentile(99)/1e6),
-          rssMiB:Math.round(process.memoryUsage.rss()/1_048_576),
-          cpuPercentOfOneCore:Math.round((cpu.user+cpu.system)/Math.max(1,cpuElapsed)/10)};
-        this.eventLoopDelay.reset();
-        this.lastCpu=process.cpuUsage();
-        this.lastCpuSampleAt=performance.now();
+          dispatchScanDurationMs:this.lastDispatchScanDurationMs};
         if (stats.unknownCommands > 0 || stats.expiredGatewayLeases > 0 ||
             stats.reconciliationBacklog > 0 || stats.stalledChargingSessions > 0 ||
             stats.completedUnbilledMeterSessions > 0 ||
@@ -169,7 +156,6 @@ export class OcppCommandWorker implements OnModuleInit, OnModuleDestroy {
 
   async onModuleDestroy(): Promise<void> {
     this.closed = true;
-    this.eventLoopDelay.disable();
     if (this.timer) clearInterval(this.timer);
     // Any SENDING command after termination remains fenced; next process
     // marks it UNKNOWN and does not reissue a potentially physical action.
