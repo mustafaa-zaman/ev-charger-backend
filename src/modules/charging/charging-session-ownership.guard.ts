@@ -10,7 +10,7 @@ export class ChargingSessionOwnershipGuard implements CanActivate {
     const request = context.switchToHttp().getRequest<AuthenticatedRequest & { params: { id: string } }>();
     const id = await new ParseUUIDPipe().transform(request.params.id,
       { type: 'param', metatype: String, data: 'id' }) as string;
-    await this.charging.get(request.auth!.userId, id);
+    await this.charging.assertLiveSessionOwner(request.auth!.userId, id);
     return true;
   }
 }

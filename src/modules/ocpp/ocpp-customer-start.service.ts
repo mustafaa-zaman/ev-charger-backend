@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { Injectable } from '@nestjs/common';
+import { Injectable, Optional } from '@nestjs/common';
 import { Prisma } from '../../generated/prisma/client.js';
 import { ApiException } from '../../common/api-exception.js';
 import { PrismaService } from '../../database/prisma.service.js';
@@ -13,6 +13,7 @@ import { lockDeviceLifecycle } from './device-lifecycle-lock.js';
 import { OcppAdmissionState } from './ocpp-admission-state.js';
 import { connectorStartEligible } from './connector-start-eligibility.js';
 import { connectionTimeoutEvidence } from './pending-start-timeout.js';
+import { OcppCommandWorker } from './ocpp-command-worker.service.js';
 
 /**
  * Deferred charging: capture an immutable tariff when creating the session,
@@ -23,7 +24,8 @@ import { connectionTimeoutEvidence } from './pending-start-timeout.js';
 export class OcppCustomerStartService {
   constructor(private readonly prisma: PrismaService,
     private readonly tariffs: ChargingTariffSnapshotService,
-    private readonly admission: OcppAdmissionState) {}
+    private readonly admission: OcppAdmissionState,
+    @Optional() private readonly worker?: OcppCommandWorker) {}
 
   async requestStart(userId: string, input: {
     connectorId: string; vehicleId?: string; idempotencyKey: string;
@@ -37,31 +39,31 @@ export class OcppCustomerStartService {
     }
     const now = new Date(), scopedKey = `REMOTE_START:${input.idempotencyKey}`;
     try {
-    return await this.prisma.withPlatformTransaction(async (tx) => {
+    const result=await this.prisma.withPlatformTransaction(async (tx) => {
       const user = await tx.user.findUnique({where:{id:userId},select:{status:true}});
       if (user?.status !== 'ACTIVE') {
         throw new ApiException('USER_INACTIVE','User not eligible to start charging',403);
       }
       // Lock charger target to serialize pilot starts for the same physical port.
-      let connector = await tx.connector.findUnique({where:{id:input.connectorId},
-        select:{id:true,organization_id:true,station_id:true,charging_device_id:true,
-          evse_id:true,connector_number:true,connector_standard:true,power_type:true,
-          current_status:true,last_status_at:true,
-          evse:{select:{evse_numeric_id:true,status:true}},
-        },
-      });
-      if (!connector) throw new ApiException('CONNECTOR_NOT_FOUND','Connector not found',404);
-      await lockDeviceLifecycle(tx,connector.charging_device_id);
-      await tx.$queryRaw`SELECT id FROM connectors WHERE id=${connector.id}::uuid FOR UPDATE`;
+      const target=await tx.connector.findUnique({where:{id:input.connectorId},
+        select:{charging_device_id:true}});
+      if (!target) throw new ApiException('CONNECTOR_NOT_FOUND','Connector not found',404);
+      await lockDeviceLifecycle(tx,target.charging_device_id);
       // StatusNotification uses the same device lock. Re-read after it so an
       // in-flight fault cannot be admitted from a pre-lock snapshot.
-      connector=await tx.connector.findUnique({where:{id:input.connectorId},
-        select:{id:true,organization_id:true,station_id:true,charging_device_id:true,
-          evse_id:true,connector_number:true,connector_standard:true,power_type:true,
-          current_status:true,last_status_at:true,
-          evse:{select:{evse_numeric_id:true,status:true}},
-        }});
-      if (!connector) throw new ApiException('CONNECTOR_NOT_FOUND','Connector not found',404);
+      const [port]=await tx.$queryRaw<Array<{
+        id:string;organization_id:string;station_id:string;charging_device_id:string;
+        evse_id:string;connector_number:number;connector_standard:string;power_type:string;
+        current_status:string;last_status_at:Date|null;evse_numeric_id:number|null;evse_status:string;
+      }>>`
+        SELECT c.id,c.organization_id,c.station_id,c.charging_device_id,c.evse_id,
+          c.connector_number,c.connector_standard,c.power_type,c.current_status,c.last_status_at,
+          e.evse_numeric_id,e.status AS evse_status
+        FROM connectors c JOIN evses e ON e.id=c.evse_id
+        WHERE c.id=${input.connectorId}::uuid AND c.charging_device_id=${target.charging_device_id}::uuid
+        FOR UPDATE OF c`;
+      if (!port) throw new ApiException('CONNECTOR_NOT_FOUND','Connector not found',404);
+      const connector={...port,evse:{evse_numeric_id:port.evse_numeric_id,status:port.evse_status}};
       const previous = await tx.chargerCommand.findFirst({
         where:{charging_device_id:connector.charging_device_id,idempotency_key:scopedKey},
         select:{id:true,charging_session_id:true,requested_by_user_id:true,
@@ -83,20 +85,29 @@ export class OcppCustomerStartService {
         return {sessionId:previous.charging_session_id!,commandId:previous.id,
           status:'START_REQUESTED' as const};
       }
-      const device=await tx.chargingDevice.findUnique({
-        where:{id:connector.charging_device_id},
-        select:{protocol_version:true,commissioned_at:true,security_profile:true,
-          connection_status:true,last_heartbeat_at:true,last_connected_at:true,
-          vendor_configuration:true,
-          station:{select:{status:true,organization:{select:{status:true}}}},
-        },
-      });
-      // Platform DB credentials bypass customer RLS. Reapply the exact
-      // public discovery policy (station + org visibility) before charging.
-      const eligibility = await tx.$queryRaw<Array<{allowed:boolean}>>`
-        SELECT ev_public_station_visible(${connector.station_id}::uuid) AS allowed
-      `;
-      if (eligibility[0]?.allowed !== true) {
+      const [device]=await tx.$queryRaw<Array<{
+        protocol_version:string;commissioned_at:Date|null;security_profile:number|null;
+        connection_status:string;last_heartbeat_at:Date|null;last_connected_at:Date|null;
+        vendor_configuration:Prisma.JsonValue;station_status:string;organization_status:string;
+        public_visible:boolean;closed:boolean;start_supported:boolean;evse_busy:boolean;
+      }>>`
+        SELECT d.protocol_version,d.commissioned_at,d.security_profile,d.connection_status,
+          d.last_heartbeat_at,d.last_connected_at,d.vendor_configuration,
+          s.status AS station_status,o.status AS organization_status,
+          ev_public_station_visible(s.id) AS public_visible,
+          EXISTS (SELECT 1 FROM station_closures sc WHERE sc.station_id=s.id
+            AND sc.starts_at<=${now} AND sc.ends_at>${now}) AS closed,
+          EXISTS (SELECT 1 FROM charger_capabilities cp WHERE cp.charging_device_id=d.id
+            AND cp.capability_key='remoteStart' AND cp.is_supported AND cp.verified_at IS NOT NULL)
+            AS start_supported,
+          EXISTS (SELECT 1 FROM charging_sessions cs WHERE cs.evse_id=${connector.evse_id}::uuid
+            AND cs.status IN ('PENDING','START_REQUESTED','CHARGING','STOP_REQUESTED')) AS evse_busy
+        FROM charging_devices d
+        JOIN stations s ON s.id=d.station_id AND s.organization_id=d.organization_id
+        JOIN organizations o ON o.id=d.organization_id
+        WHERE d.id=${connector.charging_device_id}::uuid`;
+      // Platform DB credentials bypass customer RLS. Reapply its visibility rule.
+      if (device?.public_visible !== true) {
         // Private charging is limited to an explicitly assigned ACTIVE staff
         // member; ordinary users of other tenants cannot charge here.
         const member = await tx.organizationMember.findFirst({where:{
@@ -109,29 +120,18 @@ export class OcppCustomerStartService {
       if (!device || !device.commissioned_at || device.security_profile !== 2 ||
           device.connection_status !== 'CONNECTED' || !device.last_heartbeat_at ||
           now.getTime()-device.last_heartbeat_at.getTime()>180_000 ||
-          device.station.status !== 'ACTIVE' || device.station.organization.status !== 'ACTIVE' ||
+          device.station_status !== 'ACTIVE' || device.organization_status !== 'ACTIVE' ||
           !['1.6J','2.0.1'].includes(device.protocol_version)) {
         throw new ApiException('CHARGER_NOT_READY','Charger is not commissioned and ready',503);
       }
-      if (await tx.stationClosure.findFirst({where:{station_id:connector.station_id,
-        starts_at:{lte:now},ends_at:{gt:now}},select:{id:true}})) {
+      if (device.closed) {
         throw new ApiException('STATION_CLOSED','Station is temporarily closed',409);
       }
-      const capabilities = await tx.chargerCapability.findMany({where:{
-        charging_device_id:connector.charging_device_id,
-        capability_key:{in:['remoteStart']},
-        is_supported:true,verified_at:{not:null},
-      },select:{capability_key:true}});
-      if (!capabilities.some(c=>c.capability_key==='remoteStart')) {
+      if (!device.start_supported) {
         throw new ApiException('REMOTE_START_UNAVAILABLE',
           'Remote start requires verified charger capability',503);
       }
-      const conflict = await tx.chargingSession.findFirst({
-        where:{evse_id:connector.evse_id,status:{in:
-          ['PENDING','START_REQUESTED','CHARGING','STOP_REQUESTED']}},
-        select:{id:true},
-      });
-      if (conflict) throw new ApiException('EVSE_BUSY','EVSE is already reserved for active charging',409);
+      if (device.evse_busy) throw new ApiException('EVSE_BUSY','EVSE is already reserved for active charging',409);
       if (input.vehicleId) {
         // vehicles and vehicle_connectors use owner-only RLS even in the
         // internal platform transaction. Scope this lookup to the caller.
@@ -290,6 +290,8 @@ export class OcppCustomerStartService {
       }});
       return {sessionId,commandId,status:'START_REQUESTED' as const};
     });
+    this.worker?.notifyCommitted();
+    return result;
     } catch (error) {
       if (error instanceof Prisma.PrismaClientKnownRequestError) {
         const meta=JSON.stringify(error.meta ?? {});

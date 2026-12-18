@@ -6,8 +6,14 @@ import { decideChargingTransition, type LifecycleInput, type ChargingStatus } fr
 import { projectedEvseStatus } from '../ocpp/evse-status-projection.js';
 import { fenceOcppEvidence, lockDeviceLifecycle } from '../ocpp/device-lifecycle-lock.js';
 import type { VerifiedTelemetrySample } from '../ocpp/transaction-evidence.js';
+import { rawSampleLocation } from '../ocpp/transaction-evidence.js';
 
-export class UnmatchedChargingEvidenceError extends Error {}
+export class UnmatchedChargingEvidenceError extends Error {
+  constructor(message:string,readonly reasonCode?:
+    'METER_REGISTER_DECREASED'|'METER_TIMESTAMP_OUT_OF_ORDER'|'STOP_BEFORE_START') {
+    super(message);
+  }
+}
 
 // Internal hardware evidence persistence. Must be called only from a trusted,
 // authenticated OCPP adapter or the explicitly selected synthetic simulator.
@@ -61,6 +67,8 @@ export class ChargingEvidenceStore {
         if (data.type !== evidence.type || data.protocolTransactionId !==
           ('protocolTransactionId' in evidence ? evidence.protocolTransactionId ?? null : null) ||
           data.meterWh !== (meter?.toString() ?? null) ||
+          (typeof data.meterLocation==='string' && data.meterLocation !==
+            (evidence.meterLocation??'Outlet')) ||
           (evidence.requestFingerprint && data.requestFingerprint !== evidence.requestFingerprint) ||
           prior[0]!.occurred_at.getTime() !== evidence.occurredAt.getTime()) {
           throw new UnmatchedChargingEvidenceError('Evidence key reused with changed data');
@@ -114,46 +122,124 @@ export class ChargingEvidenceStore {
         { type: 'PHYSICAL_FAILURE', physicalOutcomeConfirmed: evidence.physicalOutcomeConfirmed } :
         { type: evidence.type };
       const decision = decideChargingTransition(session.status as ChargingStatus, input);
-      const prev = await tx.meterValue.findFirst({
+      const openingEvent=evidence.type==='TRANSACTION_ENDED'&&session.start_meter_wh!==null?
+        await tx.chargingSessionEvent.findFirst({where:{charging_session_id:session.id,
+          event_type:'TRANSACTION_STARTED'},orderBy:{occurred_at:'asc'},
+        select:{source:true,event_data:true}}):null;
+      const openingData=openingEvent?.event_data as {meterLocation?:unknown}|undefined;
+      const openingLocation=typeof openingData?.meterLocation==='string'?
+        openingData.meterLocation:openingEvent?.source==='OCPP_1_6J'?'Outlet':undefined;
+      const endingLocation=meter!==undefined?evidence.meterLocation??'Outlet':undefined;
+      // A physically valid Ended frame can close the transaction, but an
+      // Inlet register cannot price an Outlet opening (or vice versa).
+      const locationMismatch=evidence.type==='TRANSACTION_ENDED'&&meter!==undefined&&
+        session.start_meter_wh!==null&&
+        !!openingLocation&&openingLocation!==endingLocation;
+      const billableRegister=locationMismatch?undefined:meter;
+      const precision=evidence.type==='TRANSACTION_ENDED'&&evidence.source==='OCPP_1_6J'?
+        evidence.preciseMeter16:undefined;
+      const preciseStart=precision?.startWh!==undefined?this.parseWh(precision.startWh):undefined;
+      if(preciseStart && (session.start_meter_wh===null ||
+          !preciseStart.floor().eq(session.start_meter_wh) || await tx.meterValue.findFirst({
+            where:{charging_session_id:session.id,measurand:'Energy.Active.Import.Register',
+              raw_event_id:{not:null},value:{lt:preciseStart}},select:{id:true},
+          })))
+        throw new UnmatchedChargingEvidenceError('Embedded opening register conflicts with recorded evidence',
+          'METER_REGISTER_DECREASED');
+      const opening=preciseStart??session.start_meter_wh;
+      let prev = await tx.meterValue.findFirst({
         where: { charging_session_id: session.id,
           measurand: 'Energy.Active.Import.Register' },
         select: { measured_at: true, value: true },
         orderBy: [{ measured_at: 'desc' }, { id: 'desc' }],
       });
-      if (meter !== undefined && (meter.lt(0) ||
-          (prev && (meter.lt(prev.value) ||
-            (evidence.meterMeasuredAt ?? evidence.occurredAt) < prev.measured_at)) ||
-          (session.start_meter_wh && meter.lt(session.start_meter_wh)))) {
-        throw new UnmatchedChargingEvidenceError('Stale or decreasing energy reading');
+      if(evidence.type==='TRANSACTION_ENDED'&&session.start_meter_wh===null&&
+          billableRegister!==undefined&&endingLocation){
+        // With no opening boundary, periodic readings may belong to another
+        // physical register. Compare only a proven matching register; an
+        // ambiguous higher reading still blocks the claimed closing meter.
+        const priorMeters=await tx.meterValue.findMany({where:{
+          charging_session_id:session.id,measurand:'Energy.Active.Import.Register',
+        },select:{id:true,measured_at:true,value:true,context:true,
+          source_protocol:true,raw_event_id:true},orderBy:[
+          {measured_at:'desc'},{id:'desc'},
+        ]});
+        const origins=await tx.chargerEvent.findMany({where:{id:{in:priorMeters.flatMap(
+          row=>row.raw_event_id?[row.raw_event_id]:[])},
+          charging_device_id:session.charging_device_id,
+          organization_id:session.organization_id,processing_status:'PROCESSED',
+        },select:{id:true,payload:true}});
+        const rawById=new Map(origins.map(row=>[row.id,row.payload]));
+        const locationOf=(row:typeof priorMeters[number])=>row.raw_event_id?
+          rawSampleLocation(rawById.get(row.raw_event_id),row.source_protocol,
+            session.protocol_transaction_id,row):undefined;
+        const integerStop16=evidence.source==='OCPP_1_6J'&&
+          evidence.integerMeterStop16===true&&billableRegister.isInteger();
+        const greater=(value:Prisma.Decimal)=>
+          (integerStop16?value.floor():value).gt(billableRegister);
+        const comparable=priorMeters.filter(row=>{
+          const location=locationOf(row);
+          if(!location&&greater(row.value))
+            throw new UnmatchedChargingEvidenceError('Unverified earlier meter register',
+              'METER_REGISTER_DECREASED');
+          return location===endingLocation;
+        });
+        if(comparable.some(row=>greater(row.value)))
+          throw new UnmatchedChargingEvidenceError('Decreasing energy reading','METER_REGISTER_DECREASED');
+        prev=comparable[0]??null;
+      }
+      if (billableRegister !== undefined) {
+        const measuredAt=evidence.meterMeasuredAt??evidence.occurredAt;
+        const integerStop=evidence.type==='TRANSACTION_ENDED'&&evidence.source==='OCPP_1_6J'&&
+          evidence.integerMeterStop16===true&&billableRegister.isInteger();
+        // An integer-only 1.6 stop has whole-Wh resolution. Compare earlier
+        // telemetry at that resolution while keeping the actual stop register for billing.
+        const precedingRegister=integerStop?prev?.value.floor():prev?.value;
+        if (prev && measuredAt < prev.measured_at) {
+          // Buffering may put unchanged samples after the reported stop. Check
+          // all later readings at their original precision for further energy.
+          const canFollowStop=(precision?.endAt||integerStop)&&precedingRegister?.eq(billableRegister);
+          const contradicts=canFollowStop?await tx.meterValue.findFirst({
+            where:{charging_session_id:session.id,measurand:'Energy.Active.Import.Register',
+              measured_at:{gt:measuredAt},value:{not:prev.value}},select:{id:true},
+          }):true;
+          if(contradicts)
+            throw new UnmatchedChargingEvidenceError('Stale energy reading','METER_TIMESTAMP_OUT_OF_ORDER');
+        }
+        if (billableRegister.lt(0) || (precedingRegister && billableRegister.lt(precedingRegister)) ||
+            (opening && billableRegister.lt(opening)))
+          throw new UnmatchedChargingEvidenceError('Decreasing energy reading','METER_REGISTER_DECREASED');
       }
       // A valid OCPP transaction end does not necessarily contain a meter.
       // Physically complete the session but keep its billing evidence NULL
       // until a verified final register can be reconciled.
-      const energyDifference=session.start_meter_wh !== null && meter !== undefined ?
-        meter.minus(session.start_meter_wh) : undefined;
+      const energyDifference=opening !== null && billableRegister !== undefined ?
+        billableRegister.minus(opening) : undefined;
       const billableMeter=energyDifference!==undefined &&
         energyDifference.gte(0) && energyDifference.decimalPlaces()<=3;
       const updates: Prisma.ChargingSessionUpdateInput = { status: decision.status };
       if (evidence.type === 'TRANSACTION_STARTED') {
         updates.protocol_transaction_id = evidence.protocolTransactionId;
         updates.started_at = evidence.occurredAt;
-        if (meter !== undefined) updates.start_meter_wh = meter.toString();
+        if (billableRegister !== undefined) updates.start_meter_wh = billableRegister.toString();
       } else if (evidence.type === 'TRANSACTION_ENDED') {
         updates.stopped_at = evidence.occurredAt;
         updates.completed_at = evidence.occurredAt;
+        if(preciseStart)updates.start_meter_wh=preciseStart.toString();
         // The charger-supplied Ended register is verified even when the
         // opening register is missing; persist it, but NEVER bill until
         // both boundaries are established from physical evidence.
-        if (meter !== undefined) updates.end_meter_wh = meter.toString();
+        if (billableRegister !== undefined) updates.end_meter_wh = billableRegister.toString();
         if (billableMeter) {
           const energyWh=energyDifference!;
           if (energyWh.lt(0)) throw new UnmatchedChargingEvidenceError('Negative delivered energy');
-          updates.end_meter_wh = meter!.toString();
+          updates.end_meter_wh = billableRegister!.toString();
           updates.energy_kwh = energyWh.div(1000);
         }
         if (session.started_at) {
           const duration = evidence.occurredAt.getTime() - session.started_at.getTime();
-          if (duration < 0) throw new UnmatchedChargingEvidenceError('End predates start');
+          if (duration < 0)
+            throw new UnmatchedChargingEvidenceError('End predates start','STOP_BEFORE_START');
           updates.duration_seconds = BigInt(Math.floor(duration / 1000));
         }
       } else if (evidence.type === 'PHYSICAL_FAILURE' && evidence.physicalOutcomeConfirmed) {
@@ -198,10 +284,13 @@ export class ChargingEvidenceStore {
         }});
       }
       if (evidence.type==='TRANSACTION_ENDED' && !billableMeter) {
+        const reason=locationMismatch?'METER_LOCATION_MISMATCH':
+          energyDifference!==undefined && energyDifference.decimalPlaces()>3
+            ?'UNSUPPORTED_METER_PRECISION':evidence.disputedMeter16??'INCOMPLETE_FINAL_METER_EVIDENCE';
         await tx.outboxEvent.create({data:{
           aggregate_type:'CHARGING_SESSION',aggregate_id:session.id,
           event_type:'CHARGING_METER_RECONCILIATION_REQUIRED',
-          payload:{sessionId:session.id,reason:'INCOMPLETE_FINAL_METER_EVIDENCE'},
+          payload:{sessionId:session.id,reason},
           occurred_at:new Date(),
         }});
       }
@@ -211,6 +300,11 @@ export class ChargingEvidenceStore {
         new_status: decision.status,
         event_data: { eventKey: evidence.eventKey, type: evidence.type,
           protocolTransactionId: transactionId ?? null, meterWh: meter?.toString() ?? null,
+          meterLocation:meter!==undefined?evidence.meterLocation??'Outlet':null,
+          ...(locationMismatch?{meterLocationMismatch:true}:{}),
+          ...(precision?{preciseMeter16:precision}:{}),
+          ...(evidence.type==='TRANSACTION_ENDED'&&evidence.disputedMeter16?
+            {disputedMeter16:evidence.disputedMeter16}:{}),
           requestFingerprint: evidence.requestFingerprint ?? null,
           sequenceNumber:evidence.sequenceNumber ?? null,
           protocolResponse:evidence.protocolResponse ?? null,
@@ -218,6 +312,28 @@ export class ChargingEvidenceStore {
           requiresReconciliation: decision.requiresReconciliation} as Prisma.InputJsonValue,
         occurred_at: evidence.occurredAt, source: evidence.source,
       } });
+      if(evidence.type==='TRANSACTION_STARTED' && transactionId){
+        // A durable, correlated physical start resolves the warning for an
+        // uncertain sent command. Keep the original command and alert intact.
+        await tx.$executeRaw`
+          INSERT INTO outbox_events(id,aggregate_type,aggregate_id,event_type,payload,occurred_at)
+          SELECT gen_random_uuid(),a.aggregate_type,a.aggregate_id,
+            'CHARGING_RECONCILIATION_RESOLVED',
+            jsonb_build_object('sessionId',${session.id}::uuid,'commandId',c.id,
+              'alertId',a.id,'reason','TRANSACTION_STARTED'),clock_timestamp()
+          FROM charger_commands c JOIN outbox_events a ON
+            a.aggregate_type='CHARGER_COMMAND' AND a.aggregate_id=c.id
+            AND a.event_type='OCPP_COMMAND_RECONCILIATION_REQUIRED'
+          WHERE c.charging_session_id=${session.id}::uuid
+            AND c.charging_device_id=${evidence.port.deviceId}::uuid
+            AND c.organization_id=${session.organization_id}::uuid
+            AND c.command_type='REMOTE_START' AND c.status='UNKNOWN'
+            AND c.sent_at IS NOT NULL
+            AND NOT EXISTS (SELECT 1 FROM outbox_events r
+              WHERE r.aggregate_type=a.aggregate_type AND r.aggregate_id=a.aggregate_id
+                AND r.event_type='CHARGING_RECONCILIATION_RESOLVED'
+                AND r.payload->>'alertId'=a.id::text)`;
+      }
       if (evidence.type==='TRANSACTION_STARTED' ||
           evidence.type==='TRANSACTION_ENDED') {
         const alert=await tx.outboxEvent.findFirst({where:{
@@ -249,14 +365,14 @@ export class ChargingEvidenceStore {
           source_message_key:`${evidence.eventKey}:telemetry:${i}`,
         }});
       }
-      if (meter !== undefined) {
+      if (billableRegister !== undefined) {
         await tx.meterValue.create({ data: {
           organization_id: session.organization_id, charging_session_id: session.id,
           charging_device_id: session.charging_device_id, station_id: session.station_id,
           evse_id: session.evse_id, connector_id: session.connector_id,
           measured_at: evidence.meterMeasuredAt ?? evidence.occurredAt,
           measurand: 'Energy.Active.Import.Register',
-          value: meter.toString(), unit: 'Wh', source_protocol: evidence.source,
+          value: billableRegister.toString(), unit: 'Wh', source_protocol: evidence.source,
           source_message_key: evidence.eventKey,
         } });
       }

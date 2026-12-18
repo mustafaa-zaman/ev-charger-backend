@@ -8,6 +8,7 @@ import { boundarySampleWithinEvent, MAX_METER_CLOCK_SKEW_MS, type PhysicalMeterS
   type VerifiedTelemetrySample } from './transaction-evidence.js';
 
 export class UnmatchedTransactionEvidenceError extends Error {}
+export class ContradictoryMeterHistoryError extends UnmatchedTransactionEvidenceError {}
 
 export interface MeterEvidenceBatch {
   protocolTransactionId: string;
@@ -262,7 +263,7 @@ export class OcppTransactionRepository {
    * customer transaction identity. Retain the protected charger audit only. */
   async recordUnattributed16(identity:ChargerIdentity,messageId:string,raw:unknown,
     transactionId?:string):Promise<void>{
-    if(transactionId){
+    if(transactionId && transactionId!=='-1'){
       const owned=await this.prisma.withPlatformTransaction(tx=>tx.chargingSession.findMany({
         where:{organization_id:identity.organizationId,charging_device_id:identity.id,
           protocol_transaction_id:transactionId},select:{id:true},take:2,
@@ -271,6 +272,12 @@ export class OcppTransactionRepository {
         'Unknown station-level transaction identity');
     }
     await this.recordUnattributedMeter(identity,messageId,raw);
+  }
+
+  /** -1 means StartTransaction.conf was not received. Preserve authenticated
+   * terminal evidence without assigning it to a customer or settling billing. */
+  async recordUnattributedStop16(identity:ChargerIdentity,messageId:string,raw:unknown):Promise<void>{
+    await this.recordUnattributedMeter(identity,messageId,raw,'StopTransaction');
   }
 
   async recordUnmetered16(identity:ChargerIdentity,messageId:string,raw:unknown,
@@ -288,13 +295,13 @@ export class OcppTransactionRepository {
   }
 
   private async recordUnattributedMeter(identity:ChargerIdentity,messageId:string,
-    raw:unknown):Promise<void>{
+    raw:unknown,action='MeterValues'):Promise<void>{
     await this.prisma.withPlatformTransaction(async tx=>{
       await fenceOcppEvidence(tx,identity.id,identity.connectionEpoch);
       await tx.$queryRaw`SELECT 1 FROM (SELECT pg_advisory_xact_lock(
-        hashtextextended(${identity.id+':MeterValues:'+messageId},0))) AS locked`;
+        hashtextextended(${identity.id+':'+action+':'+messageId},0))) AS locked`;
       const previous=await tx.chargerEvent.findFirst({where:{
-        charging_device_id:identity.id,action:'MeterValues',
+        charging_device_id:identity.id,action,
         message_id:messageId,direction:'IN',
       },select:{payload:true}});
       const audit=sanitizedOcppAudit(raw);
@@ -307,7 +314,7 @@ export class OcppTransactionRepository {
       }
       await tx.chargerEvent.create({data:{
         organization_id:identity.organizationId,charging_device_id:identity.id,
-        protocol_version:identity.version,action:'MeterValues',
+        protocol_version:identity.version,action,
         message_id:messageId,direction:'IN',payload:audit,
         received_at:new Date(),processed_at:new Date(),processing_status:'PROCESSED',
       }});
@@ -434,11 +441,18 @@ export class OcppTransactionRepository {
           current.charging_device_id !== identity.id || current.connector_id !== connectorId) {
         throw new UnmatchedTransactionEvidenceError('Session changed during ingestion');
       }
-      const ordered = [...evidence.samples].sort((a, b) => a.reportedAt.getTime() - b.reportedAt.getTime());
+      const openingEvent=await tx.chargingSessionEvent.findFirst({where:{
+        charging_session_id:sessionId,event_type:'TRANSACTION_STARTED',
+      },orderBy:{occurred_at:'asc'},select:{source:true,event_data:true}});
+      const openingData=openingEvent?.event_data as {meterLocation?:unknown}|undefined;
+      const openingLocation=typeof openingData?.meterLocation==='string'?
+        openingData.meterLocation:openingEvent?.source==='OCPP_1_6J'?'Outlet':undefined;
+      // Keep every authenticated frame in charger_events, but only comparable
+      // registers may enter the session's monotonic and billing meter stream.
+      const ordered=evidence.samples.filter(sample=>!openingLocation||
+        (sample.location??'Outlet')===openingLocation)
+        .sort((a,b)=>a.reportedAt.getTime()-b.reportedAt.getTime());
       let previousBatch: PhysicalMeterSample | undefined;
-      const rawReadings=(raw as {meterValue?:Array<{
-        timestamp:string;sampledValue:Array<{context?:string;measurand?:string}>
-      }>}).meterValue??[];
       for (const sample of ordered) {
         if(sample.reportedAt.getTime()>Date.now()+MAX_METER_CLOCK_SKEW_MS)
           throw new UnmatchedTransactionEvidenceError('Future-dated meter sample');
@@ -446,9 +460,7 @@ export class OcppTransactionRepository {
           // A late frame cannot be interpreted as a closing register just
           // because it happens to be the latest reading. Only explicit
           // transaction boundary evidence can recover an invoice.
-          const context=rawReadings.find(v=>new Date(v.timestamp).getTime()===sample.reportedAt.getTime())
-            ?.sampledValue.find(v=>(v.measurand??'Energy.Active.Import.Register')===
-              'Energy.Active.Import.Register')?.context;
+          const context=sample.context;
           if(!['Transaction.Begin','Transaction.End'].includes(context??'') ||
             !current.started_at || !current.stopped_at ||
             !boundarySampleWithinEvent(sample.reportedAt,
@@ -469,7 +481,7 @@ export class OcppTransactionRepository {
           if (sample.meterWh.lt(lower) || (after && sample.meterWh.gt(after.value)) ||
               (previousBatch && (sample.reportedAt.getTime()===previousBatch.reportedAt.getTime()
                 ? !sample.meterWh.eq(previousBatch.meterWh) : sample.meterWh.lt(previousBatch.meterWh)))) {
-            throw new UnmatchedTransactionEvidenceError('Contradictory meter history');
+            throw new ContradictoryMeterHistoryError('Contradictory meter history');
           }
         }
         previousBatch=sample;
@@ -493,10 +505,7 @@ export class OcppTransactionRepository {
           evse_id: current.evse_id, connector_id: connectorId,
           measured_at: sample.reportedAt, measurand: 'Energy.Active.Import.Register',
           value: sample.meterWh.toString(), unit: 'Wh', source_protocol: identity.version,
-          context: sample.context ?? rawReadings.find(v=>
-            new Date(v.timestamp).getTime()===sample.reportedAt.getTime())
-            ?.sampledValue.find(v=>(v.measurand??'Energy.Active.Import.Register')===
-              'Energy.Active.Import.Register')?.context ?? null,
+          context: sample.context ?? null,
           phase: sample.phase ?? null,
           source_message_key: `${action}:${messageId}:${i}`, raw_event_id: event.id,
         } });

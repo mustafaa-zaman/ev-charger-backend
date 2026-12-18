@@ -1,6 +1,6 @@
-import { Body, Controller, Param, ParseUUIDPipe, Post, Req } from '@nestjs/common';
+import { Body, Controller, Param, ParseUUIDPipe, Post, Req, SetMetadata } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
-import type { AuthenticatedRequest } from '../auth/access.guard.js';
+import { AUTHENTICATE_CHARGING_STOP, type AuthenticatedRequest } from '../auth/access.guard.js';
 import { ChargingStopDto, ChargingStartDto,
   PendingStartCancellationResponseDto } from '../charging/charging.dto.js';
 import { OcppCustomerStartService } from './ocpp-customer-start.service.js';
@@ -25,6 +25,7 @@ export class OcppCustomerStopController {
 
 
   @Post('sessions/:id/stop')
+  @SetMetadata(AUTHENTICATE_CHARGING_STOP, true)
   @ApiOperation({summary:'Durably request remote stop for owned physical session (disabled until certified host enabled)'})
   @ApiResponse({status:503,type:ApiErrorResponseDto})
   stop(@Req() request:AuthenticatedRequest,

@@ -24,6 +24,7 @@ export interface OcppOperationsSnapshot {
   connectedDevices: number;
   unknownCommands: number;
   pendingCommands: number;
+  oldestPendingChargingCommandAgeMs: number | null;
   reconciliationBacklog: number;
   oldestReconciliationPendingAgeSeconds: number | null;
   stalledChargingSessions: number;
@@ -40,9 +41,13 @@ export class OcppOperationsService {
     return this.prisma.withPlatformTransaction(async (tx) => {
       // A Prisma interactive transaction owns one pg client. Submit its
       // statements sequentially; concurrent client.query() is deprecated.
-      const lease=await tx.$queryRaw<Array<{ active: bigint; expired: bigint }>>`
+      const lease=await tx.$queryRaw<Array<{ active: bigint; expired: bigint;
+        oldest_pending_charging_at: Date | null }>>`
           SELECT count(*) FILTER (WHERE expires_at > now()) AS active,
-                 count(*) FILTER (WHERE expires_at <= now()) AS expired
+                 count(*) FILTER (WHERE expires_at <= now()) AS expired,
+                 (SELECT min(c.requested_at) FROM charger_commands c
+                   WHERE c.status='PENDING' AND c.command_type IN ('REMOTE_START','REMOTE_STOP')
+                     AND c.requested_at<=now() AND c.expires_at>now()) AS oldest_pending_charging_at
           FROM ocpp_connection_leases
         `;
       const commands=await countOpenOcppCommands(tx);
@@ -73,6 +78,8 @@ export class OcppOperationsService {
         expiredGatewayLeases: Number(lease[0]?.expired ?? 0n),
         connectedDevices: Number(lease[0]?.active ?? 0n),
         ...commands,
+        oldestPendingChargingCommandAgeMs:lease[0]?.oldest_pending_charging_at ?
+          Math.max(0,Date.now()-lease[0].oldest_pending_charging_at.getTime()) : null,
         reconciliationBacklog: Number(reconciliations[0]?.count??0n),
         oldestReconciliationPendingAgeSeconds:reconciliations[0]?.oldest ?
           Math.max(0,Math.floor((Date.now()-reconciliations[0].oldest.getTime())/1000)) : null,

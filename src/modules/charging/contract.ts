@@ -45,6 +45,8 @@ interface ChargerEvidenceBase {
   port: ChargingPort;
   occurredAt: Date;
   meterMeasuredAt?: Date;
+  /** OCPP sampledValue location; an omitted location means Outlet. */
+  meterLocation?: string;
   source: 'SIMULATOR' | 'OCPP_1_6J' | 'OCPP_2_0_1';
   /** Digest of the authenticated raw protocol request, never the credential itself. */
   requestFingerprint?: string;
@@ -69,6 +71,13 @@ export type ChargerEvidence =
       type: 'TRANSACTION_ENDED';
       protocolTransactionId: string;
       meterWh?: string;
+      /** Authenticated and correlated OCPP 1.6 transactionData boundaries. */
+      preciseMeter16?: { startWh?: string; startAt?: string; endAt?: string };
+      /** Whole-Wh OCPP 1.6 StopTransaction without an explicit closing register. */
+      integerMeterStop16?: true;
+      /** Reason an authenticated stop is durable but its register is unusable for billing. */
+      disputedMeter16?: 'INVALID_STOP_METER' | 'INVALID_EMBEDDED_METER' |
+        'METER_REGISTER_DECREASED' | 'METER_TIMESTAMP_OUT_OF_ORDER';
       reason?: string;
     })
   | (ChargerEvidenceBase & {
