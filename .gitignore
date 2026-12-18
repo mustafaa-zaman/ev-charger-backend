@@ -6,3 +6,5 @@ dist/
 src/generated/
 *.tsbuildinfo
 .DS_Store
+*.pdf
+*.zip
