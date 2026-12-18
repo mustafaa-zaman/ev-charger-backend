@@ -556,7 +556,7 @@ export class OcppDeviceRepository {
       if(stored.some(old=>conflictingSamples(old.frame,audit.frame)))return messageId;
       if(action!=='StartTransaction')return derived;
       // A start resent with only a new timestamp, while its session is still running, is not
-      // a new transaction: keep its original key so the replay check refuses it as before.
+      // a new transaction: keep its original key so the replay check returns the original answer.
       const start=raw as {connectorId:number;idTag:string;meterStart:number};
       const running=await tx.chargingSessionEvent.findMany({where:{
         organization_id:identity.organizationId,event_type:'TRANSACTION_STARTED',

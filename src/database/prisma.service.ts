@@ -121,8 +121,6 @@ export class PrismaService implements OnApplicationShutdown {
     });
   }
 
-  databaseAdmissionSnapshot() { return this.admission.snapshot(); }
-
   private async setRlsContext(tx: Prisma.TransactionClient, userId: string,
     organizationId: string, platformAdmin: boolean): Promise<void> {
     await tx.$queryRaw`

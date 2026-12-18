@@ -742,6 +742,8 @@ export class OcppGatewayService implements OnModuleDestroy {
                 error instanceof UnmatchedTransactionEvidenceError ||
                 error instanceof OcppLifecycleRejectedError ||
                 error instanceof Ocpp201SequenceRejectedError ? 'PropertyConstraintViolation' : 'InternalError';
+          const meterValues16=identity.version==='1.6J'&&frame.action==='MeterValues';
+          let acknowledged=false;
           if(!(error instanceof LateStartReconciliationError) &&
               (error instanceof InvalidMeterEvidenceError ||
               error instanceof UnmatchedTransactionEvidenceError &&
@@ -751,12 +753,15 @@ export class OcppGatewayService implements OnModuleDestroy {
                 .includes(frame.action)){
             try{
               await this.devices.recordTransaction(identity,frame.action,evidenceId,
-                frame.payload,false,{callError:{code,
-                  description:'Request could not be processed'},
+                frame.payload,false,{...(meterValues16?{}:{callError:{code,
+                  description:'Request could not be processed'}}),
                   diagnosticReason:error instanceof UnmatchedTransactionEvidenceError?
                     'TRANSACTION_EVIDENCE_UNMATCHED':
                     error instanceof InvalidMeterEvidenceError?
                       'INVALID_METER_EVIDENCE':'LIFECYCLE_REJECTED'},'REJECTED');
+              // OCPP 1.6 §4.7: failed sanity checks never withhold MeterValues.conf. Reply
+              // only once the rejected frame is durable; it stays out of billing.
+              acknowledged=meterValues16;
             }catch(auditError){
               if(auditError instanceof StaleOcppConnectionError){
                 ws.close(1012,'Charger lease lost');
@@ -780,8 +785,8 @@ export class OcppGatewayService implements OnModuleDestroy {
             errorType:error instanceof Error?error.name:'UnknownError'};
           if(code==='InternalError')this.logger.error(detail);
           else this.logger.warn(detail);
-          response = JSON.stringify([4, frame.messageId, code,
-            error instanceof DatabaseCapacityError?'Database busy':'Request could not be processed', {}]);
+          response = JSON.stringify(acknowledged?[3, frame.messageId, {}]:
+            [4, frame.messageId, code, 'Request could not be processed', {}]);
           retryableCall=code==='InternalError'&&(stop16||
             identity.version==='2.0.1'&&frame.action==='TransactionEvent'&&
             (frame.payload as {eventType?:unknown}).eventType==='Ended');

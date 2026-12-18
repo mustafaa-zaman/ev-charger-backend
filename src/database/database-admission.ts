@@ -28,7 +28,7 @@ const workloads = [
 const protectedWorkloads = new Set<Workload>(['protocol', 'stop', 'lease']);
 type Release = () => void;
 type Waiting = { order: number; admit: (release: Release) => void };
-type Lane = { reservedInUse: boolean; waiting: Waiting[]; rejected: number; peakWaiting: number };
+type Lane = { reservedInUse: boolean; waiting: Waiting[] };
 
 /** Admit transactions before Prisma asks pg for a connection. Reserved
  * capacity prevents a burst in one workload from filling every checkout. */
@@ -36,7 +36,7 @@ export class DatabaseAdmission {
   private readonly lanes = new Map<Workload, Lane>(
     workloads.map((workload) => [
       workload,
-      { reservedInUse: false, waiting: [], rejected: 0, peakWaiting: 0 },
+      { reservedInUse: false, waiting: [] },
     ]),
   );
   private sharedAvailable: number;
@@ -60,7 +60,6 @@ export class DatabaseAdmission {
     else if (this.sharedAvailable > 0) release = this.takeShared();
     else {
       if (lane.waiting.length >= this.maxWaiting) {
-        lane.rejected++;
         throw new DatabaseCapacityError();
       }
       release = await new Promise<Release>((resolve, reject) => {
@@ -73,11 +72,9 @@ export class DatabaseAdmission {
         };
         const timer = setTimeout(() => {
           lane.waiting.splice(lane.waiting.indexOf(entry), 1);
-          lane.rejected++;
           reject(new DatabaseCapacityError());
         }, this.maxWaitMs);
         lane.waiting.push(entry);
-        lane.peakWaiting = Math.max(lane.peakWaiting, lane.waiting.length);
       });
     }
     try {
@@ -85,19 +82,6 @@ export class DatabaseAdmission {
     } finally {
       release();
     }
-  }
-
-  snapshot() {
-    return Object.fromEntries(
-      [...this.lanes].map(([workload, lane]) => [
-        workload,
-        {
-          queued: lane.waiting.length,
-          peakQueued: lane.peakWaiting,
-          rejected: lane.rejected,
-        },
-      ]),
-    );
   }
 
   private takeReserved(lane: Lane): Release {

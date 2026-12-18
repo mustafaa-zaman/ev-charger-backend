@@ -197,6 +197,19 @@ function assertRefusedStart(reply:unknown[]):void{
 function assertAcknowledged(reply:unknown[]):void{
   assert.deepEqual([reply[0],reply[2]],[3,{}],JSON.stringify(reply));
 }
+/** OCPP 1.6 §4.7: failed sanity checks keep the frame as rejected evidence, never as a meter. */
+async function assertMeterRefused16(ws:WebSocket,device:string,
+  frame:[number,string,string,Record<string,unknown>],reason:string):Promise<void>{
+  const meters=async()=>(await owner.query(`SELECT count(*)::int AS n FROM meter_values
+    WHERE charging_device_id=$1`,[device])).rows[0].n;
+  const before=await meters();
+  assert.deepEqual(await exchange(ws,frame),[3,frame[1],{}]);
+  assert.deepEqual((await owner.query(`SELECT processing_status AS status,
+    payload->'response' AS response,payload->'frame' IS NOT NULL AS kept FROM charger_events
+    WHERE charging_device_id=$1 AND action='MeterValues' AND message_id=$2`,[device,frame[1]])).rows,
+  [{status:'REJECTED',response:{diagnosticReason:reason},kept:true}]);
+  assert.equal(await meters(),before);
+}
 async function opened(ws: WebSocket): Promise<WebSocket> {
   await once(ws,'open');
   ws.on('message',(raw:WebSocket.RawData)=>{
@@ -933,11 +946,11 @@ try {
         WHERE charging_session_id=$1`,[started.sessionId])).rows[0].n,beforeLate);
       assert.equal((await owner.query('SELECT energy_kwh::text AS energy FROM charging_sessions WHERE id=$1',
         [started.sessionId])).rows[0].energy,'1.500000');
-      assert.equal((await exchange(dynamic,[2,'fresh-unmatched-meter-16','MeterValues',{
+      await assertMeterRefused16(dynamic,registered.id,[2,'fresh-unmatched-meter-16','MeterValues',{
         connectorId:2,transactionId:999999,
         meterValue:[{timestamp:new Date().toISOString(),
           sampledValue:[{value:'1600',unit:'Wh'}]}],
-      }]))[2],'PropertyConstraintViolation');
+      }],'TRANSACTION_EVIDENCE_UNMATCHED');
     }
     assert.equal((await owner.query('SELECT status FROM evses WHERE id=$1',
       [freshEvse.id])).rows[0].status,'FINISHING');
@@ -1610,20 +1623,51 @@ try {
   assert.equal((await exchange(v16,meter16))[0],3);
   assert.equal((await owner.query(`SELECT count(*)::int AS count FROM meter_values
     WHERE charging_session_id=$1`,[activeSession16])).rows[0].count,1);
-  assert.equal((await exchange(v16,[2,'decrease-meter-16','MeterValues',{
-    connectorId:1,transactionId:42,meterValue:[{timestamp:new Date().toISOString(),
-      sampledValue:[{value:'100',unit:'Wh'}]}],
-  }]))[2],'PropertyConstraintViolation');
-
-  assert.equal((await exchange(v16,[2,'orphan-meter-16','MeterValues',{
-    connectorId:1, transactionId:123456,
-    meterValue:[{timestamp:new Date().toISOString(),sampledValue:[{value:'500',unit:'Wh'}]}],
-  }]))[2],'PropertyConstraintViolation');
-  assert.equal((await exchange(v16,[2,'orphan-power-16','MeterValues',{
+  const sessionBefore16=(await owner.query('SELECT * FROM charging_sessions WHERE id=$1',[activeSession16])).rows[0];
+  const wh16=(value:string)=>[{timestamp:new Date().toISOString(),sampledValue:[{value,unit:'Wh'}]}];
+  const decreased16:[number,string,string,Record<string,unknown>]=[2,'decrease-meter-16','MeterValues',
+    {connectorId:1,transactionId:42,meterValue:wh16('100')}];
+  await assertMeterRefused16(v16,device16,decreased16,'TRANSACTION_EVIDENCE_UNMATCHED');
+  await assertMeterRefused16(v16,device16,decreased16,'TRANSACTION_EVIDENCE_UNMATCHED'); // exact replay
+  await assertMeterRefused16(v16,device16,[2,'malformed-energy-16','MeterValues',
+    {connectorId:1,transactionId:42,meterValue:wh16('not-a-number')}],'INVALID_METER_EVIDENCE');
+  await assertMeterRefused16(v16,device16,[2,'orphan-meter-16','MeterValues',
+    {connectorId:1,transactionId:123456,meterValue:wh16('500')}],'TRANSACTION_EVIDENCE_UNMATCHED');
+  await assertMeterRefused16(v16,device16,[2,'orphan-power-16','MeterValues',{
     connectorId:1,transactionId:123456,
     meterValue:[{timestamp:new Date().toISOString(),
       sampledValue:[{value:'7',measurand:'Power.Active.Import',unit:'kW'}]}],
-  }]))[2],'PropertyConstraintViolation');
+  }],'TRANSACTION_EVIDENCE_UNMATCHED');
+  // A refused start hands the charger a transaction ID; its later frames must not block the queue.
+  const refused16=await exchange(v16,[2,'refused-start-meter-16','StartTransaction',
+    {connectorId:1,idTag:'unknown-tag',meterStart:0,timestamp:new Date().toISOString()}]);
+  assertRefusedStart(refused16);
+  const refusedId16=(refused16[2] as {transactionId:number}).transactionId;
+  await assertMeterRefused16(v16,device16,[2,'refused-meter-16','MeterValues',
+    {connectorId:1,transactionId:refusedId16,meterValue:wh16('10')}],'TRANSACTION_EVIDENCE_UNMATCHED');
+  assertAcknowledged(await exchange(v16,[2,'refused-stop-16','StopTransaction',
+    {transactionId:refusedId16,meterStop:10,timestamp:new Date().toISOString()}]));
+  // Schema faults and evidence that could not be stored are still errors.
+  assert.deepEqual((await exchange(v16,[2,'schema-meter-16','MeterValues',
+    {connectorId:1,transactionId:42}])).slice(0,3),[4,'schema-meter-16','FormationViolation']);
+  const auditStore=app.get(OcppDeviceRepository),recordAudit=auditStore.recordTransaction.bind(auditStore);
+  auditStore.recordTransaction=async()=>{throw new Error('Simulated database failure');};
+  try{
+    assert.equal((await exchange(v16,[2,'undurable-meter-16','MeterValues',
+      {connectorId:1,transactionId:123456,meterValue:wh16('500')}]))[0],4);
+  }finally{auditStore.recordTransaction=recordAudit;}
+  assert.equal((await owner.query(`SELECT count(*)::int AS n FROM charger_events
+    WHERE charging_device_id=$1 AND message_id='undurable-meter-16'`,[device16])).rows[0].n,0);
+  const meterStore=app.get(OcppTransactionRepository),recordMeter=meterStore.recordMeterEvidence.bind(meterStore);
+  meterStore.recordMeterEvidence=async()=>{throw new Error('Simulated database failure');};
+  try{
+    assert.deepEqual((await exchange(v16,[2,'db-failure-meter-16','MeterValues',
+      {connectorId:1,transactionId:42,meterValue:wh16('1500')}])).slice(0,3),
+    [4,'db-failure-meter-16','InternalError']);
+  }finally{meterStore.recordMeterEvidence=recordMeter;}
+  assert.deepEqual((await owner.query('SELECT * FROM charging_sessions WHERE id=$1',[activeSession16])).rows[0],
+    sessionBefore16);
+  console.log('PASS refused 1.6 MeterValues are acknowledged as stored evidence without touching billing');
   assert.equal((await exchange(v16,[2,'owned-power-16','MeterValues',{
     connectorId:1,transactionId:42,
     meterValue:[{timestamp:new Date().toISOString(),

@@ -451,9 +451,7 @@ export class OcppLifecycleService {
         ...(preciseStart?{startWh:preciseStart.meterWh.toString(),startAt:preciseStart.reportedAt.toISOString()}:{}),
         endAt:preciseEnd.reportedAt.toISOString(),
       }:undefined;
-      if(preciseStart&&preciseEnd&&(preciseStart.reportedAt>preciseEnd.reportedAt ||
-          (preciseStart.location!==undefined&&preciseEnd.location!==undefined&&
-            preciseStart.location!==preciseEnd.location)))
+      if(preciseStart&&preciseEnd&&preciseStart.reportedAt>preciseEnd.reportedAt)
         throw new InvalidMeterEvidenceError('Embedded transaction boundaries conflict');
       if(comparable.some(sample=>sample.reportedAt<startedAt || sample.reportedAt>endedAt ||
           (integerStop?sample.meterWh.floor():sample.meterWh).gt(meterWh) ||
