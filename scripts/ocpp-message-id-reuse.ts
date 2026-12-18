@@ -146,10 +146,10 @@ export async function verifyReusedMessageIds(owner: pg.Client, url: string, secr
   const tx = transactionId(started);
   await one.reboot();
   assert.deepEqual(await one.call('164', 'StartTransaction', startNext), started);
-  // Only the timestamp changed while the session runs: not a new transaction.
+  // Only the timestamp changed while the session runs: the same transaction, same answer.
   const sessionCount = await one.sessions();
   await one.reboot();
-  assert.equal((await one.call('164', 'StartTransaction', { ...startNext, timestamp: at(31) }))[2], 'InternalError');
+  assert.deepEqual(await one.call('164', 'StartTransaction', { ...startNext, timestamp: at(31) }), started);
   assert.equal(await one.sessions(), sessionCount);
 
   const sample = { connectorId: 1, transactionId: tx, meterValue: register(40, 500, 'Sample.Periodic') };
