@@ -344,7 +344,8 @@ export class OcppGatewayService implements OnModuleDestroy {
         ws.close(1008, 'Boot timeout');
         return;
       }
-      if(this.connections.get(identity.id)!==ws)return;
+      // A paused socket cannot deliver its pong; keepalive resumes with reading.
+      if(this.connections.get(identity.id)!==ws || ws.isPaused)return;
       const now=Date.now();
       if(outstandingPing && now-outstandingPing.sentAt>=TRANSPORT_PONG_TIMEOUT_MS){
         this.logger.warn({message:'OCPP WebSocket keepalive timed out',...charger,
@@ -435,11 +436,9 @@ export class OcppGatewayService implements OnModuleDestroy {
     let chain = connectWrite;
     let queuedFrames = 0;
     ws.on('message', (data: RawData, isBinary: boolean) => {
-      if (queuedFrames >= MAX_QUEUED_INBOUND_FRAMES) {
-        ws.close(1013, 'Protocol queue busy');
-        return;
-      }
-      queuedFrames++;
+      // Bound memory with TCP backpressure: closing here would discard the
+      // queued frames of a charger replaying its buffered transactions.
+      if (++queuedFrames >= MAX_QUEUED_INBOUND_FRAMES) ws.pause();
       chain = chain.then(() => withDatabaseWorkload('protocol', async () => {
         // A displaced socket must never commit evidence after its successor connects.
         if (this.connections.get(identity.id) !== ws || !connectionReady || epoch === null ||
@@ -807,7 +806,13 @@ export class OcppGatewayService implements OnModuleDestroy {
           ...charger,
           errorType: error instanceof Error ? error.name : 'UnknownError' });
         ws.close(1011, 'Internal error');
-      }).finally(() => { queuedFrames--; });
+      }).finally(() => {
+        if (--queuedFrames < MAX_QUEUED_INBOUND_FRAMES && ws.isPaused) {
+          outstandingPing=undefined;
+          lastTransportActivityAt=Date.now();
+          ws.resume();
+        }
+      });
     });
     ws.on('close', (closeCode:number) => {
       this.logger.log({message:'OCPP charger disconnected',...charger,closeCode,booted});

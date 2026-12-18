@@ -5,8 +5,7 @@ import type { ChargerEvidence } from './contract.js';
 import { decideChargingTransition, type LifecycleInput, type ChargingStatus } from './lifecycle.js';
 import { projectedEvseStatus } from '../ocpp/evse-status-projection.js';
 import { fenceOcppEvidence, lockDeviceLifecycle } from '../ocpp/device-lifecycle-lock.js';
-import type { VerifiedTelemetrySample } from '../ocpp/transaction-evidence.js';
-import { rawSampleLocation } from '../ocpp/transaction-evidence.js';
+import { meterRegisterLocations } from './persisted-boundary.js';
 
 export class UnmatchedChargingEvidenceError extends Error {
   constructor(message:string,readonly reasonCode?:
@@ -164,21 +163,13 @@ export class ChargingEvidenceStore {
           source_protocol:true,raw_event_id:true},orderBy:[
           {measured_at:'desc'},{id:'desc'},
         ]});
-        const origins=await tx.chargerEvent.findMany({where:{id:{in:priorMeters.flatMap(
-          row=>row.raw_event_id?[row.raw_event_id]:[])},
-          charging_device_id:session.charging_device_id,
-          organization_id:session.organization_id,processing_status:'PROCESSED',
-        },select:{id:true,payload:true}});
-        const rawById=new Map(origins.map(row=>[row.id,row.payload]));
-        const locationOf=(row:typeof priorMeters[number])=>row.raw_event_id?
-          rawSampleLocation(rawById.get(row.raw_event_id),row.source_protocol,
-            session.protocol_transaction_id,row):undefined;
+        const {locations}=await meterRegisterLocations(tx,session,priorMeters);
         const integerStop16=evidence.source==='OCPP_1_6J'&&
           evidence.integerMeterStop16===true&&billableRegister.isInteger();
         const greater=(value:Prisma.Decimal)=>
           (integerStop16?value.floor():value).gt(billableRegister);
         const comparable=priorMeters.filter(row=>{
-          const location=locationOf(row);
+          const location=locations.get(row.id);
           if(!location&&greater(row.value))
             throw new UnmatchedChargingEvidenceError('Unverified earlier meter register',
               'METER_REGISTER_DECREASED');
@@ -353,18 +344,15 @@ export class ChargingEvidenceStore {
           }});
         }
       }
-      for(let i=0;i<telemetry.length;i++){
-        const sample:VerifiedTelemetrySample=telemetry[i]!;
-        await tx.meterValue.create({data:{
-          organization_id:session.organization_id,charging_session_id:session.id,
-          charging_device_id:session.charging_device_id,station_id:session.station_id,
-          evse_id:session.evse_id,connector_id:session.connector_id,
-          measured_at:sample.reportedAt,measurand:sample.measurand,
-          value:sample.value.toString(),unit:sample.unit,source_protocol:evidence.source,
-          context:sample.context??null,phase:sample.phase??null,
-          source_message_key:`${evidence.eventKey}:telemetry:${i}`,
-        }});
-      }
+      if(telemetry.length)await tx.meterValue.createMany({data:telemetry.map((sample,i)=>({
+        organization_id:session.organization_id,charging_session_id:session.id,
+        charging_device_id:session.charging_device_id,station_id:session.station_id,
+        evse_id:session.evse_id,connector_id:session.connector_id,
+        measured_at:sample.reportedAt,measurand:sample.measurand,
+        value:sample.value.toString(),unit:sample.unit,source_protocol:evidence.source,
+        context:sample.context??null,phase:sample.phase??null,
+        source_message_key:`${evidence.eventKey}:telemetry:${i}`,
+      }))});
       if (billableRegister !== undefined) {
         await tx.meterValue.create({ data: {
           organization_id: session.organization_id, charging_session_id: session.id,

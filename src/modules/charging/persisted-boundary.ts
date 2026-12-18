@@ -1,5 +1,5 @@
 import { Prisma } from '../../generated/prisma/client.js';
-import { boundarySampleWithinEvent } from '../ocpp/transaction-evidence.js';
+import { boundarySampleWithinEvent, rawSampleLocation } from '../ocpp/transaction-evidence.js';
 
 /** Resolve a boundary only through its physical transaction event and the
  * meter row written by that same event. A periodic or unattributed reading
@@ -30,4 +30,21 @@ export async function persistedBoundaryMeasuredAt(tx:Prisma.TransactionClient,
       !boundarySampleWithinEvent(meters[0]!.measured_at,events[0]!.occurred_at))
     return null;
   return meters[0]!.measured_at;
+}
+
+/** Processed raw frames behind persisted meter rows, and each row's register location. */
+export async function meterRegisterLocations(tx:Prisma.TransactionClient,
+  session:{organization_id:string;charging_device_id:string;protocol_transaction_id:string|null},
+  meters:Array<{id:string;measured_at:Date;value:Prisma.Decimal;context:string|null;
+    source_protocol:string;raw_event_id:string|null}>){
+  const origins=await tx.chargerEvent.findMany({where:{
+    id:{in:meters.flatMap(m=>m.raw_event_id?[m.raw_event_id]:[])},
+    charging_device_id:session.charging_device_id,
+    organization_id:session.organization_id,processing_status:'PROCESSED',
+  },select:{id:true,action:true,payload:true}});
+  const rawById=new Map(origins.map(origin=>[origin.id,origin.payload]));
+  const locations=new Map(meters.map(m=>[m.id,m.raw_event_id?
+    rawSampleLocation(rawById.get(m.raw_event_id),m.source_protocol,
+      session.protocol_transaction_id,m):undefined]));
+  return {origins,locations};
 }

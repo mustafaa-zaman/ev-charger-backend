@@ -28,14 +28,10 @@ export class OcppCustomerStopService {
     }
     const scope=`REMOTE_STOP:${key}`;
     const result=await withDatabaseWorkload('stop', () => this.prisma.withPlatformTransaction(async (tx) => {
-      await tx.$queryRaw`SELECT id FROM charging_sessions WHERE id=${sessionId}::uuid FOR UPDATE`;
-      const session=await tx.chargingSession.findUnique({
-        where:{id:sessionId},
-        select:{id:true,user_id:true,organization_id:true,charging_device_id:true,
-          status:true,protocol_transaction_id:true,
-          connector:{select:{connector_number:true}},
-        },
-      });
+      const [session]=await tx.$queryRaw<Array<{id:string;user_id:string;organization_id:string;
+        charging_device_id:string;status:string;protocol_transaction_id:string|null}>>`
+        SELECT id,user_id,organization_id,charging_device_id,status,protocol_transaction_id
+        FROM charging_sessions WHERE id=${sessionId}::uuid FOR UPDATE`;
       if (!session || session.user_id !== userId) {
         throw new ApiException('CHARGING_SESSION_NOT_FOUND','Charging session not found',404);
       }
@@ -55,21 +51,18 @@ export class OcppCustomerStopService {
       if (session.status !== 'CHARGING' || !session.protocol_transaction_id) {
         throw new ApiException('CHARGING_NOT_ACTIVE','No active physical charging transaction to stop',409);
       }
-      const device=await tx.chargingDevice.findUnique({
-        where:{id:session.charging_device_id},
-        select:{protocol_version:true,commissioned_at:true,security_profile:true,
-        },
-      });
+      const [device]=await tx.$queryRaw<Array<{protocol_version:string;commissioned_at:Date|null;
+        security_profile:number|null;stop_supported:boolean}>>`
+        SELECT d.protocol_version,d.commissioned_at,d.security_profile,
+          EXISTS (SELECT 1 FROM charger_capabilities c WHERE c.charging_device_id=d.id
+            AND c.capability_key='remoteStop' AND c.is_supported AND c.verified_at IS NOT NULL)
+            AS stop_supported
+        FROM charging_devices d WHERE d.id=${session.charging_device_id}::uuid`;
       if (!device || !device.commissioned_at || device.security_profile !== 2 ||
           !['1.6J','2.0.1'].includes(device.protocol_version)) {
         throw new ApiException('CHARGER_UNAVAILABLE','Charger control not approved',503);
       }
-      const capability=await tx.chargerCapability.findFirst({
-        where:{charging_device_id:session.charging_device_id,capability_key:'remoteStop',
-          is_supported:true,verified_at:{not:null}},
-        select:{id:true},
-      });
-      if (!capability) throw new ApiException('STOP_UNSUPPORTED','Remote stop not verified for charger',503);
+      if (!device.stop_supported) throw new ApiException('STOP_UNSUPPORTED','Remote stop not verified for charger',503);
       if (device.protocol_version === '1.6J' &&
           !validOcpp16TransactionId(session.protocol_transaction_id)) {
         throw new ApiException('INVALID_CHARGER_TRANSACTION','Physical transaction ID invalid',409);

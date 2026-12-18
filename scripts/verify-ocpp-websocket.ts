@@ -1725,6 +1725,20 @@ try {
     startPayload16]),[3,'start-retransmitted-16',started16[2]]);
   assert.equal((await exchange(replay16,[2,'start-authorized-16','StartTransaction',
     {...startPayload16,meterStart:201}]))[2],'ProtocolError');
+  // A buffered burst beyond the inbound queue bound is throttled, never dropped.
+  const burst=Array.from({length:100},(_,i)=>`burst-16-${i}`),answered=new Set<string>();
+  const allAnswered=new Promise<void>((resolve,reject)=>{
+    const timer=setTimeout(()=>reject(new Error(`Burst answered ${answered.size}/100`)),60_000);
+    const listen=(data:WebSocket.RawData)=>{
+      const [type,id]=JSON.parse(data.toString()) as [number,string];
+      if(type===3&&burst.includes(id))answered.add(id);
+      if(answered.size===burst.length){clearTimeout(timer);replay16.off('message',listen);resolve();}
+    };
+    replay16.on('message',listen);
+  });
+  for(const id of burst)replay16.send(JSON.stringify([2,id,'Heartbeat',{}]));
+  await allAnswered;
+  assert.equal(replay16.readyState,WebSocket.OPEN);
   await owner.query("UPDATE charging_tokens SET status='ACTIVE' WHERE id=$1",[tokenId]);
 
   let v201 = await opened(connect(identity201,'ocpp2.0.1'));

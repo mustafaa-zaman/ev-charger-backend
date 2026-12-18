@@ -2,8 +2,8 @@ import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../../database/prisma.service.js';
 import { Prisma } from '../../generated/prisma/client.js';
 import { boundarySampleWithinEvent, boundarySamplesChronological,
-  MAX_METER_CLOCK_SKEW_MS, rawSampleLocation } from '../ocpp/transaction-evidence.js';
-import { persistedBoundaryMeasuredAt } from './persisted-boundary.js';
+  MAX_METER_CLOCK_SKEW_MS } from '../ocpp/transaction-evidence.js';
+import { meterRegisterLocations, persistedBoundaryMeasuredAt } from './persisted-boundary.js';
 
 /**
  * Produces a durable operator reconciliation signal for stalled sessions.
@@ -395,16 +395,7 @@ export class ChargingReconciliationService {
           source_protocol:true,raw_event_id:true},orderBy:[
           {measured_at:'asc'},{id:'asc'},
         ]});
-        const origins=await tx.chargerEvent.findMany({where:{
-          id:{in:meters.flatMap(m=>m.raw_event_id?[m.raw_event_id]:[])},
-          charging_device_id:session.charging_device_id,
-          organization_id:session.organization_id,processing_status:'PROCESSED',
-        },select:{id:true,action:true,payload:true}});
-        const rawById=new Map(origins.map(origin=>[origin.id,origin.payload]));
-        const locationFor=(m:typeof meters[number])=>m.raw_event_id?
-          rawSampleLocation(rawById.get(m.raw_event_id),m.source_protocol,
-            session.protocol_transaction_id,m):undefined;
-        const locationByMeter=new Map(meters.map(m=>[m.id,locationFor(m)]));
+        const {origins,locations:locationByMeter}=await meterRegisterLocations(tx,session,meters);
         const candidatesFor=(context:'Transaction.Begin'|'Transaction.End')=>{
           const boundaryAt=context==='Transaction.Begin'?session.started_at!:session.stopped_at!;
           const eligible=meters.filter(m=>m.context===context &&

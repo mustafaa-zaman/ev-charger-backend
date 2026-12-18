@@ -150,17 +150,18 @@ export class OcppDeviceRepository {
           organization_id:true,station_id:true,protocol_version:true,
           commissioned_at:true,security_profile:true,last_connected_at:true,
           last_heartbeat_at:true,vendor_configuration:true,
-          station:{select:{status:true,organization:{select:{status:true}}}},
+          // A fenced start already required and share-locked an active station and organization.
+          ...(fence?{}:{station:{select:{status:true,organization:{select:{status:true}}}}}),
         }});
       const now=new Date();
+      const station=(device as {station?:{status:string;organization?:{status:string}}}|null)?.station;
       if(!command||!device||command.charging_device_id!==deviceId||
           (fence && command.charging_session_id!==fence.sessionId)||
           command.organization_id!==device.organization_id||
           command.status!=='SENDING'||!command.expires_at||command.expires_at<=now||
           device.protocol_version!==version||
           !device.commissioned_at||device.security_profile!==2||
-          device.station.status!=='ACTIVE'||
-          device.station.organization.status!=='ACTIVE'||
+          (!fence && (station?.status!=='ACTIVE'||station.organization?.status!=='ACTIVE'))||
           !device.last_heartbeat_at||
           now.getTime()-device.last_heartbeat_at.getTime()>180_000)return false;
       const finalize=async(eligible:boolean)=>{
@@ -196,20 +197,22 @@ export class OcppDeviceRepository {
       };
       if(action==='RemoteStartTransaction'||action==='RequestStartTransaction'){
         if(command.command_type!=='REMOTE_START'||!command.charging_session_id)return false;
-        const session=await tx.chargingSession.findUnique({
-          where:{id:command.charging_session_id},select:{
-            user_id:true,organization_id:true,station_id:true,charging_device_id:true,
-            status:true,reservation_id:true,charging_token_id:true,
-            authorization_id:true,connector_id:true,
-          }});
+        const [session]=await tx.$queryRaw<Array<{
+          user_id:string;organization_id:string;station_id:string;charging_device_id:string;
+          status:string;reservation_id:string|null;charging_token_id:string|null;connector_id:string;
+          token_uid_hash:string|null;token_status:string|null;valid_from:Date|null;valid_until:Date|null;
+          auth_token_id:string|null;auth_status:string|null;authorized_at:Date|null;
+          auth_expires_at:Date|null}>>`
+          SELECT s.user_id,s.organization_id,s.station_id,s.charging_device_id,s.status,
+            s.reservation_id,s.charging_token_id,s.connector_id,
+            t.token_uid_hash,t.status AS token_status,t.valid_from,t.valid_until,
+            a.charging_token_id AS auth_token_id,a.status AS auth_status,a.authorized_at,
+            a.expires_at AS auth_expires_at
+          FROM charging_sessions s
+          LEFT JOIN charging_tokens t ON t.id=s.charging_token_id
+          LEFT JOIN charging_authorizations a ON a.id=s.authorization_id
+          WHERE s.id=${command.charging_session_id}::uuid`;
         if(!session)return false;
-        const token=session.charging_token_id?await tx.chargingToken.findUnique({
-          where:{id:session.charging_token_id},select:{token_uid_hash:true,
-            status:true,valid_from:true,valid_until:true}}):null;
-        const authorization=session.authorization_id?
-          await tx.chargingAuthorization.findUnique({
-            where:{id:session.authorization_id},select:{charging_token_id:true,
-              status:true,authorized_at:true,expires_at:true}}):null;
         const reservation=session.reservation_id ? lockedBooking ?? (await tx.$queryRaw<Booking[]>`
           SELECT status,ends_at,connector_id FROM reservations
           WHERE id=${session.reservation_id}::uuid`)[0] : null;
@@ -224,15 +227,15 @@ export class OcppDeviceRepository {
           connectionTimeoutMatches(device.vendor_configuration,device.last_connected_at,
             target.connectionTimeoutSeconds,target.connectionTimeoutVerifiedAt);
         return finalize(!!port&&session.user_id===command.requested_by_user_id&&
-          !!token&&token.status==='ACTIVE'&&
-          (!token.valid_from||token.valid_from<=now)&&
-          (!token.valid_until||token.valid_until>now)&&
-          target.tokenFingerprint===token.token_uid_hash&&
-          (!options?.markDispatch||options.wireTokenHash===token.token_uid_hash)&&
-          !!authorization&&authorization.status==='AUTHORIZED'&&
-          authorization.charging_token_id===session.charging_token_id&&
-          !!authorization.authorized_at&&authorization.authorized_at<=now&&
-          authorization.expires_at>now&&
+          session.token_status==='ACTIVE'&&
+          (!session.valid_from||session.valid_from<=now)&&
+          (!session.valid_until||session.valid_until>now)&&
+          target.tokenFingerprint===session.token_uid_hash&&
+          (!options?.markDispatch||options.wireTokenHash===session.token_uid_hash)&&
+          session.auth_status==='AUTHORIZED'&&
+          session.auth_token_id===session.charging_token_id&&
+          !!session.authorized_at&&session.authorized_at<=now&&
+          !!session.auth_expires_at&&session.auth_expires_at>now&&
           (!session.reservation_id||!!reservation&&
             reservation.status==='CONFIRMED'&&
             !!reservation.ends_at&&reservation.ends_at>now&&

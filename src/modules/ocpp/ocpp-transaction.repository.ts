@@ -441,9 +441,9 @@ export class OcppTransactionRepository {
           current.charging_device_id !== identity.id || current.connector_id !== connectorId) {
         throw new UnmatchedTransactionEvidenceError('Session changed during ingestion');
       }
-      const openingEvent=await tx.chargingSessionEvent.findFirst({where:{
+      const openingEvent=evidence.samples.length?await tx.chargingSessionEvent.findFirst({where:{
         charging_session_id:sessionId,event_type:'TRANSACTION_STARTED',
-      },orderBy:{occurred_at:'asc'},select:{source:true,event_data:true}});
+      },orderBy:{occurred_at:'asc'},select:{source:true,event_data:true}}):null;
       const openingData=openingEvent?.event_data as {meterLocation?:unknown}|undefined;
       const openingLocation=typeof openingData?.meterLocation==='string'?
         openingData.meterLocation:openingEvent?.source==='OCPP_1_6J'?'Outlet':undefined;
@@ -469,16 +469,20 @@ export class OcppTransactionRepository {
               'Late readings require explicit, in-session transaction boundary evidence');
           }
         } else {
-          const before=await tx.meterValue.findFirst({where:{
-            charging_session_id:sessionId,measurand:'Energy.Active.Import.Register',
-            measured_at:{lte:sample.reportedAt},
-          },orderBy:[{measured_at:'desc'},{id:'desc'}],select:{value:true}});
-          const after=await tx.meterValue.findFirst({where:{
-            charging_session_id:sessionId,measurand:'Energy.Active.Import.Register',
-            measured_at:{gt:sample.reportedAt},
-          },orderBy:[{measured_at:'asc'},{id:'asc'}],select:{value:true}});
-          const lower=before?.value ?? current.start_meter_wh ?? new Prisma.Decimal(0);
-          if (sample.meterWh.lt(lower) || (after && sample.meterWh.gt(after.value)) ||
+          // Nearest stored registers on both sides of this sample, in one round trip.
+          const [near]=await tx.$queryRaw<Array<{
+            before:Prisma.Decimal|null;after:Prisma.Decimal|null}>>`
+            SELECT (SELECT value FROM meter_values WHERE charging_session_id=${sessionId}::uuid
+                AND measurand='Energy.Active.Import.Register'
+                AND measured_at<=${sample.reportedAt}
+                ORDER BY measured_at DESC,id DESC LIMIT 1) AS before,
+              (SELECT value FROM meter_values WHERE charging_session_id=${sessionId}::uuid
+                AND measurand='Energy.Active.Import.Register'
+                AND measured_at>${sample.reportedAt}
+                ORDER BY measured_at,id LIMIT 1) AS after`;
+          const before=near?.before, after=near?.after;
+          const lower=before ?? current.start_meter_wh ?? new Prisma.Decimal(0);
+          if (sample.meterWh.lt(lower) || (after && sample.meterWh.gt(after)) ||
               (previousBatch && (sample.reportedAt.getTime()===previousBatch.reportedAt.getTime()
                 ? !sample.meterWh.eq(previousBatch.meterWh) : sample.meterWh.lt(previousBatch.meterWh)))) {
             throw new ContradictoryMeterHistoryError('Contradictory meter history');
@@ -497,31 +501,23 @@ export class OcppTransactionRepository {
         received_at: new Date(), processed_at: new Date(),
         processing_status: 'PROCESSED',
       } });
-      for (let i = 0; i < ordered.length; i++) {
-        const sample = ordered[i]!;
-        await tx.meterValue.create({ data: {
-          organization_id: current.organization_id, charging_session_id: sessionId,
-          charging_device_id: identity.id, station_id: current.station_id,
-          evse_id: current.evse_id, connector_id: connectorId,
-          measured_at: sample.reportedAt, measurand: 'Energy.Active.Import.Register',
-          value: sample.meterWh.toString(), unit: 'Wh', source_protocol: identity.version,
-          context: sample.context ?? null,
-          phase: sample.phase ?? null,
-          source_message_key: `${action}:${messageId}:${i}`, raw_event_id: event.id,
-        } });
-      }
-      for (let i=0;i<(evidence.telemetry??[]).length;i++) {
-        const sample=evidence.telemetry![i]!;
-        await tx.meterValue.create({data:{
-          organization_id:current.organization_id,charging_session_id:sessionId,
-          charging_device_id:identity.id,station_id:current.station_id,
-          evse_id:current.evse_id,connector_id:connectorId,
-          measured_at:sample.reportedAt,measurand:sample.measurand,
-          value:sample.value.toString(),unit:sample.unit,source_protocol:identity.version,
+      const port={organization_id:current.organization_id,charging_session_id:sessionId,
+        charging_device_id:identity.id,station_id:current.station_id,
+        evse_id:current.evse_id,connector_id:connectorId,
+        source_protocol:identity.version,raw_event_id:event.id};
+      const rows=[
+        ...ordered.map((sample,i)=>({...port,
+          measured_at:sample.reportedAt,measurand:'Energy.Active.Import.Register',
+          value:sample.meterWh.toString(),unit:'Wh',
           context:sample.context??null,phase:sample.phase??null,
-          source_message_key:`${action}:${messageId}:telemetry:${i}`,raw_event_id:event.id,
-        }});
-      }
+          source_message_key:`${action}:${messageId}:${i}`})),
+        ...(evidence.telemetry??[]).map((sample,i)=>({...port,
+          measured_at:sample.reportedAt,measurand:sample.measurand,
+          value:sample.value.toString(),unit:sample.unit,
+          context:sample.context??null,phase:sample.phase??null,
+          source_message_key:`${action}:${messageId}:telemetry:${i}`})),
+      ];
+      if(rows.length)await tx.meterValue.createMany({data:rows});
     });
   }
 }
