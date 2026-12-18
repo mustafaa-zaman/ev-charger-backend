@@ -417,7 +417,8 @@ export class OcppLifecycleService {
 
   private async verifyReportedReservation(identity:ChargerIdentity,session:SessionMatch,
     reportedId:number|undefined):Promise<void>{
-    if(reportedId===undefined)return;
+    // Some chargers send 0 when no reservation applies.
+    if(reportedId===undefined||reportedId===0&&!session.reservation_id)return;
     if(!Number.isSafeInteger(reportedId)||reportedId<1||!session.reservation_id)
       throw new OcppLifecycleRejectedError('Reported reservation does not match the authorized session');
     const booking=await this.prisma.withPlatformTransaction(tx=>tx.reservation.findUnique({

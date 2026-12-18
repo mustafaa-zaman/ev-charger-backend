@@ -907,7 +907,7 @@ try {
     if(version==='1.6J'){
       const startFrame:[number,string,string,Record<string,unknown>]=
         [2,'fresh-physical-start-16','StartTransaction',{
-        connectorId:2,idTag:startCall[3].idTag,meterStart:0,
+        connectorId:2,idTag:startCall[3].idTag,meterStart:0,reservationId:0,
         timestamp:new Date().toISOString()}];
       const evidenceStore=app.get(ChargingEvidenceStore),originalIngest=evidenceStore.ingest;
       evidenceStore.ingest=async()=>{throw new Error('Synthetic transient start storage failure');};
@@ -4267,6 +4267,7 @@ try {
   const beginAt16 = new Date().toISOString();
   const startPayload16={
     connectorId:2,idTag:authorizedToken,meterStart:200,timestamp:beginAt16,
+    reservationId:0,
   };
   assertRefusedStart(await exchange(resumed16,[2,'start-wrong-reservation-16',
     'StartTransaction',{...startPayload16,reservationId:9402}]));
