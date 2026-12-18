@@ -78,9 +78,11 @@ export function preciseBoundary16(samples:PhysicalMeterSample[],eventType:'Start
   eventAt:Date,wholeWh:string):PhysicalMeterSample|undefined {
   const precise=explicitTransactionBoundary(samples,eventType,eventAt);
   if(!precise)return undefined;
-  if(!precise.meterWh.floor().eq(wholeWh))
-    throw new InvalidMeterEvidenceError('Embedded boundary conflicts with OCPP 1.6 whole Wh');
-  return precise;
+  if(precise.meterWh.floor().eq(wholeWh))return precise;
+  // meterStop is an integer, so a fractional closing register may also arrive
+  // rounded up. The required integer register is then billed, as without a sample.
+  if(eventType==='Ended'&&precise.meterWh.ceil().eq(wholeWh))return undefined;
+  throw new InvalidMeterEvidenceError('Embedded boundary conflicts with OCPP 1.6 whole Wh');
 }
 
 function reportedAt(value: string): Date {

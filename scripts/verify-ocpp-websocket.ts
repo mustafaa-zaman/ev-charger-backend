@@ -1771,6 +1771,60 @@ try {
   assert.equal(replay16.readyState,WebSocket.OPEN);
   await owner.query("UPDATE charging_tokens SET status='ACTIVE' WHERE id=$1",[tokenId]);
 
+  // Embedded 1.6 boundaries: rounding bills, contradiction completes with billing held.
+  const { ChargingDraftInvoiceService } =
+    await import('../dist/modules/charging/charging-draft-invoice.service.js');
+  type Boundary16=[value:string,unit:string];
+  const roundingCases:Array<[name:string,meterStop:number,begin:Boundary16|undefined,
+    end:Boundary16,billed:[startWh:number,endWh:number]|undefined]>=[
+    ['stop-rounded-up',1451,undefined,['1450.7','Wh'],[200,1451]],
+    ['stop-rounded-down',1450,undefined,['1450.7','Wh'],[200,1450.7]],
+    ['conflicting-lower-end',1451,undefined,['900','Wh'],undefined],
+    ['conflicting-higher-end',1451,undefined,['1460','Wh'],undefined],
+    ['conflicting-begin',1451,['150','Wh'],['1451','Wh'],undefined],
+  ];
+  for(const [name,meterStop,begin,end,billed] of roundingCases){
+    const value=randomUUID().slice(0,20),token=randomUUID(),authorization=randomUUID(),session=randomUUID();
+    await owner.query(`INSERT INTO charging_tokens(id,user_id,token_uid_hash,token_type,status)
+      VALUES($1,$2,$3,'APP','ACTIVE')`,[token,customer,createHash('sha256').update(value).digest('hex')]);
+    await owner.query(`INSERT INTO charging_authorizations(id,user_id,charging_token_id,organization_id,
+      station_id,charging_device_id,evse_id,connector_id,authorization_method,status,authorized_at,expires_at)
+      VALUES($1,$2,$3,$4,$5,$6,$7,$8,'APP','AUTHORIZED',now()-interval '5 minutes',now()+interval '1 hour')`,
+    [authorization,customer,token,organization,station,device16,extraEvse16,extraConnector16]);
+    await owner.query(`INSERT INTO charging_sessions(id,organization_id,user_id,station_id,charging_device_id,
+      evse_id,connector_id,charging_token_id,authorization_id,status,start_source)
+      VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,'START_REQUESTED','APP')`,
+    [session,organization,customer,station,device16,extraEvse16,extraConnector16,token,authorization]);
+    await owner.query(`INSERT INTO session_tariff_snapshots(id,organization_id,charging_session_id,
+      currency,snapshot,calculated_at) VALUES($1,$2,$3,'INR',$4::jsonb,now())`,
+    [randomUUID(),organization,session,JSON.stringify({version:1,legal:{supplierName:'Synthetic Test Operator'},
+      components:[{type:'ENERGY',unit:'KWH',stepSizeWh:1,pricePerUnit:'7.000000',
+        taxRateFraction:'0',taxInclusive:false}]})]);
+    const startedAt=new Date(),stoppedAt=new Date(startedAt.getTime()+1);
+    const started=await exchange(replay16,[2,`start-${name}`,'StartTransaction',
+      {connectorId:2,idTag:value,meterStart:200,timestamp:startedAt.toISOString()}]);
+    const transactionId=(started[2] as {transactionId:number}).transactionId;
+    const sample=(at:Date,context:string,[reading,unit]:Boundary16)=>
+      ({timestamp:at.toISOString(),sampledValue:[{value:reading,unit,context}]});
+    const stop={transactionId,meterStop,timestamp:stoppedAt.toISOString(),transactionData:[
+      ...(begin?[sample(startedAt,'Transaction.Begin',begin)]:[]),sample(stoppedAt,'Transaction.End',end)]};
+    for(const id of [`stop-${name}`,`stop-${name}`,`stop-${name}-resent`])
+      assert.deepEqual(await exchange(replay16,[2,id,'StopTransaction',stop]),[3,id,{}],name);
+    const row=(await owner.query(`SELECT status,start_meter_wh::float AS opening,end_meter_wh::float AS closing,
+      energy_kwh::float AS energy,(SELECT count(*)::int FROM charging_session_events e
+        WHERE e.charging_session_id=s.id AND e.event_type='TRANSACTION_ENDED') AS ended,
+      (SELECT count(*)::int FROM outbox_events o WHERE o.aggregate_id=s.id
+        AND o.payload->>'reason'='INVALID_EMBEDDED_METER') AS alerts
+      FROM charging_sessions s WHERE id=$1`,[session])).rows[0];
+    const kwh=billed?Math.round((billed[1]-billed[0])*1000)/1_000_000:null;
+    assert.deepEqual(row,{status:'COMPLETED',opening:billed?.[0]??200,closing:billed?.[1]??null,
+      energy:kwh,ended:1,alerts:billed?0:1},name);
+    const invoice=app.get(ChargingDraftInvoiceService,{strict:false}).prepare(session);
+    if(kwh===null)await assert.rejects(invoice,/not fully completed/,name);
+    else assert.equal(Number((await invoice).amount).toFixed(4),(Math.ceil(kwh*1000)*0.007).toFixed(4),name);
+  }
+  console.log('PASS 1.6J embedded boundaries bill through rounding and hold on contradiction');
+
   let v201 = await opened(connect(identity201,'ocpp2.0.1'));
   assert.equal(v201.protocol,'ocpp2.0.1');
   const boot201 = await exchange(v201,[2,'boot-201','BootNotification',{
