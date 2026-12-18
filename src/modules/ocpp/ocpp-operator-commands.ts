@@ -2,6 +2,7 @@ import { X509Certificate } from 'node:crypto';
 import { z } from 'zod';
 import { Prisma } from '../../generated/prisma/client.js';
 import { env } from '../../config/env.js';
+import { chargerWssUrl } from '../../config/ocpp-endpoint.js';
 import { ApiException } from '../../common/api-exception.js';
 import { OcppPayloadError, OcppSchemaValidator, type OcppVersion } from './schema-validator.js';
 
@@ -14,7 +15,12 @@ const offlinePolicyVariable=z.enum(['LocalAuthorizeOffline','LocalPreAuthorize',
 const commonReadVariable=z.enum([...stationVariable.options,...offlinePolicyVariable.options]);
 const legacyRecoveryVariable=z.enum(['TransactionMessageAttempts','TransactionMessageRetryInterval',
   'SupportedFileTransferProtocols']);
-const readableStationVariable=z.enum([...commonReadVariable.options,...legacyRecoveryVariable.options]);
+// OCPP 2.0.1 device-model variables that the standard Get/SetVariables tests address.
+// ItemsPerMessage and BytesPerMessage are instance-qualified in the device model.
+const model201ReadVariable=z.enum(['OfflineThreshold','AuthorizeRemoteStart','ItemsPerMessageGetReport',
+  'ItemsPerMessageGetVariables','BytesPerMessageGetReport','BytesPerMessageGetVariables']);
+const readableStationVariable=z.enum([...commonReadVariable.options,...legacyRecoveryVariable.options,
+  ...model201ReadVariable.options]);
 export const isLegacyOfflinePolicyVariable=(key:string)=>offlinePolicyVariable.safeParse(key).success;
 const certType=z.enum(['CentralSystemRootCertificate','CSMSRootCertificate','ManufacturerRootCertificate','V2GRootCertificate']);
 const hash=z.strictObject({ hashAlgorithm:z.enum(['SHA256','SHA384','SHA512']),
@@ -27,6 +33,10 @@ const customerIdentifier=z.string().regex(/^[A-Za-z0-9*\-_=:+|@.]+$/).min(1).max
 const profileId=z.number().int().min(1).max(2147483647);
 const rates=z.enum(['A','W']);
 const purpose=z.enum(['ChargePointMaxProfile','TxDefaultProfile','TxProfile']);
+const localIdTag=z.string().regex(/^[A-Za-z0-9*\-_=:+|@.]{1,20}$/);
+const localListEntry=z.union([
+  z.strictObject({idTag:localIdTag,expiryDate:date}),
+  z.strictObject({idTag:localIdTag,remove:z.literal(true)})]);
 const period=z.strictObject({startPeriod:z.number().int().min(0).max(604800),
   limit:z.number().finite().min(0).max(1_000_000),numberPhases:z.number().int().min(1).max(3).optional()});
 const profile=z.strictObject({connectorId:index,chargingProfileId:profileId,
@@ -55,7 +65,8 @@ const requestSchemas={
     !x.oldestTimestamp||!x.latestTimestamp||Date.parse(x.oldestTimestamp)<=Date.parse(x.latestTimestamp)),
   DIAGNOSTICS:z.strictObject({destinationId:id}),
   CONFIG_READ:z.strictObject({keys:z.array(readableStationVariable).min(1).max(6)}),
-  CONFIG_WRITE:z.strictObject({key:stationVariable,value:z.number().int().min(1).max(86400)}),
+  CONFIG_WRITE:z.strictObject({key:z.enum([...stationVariable.options,'OfflineThreshold']),
+    value:z.number().int().min(1).max(86400)}),
   AVAILABILITY:z.strictObject({port:index,connectorId:index.min(1).optional(),state:z.enum(['Operative','Inoperative'])})
     .refine(b=>b.connectorId===undefined||b.port>0,'Connector scope requires an EVSE'),
   RESET:z.strictObject({mode:z.enum(['Soft','Hard','Immediate','OnIdle']),confirmActiveReset:z.literal(true).optional()})
@@ -81,7 +92,21 @@ const requestSchemas={
   LOCAL_LIST_VERSION:z.strictObject({}),
   PROFILE_SET:profile,
   PROFILE_TX:z.strictObject({sessionId:z.uuid(),profile}),
-  PROFILE_CLEAR:z.union([z.strictObject({chargingProfileId:profileId}),z.strictObject({all:z.literal(true)})]),
+  // By id, by criteria (TC_067 step 5) or every profile (step 7). All three stay valid.
+  PROFILE_CLEAR:z.union([z.strictObject({chargingProfileId:profileId}),z.strictObject({all:z.literal(true)}),
+    z.strictObject({connectorId:index.optional(),chargingProfilePurpose:purpose.optional(),
+      stackLevel:z.number().int().min(0).max(99).optional()})
+      .refine(b=>b.connectorId!==undefined||b.chargingProfilePurpose!==undefined||b.stackLevel!==undefined,
+        'Provide at least one clear criterion')]),
+  // The target URL, transport, version and Security Profile are fixed by the server.
+  SET_NETWORK_PROFILE:z.strictObject({configurationSlot:z.number().int().min(1).max(65535),
+    ocppInterface:z.enum(['Wired0','Wired1','Wired2','Wired3','Wireless0','Wireless1','Wireless2','Wireless3'])
+      .default('Wired0'),messageTimeout:z.number().int().min(5).max(3600).default(30)}),
+  SEND_LOCAL_LIST:z.strictObject({listVersion:z.number().int().min(1).max(2147483647),
+    updateType:z.enum(['Full','Differential']),entries:z.array(localListEntry).max(100)})
+    .refine(b=>new Set(b.entries.map(e=>e.idTag)).size===b.entries.length,'Duplicate idTag')
+    .refine(b=>b.updateType==='Differential'?b.entries.length>0:b.entries.every(e=>!('remove' in e)),
+      'Differential needs entries; removals are only valid in a Differential update'),
   COMPOSITE:z.strictObject({connectorId:index,duration:z.number().int().min(1).max(604800),
     chargingRateUnit:rates}),
 } as const;
@@ -185,13 +210,21 @@ const modelVariables:Record<z.infer<typeof commonReadVariable>,[string,string]> 
   LocalPreAuthorize:['AuthCtrlr','LocalPreAuthorize'],
   AllowOfflineTxForUnknownId:['AuthCtrlr','OfflineTxForUnknownIdEnabled'],
 };
+const model201Variables:Record<z.infer<typeof model201ReadVariable>,{c:string;v:string;i?:string}> = {
+  OfflineThreshold:{c:'OCPPCommCtrlr',v:'OfflineThreshold'},
+  AuthorizeRemoteStart:{c:'AuthCtrlr',v:'AuthorizeRemoteStart'},
+  ItemsPerMessageGetReport:{c:'DeviceDataCtrlr',v:'ItemsPerMessage',i:'GetReport'},
+  ItemsPerMessageGetVariables:{c:'DeviceDataCtrlr',v:'ItemsPerMessage',i:'GetVariables'},
+  BytesPerMessageGetReport:{c:'DeviceDataCtrlr',v:'BytesPerMessage',i:'GetReport'},
+  BytesPerMessageGetVariables:{c:'DeviceDataCtrlr',v:'BytesPerMessage',i:'GetVariables'},
+};
 export function parseOperatorInput<K extends OperatorKind>(kind:K,input:unknown):z.output<(typeof requestSchemas)[K]> {
   const result=requestSchemas[kind].safeParse(input);
   if(!result.success)fail('Invalid parameters for this OCPP operation');
   return result.data as z.output<(typeof requestSchemas)[K]>;
 }
 export function operatorRequest(kind:OperatorKind, version:OcppVersion, deviceId:string,
-  input:unknown, requestId:number):{action:string;wire:Record<string,unknown>} {
+  input:unknown, requestId:number, chargePointIdentity?:string):{action:string;wire:Record<string,unknown>} {
   const legacy=version==='1.6J';
   const build=(action:string,wire:Record<string,unknown>)=>({action,wire});
   switch(kind){
@@ -240,8 +273,15 @@ export function operatorRequest(kind:OperatorKind, version:OcppVersion, deviceId
     case 'CERT_SIGNED':parseOperatorInput(kind,input);return build('CertificateSigned',{});
     case 'CONFIG_READ':{
       const b=parseOperatorInput(kind,input);
+      if(legacy&&b.keys.some(key=>model201ReadVariable.safeParse(key).success))
+        fail('This device-model variable requires OCPP 2.0.1');
       return legacy?build('GetConfiguration',{key:b.keys}):build('GetVariables',{
         getVariableData:b.keys.map(key=>{
+          const model=model201ReadVariable.safeParse(key);
+          if(model.success){
+            const m=model201Variables[model.data];
+            return {component:{name:m.c},variable:{name:m.v,...(m.i?{instance:m.i}:{})}};
+          }
           const common=commonReadVariable.safeParse(key);
           if(!common.success)fail('OCPP 1.6 recovery settings are not OCPP 2.0.1 variables');
           const [c,v]=modelVariables[common.data];return {component:{name:c},variable:{name:v}};
@@ -250,6 +290,11 @@ export function operatorRequest(kind:OperatorKind, version:OcppVersion, deviceId
     case 'CONFIG_WRITE':{
       const b=parseOperatorInput(kind,input);
       if(['MeterValuesSampledData','StopTxnSampledData'].includes(b.key))fail('Only approved numeric settings are writable');
+      if(b.key==='OfflineThreshold'){
+        if(legacy)fail('This device-model variable requires OCPP 2.0.1');
+        return build('SetVariables',{setVariableData:[{component:{name:'OCPPCommCtrlr'},
+          variable:{name:'OfflineThreshold'},attributeValue:String(b.value)}]});
+      }
       const [c,v]=modelVariables[b.key];
       return legacy?build('ChangeConfiguration',{key:b.key,value:String(b.value)}):build('SetVariables',{
         setVariableData:[{component:{name:c},variable:{name:v},attributeValue:String(b.value)}]});
@@ -307,7 +352,29 @@ export function operatorRequest(kind:OperatorKind, version:OcppVersion, deviceId
     case 'PROFILE_CLEAR':{
       if(!legacy)fail('This profile operation requires OCPP 1.6J');
       const b=parseOperatorInput(kind,input);
-      return build('ClearChargingProfile','all' in b?{}:{id:b.chargingProfileId});
+      if('all' in b)return build('ClearChargingProfile',{});
+      if('chargingProfileId' in b)return build('ClearChargingProfile',{id:b.chargingProfileId});
+      return build('ClearChargingProfile',{...(b.connectorId!==undefined?{connectorId:b.connectorId}:{}),
+        ...(b.chargingProfilePurpose?{chargingProfilePurpose:b.chargingProfilePurpose}:{}),
+        ...(b.stackLevel!==undefined?{stackLevel:b.stackLevel}:{})});
+    }
+    case 'SET_NETWORK_PROFILE':{
+      const b=parseOperatorInput(kind,input);
+      if(legacy)fail('Network profile changes require OCPP 2.0.1');
+      if(!chargePointIdentity)fail('A registered charger identity is required');
+      const url=chargerWssUrl(chargePointIdentity);
+      // Never write an unencrypted or foreign endpoint. The station keeps Security Profile 2.
+      if(!url.startsWith('wss://')||url.length>512)fail('A secure CSMS WebSocket endpoint is required');
+      return build('SetNetworkProfile',{configurationSlot:b.configurationSlot,connectionData:{
+        ocppVersion:'OCPP20',ocppTransport:'JSON',ocppCsmsUrl:url,messageTimeout:b.messageTimeout,
+        securityProfile:2,ocppInterface:b.ocppInterface}});
+    }
+    case 'SEND_LOCAL_LIST':{
+      const b=parseOperatorInput(kind,input);
+      if(!legacy)fail('Local authorization list distribution requires OCPP 1.6J');
+      return build('SendLocalList',{listVersion:b.listVersion,updateType:b.updateType,
+        ...(b.entries.length?{localAuthorizationList:b.entries.map(e=>'remove' in e?{idTag:e.idTag}:
+          {idTag:e.idTag,idTagInfo:{status:'Accepted',expiryDate:e.expiryDate}})}:{})});
     }
     case 'COMPOSITE':{
       const b=parseOperatorInput(kind,input);

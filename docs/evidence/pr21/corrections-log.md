@@ -229,3 +229,18 @@ Source: owner-supplied `PR21-Audit.html`. Its findings were checked against the 
 - Concurrent local integration jobs exhausted the shared test container and produced Prisma P2028 and HTTP 500; serial reruns on fresh databases passed. This is not evidence of a production failure.
 - Development watcher startup failed locally with macOS `EMFILE` under Node 26. Hosted CI uses Node 22 and must be checked on the final SHA.
 - No production database, VPS service, charger, branch merge, or physical charging session was modified by this audit correction.
+
+## Certification gap round (approved items 0–5)
+
+Scope was fixed by the owner: two new admin routes only, no tables, migrations or environment variables. Official sources are the files in `ocpp-details` (1.6J Appendix C and Compliancy Testing Tool test cases; OCPP 2.0.1 Edition 4 Parts 5 and 6).
+
+| Item | Change | Official reference | API / database |
+|---|---|---|---|
+| 0 | `tests/ocpp-unmanaged-notifications.test.ts` reads the committed `ocpp/schemas/v201` instead of the gitignored `ocpp-details` folder; the check is unchanged and not skipped. | CI run 50175881027 failure | none |
+| 1 | `charging-profiles/clear` also accepts `connectorId`, `chargingProfilePurpose`, `stackLevel`; id and `all` bodies are unchanged. | 1.6J TC_067_CSMS | body schema only |
+| 2 | `configuration/read` reads `OfflineThreshold`, `AuthorizeRemoteStart` and the four instance-qualified `DeviceDataCtrlr` limits (2.0.1 only); `configuration/write` writes `OfflineThreshold`. `AuthorizeRemoteStart` stays read-only, like the other authorization settings. | 2.0.1 TC_B_06, B_07, B_08, B_09 | body schema only |
+| 3 | 1.6J Authorize answers `Expired` (active token past `valid_until`) or `Blocked` (`REVOKED` token) only for a token already used on that charger; everything else stays `Invalid`. 2.0.1 is unchanged because TC_C_06/C_07 accept `Invalid`. | 1.6J TC_023_2, TC_023_3; 2.0.1 TC_C_06, TC_C_07 | none |
+| 4 | New `operations/network-profile`: URL, transport, version and Security Profile 2 are server-fixed (`chargerWssUrl`, must be `wss://`). | 2.0.1 TC_B_42, TC_B_44 | one route |
+| 5 | New `operations/local-authorization/send`: Full or Differential; only named, active, organization-issued RFID tokens with a bounded expiry (at most 365 days and not past the token's own `valid_until`) are distributed; removals are allowed. | 1.6J TC_043_3, TC_043_4, TC_043_5 (Appendix C p.40) | one route |
+
+Not done by design: multi-element SetVariables (TC_B_10, optional C-46), ConfigurationInventory (TC_B_12, optional C-17), GetTransactionStatus (optional C-16), Group-ID, Master Pass and Authorization Cache (on hold).

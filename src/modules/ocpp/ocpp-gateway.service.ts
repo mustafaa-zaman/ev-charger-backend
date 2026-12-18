@@ -655,10 +655,9 @@ export class OcppGatewayService implements OnModuleDestroy {
             const token = identity.version === '1.6J'
               ? { value: p.idTag ?? '', type: 'APP' }
               : { value: p.idToken?.idToken ?? '', type: p.idToken?.type ?? '' };
-            const accepted = await this.lifecycle.authorize(identity, token);
             const payload = identity.version === '1.6J'
-              ? { idTagInfo: { status: accepted ? 'Accepted' : 'Invalid' } }
-              : { idTokenInfo: { status: accepted ? 'Accepted' : 'Invalid' } };
+              ? { idTagInfo: { status: await this.lifecycle.authorizeStatus16(identity, token) } }
+              : { idTokenInfo: { status: await this.lifecycle.authorize(identity, token) ? 'Accepted' : 'Invalid' } };
             this.schemas.validate(identity.version, frame.action, 'Response', payload);
             response = JSON.stringify([3, frame.messageId, payload]);
           } else if (protocolReady && identity.version === '1.6J' && frame.action === 'StartTransaction') {

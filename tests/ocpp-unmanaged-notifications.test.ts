@@ -11,7 +11,7 @@ test('unmanaged 2.0.1 notification replies are valid against the official respon
 });
 
 test('unmanaged 2.0.1 notifications are real charger-originated actions with request schemas', () => {
-  const files = new Set(readdirSync('ocpp-details/OCPP-2.0.1_all_files/OCPP-2.0.1_part3_JSON_schemas'));
+  const files = new Set(readdirSync('ocpp/schemas/v201'));
   for (const action of Object.keys(UNMANAGED_201_NOTIFICATIONS)) {
     assert.ok(files.has(`${action}Request.json`), `${action} request schema`);
     assert.ok(files.has(`${action}Response.json`), `${action} response schema`);

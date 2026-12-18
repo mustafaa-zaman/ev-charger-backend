@@ -136,7 +136,8 @@ export class OcppOperatorService {
       const trigger=kind==='TRIGGER'?parseOperatorInput(kind,input):undefined;
       const observeTransaction=version==='2.0.1'&&trigger?.message==='TransactionEvent';
       const requestId=randomInt(1,2_147_483_648);
-      const prepared=operatorRequest(kind,version,deviceId,input,requestId);
+      const prepared=operatorRequest(kind,version,deviceId,input,requestId,d.charge_point_identity??undefined);
+      if(kind==='SEND_LOCAL_LIST')await this.assertAuthorizedLocalTokens(tx,d.organization_id,input);
       let diagnosticProbe:Prepared['diagnosticProbe'];
       if(trigger?.diagnosticOperationId&&trigger.destinationId){
         const previous=await this.openDiagnostic(tx,deviceId,trigger.diagnosticOperationId);
@@ -268,6 +269,24 @@ export class OcppOperatorService {
         after_data:{operationId,...(recovery?{stopRecoverySessionId:recovery.id}:{})},occurred_at:now}});
       return {operationId,status:'PENDING'};
     });
+  }
+
+  /** Only tokens an operator names, that this organization issued and that are still
+   * active, may be copied to a charger for offline use. Removals need no proof. */
+  private async assertAuthorizedLocalTokens(tx:Tx,organizationId:string,input:unknown){
+    const body=parseOperatorInput('SEND_LOCAL_LIST',input),now=new Date();
+    for(const entry of body.entries){
+      if('remove' in entry)continue;
+      const token=await tx.chargingToken.findUnique({where:{
+        token_uid_hash:createHash('sha256').update(entry.idTag).digest('hex')},
+        select:{status:true,token_type:true,issuer_organization_id:true,valid_from:true,valid_until:true}});
+      const expiry=Date.parse(entry.expiryDate);
+      if(!token||token.status!=='ACTIVE'||token.token_type!=='RFID'||token.issuer_organization_id!==organizationId||
+          (token.valid_from&&token.valid_from>now)||!(expiry>now.getTime())||
+          expiry>now.getTime()+365*86_400_000||(token.valid_until&&(token.valid_until<=now||expiry>+token.valid_until)))
+        throw new ApiException('OCPP_LOCAL_LIST_TOKEN_NOT_AUTHORIZED',
+          'Every distributed token must be an active, organization-issued RFID token with a bounded expiry',409);
+    }
   }
 
   async stageStartProfile(actor:string,deviceId:string,key:string|undefined,input:unknown){

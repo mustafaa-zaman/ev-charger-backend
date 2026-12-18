@@ -161,6 +161,7 @@ for(let i=3;i<=8;i++){
   [session,organization,customer,station,device201,evse,connector,token,authorization]);
 }
 process.env.DATABASE_URL = appUrl.toString();
+process.env.OCPP_PUBLIC_WSS_BASE_URL = 'wss://ocpp-fixture.example.test';
 const meterKey = generateKeyPairSync('ec',{namedCurve:'prime256v1'});
 const publicKeySpkiBase64 = meterKey.publicKey.export({type:'spki',format:'der'}).toString('base64');
 const fixtureMeterSerial = 'fixture-certified-meter';
@@ -3011,6 +3012,120 @@ try {
       const wrong=await issue('COMPOSITE',{connectorId:1,duration:300,chargingRateUnit:'A'},
         'composite-201-wrong-evse',{status:'Accepted',schedule:{...schedule,evseId:2}});
       assert.equal((await ops.status(adminId,unit.id,wrong.queued.operationId)).status,'REJECTED');
+    }
+    {
+      // Certification workflows: TC_067, TC_023_2/3, TC_043_3/4/5 (1.6J); TC_B_06..B_09, TC_B_42/B_44 (2.0.1).
+      const device=(await owner.query(`SELECT organization_id,station_id FROM charging_devices WHERE id=$1`,[unit.id])).rows[0];
+      const userId=(await owner.query('SELECT id FROM users ORDER BY created_at LIMIT 1')).rows[0].id;
+      const tag=()=>`T${randomBytes(6).toString('hex')}`;
+      const addToken=async(idTag:string,type:string,issuer:string|null,status:string,validUntil:string|null)=>{
+        const id=randomUUID();
+        await owner.query(`INSERT INTO charging_tokens(id,user_id,token_uid_hash,token_type,issuer_organization_id,status,valid_until)
+          VALUES($1,$2,$3,$4,$5,$6,$7)`,[id,userId,createHash('sha256').update(idTag).digest('hex'),type,issuer,status,validUntil]);
+        return id;
+      };
+      if(version==='1.6J'){
+        const criteria={connectorId:1,chargingProfilePurpose:'TxDefaultProfile',stackLevel:2};
+        const byCriteria=await issue('PROFILE_CLEAR',criteria,'tc067-clear-criteria',{status:'Accepted'});
+        assert.deepEqual(byCriteria.frame.slice(2),['ClearChargingProfile',criteria]);
+        const clearAll=await issue('PROFILE_CLEAR',{all:true},'tc067-clear-all',{status:'Accepted'});
+        assert.deepEqual(clearAll.frame.slice(2),['ClearChargingProfile',{}]);
+        console.log('PASS 1.6J TC_067_CSMS clear by id, by criteria and all remaining profiles');
+        const expiry=new Date(Date.now()+3_600_000).toISOString();
+        const [a,b,c]=[tag(),tag(),tag()];
+        for(const id of [a,b,c])await addToken(id,'RFID',device.organization_id,'ACTIVE',null);
+        const full=await issue('SEND_LOCAL_LIST',{listVersion:1,updateType:'Full',entries:[{idTag:a,expiryDate:expiry},{idTag:b,expiryDate:expiry}]},
+          'tc043-full',{status:'Accepted'});
+        assert.deepEqual(full.frame.slice(2),['SendLocalList',{listVersion:1,updateType:'Full',localAuthorizationList:[
+          {idTag:a,idTagInfo:{status:'Accepted',expiryDate:expiry}},{idTag:b,idTagInfo:{status:'Accepted',expiryDate:expiry}}]}]);
+        assert.equal((await ops.status(adminId,unit.id,full.queued.operationId)).status,'ACKNOWLEDGED');
+        const diff=await issue('SEND_LOCAL_LIST',{listVersion:2,updateType:'Differential',entries:[{idTag:c,expiryDate:expiry},{idTag:a,remove:true}]},
+          'tc043-differential',{status:'Accepted'});
+        assert.deepEqual(diff.frame.slice(2),['SendLocalList',{listVersion:2,updateType:'Differential',localAuthorizationList:[
+          {idTag:c,idTagInfo:{status:'Accepted',expiryDate:expiry}},{idTag:a}]}]);
+        const failed=await issue('SEND_LOCAL_LIST',{listVersion:3,updateType:'Full',entries:[{idTag:a,expiryDate:expiry}]},
+          'tc043-failed',{status:'Failed'});
+        const failedStatus=await ops.status(adminId,unit.id,failed.queued.operationId);
+        assert.equal(failedStatus.status,'REJECTED');
+        assert.ok(failedStatus.events.some(e=>(e.data as {status?:string}).status==='Failed'));
+        const mismatch=await issue('SEND_LOCAL_LIST',{listVersion:1,updateType:'Differential',entries:[{idTag:c,remove:true}]},
+          'tc043-mismatch',{status:'VersionMismatch'});
+        assert.equal((await ops.status(adminId,unit.id,mismatch.queued.operationId)).status,'REJECTED');
+        // Only explicitly named, active, organization-issued RFID tokens may leave the CSMS.
+        const [appTag,foreignTag,revokedTag,lapsedTag,unknownTag]=[tag(),tag(),tag(),tag(),tag()];
+        await addToken(appTag,'APP',device.organization_id,'ACTIVE',null);
+        await addToken(foreignTag,'RFID',null,'ACTIVE',null);
+        await addToken(revokedTag,'RFID',device.organization_id,'REVOKED',null);
+        await addToken(lapsedTag,'RFID',device.organization_id,'ACTIVE',new Date(Date.now()-60_000).toISOString());
+        const before=(await owner.query('SELECT count(*)::int n FROM charger_commands WHERE charging_device_id=$1',[unit.id])).rows[0].n;
+        for(const bad of [appTag,foreignTag,revokedTag,lapsedTag,unknownTag])
+          await assert.rejects(ops.enqueue(adminId,unit.id,'SEND_LOCAL_LIST',`tc043-bad-${bad}`,
+            {listVersion:9,updateType:'Full',entries:[{idTag:bad,expiryDate:expiry}]}),{code:'OCPP_LOCAL_LIST_TOKEN_NOT_AUTHORIZED'});
+        await assert.rejects(ops.enqueue(adminId,unit.id,'SEND_LOCAL_LIST','tc043-too-long',
+          {listVersion:9,updateType:'Full',entries:[{idTag:a,expiryDate:new Date(Date.now()+400*86_400_000).toISOString()}]}),
+          {code:'OCPP_LOCAL_LIST_TOKEN_NOT_AUTHORIZED'});
+        assert.equal((await owner.query('SELECT count(*)::int n FROM charger_commands WHERE charging_device_id=$1',[unit.id])).rows[0].n,before);
+        console.log('PASS 1.6J TC_043_3/4/5_CSMS SendLocalList Full, Differential, Failed and authorized-token gate');
+        // TC_023_2/3_CSMS: the exact refusal reason for a known token.
+        const connector=(await owner.query('SELECT id,evse_id FROM connectors WHERE charging_device_id=$1 ORDER BY connector_number LIMIT 1',[unit.id])).rows[0];
+        const known=async(idTag:string,status:string,validUntil:string|null)=>{
+          const tokenId=await addToken(idTag,'RFID',device.organization_id,status,validUntil);
+          const authorizationId=randomUUID();
+          await owner.query(`INSERT INTO charging_authorizations(id,user_id,charging_token_id,organization_id,station_id,
+            charging_device_id,evse_id,connector_id,authorization_method,status,authorized_at,expires_at)
+            VALUES($1,$2,$3,$4,$5,$6,$7,$8,'RFID','EXPIRED',now()-interval '2 hours',now()-interval '1 hour')`,
+          [authorizationId,userId,tokenId,device.organization_id,device.station_id,unit.id,connector.evse_id,connector.id]);
+          await owner.query(`INSERT INTO charging_sessions(id,organization_id,user_id,station_id,charging_device_id,evse_id,
+            connector_id,charging_token_id,authorization_id,status,start_source) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,'CANCELLED','APP')`,
+          [randomUUID(),device.organization_id,userId,device.station_id,unit.id,connector.evse_id,connector.id,tokenId,authorizationId]);
+        };
+        const [expiredTag,blockedTag,laterTag]=[tag(),tag(),tag()];
+        await known(expiredTag,'ACTIVE',new Date(Date.now()-60_000).toISOString());
+        await known(blockedTag,'REVOKED',null);
+        await known(laterTag,'ACTIVE',new Date(Date.now()+3_600_000).toISOString());
+        const authorize=async(idTag:string)=>((await exchange(ws,[2,`authorize-${idTag}`,'Authorize',{idTag}]))[2] as
+          {idTagInfo:{status:string}}).idTagInfo.status;
+        assert.equal(await authorize(expiredTag),'Expired');
+        assert.equal(await authorize(blockedTag),'Blocked');
+        assert.equal(await authorize(laterTag),'Invalid');
+        assert.equal(await authorize(unknownTag),'Invalid');
+        // A token this charger has never seen is not classified, even if it exists elsewhere.
+        assert.equal(await authorize(foreignTag),'Invalid');
+        console.log('PASS 1.6J TC_023_2/TC_023_3_CSMS Authorize reports Expired and Blocked only for known tokens');
+      }else{
+        const readKeys=['OfflineThreshold','AuthorizeRemoteStart','ItemsPerMessageGetVariables','BytesPerMessageGetReport'] as const;
+        const targets=[{component:{name:'OCPPCommCtrlr'},variable:{name:'OfflineThreshold'}},
+          {component:{name:'AuthCtrlr'},variable:{name:'AuthorizeRemoteStart'}},
+          {component:{name:'DeviceDataCtrlr'},variable:{name:'ItemsPerMessage',instance:'GetVariables'}},
+          {component:{name:'DeviceDataCtrlr'},variable:{name:'BytesPerMessage',instance:'GetReport'}}];
+        const read=await issue('CONFIG_READ',{keys:[...readKeys]},'tcb06-read',{getVariableResult:targets.map((t,i)=>
+          ({...t,attributeStatus:'Accepted',attributeValue:['600','true','4','4096'][i]}))});
+        assert.deepEqual(read.frame.slice(2),['GetVariables',{getVariableData:targets}]);
+        const readResult=(await ops.status(adminId,unit.id,read.queued.operationId)).events
+          .map(e=>(e.data as {result?:Array<{variable:string;value?:string}>}).result).find(Boolean)!;
+        assert.deepEqual(readResult.map(r=>r.value),['600','true','4','4096']);
+        const write=await issue('CONFIG_WRITE',{key:'OfflineThreshold',value:123},'tcb09-write',{setVariableResult:[
+          {attributeStatus:'Accepted',component:{name:'OCPPCommCtrlr'},variable:{name:'OfflineThreshold'}}]});
+        assert.deepEqual(write.frame.slice(2),['SetVariables',{setVariableData:[{component:{name:'OCPPCommCtrlr'},
+          variable:{name:'OfflineThreshold'},attributeValue:'123'}]}]);
+        await assert.rejects(ops.enqueue(adminId,unit.id,'CONFIG_WRITE','tcb10-auth-write',
+          {key:'AuthorizeRemoteStart',value:0}),{code:'INVALID_OCPP_OPERATOR_REQUEST'});
+        console.log('PASS 2.0.1 TC_B_06/B_07/B_08/B_09_CSMS device-model read and OfflineThreshold write');
+        const profileWire={configurationSlot:2,connectionData:{ocppVersion:'OCPP20',ocppTransport:'JSON',
+          ocppCsmsUrl:`wss://ocpp-fixture.example.test/ocpp/${encodeURIComponent(fixtureDevice.name)}`,
+          messageTimeout:30,securityProfile:2,ocppInterface:'Wired0'}};
+        const accepted=await issue('SET_NETWORK_PROFILE',{configurationSlot:2},'tcb42-accepted',{status:'Accepted'});
+        assert.deepEqual(accepted.frame.slice(2),['SetNetworkProfile',profileWire]);
+        assert.equal((await ops.status(adminId,unit.id,accepted.queued.operationId)).status,'ACKNOWLEDGED');
+        const failed=await issue('SET_NETWORK_PROFILE',{configurationSlot:2},'tcb44-failed',{status:'Failed'});
+        const failedStatus=await ops.status(adminId,unit.id,failed.queued.operationId);
+        assert.equal(failedStatus.status,'REJECTED');
+        assert.ok(failedStatus.events.some(e=>(e.data as {status?:string}).status==='Failed'));
+        for(const unsafe of [{securityProfile:1},{ocppCsmsUrl:'ws://evil.example.test/ocpp/x'}])
+          await assert.rejects(ops.enqueue(adminId,unit.id,'SET_NETWORK_PROFILE',`tcb42-unsafe-${Object.keys(unsafe)[0]}`,
+            {configurationSlot:2,...unsafe}),{code:'INVALID_OCPP_OPERATOR_REQUEST'});
+        console.log('PASS 2.0.1 TC_B_42/TC_B_44_CSMS SetNetworkProfile keeps Security Profile 2 and the CSMS endpoint');
+      }
     }
     await config.capability(adminId,unit.id,{capabilityKey:'certificateSigning',isSupported:true});
     const peer=operatorFixtures[version==='1.6J'?'2.0.1':'1.6J']!;

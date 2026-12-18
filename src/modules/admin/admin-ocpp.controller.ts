@@ -178,6 +178,22 @@ export class AdminOcppController {
     return this.operator.enqueue(r.auth!.userId,id,'LOCAL_LIST_VERSION',key,body??{});
   }
 
+  @Post('local-authorization/send')
+  @ApiHeader({name:'Idempotency-Key',required:true})
+  @bodySchema('SEND_LOCAL_LIST')
+  sendLocalList(@Req() r:AuthenticatedRequest,@Param('id',ParseUUIDPipe) id:string,
+    @Headers('idempotency-key') key:string|undefined,@Body() body:unknown){
+    return this.operator.enqueue(r.auth!.userId,id,'SEND_LOCAL_LIST',key,body??{});
+  }
+
+  @Post('network-profile')
+  @ApiHeader({name:'Idempotency-Key',required:true})
+  @bodySchema('SET_NETWORK_PROFILE')
+  setNetworkProfile(@Req() r:AuthenticatedRequest,@Param('id',ParseUUIDPipe) id:string,
+    @Headers('idempotency-key') key:string|undefined,@Body() body:unknown){
+    return this.operator.enqueue(r.auth!.userId,id,'SET_NETWORK_PROFILE',key,body??{});
+  }
+
   @Post('charging-profiles/set')
   @ApiHeader({name:'Idempotency-Key',required:true})
   @bodySchema('PROFILE_SET')

@@ -221,6 +221,27 @@ export class OcppLifecycleService {
         await this.startAdmissionAllowed(identity, sessions[0]!));
   }
 
+  /** OCPP 1.6J reports why a presented idTag is refused (TC_023_2/3). Only a token this
+   * charger has already been used with can be classified, so one charger cannot probe
+   * the status of unrelated tokens. Everything else stays Invalid. */
+  async authorizeStatus16(identity: ChargerIdentity, token: TokenIdentity):
+      Promise<'Accepted'|'Invalid'|'Expired'|'Blocked'> {
+    if (await this.authorize(identity, token)) return 'Accepted';
+    if (!token.value) return 'Invalid';
+    const now = new Date();
+    const known = await this.prisma.withPlatformTransaction(tx => tx.chargingSession.findFirst({
+      where: { charging_device_id: identity.id, organization_id: identity.organizationId,
+        charging_token: { token_uid_hash: createHash('sha256').update(token.value).digest('hex') } },
+      orderBy: { created_at: 'desc' },
+      select: { charging_token: { select: { status: true, valid_from: true, valid_until: true } } },
+    }));
+    const t = known?.charging_token;
+    if (!t) return 'Invalid';
+    if (t.status === 'REVOKED') return 'Blocked';
+    if (t.status === 'ACTIVE' && t.valid_until && t.valid_until <= now) return 'Expired';
+    return 'Invalid';
+  }
+
   /** TransactionEvent authorization is scoped to the exact physical
    * transaction. Charger-wide Authorize must not accept another EVSE's token. */
   async authorizeTransaction(identity:ChargerIdentity,transactionId:string,

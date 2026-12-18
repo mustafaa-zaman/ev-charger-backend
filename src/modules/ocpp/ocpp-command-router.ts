@@ -27,6 +27,7 @@ const centralActions: Record<OcppVersion, ReadonlySet<string>> = {
     'ReserveNow', 'Reset', 'SetChargingProfile', 'SetVariables', 'TriggerMessage',
     'UnlockConnector', 'UpdateFirmware',
     'GetLog','InstallCertificate','DeleteCertificate','GetInstalledCertificateIds','CertificateSigned',
+    'SetNetworkProfile',
   ]),
 };
 

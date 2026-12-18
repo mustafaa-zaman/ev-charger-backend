@@ -1591,6 +1591,8 @@ try {
     VALUES($1,$2,$3,'1.6J','OperatorCertificateRequest','IN',$4,'PROCESSED',clock_timestamp())`,
     [operatorRequest,org,operatorDevice,{csr,publicKeyDigest,certificateType:'ChargingStationCertificate'}]);
   const fixtureHash='a'.repeat(64);
+  await owner.query(`INSERT INTO charging_tokens(id,user_id,token_uid_hash,token_type,issuer_organization_id,status)
+    VALUES($1,$2,$3,'RFID',$4,'ACTIVE')`,[id(),u1,createHash('sha256').update('HTTPRFID01').digest('hex'),org]);
   const operatorCommands=[
     ['credential-rotation','ROTATE',{}],
     ['signed-firmware','FIRMWARE',{artifactId:'firmware',retrieveAt:new Date(Date.now()+2000).toISOString()}],
@@ -1608,6 +1610,8 @@ try {
     ['trigger','TRIGGER',{message:'Heartbeat'}],
     ['clear-cache','CLEAR_CACHE',{}],
     ['local-authorization/version','LOCAL_LIST_VERSION',{}],
+    ['local-authorization/send','SEND_LOCAL_LIST',{listVersion:1,updateType:'Full',
+      entries:[{idTag:'HTTPRFID01',expiryDate:new Date(Date.now()+3_600_000).toISOString()}]}],
     ['charging-profiles/set','PROFILE_SET',{connectorId:0,chargingProfileId:11,stackLevel:0,
       chargingProfilePurpose:'ChargePointMaxProfile',chargingProfileKind:'Absolute',
       startSchedule:new Date().toISOString(),chargingRateUnit:'W',duration:600,periods:[{startPeriod:0,limit:1600}]}],
@@ -1748,6 +1752,41 @@ try {
       routeProof.set(route,'Super Admin only; device-scoped status; no plaintext customer reference in command, audit or response');
       operatorMutations.add(route);
       await owner.query("UPDATE charger_commands SET status='REJECTED' WHERE id=$1",[operationId]);
+    }
+    {
+      // SetNetworkProfile (OCPP 2.0.1 B09): fixed secure endpoint, Super Admin only, 2.0.1 only.
+      const networkDevice=id();
+      await owner.query(`INSERT INTO charging_devices(id,organization_id,station_id,protocol_version,
+        charge_point_identity,commissioned_at,security_profile,connection_status)
+        VALUES($1,$2,$3,'2.0.1','operator-http-201-network',now(),2,'DISCONNECTED')`,[networkDevice,org,near]);
+      const route='POST /api/v1/admin/chargers/{id}/operations/network-profile';
+      const post=(payload:object,opts:{device?:string;token?:string|null}={})=>app.inject({method:'POST',
+        url:`/api/v1/admin/chargers/${opts.device??networkDevice}/operations/network-profile`,payload,
+        headers:{...(opts.token!==null?{authorization:`Bearer ${opts.token??adminToken}`}:{}),'idempotency-key':'network-profile-fixture'}});
+      const body={configurationSlot:2};
+      for(const [label,run,expected] of [
+        ['anonymous',()=>post(body,{token:null}),401],['customer',()=>post(body,{token:t1}),403],
+        ['OCPP 1.6J charger',()=>post(body,{device:operatorDevice}),400],
+        ['caller-chosen URL',()=>post({...body,ocppCsmsUrl:'ws://evil.example.test/x'}),400],
+        ['downgraded security profile',()=>post({...body,securityProfile:1}),400],
+        ['slot zero',()=>post({configurationSlot:0}),400],
+      ] as const){
+        const before=await databaseDigest();
+        assert.equal((await run()).statusCode,expected,label);
+        assert.deepEqual(await databaseDigest(),before,`${label} modified the database`);
+      }
+      const accepted=await post(body);
+      assert.equal(accepted.statusCode,201,accepted.body);
+      assert.equal(accepted.json().data.status,'PENDING');
+      await assertAdminAudit('ADMIN_OCPP_SET_NETWORK_PROFILE',networkDevice);
+      const stored=await owner.query('SELECT command_payload FROM charger_commands WHERE id=$1',[accepted.json().data.operationId]);
+      assert.ok(stored.rows[0].command_payload.encryptedWire);
+      assert.equal(JSON.stringify(stored.rows[0].command_payload).includes('ocpp-fixture.example.test'),false);
+      authorizedProof.set(route,'Fixed secure CSMS endpoint persisted encrypted with attributed audit');
+      negativeProof.set(route,'Unauthenticated, customer, 1.6J, caller URL, downgraded profile and slot 0 rejected without writes');
+      routeProof.set(route,'Super Admin only; URL, transport, version and Security Profile 2 are server-fixed');
+      operatorMutations.add(route);
+      await owner.query("UPDATE charger_commands SET status='REJECTED' WHERE id=$1",[accepted.json().data.operationId]);
     }
     const recoveryClock=(await owner.query(`SELECT date_trunc('milliseconds',clock_timestamp()) AS at`)).rows[0].at as Date;
     const observedAt=new Date(recoveryClock.getTime()-2000).toISOString();
