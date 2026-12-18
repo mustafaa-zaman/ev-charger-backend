@@ -33,7 +33,7 @@
 5. Preserve timestamped meter readings with units and raw source references. Validate plausibility, continuity and duplicates; flag anomalies for reconciliation without rewriting evidence.
 6. Availability is based on connector status plus device freshness. Disconnected/stale equipment is UNKNOWN. Only advertise reservations, remote start/stop and metering actually supported by the device.
 7. Every new charging session requires live backend authorization for the customer and exact charging port under the applicable reservation, funding and billing rules. Keep offline starts disabled. Treat local RFID and cached credentials as identity evidence subject to the same online checks. After reconnect, accept delayed evidence only for a verified, previously authorized transaction under the existing recovery rules.
-8. GroupId and Master Pass are online-only and never bypass start authorization or wallet validation. Master Pass tokens live only in the `masterPass` charger capability, with a mandatory expiry; provision them in production only through an approved owner procedure. Charger-held customer information requires tenant and subject verification, restricted access and an approved retention policy.
+8. GroupId and Master Pass are online-only and never bypass online start authorization (no wallet balance check exists yet; billing is deferred to an unpaid invoice). Master Pass tokens live only in the `masterPass` charger capability, with a mandatory expiry; provision them in production only through an approved owner procedure. Charger-held customer information requires tenant and subject verification, restricted access and an approved retention policy.
 
 ## Map, reservation and pricing
 

@@ -109,3 +109,12 @@ test('new operator routes publish exact request schemas', () => {
   for (const kind of ['SET_NETWORK_PROFILE', 'SEND_LOCAL_LIST', 'PROFILE_CLEAR', 'CONFIG_WRITE', 'CONFIG_READ'] as const)
     assert.ok(operatorBodySchema(kind));
 });
+
+test('retrieve-all GetConfiguration is 1.6J only and leaves the keyed read contract unchanged', () => {
+  const built = operatorRequest('CONFIG_READ_ALL', '1.6J', '00000000-0000-4000-8000-000000000001', {}, 1);
+  assert.equal(built.action, 'GetConfiguration');
+  assert.deepEqual(built.wire, {});
+  assert.throws(() => operatorRequest('CONFIG_READ_ALL', '2.0.1', '00000000-0000-4000-8000-000000000001', {}, 1),
+    /requires OCPP 1\.6J/);
+  assert.throws(() => operatorRequest('CONFIG_READ', '1.6J', '00000000-0000-4000-8000-000000000001', {}, 1));
+});

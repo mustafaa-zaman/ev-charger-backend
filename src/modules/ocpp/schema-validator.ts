@@ -11,6 +11,8 @@ export type OcppFrame =
   | { type: 'CALLERROR'; messageId: string; code: string; description: string; details: object };
 
 export class OcppFrameError extends Error {}
+/** OCPP-J 4.1.3: a message type number outside 2, 3 and 4 is ignored, not answered. */
+export class OcppUnknownMessageTypeError extends OcppFrameError {}
 export class OcppCallIdError extends OcppFrameError {
   constructor(readonly messageId:string){super('OCPP message ID exceeds 36 characters');}
 }
@@ -28,10 +30,11 @@ export function parseOcppFrame(raw: string): OcppFrame {
   let value: unknown;
   try { value = JSON.parse(raw); }
   catch { throw new OcppFrameError('Invalid OCPP JSON frame'); }
-  if (!Array.isArray(value) || ![2, 3, 4].includes(value[0]) ||
+  if (!Array.isArray(value) || !Number.isInteger(value[0]) ||
       typeof value[1] !== 'string' || !value[1] || value[1].length > 100) {
     throw new OcppFrameError('Invalid OCPP frame envelope');
   }
+  if (![2, 3, 4].includes(value[0])) throw new OcppUnknownMessageTypeError('Unknown OCPP message type');
   const messageId = value[1];
   if(messageId.length>36){
     if(value[0]===2 && value.length===4 && typeof value[2]==='string' &&

@@ -31,6 +31,7 @@ export interface InventoryReportPart {
     variableAttribute: Array<{ type?: string; mutability?: string; persistent?: boolean; constant?: boolean }>;
   }>;
 }
+export interface RefusedStart16 { transactionId:number; idTagInfo:{status:'Invalid'} }
 export const INVENTORY_REPORT_TIMEOUT_MS = 60_000;
 export const MAX_INVENTORY_PARTS = 128;
 interface MonitoringEventReport {
@@ -921,6 +922,60 @@ export class OcppDeviceRepository {
         ...(status==='REJECTED'?{error:'INVALID_OR_UNAUTHORIZED_TRANSACTION_EVIDENCE'}:
           status==='PENDING'?{error:'QUARANTINED_TERMINAL_EVIDENCE'}:{}),
       }});
+    });
+  }
+
+  /** The stored answer to a refused 1.6J start, so an exact replay cannot change it. */
+  async refusedStart16(identity:ChargerIdentity,messageId:string,raw:unknown):Promise<RefusedStart16|null>{
+    const old=await this.prisma.withPlatformTransaction(tx=>tx.chargerEvent.findFirst({where:{
+      charging_device_id:identity.id,action:'StartTransaction',message_id:messageId,
+      direction:'IN',processing_status:'REJECTED',
+    },select:{payload:true}}));
+    const stored=old?.payload as {canonicalFingerprint?:string;response?:Partial<RefusedStart16>}|undefined;
+    const answer=stored?.response;
+    // Only the protocol fields go back on the wire; the stored diagnostic reason stays internal.
+    return answer?.idTagInfo && answer.transactionId!==undefined &&
+      stored?.canonicalFingerprint===canonicalOcppFingerprint(raw)
+      ?{transactionId:answer.transactionId,idTagInfo:answer.idTagInfo}:null;
+  }
+
+  /** OCPP 1.6 §4.8: a refused start is still answered, with a transaction ID that no session
+   * uses. The answer exists only once the evidence that explains it is durable. */
+  async refuseStart16(identity:ChargerIdentity,messageId:string,raw:unknown,
+    diagnosticReason:string):Promise<RefusedStart16>{
+    const audit=sanitizedOcppAudit(raw,identity.id) as {fingerprint:string;canonicalFingerprint:string};
+    return this.prisma.withPlatformTransaction(async tx=>{
+      await fenceOcppEvidence(tx,identity.id,identity.connectionEpoch);
+      await tx.$queryRaw`SELECT 1 FROM (SELECT pg_advisory_xact_lock(hashtextextended(
+        ${identity.id+':audit:StartTransaction:'+messageId},0))) AS locked`;
+      const old=await tx.chargerEvent.findFirst({where:{charging_device_id:identity.id,
+        action:'StartTransaction',message_id:messageId,direction:'IN',
+      },select:{id:true,payload:true,processing_status:true}});
+      const previous=old?.payload as {fingerprint?:string;canonicalFingerprint?:string}|undefined;
+      if(previous && previous.canonicalFingerprint!==audit.canonicalFingerprint &&
+          previous.fingerprint!==audit.fingerprint)
+        throw new Error('Raw OCPP event replay mismatch');
+      // A replay of a start that was once accepted keeps the ID the charger already holds.
+      const accepted=await tx.chargingSessionEvent.findFirst({where:{
+        organization_id:identity.organizationId,event_type:'TRANSACTION_STARTED',
+        event_data:{path:['eventKey'],equals:`${identity.id}:StartTransaction:${messageId}`},
+      },select:{charging_session:{select:{protocol_transaction_id:true}}}});
+      let transactionId=Number(accepted?.charging_session.protocol_transaction_id);
+      if(!Number.isSafeInteger(transactionId)||transactionId<1){
+        const [next]=await tx.$queryRaw<Array<{id:number}>>`
+          SELECT nextval('ocpp16_transaction_id_seq')::integer AS id`;
+        transactionId=next!.id;
+      }
+      const response:RefusedStart16={transactionId,idTagInfo:{status:'Invalid'}};
+      if(old?.processing_status==='PROCESSED')return response;
+      const data={payload:{...audit,response:{...response,diagnosticReason}} as Prisma.InputJsonValue,
+        processing_status:'REJECTED' as const,processed_at:new Date(),
+        error:'INVALID_OR_UNAUTHORIZED_TRANSACTION_EVIDENCE'};
+      if(old)await tx.chargerEvent.update({where:{id:old.id},data});
+      else await tx.chargerEvent.create({data:{...data,organization_id:identity.organizationId,
+        charging_device_id:identity.id,protocol_version:identity.version,action:'StartTransaction',
+        message_id:messageId,direction:'IN',received_at:new Date()}});
+      return response;
     });
   }
 

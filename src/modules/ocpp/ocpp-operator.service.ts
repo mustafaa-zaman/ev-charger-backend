@@ -82,6 +82,9 @@ function publicCertificateHash(value:unknown){
     ?{hashAlgorithm:h.hashAlgorithm,issuerNameHash:h.issuerNameHash,issuerKeyHash:h.issuerKeyHash,serialNumber:h.serialNumber}:null;
 }
 
+/** Retrieve-all values: AuthorizationKey is never kept, other values only if they cannot hold secrets. */
+const legacyReportedValue=(key:string,value:unknown)=>key.toLowerCase()==='authorizationkey'?undefined:
+  key==='SupportedFileTransferProtocols'?fileTransferProtocols(value):safeBoolean(value)??safeValue(value);
 @Injectable()
 export class OcppOperatorService {
   constructor(private readonly prisma:PrismaService,private readonly admission:OcppAdmissionState){}
@@ -101,6 +104,12 @@ export class OcppOperatorService {
       'Resolve charging and hardware-backed reservations before this operation',409);
   }
 
+  private async rotationHash(actor:string,deviceId:string,secret:Buffer){
+    const device=await this.prisma.withVerifiedPlatformTransaction(actor,tx=>
+      tx.chargingDevice.findUnique({where:{id:deviceId},select:{protocol_version:true}}));
+    return hashChargerPassword(device?.protocol_version==='1.6J'?secret:secret.toString('hex'));
+  }
+
   async enqueue(actor:string,deviceId:string,kind:OperatorKind,key:string|undefined,input:unknown) {
     if(process.env.OCPP_COMMAND_WORKER_ENABLED!=='true')throw new ApiException(
       'OCPP_OPERATOR_DISABLED','The OCPP command worker must be enabled',503);
@@ -109,6 +118,8 @@ export class OcppOperatorService {
     const idempotencyKey='OPERATOR:'+key;
     const fingerprint=canonicalOcppFingerprint({kind,input});
     const secret=kind==='ROTATE'?randomBytes(20):undefined;
+    // scrypt is slow on purpose, so a rotation key is hashed before the device lock is taken.
+    const secretHash=secret?await this.rotationHash(actor,deviceId,secret):undefined;
     return this.prisma.withVerifiedPlatformTransaction(actor,async tx=>{
       await lockDeviceLifecycle(tx,deviceId);
       const previous=await tx.chargerCommand.findUnique({where:{
@@ -241,9 +252,8 @@ export class OcppOperatorService {
         if(credentialCount>=MAX_ACTIVE_CHARGER_CREDENTIALS)
           throw new ApiException('CHARGER_CREDENTIAL_LIMIT','Revoke an unused credential before rotating',409);
         const hex=secret.toString('hex');
-        const hash=await hashChargerPassword(version==='1.6J'?secret:hex);
         const staged=await tx.chargerCredential.create({data:{charging_device_id:deviceId,
-          credential_type:'BASIC_AUTH',secret_reference:hash,valid_from:new Date('9999-01-01T00:00:00Z')}});
+          credential_type:'BASIC_AUTH',secret_reference:secretHash!,valid_from:new Date('9999-01-01T00:00:00Z')}});
         envelope.credentialId=staged.id;
         envelope.oldCredentialId=owner.credentialId;
         prepared.wire=version==='1.6J'?{key:'AuthorizationKey',value:hex}:{setVariableData:[{
@@ -831,6 +841,15 @@ export class OcppOperatorService {
       // to the private receiver, and only device progress resolves the operation.
       const safeName=/^[A-Za-z0-9][A-Za-z0-9._-]{0,190}$/.test(reply.fileName);
       return {status:'Accepted',result:safeName?{fileName:reply.fileName}:{filenameUsable:false}};
+    }
+    if(row.command_type==='OPERATOR_CONFIG_READ_ALL'){
+      // Every reported key name is evidence; values are kept only for known harmless variables,
+      // so vendor secrets and AuthorizationKey are never stored.
+      const entries=reply.configurationKey as Array<{key:string;value?:string;readonly:boolean}>|undefined;
+      return {status:'Accepted',result:(entries??[]).slice(0,500).map(x=>{
+        const value=legacyReportedValue(x.key,x.value);
+        return {key:x.key,readOnly:x.readonly,...(value===undefined?{}:{value})};
+      })};
     }
     if(row.command_type==='OPERATOR_CONFIG_READ'){
       const oldKeys=wire.key as string[]|undefined;

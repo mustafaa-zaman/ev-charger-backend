@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { OcppCallIdError, OcppFrameError, OcppPayloadError, OcppSchemaValidator,
-  OcppUnsupportedActionError, parseOcppFrame } from '../src/modules/ocpp/schema-validator.js';
+  OcppUnknownMessageTypeError, OcppUnsupportedActionError, parseOcppFrame } from '../src/modules/ocpp/schema-validator.js';
 
 const schemas = new OcppSchemaValidator();
 
@@ -22,6 +22,14 @@ test('OCPP-J envelope accepts only correctly shaped CALL, CALLRESULT and CALLERR
   assert.throws(()=>parseOcppFrame(JSON.stringify([2,'a'.repeat(37),'Heartbeat',{}])),
     OcppCallIdError);
   assert.throws(()=>parseOcppFrame(JSON.stringify([3,'a'.repeat(37),{}])),OcppFrameError);
+});
+
+test('an unknown message type is told apart from a malformed frame', () => {
+  for (const raw of ['[5,"id",{}]', '[6,"id","Action",{}]', '[1,"id"]'])
+    assert.throws(() => parseOcppFrame(raw), OcppUnknownMessageTypeError);
+  for (const raw of ['["5","id",{}]', '[5.5,"id",{}]', '[5]', '[5,"",{}]', '[2,"id"]'])
+    assert.throws(() => parseOcppFrame(raw),
+      (error: unknown) => error instanceof OcppFrameError && !(error instanceof OcppUnknownMessageTypeError));
 });
 
 test('official 1.6J draft-04 request and response schemas reject wrong payloads', () => {

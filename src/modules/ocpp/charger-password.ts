@@ -9,8 +9,11 @@ function derive(password:string|Buffer,salt:Buffer):Promise<Buffer>{
     (error,key)=>error?reject(error):resolve(key)));
 }
 
-export function generateChargerPassword(): string {
-  return randomBytes(32).toString('base64url');
+/** OCPP-J 1.6 section 6.2: the Basic password is a 20-byte key (AuthorizationKey), so newly
+ * generated 1.6J passwords are 20 characters. OCPP 2.0.1 A00.FR.205 allows longer ones.
+ * Stored credentials of any length keep verifying. */
+export function generateChargerPassword(protocolVersion: string): string {
+  return randomBytes(protocolVersion === '1.6J' ? 15 : 32).toString('base64url');
 }
 
 export async function hashChargerPassword(password: string|Buffer): Promise<string> {

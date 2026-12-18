@@ -11,7 +11,7 @@ import { Injectable, Logger, OnModuleDestroy } from '@nestjs/common';
 import WebSocket, { WebSocketServer, type RawData } from 'ws';
 import { env } from '../../config/env.js';
 import { UNMANAGED_201_NOTIFICATIONS } from './ocpp-unmanaged-notifications.js';
-import { OcppCallIdError, OcppFrameError, OcppPayloadError, OcppSchemaValidator,
+import { OcppCallIdError, OcppFrameError, OcppPayloadError, OcppSchemaValidator, OcppUnknownMessageTypeError,
   OcppUnsupportedActionError, parseOcppFrame, type OcppVersion } from './schema-validator.js';
 import { OcppDeviceRepository, type InventoryReportPart } from './ocpp-device.repository.js';
 import { MAX_ACTIVE_CHARGER_CREDENTIALS, verifyChargerPassword } from './charger-password.js';
@@ -55,6 +55,13 @@ const RETRYABLE_PROGRESS_ACTIONS = new Set([
 type AuthenticatedCharger = ChargerIdentity & {
   credentialId:string;chargePointIdentity:string;hadPriorConnection:boolean
 };
+
+function refusalReason(error:unknown):string|undefined{
+  if(error instanceof UnmatchedChargingEvidenceError)return error.reasonCode??'CHARGING_EVIDENCE_UNMATCHED';
+  if(error instanceof UnmatchedTransactionEvidenceError)return 'TRANSACTION_EVIDENCE_UNMATCHED';
+  if(error instanceof InvalidMeterEvidenceError)return 'INVALID_METER_EVIDENCE';
+  return error instanceof OcppLifecycleRejectedError?'LIFECYCLE_REJECTED':undefined;
+}
 
 @Injectable()
 export class OcppGatewayService implements OnModuleDestroy {
@@ -510,6 +517,11 @@ export class OcppGatewayService implements OnModuleDestroy {
               'Message ID exceeds 36 characters',{}]));
             return;
           }
+          if(error instanceof OcppUnknownMessageTypeError){
+            this.logger.warn({message:'Unknown OCPP message type ignored',...charger,
+              errorCode:'UNKNOWN_MESSAGE_TYPE'});
+            return;
+          }
           if (error instanceof OcppFrameError) {
             this.logger.warn({message:'Invalid OCPP frame',...charger,
               errorCode:'INVALID_FRAME'});
@@ -661,15 +673,29 @@ export class OcppGatewayService implements OnModuleDestroy {
             this.schemas.validate(identity.version, frame.action, 'Response', payload);
             response = JSON.stringify([3, frame.messageId, payload]);
           } else if (protocolReady && identity.version === '1.6J' && frame.action === 'StartTransaction') {
-            const payload = await this.lifecycle.start16(identity, frame.messageId,
-              frame.payload as Parameters<OcppLifecycleService['start16']>[2]);
+            let payload:Awaited<ReturnType<OcppLifecycleService['start16']>>|null=
+              await this.devices.refusedStart16(identity,frame.messageId,frame.payload);
+            if(!payload)try{
+              payload = await this.lifecycle.start16(identity, frame.messageId,
+                frame.payload as Parameters<OcppLifecycleService['start16']>[2]);
+            }catch(error){
+              payload=await this.devices.refuseStart16(identity,frame.messageId,frame.payload,
+                this.refusal(error,charger,frame));
+            }
             this.schemas.validate(identity.version, frame.action, 'Response', payload);
             response = JSON.stringify([3, frame.messageId, payload]);
           } else if (protocolReady && identity.version === '1.6J' && frame.action === 'StopTransaction') {
             const stop=frame.payload as Parameters<OcppLifecycleService['stop16']>[2];
-            const payload=stop.transactionId===-1
-              ? (await this.transactions.recordUnattributedStop16(identity,frame.messageId,frame.payload),{})
-              : await this.lifecycle.stop16(identity, frame.messageId,stop);
+            let payload:Awaited<ReturnType<OcppLifecycleService['stop16']>>={};
+            try{
+              if(stop.transactionId===-1)
+                await this.transactions.recordUnattributedStop16(identity,frame.messageId,frame.payload);
+              else payload=await this.lifecycle.stop16(identity, frame.messageId,stop);
+            }catch(error){
+              // OCPP 1.6 §4.10: acknowledge the end, but only once its evidence is durable.
+              await this.devices.recordTransaction(identity,'StopTransaction',frame.messageId,
+                frame.payload,false,{diagnosticReason:this.refusal(error,charger,frame)},'REJECTED');
+            }
             this.schemas.validate(identity.version, frame.action, 'Response', payload);
             response = JSON.stringify([3, frame.messageId, payload]);
           } else if (protocolReady && identity.version === '1.6J' && frame.action === 'MeterValues') {
@@ -751,13 +777,23 @@ export class OcppGatewayService implements OnModuleDestroy {
                   }
                 }
               } catch(error) {
-                if(evidence.eventType==='Started' ||
-                    !(error instanceof UnmatchedTransactionEvidenceError ||
+                if(evidence.eventType==='Started'){
+                  // E01.FR.12: a presented idToken is answered with its status. A payload
+                  // fault, or a start that names no token, remains a CALLERROR.
+                  if(!(frame.payload as {idToken?:unknown}).idToken ||
+                      error instanceof InvalidMeterEvidenceError)throw error;
+                  transactionResponse={idTokenInfo:{status:'Invalid'}};
+                  await this.devices.recordTransaction(identity,'TransactionEvent',frame.messageId,
+                    frame.payload,false,{...transactionResponse,
+                      diagnosticReason:this.refusal(error,charger,frame)},'REJECTED');
+                } else {
+                  if(!(error instanceof UnmatchedTransactionEvidenceError ||
                       error instanceof OcppLifecycleRejectedError))throw error;
-                const unmatched=await this.transactions.stageUnmatched201(identity,frame.messageId,
-                  frame.payload,evidence.transactionId);
-                if(!unmatched)throw error;
-                transactionResponse=unmatched==='INVALID_TOKEN'?{idTokenInfo:{status:'Invalid'}}:{};
+                  const unmatched=await this.transactions.stageUnmatched201(identity,frame.messageId,
+                    frame.payload,evidence.transactionId);
+                  if(!unmatched)throw error;
+                  transactionResponse=unmatched==='INVALID_TOKEN'?{idTokenInfo:{status:'Invalid'}}:{};
+                }
               }
               await this.sequences.record(identity.id,evidence.transactionId,
                 evidence.sequenceNumber,frame.payload,epoch);
@@ -805,22 +841,17 @@ export class OcppGatewayService implements OnModuleDestroy {
             ws.close(1012,'Charger lease lost');
             return;
           }
-          const stopEvidenceError=stop16&&error instanceof UnmatchedChargingEvidenceError?error:undefined;
-          const diagnosticReason=stopEvidenceError?
-            stopEvidenceError.reasonCode??'CHARGING_EVIDENCE_UNMATCHED':
-            error instanceof UnmatchedTransactionEvidenceError?'TRANSACTION_EVIDENCE_UNMATCHED':
-            error instanceof InvalidMeterEvidenceError?'INVALID_METER_EVIDENCE':
-            error instanceof OcppLifecycleRejectedError?'LIFECYCLE_REJECTED':undefined;
+          const diagnosticReason=refusalReason(error);
           const code = error instanceof OcppPayloadError ?
             (identity.version === '1.6J' ? 'FormationViolation' : 'FormatViolation') :
             error instanceof OcppUnsupportedActionError ? 'NotImplemented' :
               error instanceof InvalidStatusEvidenceError || error instanceof InvalidMeterEvidenceError ||
                 error instanceof UnmatchedTransactionEvidenceError ||
                 error instanceof OcppLifecycleRejectedError ||
-                error instanceof Ocpp201SequenceRejectedError || stopEvidenceError ?
+                error instanceof Ocpp201SequenceRejectedError ?
                   'PropertyConstraintViolation' : 'InternalError';
           if(!(error instanceof LateStartReconciliationError) &&
-              (stopEvidenceError || error instanceof InvalidMeterEvidenceError ||
+              (error instanceof InvalidMeterEvidenceError ||
               error instanceof UnmatchedTransactionEvidenceError &&
                 frame.action==='MeterValues' ||
               error instanceof OcppLifecycleRejectedError) &&
@@ -984,6 +1015,18 @@ export class OcppGatewayService implements OnModuleDestroy {
         errorType:error instanceof Error?error.name:'UnknownError'});
     }
     return true;
+  }
+
+  /** Returns why a transaction CALL was refused; any other failure stays a CALLERROR. */
+  private refusal(error:unknown,charger:object,
+    frame:{messageId:string;action:string;payload:unknown}):string{
+    const diagnosticReason=refusalReason(error);
+    if(!diagnosticReason)throw error;
+    this.logger.warn({message:'OCPP transaction refused',...charger,
+      ocppMessageId:diagnosticId(frame.messageId),action:diagnosticAction(frame.action),
+      ...(frame.action==='StopTransaction'?diagnosticStopBoundary(frame.payload):{}),
+      diagnosticReason});
+    return diagnosticReason;
   }
 
   private async recoverPending201(identity:ChargerIdentity,transactionId:string):Promise<void>{

@@ -262,6 +262,17 @@ function nextOperatorFrame(ws:WebSocket):Promise<[WebSocket.RawData]>{
     ws.on('message',listener);
   });
 }
+/** A refused transaction start is answered (1.6 §4.8, 2.0.1 E01.FR.12) and never accepted. */
+function assertRefusedStart(reply:unknown[]):void{
+  assert.equal(reply[0],3,JSON.stringify(reply));
+  const payload=reply[2] as {transactionId?:number;idTagInfo?:{status:string};idTokenInfo?:{status:string}};
+  if(payload.idTagInfo){assert.equal(payload.idTagInfo.status,'Invalid');assert.ok(payload.transactionId!>0);}
+  else assert.deepEqual(payload,{idTokenInfo:{status:'Invalid'}});
+}
+/** OCPP 1.6 §4.10: a StopTransaction is always confirmed once its evidence is durable. */
+function assertAcknowledged(reply:unknown[]):void{
+  assert.deepEqual([reply[0],reply[2]],[3,{}],JSON.stringify(reply));
+}
 async function opened(ws: WebSocket): Promise<WebSocket> {
   await once(ws,'open');
   ws.on('message',(raw:WebSocket.RawData)=>{
@@ -403,11 +414,19 @@ try {
   assert.equal(await verifyChargerPassword(authorizationKey,authorizationHash),true);
   assert.equal(await verifyChargerPassword(authorizationKey.toString('hex'),authorizationHash),false);
   assert.equal(await verifyChargerPassword(Buffer.from(fixtureSecret),await hashChargerPassword(fixtureSecret)),true);
+  // A 1.6J credential issued in the previous 43-character form keeps authenticating.
+  const legacyIdentity=`legacy-credential-${fixture}`,legacyPassword='k'.repeat(43);
+  const legacy=await config.provisionCharger(adminId,{stationId:station,identity:legacyIdentity,
+    protocolVersion:'1.6J',password:legacyPassword});
+  await config.commissionCharger(adminId,legacy.id);
+  const legacySocket=await opened(connect(legacyIdentity,'ocpp1.6',legacyPassword));
+  const legacyClosed=once(legacySocket,'close');legacySocket.close();await legacyClosed;
+  console.log('PASS 1.6J existing 43-character credential still connects');
   for(const [version,protocol] of [['1.6J','ocpp1.6'],['2.0.1','ocpp2.0.1']] as const){
     const identity=`dynamic-${version.replaceAll('.','')}-${fixture}`;
     const registered=await config.provisionCharger(adminId,{stationId:station,identity,
       protocolVersion:version});
-    assert.match(registered.password??'',/^[A-Za-z0-9_-]{43}$/);
+    assert.match(registered.password??'',version==='1.6J'?/^[A-Za-z0-9_-]{20}$/:/^[A-Za-z0-9_-]{43}$/);
     const freshEvse=await config.addEvse(adminId,registered.id,{
       evseUid:`fresh-${version}-${fixture}`,numericId:1});
     const freshConnector=await config.addConnector(adminId,registered.id,{
@@ -1126,17 +1145,20 @@ try {
       };
       await owner.query(`UPDATE charger_commands SET sent_at=$2
         WHERE id=$1`,[delayed.commandId,new Date(Date.parse(delayedReplay.timestamp)+1_000)]);
-      assert.equal((await exchange(dynamic,[2,'offline-before-dispatch','TransactionEvent',
-        delayedReplay]))[2],'PropertyConstraintViolation');
+      assertRefusedStart(await exchange(dynamic,[2,'offline-before-dispatch','TransactionEvent',
+        delayedReplay]));
       await owner.query(`UPDATE charger_commands SET sent_at=clock_timestamp()
         WHERE id=$1`,[delayed.commandId]);
       for(const token of [{idToken:recoveryToken,type:'Central'},undefined]){
         const txId=`offline-unsent-${token?'token':'port'}-${fixture}`;
-        assert.equal((await exchange(dynamic,[2,txId,'TransactionEvent',{
+        const reply=await exchange(dynamic,[2,txId,'TransactionEvent',{
           eventType:'Started',offline:true,timestamp:(await fixtureReceiptTime()).toISOString(),
           triggerReason:'CablePluggedIn',seqNo:0,evse:{id:2,connectorId:1},
           transactionInfo:{transactionId:txId},idToken:token,
-        }]))[2],'PropertyConstraintViolation');
+        }]);
+        // Without an idToken there is no identifier status to report, so it stays a CALLERROR.
+        if(token)assertRefusedStart(reply);
+        else assert.equal(reply[2],'PropertyConstraintViolation');
       }
       assert.equal((await owner.query(`SELECT count(*)::int AS n FROM charging_sessions
         WHERE id IN ($1,$2) AND status='START_REQUESTED' AND protocol_transaction_id IS NULL`,
@@ -1165,7 +1187,7 @@ try {
     assert.equal((pendingAuth[2] as {idTagInfo?:{status:string};
       idTokenInfo?:{status:string}}).idTagInfo?.status ??
       (pendingAuth[2] as {idTokenInfo:{status:string}}).idTokenInfo.status,'Invalid');
-    assert.equal((await recoveryStart('pending'))[0],4);
+    assertRefusedStart(await recoveryStart('pending'));
     await owner.query(`UPDATE charger_commands SET status='PENDING' WHERE id=$1`,
       [recoveryCommand]);
     assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
@@ -1208,17 +1230,17 @@ try {
         {chargingStation:{vendorName:'Fixture',model:'Dynamic'},reason:'PowerUp'}]))[0],3);
     assert.equal((await exchange(dynamic,[2,`recovery-heart-${version}`,'Heartbeat',{}]))[0],3);
     assert.equal((await recoveryAuthorize('reconnect'))[0],3);
-    assert.equal((await recoveryStart('reconnect'))[0],4);
+    assertRefusedStart(await recoveryStart('reconnect'));
     await owner.query(`UPDATE charger_commands SET status='REJECTED',sent_at=now(),
       error_code='CHARGER_REJECTED' WHERE id=$1`,[recoveryCommand]);
     const rejectedAuth=await recoveryAuthorize('rejected');
     assert.equal((rejectedAuth[2] as {idTagInfo?:{status:string};
       idTokenInfo?:{status:string}}).idTagInfo?.status ??
       (rejectedAuth[2] as {idTokenInfo:{status:string}}).idTokenInfo.status,'Invalid');
-    assert.equal((await recoveryStart('rejected'))[0],4);
+    assertRefusedStart(await recoveryStart('rejected'));
     await owner.query(`UPDATE charger_commands SET status='UNKNOWN',
       error_code='EXPIRED_BEFORE_SEND' WHERE id=$1`,[recoveryCommand]);
-    assert.equal((await recoveryStart('proven-unsent'))[0],4);
+    assertRefusedStart(await recoveryStart('proven-unsent'));
     assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
       [recoverySession])).rows[0].status,'START_REQUESTED');
     const delayedToken=version==='1.6J'
@@ -1307,14 +1329,13 @@ try {
       const replay=await exchange(dynamic,[2,'delayed-end-frac-replay','StopTransaction',stopPayload]);
       assert.equal(replay[0],3);
       const lower={...stopPayload,transactionData:[startSample,sample(endSampleAt,'458.09','Transaction.End')]};
-      assert.equal((await exchange(dynamic,[2,'lower-fractional-stop','StopTransaction',lower]))[2],
-        'PropertyConstraintViolation');
-      assert.equal((await exchange(dynamic,[2,'delayed-end-frac-conflict','StopTransaction',{
+      assertAcknowledged(await exchange(dynamic,[2,'lower-fractional-stop','StopTransaction',lower]));
+      assertAcknowledged(await exchange(dynamic,[2,'delayed-end-frac-conflict','StopTransaction',{
         ...stopPayload,transactionData:[startSample,sample(endSampleAt,'458.2','Transaction.End')],
-      }]))[2],'PropertyConstraintViolation');
-      assert.equal((await exchange(dynamic,[2,'delayed-end-time-conflict','StopTransaction',{
+      }]));
+      assertAcknowledged(await exchange(dynamic,[2,'delayed-end-time-conflict','StopTransaction',{
         ...stopPayload,transactionData:[startSample,sample(endedAt,'458.1','Transaction.End')],
-      }]))[2],'PropertyConstraintViolation');
+      }]));
       const {rows:[meters]}=await owner.query(`SELECT start_meter_wh::text AS opening,
         end_meter_wh::text AS closing,energy_kwh::text AS energy FROM charging_sessions WHERE id=$1`,[delayed.sessionId]);
       assert.deepEqual(meters,{opening:'458.025000',closing:'458.100000',energy:'0.000075'});
@@ -1511,9 +1532,9 @@ try {
       const periodic=(offset:number,value:string)=>({timestamp:at(offset),
         sampledValue:[{value,unit:'Wh',context:'Sample.Periodic'}]});
       const stopPayload={...stopEnvelope,transactionData:[periodic(15,'1499.08'),periodic(25,'1499.1')]};
-      assert.equal((await exchange(dynamic,[2,'stop-before-start','StopTransaction',{
+      assertAcknowledged(await exchange(dynamic,[2,'stop-before-start','StopTransaction',{
         ...stopEnvelope,timestamp:'2020-01-01T00:00:00Z',
-      }]))[2],'PropertyConstraintViolation');
+      }]));
       assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
         [started.sessionId])).rows[0].status,'STOP_REQUESTED');
       assert.equal((await owner.query('SELECT count(*)::int AS n FROM invoices WHERE charging_session_id=$1',
@@ -1971,9 +1992,8 @@ try {
     const contender=await app.get(OcppCustomerStartService).requestStart(customer,{
       connectorId:secondConnector.id,
       idempotencyKey:`late-contender-${version.replaceAll('.','')}-${fixture}`});
-    assert.equal((await exchange(dynamic,[2,`late-conflict-${version}`,
-      version==='1.6J'?'StartTransaction':'TransactionEvent',latePayload]))[2],
-    'PropertyConstraintViolation');
+    assertRefusedStart(await exchange(dynamic,[2,`late-conflict-${version}`,
+      version==='1.6J'?'StartTransaction':'TransactionEvent',latePayload]));
     assert.equal((await owner.query(`SELECT count(*)::int AS n FROM charger_events
       WHERE charging_device_id=$1 AND action='LateStartIncident'
         AND processing_status='PENDING'`,[registered.id])).rows[0].n,1);
@@ -2035,13 +2055,17 @@ try {
     await refreshAvailable(`late-historical-fresh-${version}`);
     assert.equal((await pending.operatorResolve(adminId,operatorStart.sessionId,
       'fixture-historical-available-fresh',historicalIncidentObservedAt)).status,'CANCELLED');
+    // The refused 2.0.1 start is stored evidence: its transaction and sequence cannot carry another body.
+    if(version==='2.0.1')assert.equal((await exchange(dynamic,[2,'late-sequence-reused','TransactionEvent',{
+      ...latePayload,timestamp:new Date().toISOString()}]))[2],'PropertyConstraintViolation');
     const lateStart=version==='1.6J'?
       await exchange(dynamic,[2,`late-cancelled-start-${version}`,'StartTransaction',{
         ...latePayload,timestamp:new Date().toISOString()}]):
       await exchange(dynamic,[2,`late-cancelled-start-${version}`,'TransactionEvent',{
         ...latePayload,timestamp:new Date().toISOString(),
+        transactionInfo:{...latePayload.transactionInfo!,transactionId:`${lateTransactionId}-cancelled`},
       }]);
-    assert.equal(lateStart[0],4);
+    assertRefusedStart(lateStart);
     assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
       [operatorStart.sessionId])).rows[0].status,'CANCELLED');
     assert.equal((await owner.query(`SELECT count(*)::int AS n FROM charger_events
@@ -2118,8 +2142,8 @@ try {
           evse:{id:1,connectorId:2},idToken:bookedCommand.idToken,
           meterValue:[{timestamp:new Date().toISOString(),
             sampledValue:[{value:0,context:'Transaction.Begin'}]}]};
-    assert.equal((await exchange(dynamic,[2,`booked-late-start-${version}`,
-      version==='1.6J'?'StartTransaction':'TransactionEvent',bookedLate]))[0],4);
+    assertRefusedStart(await exchange(dynamic,[2,`booked-late-start-${version}`,
+      version==='1.6J'?'StartTransaction':'TransactionEvent',bookedLate]));
     assert.equal((await owner.query(`SELECT count(*)::int AS n FROM charger_events
       WHERE charging_device_id=$1 AND message_id=$2 AND action='LateStartIncident'
         AND processing_status='PENDING'`,
@@ -3091,7 +3115,24 @@ try {
         assert.equal(await authorize(unknownTag),'Invalid');
         // A token this charger has never seen is not classified, even if it exists elsewhere.
         assert.equal(await authorize(foreignTag),'Invalid');
-        console.log('PASS 1.6J TC_023_2/TC_023_3_CSMS Authorize reports Expired and Blocked only for known tokens');
+        // Preconfigured tokens of this tenant that were never used on the charger.
+        const [freshExpired,freshBlocked,freshValid]=[tag(),tag(),tag()];
+        await addToken(freshExpired,'RFID',device.organization_id,'ACTIVE',new Date(Date.now()-60_000).toISOString());
+        await addToken(freshBlocked,'RFID',device.organization_id,'REVOKED',null);
+        await addToken(freshValid,'RFID',device.organization_id,'ACTIVE',new Date(Date.now()+3_600_000).toISOString());
+        assert.equal(await authorize(freshExpired),'Expired');
+        assert.equal(await authorize(freshBlocked),'Blocked');
+        assert.equal(await authorize(freshValid),'Invalid');
+        console.log('PASS 1.6J TC_023_2/TC_023_3_CSMS Authorize reports Expired and Blocked for tenant tokens only');
+        const all=await issue('CONFIG_READ_ALL',{},'tc019-1-read-all',{configurationKey:[
+          {key:'HeartbeatInterval',readonly:false,value:'300'},{key:'AuthorizeRemoteTxRequests',readonly:false,value:'true'},
+          {key:'AuthorizationKey',readonly:false,value:'123456'},{key:'VendorSecret',readonly:false,value:'do-not-store'}]});
+        assert.deepEqual(all.frame.slice(2),['GetConfiguration',{}]);
+        const allResult=JSON.stringify((await ops.status(adminId,unit.id,all.queued.operationId)).events);
+        assert.match(allResult,/VendorSecret/);
+        assert.match(allResult,/"value":"300"/);
+        assert.doesNotMatch(allResult,/do-not-store|123456/);
+        console.log('PASS 1.6J TC_019_1_CSMS retrieve-all GetConfiguration without storing secrets');
       }else{
         const readKeys=['OfflineThreshold','AuthorizeRemoteStart','ItemsPerMessageGetVariables','BytesPerMessageGetReport'] as const;
         const targets=[{component:{name:'OCPPCommCtrlr'},variable:{name:'OfflineThreshold'}},
@@ -3859,7 +3900,7 @@ try {
             connector_standard,power_type,current_status) VALUES($1,$2,$3,$4,$5,1,'IEC_62196_T2','AC_3_PHASE','AVAILABLE')`,
           [cid,grpDevice.organization_id,grpDevice.station_id,unit.id,id]);
           return {id,cid};};
-        // A wallet-validated online session: its APP token plus the owner's RFID card.
+        // An online-authorized session: its APP token plus the owner's RFID card.
         const openSession=async(evseNo:number,start:boolean,sameUser?:string)=>{
           const user=sameUser??await mkUser(),port=await portOf(evseNo);
           const app=`grpA${evseNo}-${fx}`,card=`grpB${evseNo}-${fx}`,txn=`grp-tx${evseNo}-${fx}`;
@@ -3910,10 +3951,13 @@ try {
           assert.deepEqual(await authorizeInfo(value),{status:'Invalid'},`Authorize ${label}`);
           assert.deepEqual((await txEvent(stopBody(g1.txn,91,value))).idTokenInfo,{status:'Invalid'},`StopAuthorized ${label}`);
         }
+        // A backdated charger timestamp cannot revive an expired card.
+        assert.deepEqual((await txEvent({...stopBody(g1.txn,91,expired),
+          timestamp:new Date(Date.now()-120_000).toISOString()})).idTokenInfo,{status:'Invalid'});
         // Another account's session on this charger cannot be stopped by this account's card.
         const g2=await openSession(92,true);
         assert.deepEqual((await txEvent(stopBody(g2.txn,92,g1.card))).idTokenInfo,{status:'Invalid'});
-        // The session owner's wallet-validated authorization must still be current.
+        // The session owner's online authorization must still be current.
         await owner.query("UPDATE charging_authorizations SET expires_at=now()-interval '1 minute' WHERE id=$1",[g1.authorization]);
         assert.deepEqual((await txEvent(stopBody(g1.txn,91,g1.card))).idTokenInfo,{status:'Invalid'});
         await owner.query("UPDATE charging_authorizations SET expires_at=now()+interval '1 hour' WHERE id=$1",[g1.authorization]);
@@ -4221,9 +4265,8 @@ try {
   const startPayload16={
     connectorId:2,idTag:authorizedToken,meterStart:200,timestamp:beginAt16,
   };
-  assert.equal((await exchange(resumed16,[2,'start-wrong-reservation-16',
-    'StartTransaction',{...startPayload16,reservationId:9402}]))[2],
-  'PropertyConstraintViolation');
+  assertRefusedStart(await exchange(resumed16,[2,'start-wrong-reservation-16',
+    'StartTransaction',{...startPayload16,reservationId:9402}]));
   const started16 = await exchange(resumed16,[2,'start-authorized-16','StartTransaction',startPayload16]);
   assert.equal(started16[0],3);
   const transaction16 = (started16[2] as {transactionId:number}).transactionId;
@@ -4267,14 +4310,14 @@ try {
     WHERE charging_session_id=$1`,[session16])).rows[0].count,4);
   assert.equal((await exchange(resumed16,[2,'stop-repeated-16','StopTransaction',
     stopPayload16]))[0],3);
-  assert.equal((await exchange(resumed16,[2,'stop-conflict-16','StopTransaction',
-    {...stopPayload16,meterStop:1451}]))[2],'PropertyConstraintViolation');
+  assertAcknowledged(await exchange(resumed16,[2,'stop-conflict-16','StopTransaction',
+    {...stopPayload16,meterStop:1451}]));
   assert.equal((await owner.query(`SELECT count(*)::int AS count FROM charging_session_events
     WHERE charging_session_id=$1 AND event_type='TRANSACTION_ENDED'`,[session16])).rows[0].count,1);
   // A persisted reply must survive socket replacement and token revocation.
   resumed16.close();
   await once(resumed16,'close');
-  const replay16=await opened(connect(identity16,'ocpp1.6'));
+  let replay16=await opened(connect(identity16,'ocpp1.6'));
   assert.equal((await exchange(replay16,[2,'boot-replay-16','BootNotification',
     {chargePointVendor:'Fixture',chargePointModel:'Model 16'}]))[0],3);
   await owner.query("UPDATE charging_tokens SET status='REVOKED' WHERE id=$1",[tokenId]);
@@ -4295,16 +4338,56 @@ try {
     WHERE id=$1`,[activeSession16,disputeAuthorization,tokenId]);
   const disputedStop={transactionId:42,meterStop:1499,timestamp:new Date().toISOString(),
     idTag:'private-stop-tag'};
-  assert.equal((await exchange(replay16,[2,'unowned-stop','StopTransaction',{
+  // A refused start keeps one answer across sockets and creates no session.
+  const sessionCount=async()=>(await owner.query(`SELECT count(*)::int AS n FROM charging_sessions
+    WHERE charging_device_id=$1`,[device16])).rows[0].n;
+  const sessionsBefore=await sessionCount();
+  const unknownStart={connectorId:2,idTag:'unknown-refused-card',meterStart:0,timestamp:new Date().toISOString()};
+  const refused=await exchange(replay16,[2,'refused-start-16','StartTransaction',unknownStart]);
+  assertRefusedStart(refused);
+  const otherSocket=await opened(connect(identity16,'ocpp1.6'));
+  assert.equal((await exchange(otherSocket,[2,'boot-refused-16','BootNotification',
+    {chargePointVendor:'Fixture',chargePointModel:'Model 16'}]))[0],3);
+  assert.deepEqual(await exchange(otherSocket,[2,'refused-start-16','StartTransaction',unknownStart]),refused);
+  assert.equal(await sessionCount(),sessionsBefore);
+  const refusedId=(refused[2] as {transactionId:number}).transactionId;
+  const refusedStop={transactionId:refusedId,meterStop:1,timestamp:new Date().toISOString()};
+  // Unpersisted evidence is never acknowledged; the identical CALL succeeds once storage recovers.
+  await owner.query(`CREATE FUNCTION fixture_block_audit() RETURNS trigger LANGUAGE plpgsql AS
+    $$ BEGIN IF NEW.message_id LIKE 'unpersisted-%' THEN RAISE EXCEPTION 'fixture storage failure'; END IF; RETURN NEW; END $$`);
+  await owner.query(`CREATE TRIGGER fixture_block_audit BEFORE INSERT ON charger_events
+    FOR EACH ROW EXECUTE FUNCTION fixture_block_audit()`);
+  const blocked:Array<[string,string,unknown]>=[['unpersisted-start','StartTransaction',unknownStart],
+    ['unpersisted-stop','StopTransaction',refusedStop]];
+  for(const [id,action,body] of blocked)
+    assert.equal((await exchange(otherSocket,[2,id,action,body]))[2],'InternalError');
+  await owner.query('DROP TRIGGER fixture_block_audit ON charger_events');
+  await owner.query('DROP FUNCTION fixture_block_audit()');
+  assertRefusedStart(await exchange(otherSocket,[2,...blocked[0]!]));
+  assertAcknowledged(await exchange(otherSocket,[2,...blocked[1]!]));
+  assertAcknowledged(await exchange(otherSocket,[2,'refused-stop-16','StopTransaction',refusedStop]));
+  assert.equal((await owner.query(`SELECT count(*)::int AS n FROM charger_events WHERE charging_device_id=$1
+    AND processing_status='REJECTED' AND message_id IN ('refused-start-16','refused-stop-16','unpersisted-stop')`,
+  [device16])).rows[0].n,3);
+  // OCPP-J 4.1.3: an unknown message type is ignored and the connection keeps working.
+  otherSocket.send(JSON.stringify([5,'unknown-type-16','Anything',{}]));
+  assert.equal((await exchange(otherSocket,[2,'after-unknown-16','Heartbeat',{}]))[0],3);
+  const otherClosed=once(otherSocket,'close');otherSocket.close();await otherClosed;
+  console.log('PASS 1.6J refused transactions: stable replay, durable before acknowledgement, no session, unknown type ignored');
+  // The second socket replaced the first one.
+  replay16=await opened(connect(identity16,'ocpp1.6'));
+  assert.equal((await exchange(replay16,[2,'boot-after-refused-16','BootNotification',
+    {chargePointVendor:'Fixture',chargePointModel:'Model 16'}]))[0],3);
+  assertAcknowledged(await exchange(replay16,[2,'unowned-stop','StopTransaction',{
     ...disputedStop,transactionId:12345,
-  }]))[2],'PropertyConstraintViolation');
+  }]));
   assert.deepEqual(await exchange(replay16,[2,'disputed-stop','StopTransaction',disputedStop]),
     [3,'disputed-stop',{idTagInfo:{status:'Invalid'}}]);
   assert.deepEqual(await exchange(replay16,[2,'disputed-stop-replay','StopTransaction',disputedStop]),
     [3,'disputed-stop-replay',{idTagInfo:{status:'Invalid'}}]);
-  assert.equal((await exchange(replay16,[2,'disputed-stop-changed','StopTransaction',{
+  assertAcknowledged(await exchange(replay16,[2,'disputed-stop-changed','StopTransaction',{
     ...disputedStop,meterStop:1501,
-  }]))[2],'PropertyConstraintViolation');
+  }]));
   assert.deepEqual((await owner.query(`SELECT status,end_meter_wh,energy_kwh
     FROM charging_sessions WHERE id=$1`,[activeSession16])).rows[0],
   {status:'COMPLETED',end_meter_wh:null,energy_kwh:null});
@@ -4566,11 +4649,11 @@ try {
   await owner.query('UPDATE charging_sessions SET reservation_id=$1 WHERE id=$2',
     [reservation201,session201]);
   const timestamp201 = new Date().toISOString();
-  assert.equal((await exchange(v201,[2,'wrong-remote-id-201','TransactionEvent',{
+  assertRefusedStart(await exchange(v201,[2,'wrong-remote-id-201','TransactionEvent',{
     eventType:'Started',timestamp:timestamp201,triggerReason:'RemoteStart',seqNo:0,
     transactionInfo:{transactionId:'tx-wrong-201',remoteStartId:78},evse:{id:2,connectorId:1},
     idToken:{idToken:authorizedToken,type:'Central'},
-  }]))[2],'PropertyConstraintViolation');
+  }]));
   const invalidStart201={
     eventType:'Started',timestamp:timestamp201,triggerReason:'RemoteStart',seqNo:0,
     transactionInfo:{transactionId:'tx-invalid-token-201',remoteStartId:77},
@@ -4582,12 +4665,12 @@ try {
     invalidStart201]))[2],{idTokenInfo:{status:'Invalid'}});
   assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
     [session201])).rows[0].status,'START_REQUESTED');
-  assert.equal((await exchange(v201,[2,'wrong-reservation-start-201','TransactionEvent',{
+  assertRefusedStart(await exchange(v201,[2,'wrong-reservation-start-201','TransactionEvent',{
     eventType:'Started',timestamp:timestamp201,triggerReason:'RemoteStart',seqNo:0,
     transactionInfo:{transactionId:'tx-wrong-reservation-201',remoteStartId:77},
     evse:{id:2,connectorId:1},reservationId:9402,
     idToken:{idToken:authorizedToken,type:'Central'},
-  }]))[2],'PropertyConstraintViolation');
+  }]));
   assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
     [session201])).rows[0].status,'START_REQUESTED');
   const started201 = await exchange(v201,[2,'start-authorized-201','TransactionEvent',{
@@ -4849,9 +4932,11 @@ try {
 
   // Timeouts leave the physical outcome unknown; a bounded late reply is ignored.
   const timeoutFrame = once(v201,'message');
-  const timedOut = gateway.sendCommand(device201,'2.0.1','Reset',{type:'Immediate'},60);
-  const timeoutCommand = JSON.parse((await timeoutFrame)[0].toString());
-  await assert.rejects(timedOut,/timed out/i);
+  // Attach before awaiting the frame: a slow run can expire the queued command first.
+  const timedOut = assert.rejects(
+    gateway.sendCommand(device201,'2.0.1','Reset',{type:'Immediate'},60),/timed out/i);
+  const [timeoutData] = await Promise.all([timeoutFrame, timedOut]);
+  const timeoutCommand = JSON.parse(timeoutData[0].toString());
   v201.send(JSON.stringify([3,timeoutCommand[1],{status:'Accepted'}]));
   assert.equal((await exchange(v201,[2,'heart-post-timeout','Heartbeat',{}]))[0],3);
 

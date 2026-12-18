@@ -65,6 +65,8 @@ const requestSchemas={
     !x.oldestTimestamp||!x.latestTimestamp||Date.parse(x.oldestTimestamp)<=Date.parse(x.latestTimestamp)),
   DIAGNOSTICS:z.strictObject({destinationId:id}),
   CONFIG_READ:z.strictObject({keys:z.array(readableStationVariable).min(1).max(6)}),
+  // OCPP 1.6J TC_019_1: GetConfiguration without keys. Service-level only, no REST route.
+  CONFIG_READ_ALL:z.strictObject({}),
   CONFIG_WRITE:z.strictObject({key:z.enum([...stationVariable.options,'OfflineThreshold']),
     value:z.number().int().min(1).max(86400)}),
   AVAILABILITY:z.strictObject({port:index,connectorId:index.min(1).optional(),state:z.enum(['Operative','Inoperative'])})
@@ -118,7 +120,7 @@ export function operatorBodySchema(kind:OperatorKind|'PROFILE_NEXT_START'){
 }
 export const operatorTypes=Object.keys(requestSchemas).map(kind=>'OPERATOR_'+kind);
 export const isOperatorType=(type:string)=>operatorTypes.includes(type);
-export const disruptiveOperatorTypes=operatorTypes.filter(x=>!['OPERATOR_CERT_LIST','OPERATOR_CONFIG_READ',
+export const disruptiveOperatorTypes=operatorTypes.filter(x=>!['OPERATOR_CERT_LIST','OPERATOR_CONFIG_READ','OPERATOR_CONFIG_READ_ALL',
   'OPERATOR_COMPOSITE','OPERATOR_LOG','OPERATOR_TRIGGER','OPERATOR_LOCAL_LIST_VERSION','OPERATOR_CUSTOMER_INFO'].includes(x));
 export const stopObservationTypes=['OPERATOR_CONFIG_READ','OPERATOR_TRIGGER','OPERATOR_DIAGNOSTICS'] as const;
 
@@ -271,6 +273,11 @@ export function operatorRequest(kind:OperatorKind, version:OcppVersion, deviceId
     }
     case 'CERT_DELETE':return build('DeleteCertificate',{certificateHashData:parseOperatorInput(kind,input)});
     case 'CERT_SIGNED':parseOperatorInput(kind,input);return build('CertificateSigned',{});
+    case 'CONFIG_READ_ALL':{
+      parseOperatorInput(kind,input);
+      if(!legacy)fail('Retrieve-all configuration requires OCPP 1.6J; 2.0.1 uses GetBaseReport');
+      return build('GetConfiguration',{});
+    }
     case 'CONFIG_READ':{
       const b=parseOperatorInput(kind,input);
       if(legacy&&b.keys.some(key=>model201ReadVariable.safeParse(key).success))

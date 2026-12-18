@@ -937,7 +937,7 @@ try {
   assert.equal(configuredCharger.statusCode,201,configuredCharger.body);
   const configuredChargerId=configuredCharger.json().data.id as string;
   const generatedPassword=configuredCharger.json().data.password as string;
-  assert.match(generatedPassword,/^[A-Za-z0-9_-]{43}$/);
+  assert.match(generatedPassword,/^[A-Za-z0-9_-]{20}$/);
   assert.equal(configuredCharger.json().data.wssUrl,
     `wss://ocpp-fixture.example.test/ocpp/${chargerPayload.identity}`);
   const storedCredential=await owner.query('SELECT secret_reference FROM charger_credentials WHERE charging_device_id=$1',

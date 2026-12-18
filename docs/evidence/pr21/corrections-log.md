@@ -247,10 +247,10 @@ Not done by design: multi-element SetVariables (TC_B_10, optional C-46), Configu
 
 ## Item 6: Group-ID and Master Pass (zero schema change)
 
-No new routes, columns, migrations, environment variables or dependencies. Offline charging is not added; online start authorization and wallet validation are unchanged.
+No new routes, columns, migrations, environment variables or dependencies. Offline charging is not added; online start authorization is unchanged. No wallet balance check exists before a start.
 
 - **Group-ID (TC_C_39, C09):** the value is opaque, `G` plus 35 hex characters of SHA-256 over tenant and account (`src/modules/ocpp/ocpp-group-id.ts`), type `Central`. A group is returned only when the account holds an active RFID card next to another active token, both issued by the session's tenant or unscoped. Authorize and TransactionEvent responses carry `groupIdToken`.
-- **Authorization limits:** a same-account card may only stop (`StopAuthorized`) a started session of that account on that charger and tenant. The session's own wallet-validated authorization must still be current. A card never starts a transaction. Other accounts, other tenants, expired, revoked and app-only tokens, and cards on another charger's session answer `Invalid`.
+- **Authorization limits:** a same-account card may only stop (`StopAuthorized`) a started session of that account on that charger and tenant. The session's own online authorization must still be current. A card never starts a transaction. Other accounts, other tenants, expired, revoked and app-only tokens, and cards on another charger's session answer `Invalid`.
 - **Master Pass (TC_C_47/48/49, C16):** stored in the existing `charger_capabilities` row `masterPass` (supported and verified) as `{groupIdToken, tokens:[{hash, validUntil}]}`. Tokens are SHA-256 digests with a mandatory expiry. Master tokens answer Authorize `Accepted` plus the master group and never start a session. SQL provisioning is used only in the isolated test database; production provisioning is not part of this change and no admin DTO changed.
 - **Ended / MasterPass:** the master group is returned only if the presented token is a valid master token for that charger, or the session's own token follows a master Authorize on the same connection within 120 seconds. A claimed `stoppedReason` alone never earns the master group.
 - **C_49 interpretation:** the official step presents the transaction's own token and expects the master group; this is met only after a verified master authorization.
@@ -266,3 +266,76 @@ No new routes, columns, migrations, environment variables or dependencies. Offli
 - **Master Pass:** an earlier master Authorize now stops counting if the token or group leaves the charger configuration, or the connection or credential changes. Master tokens are honoured only while the connection's credential is fully authorized.
 - **Several sessions:** a card is no longer refused just because its account has two stoppable sessions on one charger.
 - **Online charging cost:** a session owner's own Authorize adds one indexed `charging_tokens` lookup (by `user_id`) and no Master Pass query. The same single lookup applies to accepted TransactionEvent tokens.
+
+## Certification corrections following the two audit reports (18 December 2026)
+
+Internal evidence only; no OCTT result, physical charger result or deployment is claimed. No API,
+database schema, environment variable or dependency change.
+
+| Item | Correction |
+| --- | --- |
+| 1.6J TC_019_1 | Service-level `CONFIG_READ_ALL` operator command sends `GetConfiguration.req` without keys. All key names are recorded; values only for harmless formats, never AuthorizationKey or free text. No REST route; the keyed read is unchanged. |
+| 1.6J TC_023_2/3 | A refused token issued by the charger's tenant now reports Expired or Blocked even before its first use. Other tenants' tokens stay Invalid. |
+| 1.6J password | Newly generated 1.6J passwords are 20 characters (20-byte key). Existing credentials, hashes and connections are not modified; a 43-character credential still connects. |
+| Server-time validity | Account card and group checks, and live reauthorization on `TransactionEvent Updated`, require validity at server time. Started and Ended reconciliation keeps the charger event time. |
+| Queries and constants | The presented card is read once per Authorize; `TOKEN_TYPES` replaces three repeated lists. Normal online Authorize and reauthorization stay at two queries (`tests/ocpp-authorization-queries.test.ts`). |
+| Master Pass | Expired, revoked, reconfigured or disconnected authorizations are removed from memory. |
+| Queue expiry rejection | The unhandled rejection came from the WebSocket fixture attaching its handler after awaiting the frame. Production callers of `sendCommand` already handle rejection. |
+
+### TLS cipher suites on `server1.stoshi.net:443`
+
+Read-only `openssl s_client -tls1_2` handshakes; TLS 1.0 and 1.1 were also refused.
+
+| A00.FR.318 suite | Result |
+| --- | --- |
+| TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 | Accepted |
+| TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384 | Accepted |
+| TLS_RSA_WITH_AES_128_GCM_SHA256 | **Failed** (handshake alert 40) |
+| TLS_RSA_WITH_AES_256_GCM_SHA384 | **Failed** (handshake alert 40) |
+
+The endpoint presents only an ECDSA certificate. **Open:** an RSA certificate is needed where TLS
+terminates. Nothing on the server was changed.
+
+### Lab fixtures and triggers
+
+`scripts/lab-certification.ts` (run after `npm run build`) creates RFID cards and a Master Pass
+configuration, and queues `SET_NETWORK_PROFILE`, `SEND_LOCAL_LIST` or `CONFIG_READ_ALL` for the
+running CSMS. It refuses production, and both database URLs must name the isolated `*_verify*` or
+`*_cert*` database given in `DB_VERIFY_DATABASE`.
+
+```bash
+node --import tsx scripts/lab-certification.ts fixtures <chargerId> <customerUserId>
+```
+
+```bash
+node --import tsx scripts/lab-certification.ts trigger <chargerId> <adminUserId> CONFIG_READ_ALL '{}'
+```
+
+### Open items from the read-only audit of `a040327` (not changed)
+
+- No wallet balance or unpaid-invoice check exists before charging starts; earlier wording that implied
+  wallet validation was wrong. The rule needs an owner decision.
+- A CALL before an accepted boot answers `ProtocolError`. The 1.6J errata recommends `SecurityError`
+  (optional). The 2.0.1 `SecurityError` requirements apply after a `Pending` or `Rejected` boot reply,
+  which this CSMS never sends.
+
+## Confirmed verification findings (18 December 2026)
+
+Internal evidence only. No new API, database schema, environment variable or dependency.
+
+| Item | Correction |
+| --- | --- |
+| 1.6J StopTransaction (§4.10) | A refused stop is answered with an empty `StopTransaction.conf`, only after its evidence is stored. Session, meter and invoice state do not change. |
+| 1.6J StartTransaction (§4.8) | A refused or late start is answered `Invalid` with a transaction ID no session uses. An exact replay gets the same answer. No session is created. Late-start incidents are unchanged. |
+| 2.0.1 E01.FR.12 | A refused `Started` that names an idToken is answered `idTokenInfo: Invalid`. Without an idToken, and for payload faults, it remains a CALLERROR. |
+| Storage failure | If the evidence cannot be stored, the reply is `InternalError` and the station retries. |
+| Unknown message type | Ignored, as OCPP-J 4.1.3 requires. `MessageTypeNotSupported` is deprecated in the 2.0.1 errata (2026-02 entry). Malformed frames still close the socket. |
+| Password hashing | Admin credential add and rotate, and operator rotation, hash before taking the transaction and device lock. Stored credentials are unchanged. |
+
+**Retest on hardware before release:** a 1.6J station that used to receive a CALLERROR for a refused
+start now receives `Invalid`, and may stop or de-energise the transaction according to its
+`StopTransactionOnInvalidId` setting.
+
+A refused stop that matches an active session is kept as a `REJECTED` charger event and in the log.
+It raises no new reconciliation alert, as before. A 1.6J `MeterValues` that carries a refused
+transaction ID is still rejected.

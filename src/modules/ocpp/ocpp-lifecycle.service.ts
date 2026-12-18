@@ -45,6 +45,8 @@ type TokenIdentity = { value: string; type: string };
 type IdTokenInfo = { status: 'Accepted' | 'Invalid'; groupIdToken?: { idToken: string; type: 'Central' } };
 const TOKEN_TYPES = ['RFID','APP','OTHER','Central','ISO14443','ISO15693','KeyCode'];
 const MASTER_PASS_WINDOW_MS = 120_000;
+type StopToken = { user_id: string; status: string; token_type: string; issuer_organization_id: string | null;
+  valid_from: Date | null; valid_until: Date | null } | null;
 
 const dispatchedStart: Prisma.ChargerCommandWhereInput = {
   command_type: 'REMOTE_START', sent_at: { not: null },
@@ -146,7 +148,7 @@ export class OcppLifecycleService {
   }
 
   private authorized(session: SessionMatch, token: TokenIdentity, at: Date): boolean {
-    if (!token.value || !['RFID','APP','OTHER','Central','ISO14443','ISO15693','KeyCode'].includes(token.type) ||
+    if (!token.value || !TOKEN_TYPES.includes(token.type) ||
         !session.charging_token || !session.authorization) return false;
     const hash = createHash('sha256').update(token.value).digest('hex');
     return session.charging_token.token_uid_hash === hash &&
@@ -172,7 +174,7 @@ export class OcppLifecycleService {
   }
 
   private authorizedDigest(session:SessionMatch,tokenHash:string,tokenType:string,at:Date):boolean{
-    if(!['RFID','APP','OTHER','Central','ISO14443','ISO15693','KeyCode'].includes(tokenType) ||
+    if(!TOKEN_TYPES.includes(tokenType) ||
         !session.charging_token || !session.authorization)return false;
     return session.charging_token.token_uid_hash===tokenHash &&
       session.charging_token.status==='ACTIVE' &&
@@ -217,7 +219,7 @@ export class OcppLifecycleService {
   }
 
   async authorize(identity: ChargerIdentity, token: TokenIdentity): Promise<boolean> {
-    if (!token.value || !['RFID','APP','OTHER','Central','ISO14443','ISO15693','KeyCode'].includes(token.type)) return false;
+    if (!token.value || !TOKEN_TYPES.includes(token.type)) return false;
     const now = new Date();
     const tokenHash = createHash('sha256').update(token.value).digest('hex');
     const sessions = await this.matches(identity, {
@@ -228,21 +230,23 @@ export class OcppLifecycleService {
         await this.startAdmissionAllowed(identity, sessions[0]!));
   }
 
-  /** OCPP 1.6J reports why a presented idTag is refused (TC_023_2/3). Only a token this
-   * charger has already been used with can be classified, so one charger cannot probe
-   * the status of unrelated tokens. Everything else stays Invalid. */
+  /** OCPP 1.6J reports why a presented idTag is refused (TC_023_2/3). Only a token issued
+   * by this charger's tenant, or already used on this charger, can be classified, so a
+   * charger cannot probe other tenants' tokens. Classification never accepts a token. */
   async authorizeStatus16(identity: ChargerIdentity, token: TokenIdentity):
       Promise<'Accepted'|'Invalid'|'Expired'|'Blocked'> {
     if (await this.authorize(identity, token)) return 'Accepted';
     if (!token.value) return 'Invalid';
     const now = new Date();
-    const known = await this.prisma.withPlatformTransaction(tx => tx.chargingSession.findFirst({
-      where: { charging_device_id: identity.id, organization_id: identity.organizationId,
-        charging_token: { token_uid_hash: createHash('sha256').update(token.value).digest('hex') } },
-      orderBy: { created_at: 'desc' },
-      select: { charging_token: { select: { status: true, valid_from: true, valid_until: true } } },
+    const hash = createHash('sha256').update(token.value).digest('hex');
+    const t = await this.prisma.withPlatformTransaction(tx => tx.chargingToken.findFirst({
+      where: { token_uid_hash: hash, OR: [
+        { issuer_organization_id: identity.organizationId },
+        { charging_sessions: { some: { charging_device_id: identity.id,
+          organization_id: identity.organizationId } } },
+      ] },
+      select: { status: true, valid_until: true },
     }));
-    const t = known?.charging_token;
     if (!t) return 'Invalid';
     if (t.status === 'REVOKED') return 'Blocked';
     if (t.status === 'ACTIVE' && t.valid_until && t.valid_until <= now) return 'Expired';
@@ -257,7 +261,10 @@ export class OcppLifecycleService {
         verified_at: { not: null } }, select: { configuration: true } }));
     const config = row ? parseMasterPass(row.configuration) : null;
     if (!config || !identity.credentialId || identity.connectionEpoch === undefined ||
-        !await this.devices?.connectionAuthorized(identity.id, identity.credentialId)) return null;
+        !await this.devices?.connectionAuthorized(identity.id, identity.credentialId)) {
+      this.masterAuthorized.delete(identity.id);
+      return null;
+    }
     return config;
   }
 
@@ -286,16 +293,21 @@ export class OcppLifecycleService {
     });
   }
 
+  private stopToken(tokenHash: string) {
+    return this.prisma.withPlatformTransaction(tx => tx.chargingToken.findUnique({
+      where: { token_uid_hash: tokenHash }, select: { user_id: true, status: true, token_type: true,
+        issuer_organization_id: true, valid_from: true, valid_until: true } }));
+  }
+
   /** A different valid token of the session owner may only stop. It never starts, and
-   * the session's own wallet-validated authorization must still be current. */
+   * the session's own online authorization must still be current. */
   private async accountStopAllowed(identity: ChargerIdentity, session: SessionMatch,
-      tokenHash: string, at: Date): Promise<boolean> {
+      tokenHash: string, known?: StopToken): Promise<boolean> {
+    const at = new Date();
     if (!session.charging_token || !['CHARGING', 'STOP_REQUESTED'].includes(session.status) ||
         session.organization_id !== identity.organizationId ||
         !this.authorizedDigest(session, session.charging_token.token_uid_hash, 'APP', at)) return false;
-    const token = await this.prisma.withPlatformTransaction(tx => tx.chargingToken.findUnique({
-      where: { token_uid_hash: tokenHash }, select: { user_id: true, status: true, token_type: true,
-        issuer_organization_id: true, valid_from: true, valid_until: true } }));
+    const token = known ?? await this.stopToken(tokenHash);
     return !!token && token.user_id === session.user_id && token.status === 'ACTIVE' &&
       token.token_type === 'RFID' &&
       (token.issuer_organization_id === null || token.issuer_organization_id === identity.organizationId) &&
@@ -310,9 +322,13 @@ export class OcppLifecycleService {
    * group and token are all current. */
   private masterWindowActive(identity: ChargerIdentity, config: MasterPassConfig): boolean {
     const entry = this.masterAuthorized.get(identity.id);
-    return !!entry && entry.epoch === identity.connectionEpoch && entry.credentialId === identity.credentialId &&
+    if (!entry) return false;
+    const active = entry.epoch === identity.connectionEpoch && entry.credentialId === identity.credentialId &&
       entry.until > Date.now() && entry.groupIdToken === config.groupIdToken &&
       masterPassTokenValid(config, entry.hash, new Date());
+    // A stale, revoked or reconfigured authorization is forgotten, never revived.
+    if (!active) this.masterAuthorized.delete(identity.id);
+    return active;
   }
 
   /** OCPP 2.0.1 Authorize (C01, C09, C16): online authorization only. */
@@ -332,12 +348,11 @@ export class OcppLifecycleService {
         until: Date.now() + MASTER_PASS_WINDOW_MS });
       return { status: 'Accepted', groupIdToken: { idToken: master.groupIdToken, type: 'Central' } };
     }
-    const row = await this.prisma.withPlatformTransaction(tx => tx.chargingToken.findUnique({
-      where: { token_uid_hash: hash }, select: { user_id: true } }));
+    const row = await this.stopToken(hash);
     if (!row) return { status: 'Invalid' };
     // Another token of the account may only stop, so a session that has not started never counts.
     for (const session of await this.matches(identity, { states: ['CHARGING', 'STOP_REQUESTED'], userId: row.user_id })) {
-      if (!await this.accountStopAllowed(identity, session, hash, at)) continue;
+      if (!await this.accountStopAllowed(identity, session, hash, row)) continue;
       const group = await this.accountGroup(identity, row.user_id, hash, at);
       if (group) return { status: 'Accepted', groupIdToken: group };
     }
@@ -361,6 +376,14 @@ export class OcppLifecycleService {
   /** The response to a token presented in a TransactionEvent, with the C09/C16 group. */
   private async transactionTokenInfo(identity: ChargerIdentity, session: SessionMatch, hash: string,
       own: boolean, at: Date, event: { starting?: boolean; masterStop?: boolean } = {}): Promise<IdTokenInfo> {
+    // A live stop or reauthorization needs a token that is valid now, not only at the
+    // charger-reported time. Start and end evidence keeps its historical reconciliation.
+    if (!event.starting && !event.masterStop && session.status !== 'COMPLETED') {
+      const token = session.charging_token, now = new Date();
+      own = own && !!token && token.status === 'ACTIVE' && (!token.valid_from || token.valid_from <= now) &&
+        (!token.valid_until || token.valid_until > now);
+      at = now;
+    }
     if (event.masterStop) {
       const master = await this.masterPass(identity);
       // A claimed stoppedReason is never proof: either the presented token is a valid master
@@ -369,7 +392,7 @@ export class OcppLifecycleService {
         return { status: 'Accepted', groupIdToken: { idToken: master.groupIdToken, type: 'Central' } };
     }
     if (!hash) return { status: 'Invalid' };
-    if (own || !event.starting && await this.accountStopAllowed(identity, session, hash, at)) {
+    if (own || !event.starting && await this.accountStopAllowed(identity, session, hash)) {
       const group = await this.accountGroup(identity, session.user_id, hash, at);
       return { status: 'Accepted', ...(group ? { groupIdToken: group } : {}) };
     }

@@ -79,6 +79,7 @@ jobs:
       - run: node --import tsx --test tests/ocpp-unmanaged-notifications.test.ts
       - run: node --import tsx --test tests/ocpp-certification-operations.test.ts
       - run: node --import tsx --test tests/ocpp-group-id.test.ts
+      - run: node --import tsx --test tests/ocpp-authorization-queries.test.ts
       - run: node --import tsx --test tests/ocpp-transaction-evidence.test.ts
       - run: node --import tsx --test tests/pending-start-timeout.test.ts
       - run: npm run test:coverage
