@@ -657,7 +657,7 @@ export class OcppGatewayService implements OnModuleDestroy {
               : { value: p.idToken?.idToken ?? '', type: p.idToken?.type ?? '' };
             const payload = identity.version === '1.6J'
               ? { idTagInfo: { status: await this.lifecycle.authorizeStatus16(identity, token) } }
-              : { idTokenInfo: { status: await this.lifecycle.authorize(identity, token) ? 'Accepted' : 'Invalid' } };
+              : { idTokenInfo: await this.lifecycle.authorizeInfo201(identity, token) };
             this.schemas.validate(identity.version, frame.action, 'Response', payload);
             response = JSON.stringify([3, frame.messageId, payload]);
           } else if (protocolReady && identity.version === '1.6J' && frame.action === 'StartTransaction') {
@@ -730,11 +730,10 @@ export class OcppGatewayService implements OnModuleDestroy {
                     frame.payload as Parameters<OcppLifecycleService['event201']>[2]);
                 } else {
                   const token=(frame.payload as {idToken?:{idToken:string;type:string}}).idToken;
-                  const approved=token && await this.lifecycle.authorizeTransaction(identity,
+                  transactionResponse=token ? {idTokenInfo:await this.lifecycle.authorizeTransactionInfo(identity,
                     evidence.transactionId,{value:token.idToken,type:token.type},
                     new Date((frame.payload as {timestamp:string}).timestamp),
-                    evidence.evseNumericId,evidence.connectorNumber);
-                  transactionResponse=token ? {idTokenInfo:{status:approved?'Accepted':'Invalid'}}:{};
+                    evidence.evseNumericId,evidence.connectorNumber)}:{};
                   if(evidence.samples.length||evidence.telemetry.length) {
                   await this.transactions.recordMeterEvidence(identity,frame.messageId,
                     frame.action,frame.payload,{

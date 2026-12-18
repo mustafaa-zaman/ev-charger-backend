@@ -3822,6 +3822,121 @@ try {
       assert.equal((await ops.status(adminId,unit.id,rebootRotation.queued.operationId)).status,
         'ACKNOWLEDGED');
       await rejected(connect(name,protocol,basicPassword(installed)),401);
+        // TC_C_39 and TC_C_47..49: account group and Master Pass, online authorization only.
+        const {accountGroupId}=await import('../dist/modules/ocpp/ocpp-group-id.js');
+        const grpDevice=(await owner.query('SELECT organization_id,station_id FROM charging_devices WHERE id=$1',[unit.id])).rows[0] as {organization_id:string;station_id:string};
+        const sha=(v:string)=>createHash('sha256').update(v).digest('hex');
+        const fx=randomBytes(4).toString('hex');
+        const now=()=>new Date().toISOString();
+        const mkUser=async()=>{const id=randomUUID();
+          await owner.query("INSERT INTO users(id,first_name,email,status) VALUES ($1,'Group user',$2,'ACTIVE')",[id,`group-${id}@example.test`]);return id;};
+        const tokenRow=async(user:string,value:string,type:string,opts:{status?:string;until?:string;issuer?:string|null}={})=>{
+          const id=randomUUID();
+          await owner.query(`INSERT INTO charging_tokens(id,user_id,token_uid_hash,token_type,issuer_organization_id,status,valid_until)
+            VALUES($1,$2,$3,$4,$5,$6,$7)`,[id,user,sha(value),type,opts.issuer===undefined?grpDevice.organization_id:opts.issuer,opts.status??'ACTIVE',opts.until??null]);
+          return id;};
+        const seqs=new Map<string,number>();
+        const txEvent=async(body:Record<string,unknown>)=>{
+          const txn=(body.transactionInfo as {transactionId:string}).transactionId,seqNo=seqs.get(txn)??0;
+          seqs.set(txn,seqNo+1);
+          return (await exchange(ws,[2,`grp-tx-${randomUUID().slice(0,8)}`,'TransactionEvent',{timestamp:now(),seqNo,...body}]))[2] as
+            {idTokenInfo?:{status:string;groupIdToken?:{idToken:string;type:string}}};};
+        const authorizeInfo=async(value:string,type='ISO14443')=>((await exchange(ws,[2,`grp-auth-${randomUUID().slice(0,8)}`,'Authorize',
+          {idToken:{idToken:value,type}}]))[2] as {idTokenInfo:{status:string;groupIdToken?:{idToken:string;type:string}}}).idTokenInfo;
+        const startBody=(txn:string,evseNo:number,token:string)=>({eventType:'Started',triggerReason:'Authorized',
+          transactionInfo:{transactionId:txn,chargingState:'EVConnected'},evse:{id:evseNo,connectorId:1},
+          idToken:{idToken:token,type:'ISO14443'}});
+        const stopBody=(txn:string,evseNo:number,token:string)=>({eventType:'Updated',triggerReason:'StopAuthorized',
+          transactionInfo:{transactionId:txn,chargingState:'Charging'},evse:{id:evseNo,connectorId:1},idToken:{idToken:token,type:'ISO14443'}});
+        const claim=(txn:string,evseNo:number,token:string)=>({eventType:'Ended',triggerReason:'StopAuthorized',
+          transactionInfo:{transactionId:txn,stoppedReason:'MasterPass',chargingState:'EVConnected'},evse:{id:evseNo,connectorId:1},
+          idToken:{idToken:token,type:'ISO14443'}});
+        const portOf=async(evseNo:number)=>{
+          const id=randomUUID(),cid=randomUUID();
+          await owner.query(`INSERT INTO evses(id,organization_id,station_id,charging_device_id,evse_uid,evse_numeric_id,status)
+            VALUES($1,$2,$3,$4,$5,$6,'AVAILABLE')`,[id,grpDevice.organization_id,grpDevice.station_id,unit.id,`group-evse-${evseNo}-${fx}`,evseNo]);
+          await owner.query(`INSERT INTO connectors(id,organization_id,station_id,charging_device_id,evse_id,connector_number,
+            connector_standard,power_type,current_status) VALUES($1,$2,$3,$4,$5,1,'IEC_62196_T2','AC_3_PHASE','AVAILABLE')`,
+          [cid,grpDevice.organization_id,grpDevice.station_id,unit.id,id]);
+          return {id,cid};};
+        // A wallet-validated online session: its APP token plus the owner's RFID card.
+        const openSession=async(evseNo:number,start:boolean)=>{
+          const user=await mkUser(),port=await portOf(evseNo);
+          const app=`grpA${evseNo}-${fx}`,card=`grpB${evseNo}-${fx}`,txn=`grp-tx${evseNo}-${fx}`;
+          const tokenId=await tokenRow(user,app,'APP');
+          await tokenRow(user,card,'RFID');
+          const authorization=randomUUID(),session=randomUUID();
+          await owner.query(`INSERT INTO charging_authorizations(id,user_id,charging_token_id,organization_id,station_id,charging_device_id,
+            evse_id,connector_id,authorization_method,status,authorized_at,expires_at)
+            VALUES($1,$2,$3,$4,$5,$6,$7,$8,'APP','AUTHORIZED',now()-interval '5 minutes',now()+interval '1 hour')`,
+          [authorization,user,tokenId,grpDevice.organization_id,grpDevice.station_id,unit.id,port.id,port.cid]);
+          await owner.query(`INSERT INTO charging_sessions(id,organization_id,user_id,station_id,charging_device_id,evse_id,connector_id,
+            charging_token_id,authorization_id,status,start_source) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,'START_REQUESTED','APP')`,
+          [session,grpDevice.organization_id,user,grpDevice.station_id,unit.id,port.id,port.cid,tokenId,authorization]);
+          if(start)assert.equal((await txEvent(startBody(txn,evseNo,app))).idTokenInfo?.status,'Accepted');
+          return {user,app,card,txn,session,authorization};};
+        const status=async(id:string)=>(await owner.query('SELECT status FROM charging_sessions WHERE id=$1',[id])).rows[0].status as string;
+        // Group-ID (C09): same tenant and account.
+        const g1=await openSession(91,false);
+        const group={idToken:accountGroupId(grpDevice.organization_id,g1.user),type:'Central'};
+        assert.deepEqual(await authorizeInfo(g1.card),{status:'Accepted',groupIdToken:group});
+        // The group token never starts: Started with the card is refused and the session stays unstarted.
+        assert.notEqual((await txEvent(startBody(g1.txn,91,g1.card))).idTokenInfo?.status,'Accepted');
+        assert.equal(await status(g1.session),'START_REQUESTED');
+        assert.deepEqual((await txEvent(startBody(g1.txn,91,g1.app))).idTokenInfo,{status:'Accepted',groupIdToken:group});
+        assert.equal(await status(g1.session),'CHARGING');
+        assert.deepEqual((await txEvent(stopBody(g1.txn,91,g1.card))).idTokenInfo,{status:'Accepted',groupIdToken:group});
+        console.log('PASS 2.0.1 TC_C_39_CSMS same-account RFID group is returned and authorizes only the stop');
+        // Negative group cases.
+        const stranger=await mkUser(),strangerCard=`grpX-${fx}`;
+        await tokenRow(stranger,strangerCard,'RFID');
+        const expired=`grpE-${fx}`,revoked=`grpR-${fx}`,foreign=`grpF-${fx}`,appOnly=`grpP-${fx}`;
+        await tokenRow(g1.user,expired,'RFID',{until:new Date(Date.now()-60_000).toISOString()});
+        await tokenRow(g1.user,revoked,'RFID',{status:'REVOKED'});
+        const otherOrg=randomUUID();
+        await owner.query(`INSERT INTO organizations(id,name,slug,country_code,default_currency,default_timezone,status)
+          VALUES ($1,'Group other tenant',$2,'IN','INR','Asia/Kolkata','ACTIVE')`,[otherOrg,`group-other-${fx}`]);
+        await tokenRow(g1.user,foreign,'RFID',{issuer:otherOrg});
+        await tokenRow(g1.user,appOnly,'APP');
+        for(const [label,value] of [['other account',strangerCard],['expired',expired],['revoked',revoked],
+          ['other tenant issuer',foreign],['app token',appOnly],['unknown',`grpU-${fx}`]] as const){
+          assert.deepEqual(await authorizeInfo(value),{status:'Invalid'},`Authorize ${label}`);
+          assert.deepEqual((await txEvent(stopBody(g1.txn,91,value))).idTokenInfo,{status:'Invalid'},`StopAuthorized ${label}`);
+        }
+        // Another account's session on this charger cannot be stopped by this account's card.
+        const g2=await openSession(92,true);
+        assert.deepEqual((await txEvent(stopBody(g2.txn,92,g1.card))).idTokenInfo,{status:'Invalid'});
+        // The session owner's wallet-validated authorization must still be current.
+        await owner.query("UPDATE charging_authorizations SET expires_at=now()-interval '1 minute' WHERE id=$1",[g1.authorization]);
+        assert.deepEqual((await txEvent(stopBody(g1.txn,91,g1.card))).idTokenInfo,{status:'Invalid'});
+        await owner.query("UPDATE charging_authorizations SET expires_at=now()+interval '1 hour' WHERE id=$1",[g1.authorization]);
+        // Master Pass is charger-specific capability data; a claimed reason alone proves nothing.
+        const masterToken=`masterpass-${fx}`,lapsedMaster=`lapsed-${fx}`;
+        assert.deepEqual(await authorizeInfo(masterToken),{status:'Invalid'});
+        await owner.query(`INSERT INTO charger_capabilities(id,charging_device_id,capability_key,is_supported,configuration,verified_at)
+          VALUES($1,$2,'masterPass',true,$3,now())`,[randomUUID(),unit.id,JSON.stringify({groupIdToken:`MASTER-${fx}`,tokens:[
+            {hash:sha(masterToken),validUntil:new Date(Date.now()+3_600_000).toISOString()},
+            {hash:sha(lapsedMaster),validUntil:new Date(Date.now()-60_000).toISOString()}]})]);
+        const master={idToken:`MASTER-${fx}`,type:'Central'};
+        assert.deepEqual(await authorizeInfo(lapsedMaster),{status:'Invalid'});
+        // No master authorization on this connection yet: a MasterPass claim carries no master group.
+        const g3=await openSession(93,true);
+        const unproven=await txEvent(claim(g3.txn,93,g3.app));
+        assert.equal(unproven.idTokenInfo?.groupIdToken?.idToken===master.idToken,false);
+        assert.equal(await status(g3.session),'COMPLETED');
+        // TC_C_47/48: the master token is authorized online, can never start, and stops by reason MasterPass.
+        assert.deepEqual(await authorizeInfo(masterToken),{status:'Accepted',groupIdToken:master});
+        assert.notEqual((await txEvent(startBody(`grp-master-start-${fx}`,91,masterToken))).idTokenInfo?.status,'Accepted');
+        assert.deepEqual((await txEvent(claim(g1.txn,91,masterToken))).idTokenInfo,{status:'Accepted',groupIdToken:master});
+        assert.equal(await status(g1.session),'COMPLETED');
+        console.log('PASS 2.0.1 TC_C_47/TC_C_48_CSMS master token authorized online, never starts, and stops by reason MasterPass');
+        // TC_C_49: after a verified master authorization the session's own token also receives the group.
+        assert.deepEqual((await txEvent(claim(g2.txn,92,g2.app))).idTokenInfo,{status:'Accepted',groupIdToken:master});
+        assert.equal(await status(g2.session),'COMPLETED');
+        // Charger isolation: without this charger's configuration the same token is unknown.
+        await owner.query("DELETE FROM charger_capabilities WHERE charging_device_id=$1 AND capability_key='masterPass'",[unit.id]);
+        assert.deepEqual(await authorizeInfo(masterToken),{status:'Invalid'});
+        console.log('PASS 2.0.1 TC_C_49_CSMS Master Pass group needs a verified master authorization and charger-specific configuration');
     }
     ws.terminate();
     process.env.OCPP_COMMAND_WORKER_ENABLED='false';
