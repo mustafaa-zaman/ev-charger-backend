@@ -3,11 +3,37 @@ import test from 'node:test';
 import type { ChargerEvidence, ChargingPort } from '../src/modules/charging/contract.js';
 import { decideChargingTransition } from '../src/modules/charging/lifecycle.js';
 import { SimulatorAdapter } from '../src/modules/charging/simulator.adapter.js';
+import { ChargingService } from '../src/modules/charging/charging.service.js';
+import { ChargingDraftInvoiceService } from '../src/modules/charging/charging-draft-invoice.service.js';
+import { Prisma } from '../src/generated/prisma/client.js';
 
 const port: ChargingPort = {
   organizationId: 'org', stationId: 'station', deviceId: 'device',
   evseId: 'evse', connectorId: 'connector',
 };
+
+test('charging history releases the customer transaction before reading pending command progress',async()=>{
+  let held=false;
+  const now=new Date();
+  const prisma={
+    withRlsContext:async(_scope:unknown,work:(tx:unknown)=>Promise<unknown>)=>{
+      held=true;
+      try{return await work({chargingSession:{count:async()=>1,findMany:async()=>[{
+        id:'session',status:'START_REQUESTED',created_at:now,started_at:null,stopped_at:null,
+        energy_kwh:null,duration_seconds:null,
+      }]}});}
+      finally{held=false;}
+    },
+    withPlatformTransaction:async(work:(tx:unknown)=>Promise<unknown>)=>{
+      assert.equal(held,false);
+      return work({chargerCommand:{findMany:async()=>[]},
+        chargingSessionEvent:{findMany:async()=>[{charging_session_id:'session'}]}});
+    },
+  };
+  const charging=new ChargingService(prisma as never,{} as never,{} as never);
+  const history=await charging.list('user',{page:1,limit:10});
+  assert.equal(history.data[0]?.cancellationStatus,'PENDING');
+});
 
 test('acknowledgements never prove a physical start or stop', () => {
   assert.equal(decideChargingTransition('PENDING', { type: 'START_REQUESTED' }).status, 'START_REQUESTED');
@@ -73,4 +99,29 @@ test('offline and busy ports reject commands; uncertain faults retain the transa
   await simulator.meter(port, 10n);
   await simulator.fault(port, 'DISCONNECTED', true);
   await assert.rejects(simulator.meter(port, 11n), /No matching/);
+});
+
+test('meter locations block a draft invoice only when registers provably differ',async()=>{
+  const run=(boundaries:Array<[string,Record<string,unknown>]>)=>{
+    const tx={$queryRaw:async()=>[],
+      chargingSession:{findUnique:async()=>({status:'COMPLETED',duration_seconds:60n,
+        start_meter_wh:new Prisma.Decimal(100),end_meter_wh:new Prisma.Decimal(200)})},
+      invoice:{findFirst:async()=>null},
+      chargingSessionEvent:{findMany:async()=>boundaries.map(([event_type,event_data])=>
+        ({event_type,event_data}))},
+      sessionTariffSnapshot:{findUnique:async()=>null}};
+    return new ChargingDraftInvoiceService({withPlatformTransaction:
+      async(work:(client:unknown)=>Promise<unknown>)=>work(tx)} as never).prepare('session');
+  };
+  // Reaching the tariff lookup means the location check accepted the records.
+  const accepted=/tariff snapshot missing/,blocked=/meter locations are not verified/;
+  const start='TRANSACTION_STARTED',end='TRANSACTION_ENDED';
+  await assert.rejects(run([[start,{}],[end,{}]]),accepted);
+  await assert.rejects(run([[start,{}],[end,{meterLocation:'Outlet'}]]),accepted);
+  await assert.rejects(run([[start,{meterLocation:'Outlet'}],[end,{meterLocation:'Inlet'}]]),blocked);
+  const mismatch:[string,Record<string,unknown>]=
+    [end,{meterLocation:'Inlet',meterLocationMismatch:true}];
+  await assert.rejects(run([[start,{meterLocation:'Outlet'}],mismatch]),blocked);
+  await assert.rejects(run([[start,{meterLocation:'Outlet'}],mismatch,
+    ['METER_EVIDENCE_RECOVERED',{meterLocation:'Outlet'}]]),accepted);
 });

@@ -67,7 +67,7 @@ test('recovery ordering does not hide a newer eligible candidate behind 40 stale
   assert.match(source,/d\.vendor_configuration->'ocppConnectionTimeout'/);
 });
 
-test('pending-start recovery failure leaves existing worker operations running',async()=>{
+test('independent recovery failures leave subsequent work and heartbeat running',async()=>{
   const called:string[]=[];
   const step=(name:string)=>async()=>{called.push(name);return 0;};
   const worker=new OcppCommandWorker(
@@ -77,20 +77,21 @@ test('pending-start recovery failure leaves existing worker operations running',
       recoverNeverSent:step('sessions.unsent'),scan:step('sessions.scan'),
       recoverMissingMeters:step('meters.reconcile'),
       resolveCompletedStopAlerts:step('stops.resolveAlerts')} as never,
-    {recoverMissing:step('invoices.recover')} as never,
-    {snapshot:async()=>({unknownCommands:0,expiredGatewayLeases:0,
+    {recoverMissing:async()=>{called.push('invoices.recover');throw new Error('invoice fixture');}} as never,
+    {snapshot:async()=>{called.push('worker.heartbeat');return {unknownCommands:0,expiredGatewayLeases:0,
       reconciliationBacklog:0,stalledChargingSessions:0,
-      completedUnbilledMeterSessions:0,completedUninvoicedSessions:0})} as never,
+      completedUnbilledMeterSessions:0,completedUninvoicedSessions:0};}} as never,
     {reapExpired:step('leases.reap')} as never,
     {reconcilePending201:step('gateway.reconcile')} as never,
-    {reconcile:step('reservations.reconcile'),remind:step('reservations.remind')} as never,
+    {reconcile:async()=>{called.push('reservations.reconcile');throw new Error('reservation fixture');},
+      remind:step('reservations.remind')} as never,
     {recoverTimedOut:async()=>{called.push('pending.recover');
       throw new Error('fixture failure');}} as never);
   await worker.tick();
   assert.deepEqual(called,['commands.dispatch','leases.reap','commands.reconcile','sessions.rejected',
     'sessions.unsent','pending.recover','sessions.scan',
     'meters.reconcile','gateway.reconcile','invoices.recover',
-    'reservations.reconcile','reservations.remind','stops.resolveAlerts']);
+    'reservations.reconcile','stops.resolveAlerts','worker.heartbeat']);
   await worker.onModuleDestroy();
 });
 
@@ -111,4 +112,43 @@ test('an active maintenance pass cannot block the next dispatch scan',async()=>{
     release();
     await active;
   } finally { release(); await worker.onModuleDestroy(); }
+});
+
+test('commit hints coalesce during a busy scan and trigger one follow-up scan',async()=>{
+  const first=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+  const followUp=Promise.withResolvers<void>();
+  let scans=0;
+  const worker=new OcppCommandWorker({
+    drainLocalPending:async()=>{
+      if(++scans===1){first.resolve();await release.promise;}
+      else followUp.resolve();
+    },
+  } as never,{} as never,{} as never,{} as never,{
+    assertReady:async()=>{},
+  } as never,{} as never,{} as never,{} as never);
+  const previousEnabled=process.env.OCPP_COMMAND_WORKER_ENABLED;
+  const previousKey=process.env.OCPP_COMMAND_KEY_BASE64;
+  process.env.OCPP_COMMAND_WORKER_ENABLED='true';
+  process.env.OCPP_COMMAND_KEY_BASE64=Buffer.alloc(32).toString('base64');
+  const deadline=setTimeout(()=>followUp.reject(new Error('Wake did not run')),500);
+  try {
+    await worker.onModuleInit();
+    worker.notifyCommitted();
+    await Promise.race([first.promise,followUp.promise]);
+    worker.notifyCommitted();
+    worker.notifyCommitted();
+    assert.equal(scans,1);
+    release.resolve();
+    await followUp.promise;
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(scans,2);
+  } finally {
+    clearTimeout(deadline);
+    release.resolve();
+    await worker.onModuleDestroy();
+    if(previousEnabled===undefined)delete process.env.OCPP_COMMAND_WORKER_ENABLED;
+    else process.env.OCPP_COMMAND_WORKER_ENABLED=previousEnabled;
+    if(previousKey===undefined)delete process.env.OCPP_COMMAND_KEY_BASE64;
+    else process.env.OCPP_COMMAND_KEY_BASE64=previousKey;
+  }
 });

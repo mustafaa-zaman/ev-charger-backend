@@ -7,6 +7,9 @@ import { OcppCommandRouter, OcppCommandNotSentError, OcppCommandUnavailableError
   '../src/modules/ocpp/ocpp-command-router.js';
 import { OcppGatewayService } from '../src/modules/ocpp/ocpp-gateway.service.js';
 import { OcppCommandOutbox } from '../src/modules/ocpp/ocpp-command-outbox.service.js';
+import { DatabaseAdmission, DatabaseCapacityError, withDatabaseWorkload } from
+  '../src/database/database-admission.js';
+import { HealthController } from '../src/modules/health/health.controller.js';
 import { diagnosticAction, diagnosticCode, diagnosticId, diagnosticPort,
   diagnosticUntrustedIdentity } from
   '../src/modules/ocpp/ocpp-diagnostics.js';
@@ -19,13 +22,29 @@ function fakeSocket(): WebSocket {
   } as unknown as WebSocket;
 }
 
+test('readiness distinguishes admission and checkout pressure from database failure',async()=>{
+  let failure:Error|undefined;
+  const health=new HealthController({async checkDatabase(){
+    if(failure)throw failure;
+    return {connected:true,postgis:true};
+  }} as never);
+  assert.deepEqual(await health.ready(),{status:'ready'});
+  for(const source of ['admission','checkout'] as const){
+    failure=new DatabaseCapacityError(source);
+    await assert.rejects(health.ready(),{message:'Database capacity is temporarily unavailable',status:503});
+  }
+  failure=new Error('driver details must not be returned');
+  await assert.rejects(health.ready(),{message:'Database or PostGIS is unavailable',status:503});
+});
+
 for(const version of ['1.6J','2.0.1'] as const){
   test(`${version} valid traffic extends socket liveness without Heartbeat`,async t=>{
     t.mock.timers.enable({apis:['setInterval','Date']});
     let activityWrites=0;
     const devices={connectionAuthorized:async()=>true,recordBoot:async()=>{},
       recordStatus:async()=>{},recordProtocolActivity:async()=>{activityWrites++;return true;}};
-    const leases={acquire:async()=>1n,localEpoch:()=>1n,renew:async()=>true,release:async()=>true};
+    const leases={acquire:async()=>1n,localEpoch:()=>1n,
+      renewAuthorized:async()=>({authorized:true,owned:true}),release:async()=>true};
     const gateway=new OcppGatewayService(devices as never,undefined as never,
       undefined as never,leases as never,undefined as never,{bind(){},unbind(){}} as never);
     const internal=gateway as unknown as {
@@ -95,6 +114,7 @@ test('worker scans keep using free charger slots while one response is pending',
   outbox.dispatch=async id=>{
     started.push(id);
     await new Promise<void>(resolve=>inFlight.set(id,resolve));
+    return true;
   };
   try {
     assert.equal(await outbox.drainLocalPending(16,false),4);
@@ -108,6 +128,89 @@ test('worker scans keep using free charger slots while one response is pending',
   } finally {
     for(const release of inFlight.values())release();
   }
+});
+
+test('Stop can dispatch in its reserved slot while all general CALL slots await ACK',async()=>{
+  const devices=Array.from({length:6},(_,i)=>`charger-${i}`);
+  const rows=devices.map((device,i)=>({id:device,charging_device_id:device,
+    protocol_version:i%2?'2.0.1':'1.6J',command_type:i===5?'REMOTE_STOP':'REMOTE_START'}));
+  const prisma={withPlatformTransaction:async(work:(tx:unknown)=>unknown)=>
+    work({$queryRaw:async()=>rows})};
+  const gateway={readyLocalDeviceIds:()=>devices,isLocalChargerReady:()=>true};
+  const outbox=new OcppCommandOutbox(prisma as never,gateway as never);
+  const inflight=new Map<string,PromiseWithResolvers<boolean>>();
+  outbox.dispatch=async id=>{
+    const completion=Promise.withResolvers<boolean>();
+    inflight.set(id,completion);
+    return completion.promise;
+  };
+  let wakes=0;
+  try {
+    assert.equal(await outbox.drainLocalPending(16,false,()=>wakes++),5);
+    assert.deepEqual([...inflight.keys()],[...devices.slice(0,4),devices[5]]);
+    assert.equal(await outbox.drainLocalPending(16,false,()=>wakes++),0);
+    inflight.get(devices[0]!)!.resolve(true);
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(wakes,1);
+    inflight.get(devices[1]!)!.resolve(false);
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(wakes,1,'An empty claim must not create an immediate rescan loop');
+  }finally{for(const pending of inflight.values())pending.resolve(false);}
+});
+
+test('response persistence frees a CALL slot within a bounded per-device budget',async()=>{
+  const devices=Array.from({length:12},(_,index)=>`charger-${index}`);
+  let eligible=devices.slice(0,11).map(device=>({id:device,charging_device_id:device,
+    protocol_version:'1.6J',command_type:'REMOTE_START'}));
+  const gateway={readyLocalDeviceIds:()=>devices,isLocalChargerReady:()=>true};
+  const prisma={withPlatformTransaction:async(work:(tx:unknown)=>unknown)=>
+    work({$queryRaw:async()=>eligible})};
+  const outbox=new OcppCommandOutbox(prisma as never,gateway as never);
+  const pending=new Map<string,{respond:()=>void;finish:(value:boolean)=>void}>();
+  outbox.dispatch=async (device,respond)=>{
+    assert(!pending.has(device),'Device was dispatched again before ACK persistence');
+    const completion=Promise.withResolvers<boolean>();
+    pending.set(device,{respond:respond!,finish:completion.resolve});
+    return completion.promise;
+  };
+  let wakes=0;
+  const drain=()=>outbox.drainLocalPending(16,false,()=>wakes++);
+  try {
+    assert.equal(await drain(),4);
+    for(const slot of [...pending.values()])slot.respond();
+    assert.equal(wakes,4);
+    assert.equal(await drain(),4);
+    for(const slot of [...pending.values()].slice(4))slot.respond();
+    assert.equal(await drain(),1);
+    pending.get(devices[8]!)!.respond();
+    assert.equal(await drain(),0,'Ordinary ACK persistence filled its total budget');
+    eligible=[...eligible,{id:devices[11]!,charging_device_id:devices[11]!,
+      protocol_version:'2.0.1',command_type:'REMOTE_STOP'}];
+    assert.equal(await drain(),1);
+    assert.equal(pending.size,10);
+    assert(pending.has(devices[11]!));
+  }finally{for(const slot of pending.values())slot.finish(false);}
+});
+
+test('ordinary work can use seven of ten permits while protocol, Stop and lease each retain one',async()=>{
+  const admission=new DatabaseAdmission(10,1,40);
+  const release=Promise.withResolvers<void>();
+  const filled=Promise.withResolvers<void>();
+  let running=0;
+  const hold=async()=>{if(++running===10)filled.resolve();await release.promise;};
+  const busy=Array.from({length:7},()=>admission.run(hold));
+  for(const lane of ['protocol','stop','lease'] as const)
+    busy.push(withDatabaseWorkload(lane,()=>admission.run(hold)));
+  let expiredWorkRan=false;
+  const expired=assert.rejects(admission.run(async()=>{expiredWorkRan=true;}),DatabaseCapacityError);
+  try {
+    await assert.rejects(admission.run(async()=>{}),DatabaseCapacityError);
+    await filled.promise;
+    assert.equal(running,10);
+    await expired;
+    assert.equal(expiredWorkRan,false);
+  }finally{release.resolve();await Promise.all(busy);}
+  assert.equal(await admission.run(async()=>true),true);
 });
 
 test('per-charger command flood is capped at 32 pending calls and cleans up on shutdown', async () => {
@@ -224,6 +327,18 @@ test('socket replacement during final admission cannot dispatch an old queued fr
   router.shutdown();
 });
 
+function bindReadyFixture(gateway:OcppGatewayService,socket:WebSocket,
+  credentialId='credential'){
+  const internal=gateway as unknown as {connections:Map<string,WebSocket>;
+    connectionEpochs:Map<string,bigint>;connectionCredentials:Map<string,string>;
+    commands:OcppCommandRouter};
+  internal.connections.set('charger',socket);
+  internal.connectionEpochs.set('charger',1n);
+  internal.connectionCredentials.set('charger',credentialId);
+  internal.commands.connected('charger','1.6J',socket);
+  internal.commands.bootAccepted('charger',socket);
+}
+
 test('expired credentials reject new commands as proven unsent before router dispatch',async()=>{
   const devices={connectionAuthorized:async(_deviceId:string,_credentialId:string,
     allowRecovery=false)=>allowRecovery};
@@ -234,7 +349,7 @@ test('expired credentials reject new commands as proven unsent before router dis
     connectionCredentials:Map<string,string>;
     commands:{sendCommand:()=>Promise<Record<string,unknown>>};
   };
-  internals.connectionCredentials.set('charger','expired-credential');
+  bindReadyFixture(gateway,fakeSocket(),'expired-credential');
   let dispatches=0;
   internals.commands.sendCommand=async()=>{dispatches++;return {status:'Accepted'};};
   await assert.rejects(gateway.sendCommand('charger','1.6J',
@@ -272,9 +387,7 @@ test('queued physical work dispatches after occupancy clears only while admissio
   const socket={readyState:WebSocket.OPEN,
     send:(raw:string,done:(error?:Error)=>void)=>{sent.push(raw);done();},
     close:()=>{}} as unknown as WebSocket;
-  internal.connectionCredentials.set('charger','credential');
-  internal.commands.connected('charger','1.6J',socket);
-  internal.commands.bootAccepted('charger',socket);
+  bindReadyFixture(gateway,socket);
   try{
     const first=gateway.sendCommand('charger','1.6J','Reset',{type:'Soft'},5_000);
     await new Promise(resolve=>setImmediate(resolve));
@@ -299,7 +412,7 @@ test('queued physical work dispatches after occupancy clears only while admissio
 test('queued physical work is proven unsent if organization suspends before socket dispatch',async()=>{
   let active=true;
   const devices={connectionAuthorized:async()=>active,
-    commandTargetHardwareReady:async()=>true};
+    commandTargetHardwareReady:async()=>active}; // fenced starts verify authorization in this query
   const leases={localEpoch:()=>1n,valid:async()=>true};
   const gateway=new OcppGatewayService(devices as never,undefined as never,
     undefined as never,leases as never,undefined as never,undefined as never);
@@ -310,9 +423,7 @@ test('queued physical work is proven unsent if organization suspends before sock
   const socket={readyState:WebSocket.OPEN,
     send:(raw:string,done:(error?:Error)=>void)=>{sent.push(raw);done();},
     close:()=>{}} as unknown as WebSocket;
-  internal.connectionCredentials.set('charger','credential');
-  internal.commands.connected('charger','1.6J',socket);
-  internal.commands.bootAccepted('charger',socket);
+  bindReadyFixture(gateway,socket);
   try {
     const first=gateway.sendCommand('charger','1.6J','Reset',{type:'Soft'},5_000);
     await new Promise(resolve=>setImmediate(resolve));
@@ -346,9 +457,7 @@ for(const changed of ['credential','controller fault','lease'] as const){
     const socket={readyState:WebSocket.OPEN,
       send:(raw:string,done:(error?:Error)=>void)=>{sent.push(raw);done();},
       close:()=>{}} as unknown as WebSocket;
-    internal.connectionCredentials.set('charger','credential');
-    internal.commands.connected('charger','1.6J',socket);
-    internal.commands.bootAccepted('charger',socket);
+    bindReadyFixture(gateway,socket);
     try {
       const first=gateway.sendCommand('charger','1.6J','Reset',{type:'Soft'},5_000);
       await new Promise(resolve=>setImmediate(resolve));

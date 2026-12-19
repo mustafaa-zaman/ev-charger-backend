@@ -3,7 +3,7 @@ import { PrismaService } from '../../database/prisma.service.js';
 import { Prisma } from '../../generated/prisma/client.js';
 import { boundarySampleWithinEvent, boundarySamplesChronological,
   MAX_METER_CLOCK_SKEW_MS } from '../ocpp/transaction-evidence.js';
-import { persistedBoundaryMeasuredAt } from './persisted-boundary.js';
+import { meterRegisterLocations, persistedBoundaryMeasuredAt } from './persisted-boundary.js';
 
 /**
  * Produces a durable operator reconciliation signal for stalled sessions.
@@ -33,19 +33,37 @@ export class ChargingReconciliationService {
     }});
   }
 
-  private async resolveExpiredStopAlerts(tx:Prisma.TransactionClient,
+  private async resolveCompletedStopCommandAlerts(tx:Prisma.TransactionClient,
     commandIds:string[]):Promise<void>{
     if (commandIds.length===0) return;
     await tx.$executeRaw`
       INSERT INTO outbox_events (id,aggregate_type,aggregate_id,event_type,payload,occurred_at)
       SELECT gen_random_uuid(),a.aggregate_type,c.id,'CHARGING_RECONCILIATION_RESOLVED',
         jsonb_build_object('sessionId',c.charging_session_id,'commandId',c.id,
-          'alertId',a.id,'reason','EXPIRED_BEFORE_SEND'),now()
+          'alertId',a.id,'reason',CASE WHEN c.error_code='EXPIRED_BEFORE_SEND'
+            AND c.sent_at IS NULL THEN 'EXPIRED_BEFORE_SEND' ELSE 'TRANSACTION_ENDED' END),now()
       FROM outbox_events a JOIN charger_commands c ON c.id=a.aggregate_id
       WHERE c.id IN (${Prisma.join(commandIds.map(id=>Prisma.sql`${id}::uuid`))})
         AND a.aggregate_type='CHARGER_COMMAND'
         AND a.event_type='OCPP_COMMAND_RECONCILIATION_REQUIRED'
-        AND a.payload->>'reason'='EXPIRED_BEFORE_SEND'
+        AND NOT EXISTS (SELECT 1 FROM outbox_events r
+          WHERE r.aggregate_type=a.aggregate_type AND r.aggregate_id=a.aggregate_id
+            AND r.event_type='CHARGING_RECONCILIATION_RESOLVED'
+            AND r.payload->>'alertId'=a.id::text)`;
+  }
+
+  private async resolveStartCommandAlerts(tx:Prisma.TransactionClient,
+    commandIds:string[],reason:'REMOTE_START_NEVER_SENT'):Promise<void>{
+    if(!commandIds.length)return;
+    await tx.$executeRaw`
+      INSERT INTO outbox_events(id,aggregate_type,aggregate_id,event_type,payload,occurred_at)
+      SELECT gen_random_uuid(),a.aggregate_type,a.aggregate_id,'CHARGING_RECONCILIATION_RESOLVED',
+        jsonb_build_object('alertId',a.id,'commandId',c.id,
+          'sessionId',c.charging_session_id,'reason',${reason}::text),clock_timestamp()
+      FROM charger_commands c JOIN outbox_events a ON
+        a.aggregate_type='CHARGER_COMMAND' AND a.aggregate_id=c.id
+        AND a.event_type='OCPP_COMMAND_RECONCILIATION_REQUIRED'
+      WHERE c.id IN (${Prisma.join(commandIds.map(id=>Prisma.sql`${id}::uuid`))})
         AND NOT EXISTS (SELECT 1 FROM outbox_events r
           WHERE r.aggregate_type=a.aggregate_type AND r.aggregate_id=a.aggregate_id
             AND r.event_type='CHARGING_RECONCILIATION_RESOLVED'
@@ -63,8 +81,6 @@ export class ChargingReconciliationService {
         JOIN charging_sessions s ON s.id=c.charging_session_id
           AND s.organization_id=c.organization_id AND s.charging_device_id=c.charging_device_id
         WHERE c.command_type='REMOTE_STOP' AND c.status='UNKNOWN'
-          AND c.error_code='EXPIRED_BEFORE_SEND' AND c.sent_at IS NULL
-          AND c.acknowledged_at IS NULL AND c.completed_at IS NULL
           AND s.status='COMPLETED' AND s.stopped_at IS NOT NULL
           AND c.command_payload->>'protocolTransactionId'=s.protocol_transaction_id
           AND EXISTS (SELECT 1 FROM charging_session_events e
@@ -74,13 +90,12 @@ export class ChargingReconciliationService {
           AND EXISTS (SELECT 1 FROM outbox_events a
             WHERE a.aggregate_type='CHARGER_COMMAND' AND a.aggregate_id=c.id
               AND a.event_type='OCPP_COMMAND_RECONCILIATION_REQUIRED'
-              AND a.payload->>'reason'='EXPIRED_BEFORE_SEND'
               AND NOT EXISTS (SELECT 1 FROM outbox_events r
                 WHERE r.aggregate_type=a.aggregate_type AND r.aggregate_id=a.aggregate_id
                   AND r.event_type='CHARGING_RECONCILIATION_RESOLVED'
                   AND r.payload->>'alertId'=a.id::text))
         ORDER BY c.updated_at,c.id LIMIT ${limit} FOR UPDATE OF s SKIP LOCKED`;
-      await this.resolveExpiredStopAlerts(tx,commands.map(command=>command.id));
+      await this.resolveCompletedStopCommandAlerts(tx,commands.map(command=>command.id));
     });
   }
 
@@ -93,7 +108,7 @@ export class ChargingReconciliationService {
     if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
       throw new RangeError('Recovery batch size must be 1-100');
     }
-    const neverSent = { OR: [
+    const neverSent = { sent_at:null,acknowledged_at:null,completed_at:null,OR: [
       { status:'UNKNOWN',error_code:'EXPIRED_BEFORE_SEND' },
       { status:'REJECTED',error_code:{in:[
         'COMMAND_PRECONDITION_CHANGED','AUTHORIZATION_NO_LONGER_VALID',
@@ -117,13 +132,15 @@ export class ChargingReconciliationService {
           select:{id:true,organization_id:true,status:true,updated_at:true,
             protocol_transaction_id:true,charging_token_id:true,authorization_id:true,
             reservation_id:true,
-            charger_commands:{select:{status:true,error_code:true,command_type:true}},
+            charger_commands:{select:{id:true,status:true,error_code:true,command_type:true,
+              sent_at:true,acknowledged_at:true,completed_at:true}},
           }});
         if (!session || session.status !== 'START_REQUESTED' ||
             session.protocol_transaction_id !== null ||
             session.updated_at.getTime() >= Date.now()-120_000) return false;
         const commands=session.charger_commands.filter(c=>c.command_type==='REMOTE_START');
         if (commands.length===0 || commands.some(c=>
+          c.sent_at!==null || c.acknowledged_at!==null || c.completed_at!==null ||
           !((c.status==='UNKNOWN' && c.error_code==='EXPIRED_BEFORE_SEND') ||
             (c.status==='REJECTED' && [
               'COMMAND_PRECONDITION_CHANGED','AUTHORIZATION_NO_LONGER_VALID',
@@ -159,7 +176,10 @@ export class ChargingReconciliationService {
           event_type:'CHARGING_UNSENT_START_RECOVERED',
           payload:{sessionId:id,reason:'REMOTE_START_NEVER_SENT'},occurred_at:now,
         }});
-        await this.resolveSessionAlert(tx,id,'REMOTE_START_NEVER_SENT');
+        await this.resolveSessionAlert(tx,id,'REMOTE_START_NEVER_SENT',
+          'COMMAND_OUTCOME_UNCONFIRMED');
+        await this.resolveStartCommandAlerts(tx,commands.map(command=>command.id),
+          'REMOTE_START_NEVER_SENT');
         return true;
       });
       if (changed) recovered++;
@@ -295,8 +315,8 @@ export class ChargingReconciliationService {
           occurred_at:now,
         }});
         await this.resolveSessionAlert(tx,id,command.error_code,
-          provenUnsent?'COMMAND_OUTCOME_UNCONFIRMED':undefined);
-        if (expiredBeforeSend) await this.resolveExpiredStopAlerts(tx,[command.id]);
+          'COMMAND_OUTCOME_UNCONFIRMED');
+        if (expiredBeforeSend) await this.resolveCompletedStopCommandAlerts(tx,[command.id]);
         return true;
       });
       if (didChange) changed++;
@@ -332,7 +352,13 @@ export class ChargingReconciliationService {
             SELECT 1 FROM meter_values m WHERE m.charging_session_id=s.id
               AND m.context='Transaction.End' AND m.raw_event_id IS NOT NULL
               AND m.measurand='Energy.Active.Import.Register' AND m.unit='Wh'
-              AND m.source_protocol IN ('2.0.1','OCPP_2_0_1')))
+              AND (m.source_protocol IN ('2.0.1','OCPP_2_0_1') OR
+                (m.source_protocol='1.6J' AND m.measured_at=s.stopped_at
+                  AND EXISTS (SELECT 1 FROM charger_events ce WHERE ce.id=m.raw_event_id
+                    AND ce.action='MeterValues' AND ce.processing_status='PROCESSED')
+                  AND EXISTS (SELECT 1 FROM charging_session_events e
+                    WHERE e.charging_session_id=s.id AND e.event_type='TRANSACTION_ENDED'
+                      AND e.source='OCPP_1_6J' AND e.event_data ? 'disputedMeter16')))))
           AND NOT EXISTS (SELECT 1 FROM outbox_events deferred
             WHERE deferred.aggregate_type='CHARGING_SESSION'
               AND deferred.aggregate_id=s.id
@@ -357,6 +383,10 @@ export class ChargingReconciliationService {
         const missingStart=session.start_meter_wh===null;
         const missingEnd=session.end_meter_wh===null;
         if(!missingStart && !missingEnd)return false;
+        const disputedStop16=!missingStart&&missingEnd&&await tx.chargingSessionEvent.findFirst({where:{
+          charging_session_id:session.id,source:'OCPP_1_6J',event_type:'TRANSACTION_ENDED',
+          event_data:{path:['disputedMeter16'],string_contains:'METER'},
+        },select:{id:true}});
         const meters=await tx.meterValue.findMany({where:{
           charging_session_id:session.id,
           charging_device_id:session.charging_device_id,
@@ -365,27 +395,56 @@ export class ChargingReconciliationService {
           source_protocol:true,raw_event_id:true},orderBy:[
           {measured_at:'asc'},{id:'asc'},
         ]});
+        const {origins,locations:locationByMeter}=await meterRegisterLocations(tx,session,meters);
         const candidatesFor=(context:'Transaction.Begin'|'Transaction.End')=>{
           const boundaryAt=context==='Transaction.Begin'?session.started_at!:session.stopped_at!;
           const eligible=meters.filter(m=>m.context===context &&
             m.raw_event_id!==null &&
+            locationByMeter.get(m.id)!==null &&
             (m.source_protocol==='2.0.1'||m.source_protocol==='OCPP_2_0_1') &&
             boundarySampleWithinEvent(m.measured_at,boundaryAt) &&
             m.value.gte(0));
           const distinct=[...new Set(eligible.map(m=>
-            `${m.measured_at.getTime()}:${m.value.toString()}`))];
+            `${m.measured_at.getTime()}:${m.value.toString()}:${locationByMeter.get(m.id)}`))];
           return distinct.length===1?eligible[0]!:null;
         };
         const opening=missingStart?candidatesFor('Transaction.Begin'):null;
-        const closing=missingEnd?candidatesFor('Transaction.End'):null;
+        let closing=missingEnd?candidatesFor('Transaction.End'):null;
+        if(disputedStop16){
+          const explicit=meters.filter(m=>m.source_protocol==='1.6J'&&m.context==='Transaction.End'&&
+            +m.measured_at===+session.stopped_at!&&m.raw_event_id!==null&&m.value.gte(0));
+          const verified=explicit.filter(m=>origins.some(origin=>
+            origin.id===m.raw_event_id&&origin.action==='MeterValues'));
+          closing=new Set(verified.map(m=>m.value.toString())).size===1?verified[0]!:null;
+        }
         const start=missingStart?opening?.value??null:session.start_meter_wh;
         const end=missingEnd?closing?.value??null:session.end_meter_wh;
         if(start===null || end===null || end.lt(start))return false;
+        const boundaries=await tx.chargingSessionEvent.findMany({where:{
+          charging_session_id:session.id,event_type:{in:['TRANSACTION_STARTED','TRANSACTION_ENDED']},
+        },select:{event_type:true,source:true,event_data:true},orderBy:{occurred_at:'asc'}});
+        const persistedLocation=(type:'TRANSACTION_STARTED'|'TRANSACTION_ENDED')=>{
+          const row=boundaries.find(item=>item.event_type===type);
+          const data=row?.event_data as {meterLocation?:unknown;meterLocationMismatch?:unknown}|undefined;
+          if(data?.meterLocationMismatch===true)return undefined;
+          return typeof data?.meterLocation==='string'?data.meterLocation:undefined;
+        };
+        const openingLocation=missingStart?opening&&locationByMeter.get(opening.id):
+          persistedLocation('TRANSACTION_STARTED');
+        const closingLocation=missingEnd?closing&&locationByMeter.get(closing.id):
+          persistedLocation('TRANSACTION_ENDED');
+        // Only a proven difference blocks billing; older records carry no location.
+        if(openingLocation&&closingLocation&&openingLocation!==closingLocation)return false;
+        const registerLocation=openingLocation??closingLocation;
+        if(meters.some(m=>locationByMeter.get(m.id)===null))return false;
+        const comparableMeters=meters.filter(m=>!registerLocation||
+          (locationByMeter.get(m.id)??registerLocation)===registerLocation);
         const openingAt=missingStart?opening?.measured_at??null:
           await persistedBoundaryMeasuredAt(tx,{
             sessionId:session.id,organizationId:session.organization_id,
             transactionId:session.protocol_transaction_id,type:'TRANSACTION_STARTED',
             meterWh:start,physicalAt:session.started_at,
+            ...(disputedStop16?{source:'OCPP_1_6J' as const}:{}),
           });
         const closingAt=missingEnd?closing?.measured_at??null:
           await persistedBoundaryMeasuredAt(tx,{
@@ -395,7 +454,8 @@ export class ChargingReconciliationService {
           });
         if(!openingAt || !closingAt ||
           !boundarySamplesChronological(openingAt,closingAt))return false;
-        if(meters.some(m=>m.value.lt(start) || m.value.gt(end) ||
+        if(comparableMeters.some(m=>m.value.lt(start) || m.value.gt(end) ||
+          (disputedStop16 && m.measured_at>=closingAt && !m.value.eq(end)) ||
           m.measured_at.getTime()<session.started_at!.getTime()-MAX_METER_CLOCK_SKEW_MS ||
           m.measured_at.getTime()>session.stopped_at!.getTime()+MAX_METER_CLOCK_SKEW_MS))return false;
         // A prior invoice or issued settlement is never silently repriced.
@@ -421,6 +481,7 @@ export class ChargingReconciliationService {
           new_status:'COMPLETED',source:'SYSTEM',occurred_at:now,
           event_data:{eventKey:`meter-recovered:${session.id}`,
             startWh:start.toString(),endWh:end.toString(),
+            meterLocation:registerLocation,
             protocolTransactionId:session.protocol_transaction_id},
         }});
         await tx.outboxEvent.create({data:{
@@ -428,6 +489,16 @@ export class ChargingReconciliationService {
           event_type:'CHARGING_INVOICE_ACCRUAL_REQUESTED',occurred_at:now,
           payload:{sessionId:session.id,reason:'RECOVERED_VERIFIED_METERS'},
         }});
+        await tx.$executeRaw`
+          INSERT INTO outbox_events (id,aggregate_type,aggregate_id,event_type,payload,occurred_at)
+          SELECT gen_random_uuid(),a.aggregate_type,a.aggregate_id,'CHARGING_RECONCILIATION_RESOLVED',
+            jsonb_build_object('sessionId',a.aggregate_id,'alertId',a.id,'reason','RECOVERED_VERIFIED_METERS'),now()
+          FROM outbox_events a
+          WHERE a.aggregate_type='CHARGING_SESSION' AND a.aggregate_id=${session.id}::uuid
+            AND a.event_type='CHARGING_METER_RECONCILIATION_REQUIRED'
+            AND NOT EXISTS (SELECT 1 FROM outbox_events r
+              WHERE r.aggregate_type=a.aggregate_type AND r.aggregate_id=a.aggregate_id
+                AND r.event_type='CHARGING_RECONCILIATION_RESOLVED' AND r.payload->>'alertId'=a.id::text)`;
         return true;
       });
       if(changed)recovered++;

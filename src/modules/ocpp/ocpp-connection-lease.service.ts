@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../../database/prisma.service.js';
+import type { Prisma } from '../../generated/prisma/client.js';
 
 const LEASE_SECONDS = 30;
 
@@ -81,9 +82,17 @@ export class OcppConnectionLeaseService {
   }
 
   async renew(deviceId: string, epoch: bigint): Promise<boolean> {
-    if (this.held.get(deviceId) !== epoch) return false;
-    const rows = await this.prisma.withPlatformTransaction((tx) =>
-      tx.$queryRaw<Array<{ epoch: bigint }>>`
+    return (await this.renewAuthorized(deviceId,epoch)).owned;
+  }
+
+  /** Verify the current credential and refresh the current epoch in one
+   * checkout. No credential result is retained across checks. */
+  async renewAuthorized(deviceId:string,epoch:bigint,
+    verify?: (tx:Prisma.TransactionClient)=>Promise<boolean>):Promise<{authorized:boolean;owned:boolean}>{
+    if (this.held.get(deviceId) !== epoch) return {authorized:true,owned:false};
+    const result=await this.prisma.withPlatformTransaction(async tx=>{
+      if(verify && !await verify(tx))return {authorized:false,owned:false};
+      const rows=await tx.$queryRaw<Array<{ epoch: bigint }>>`
         WITH owned AS MATERIALIZED (
           SELECT charging_device_id, expires_at FROM ocpp_connection_leases
           WHERE charging_device_id = ${deviceId}::uuid
@@ -98,9 +107,11 @@ export class OcppConnectionLeaseService {
            AND l.owner_id = ${this.ownerId}::uuid AND l.epoch = ${epoch}
            AND owned.expires_at > clock_timestamp()
         RETURNING l.epoch
-      `);
-    if (rows.length === 0 && this.held.get(deviceId) === epoch) this.held.delete(deviceId);
-    return rows.length === 1 && this.held.get(deviceId) === epoch;
+      `;
+      return {authorized:true,owned:rows.length===1};
+    });
+    if(result.authorized && !result.owned && this.held.get(deviceId)===epoch)this.held.delete(deviceId);
+    return {...result,owned:result.owned&&this.held.get(deviceId)===epoch};
   }
 
   async release(deviceId: string, epoch: bigint): Promise<boolean> {

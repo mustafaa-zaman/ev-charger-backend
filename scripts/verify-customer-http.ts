@@ -1929,6 +1929,23 @@ try {
   await owner.query('UPDATE stations SET is_public=true WHERE id=$1',[near]);
   await app.listen(0, '127.0.0.1');
   const liveUrl = await app.getUrl();
+  // A failed first snapshot must still be an HTTP error, never an empty 200 stream.
+  const chargingService=app.get((await import('../dist/modules/charging/charging.service.js')).ChargingService,
+    {strict:false}) as unknown as {liveSnapshot:(userId:string,id:string)=>Promise<unknown>};
+  const { DatabaseCapacityError }=await import('../dist/database/database-admission.js');
+  const originalSnapshot=chargingService.liveSnapshot;
+  for(const [failure,status,code] of [[new DatabaseCapacityError(),503,'SERVICE_UNAVAILABLE'],
+    [new Error('fixture'),500,'INTERNAL_ERROR']] as const){
+    chargingService.liveSnapshot=async()=>{throw failure;};
+    const refused=await fetch(`${liveUrl}/api/v1/charging/sessions/${liveSession}/live`,
+      {headers:{authorization:`Bearer ${t1}`}});
+    const body=await refused.text();
+    assert.equal(refused.status,status,body);
+    assert.match(refused.headers.get('content-type')??'',/application\/json/);
+    assert.equal(JSON.parse(body).error.code,code);
+  }
+  let snapshots=0;
+  chargingService.liveSnapshot=function(userId,id){snapshots++;return originalSnapshot.call(this,userId,id);};
   const liveAbort = new AbortController();
   const liveResponse = await fetch(`${liveUrl}/api/v1/charging/sessions/${liveSession}/live`, {
     headers: { authorization: `Bearer ${t1}` }, signal: liveAbort.signal,
@@ -1956,6 +1973,7 @@ try {
   }
   try {
     const initial = await nextLiveEvent();
+    assert.equal(snapshots,1);
     assert.equal(initial.session.id,liveSession);
     assert.equal(initial.latestMeter?.value,'100');
     const metrics=(initial as unknown as {metrics:{consumedEnergyKwh:string;
