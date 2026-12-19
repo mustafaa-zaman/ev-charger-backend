@@ -81,7 +81,7 @@ export function preciseBoundary16(samples:PhysicalMeterSample[],eventType:'Start
   if(precise.meterWh.floor().eq(wholeWh))return precise;
   // meterStop is the required Wh register at the end of the transaction. A closing
   // sample below it is kept as evidence, and the integer register is billed.
-  if(eventType==='Ended'&&precise.meterWh.lt(wholeWh))return undefined;
+  if(eventType==='Ended'?precise.meterWh.lt(wholeWh):precise.meterWh.gt(wholeWh))return undefined;
   throw new InvalidMeterEvidenceError('Embedded boundary conflicts with OCPP 1.6 whole Wh');
 }
 

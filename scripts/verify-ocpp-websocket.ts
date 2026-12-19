@@ -1825,6 +1825,9 @@ try {
     ['stop-rounded-down',1450,undefined,['1450.7','Wh'],[200,1450.7]],
     ['stop-coarse-kwh',1452,undefined,['1.45','kWh'],[200,1452]],
     ['stop-lower-end',1451,undefined,['900','Wh'],[200,1451]],
+    ['opening-coarse-kwh',1451,['0.21','kWh'],['1451','Wh'],[200,1451]],
+    ['opening-above-fractional-end',1451,['201','Wh'],['1451.7','Wh'],[200,1451.7]],
+    ['opening-above-closing',1451,['1000','Wh'],['900','Wh'],undefined],
     ['conflicting-higher-end',1451,undefined,['1460','Wh'],undefined],
     ['conflicting-begin',1451,['150','Wh'],['1451','Wh'],undefined],
   ];
@@ -1859,7 +1862,7 @@ try {
       energy_kwh::float AS energy,(SELECT count(*)::int FROM charging_session_events e
         WHERE e.charging_session_id=s.id AND e.event_type='TRANSACTION_ENDED') AS ended,
       (SELECT count(*)::int FROM outbox_events o WHERE o.aggregate_id=s.id
-        AND o.payload->>'reason'='INVALID_EMBEDDED_METER') AS alerts
+        AND o.payload->>'reason' IN ('INVALID_EMBEDDED_METER','METER_REGISTER_DECREASED')) AS alerts
       FROM charging_sessions s WHERE id=$1`,[session])).rows[0];
     const kwh=billed?Math.round((billed[1]-billed[0])*1000)/1_000_000:null;
     assert.deepEqual(row,{status:'COMPLETED',opening:billed?.[0]??200,closing:billed?.[1]??null,
