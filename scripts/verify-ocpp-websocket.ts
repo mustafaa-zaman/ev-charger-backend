@@ -6,6 +6,7 @@ import { once } from 'node:events';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import pg from 'pg';
 import WebSocket from 'ws';
+import { runCertificationCases } from './ocpp-certification-cases.js';
 import { Test } from '@nestjs/testing';
 import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
 import { hashChargerPassword } from '../src/modules/ocpp/charger-password.js';
@@ -2401,6 +2402,7 @@ try {
   assert.equal((await owner.query(`SELECT count(*)::int AS n FROM invoices
     WHERE charging_session_id=$1`,[extra201Sessions[5]])).rows[0].n,0);
   console.log('PASS 2.0.1 multi-connector Updated correlation, duplicate replay and reconnect');
+  await runCertificationCases({app,owner,url,fixture,organization,station,adminId,opened,exchange});
   const closed = Promise.all([once(replacement,'close'),once(resumed201,'close')]);
   replacement.close(); resumed201.close();
   await closed;
