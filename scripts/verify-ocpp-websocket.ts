@@ -2297,7 +2297,7 @@ try {
   }]))[2],'PropertyConstraintViolation');
   assert.equal((await exchange(v201,[2,'bad-201','BootNotification',{
     chargePointVendor:'Fixture',chargePointModel:'Wrong Version',
-  }]))[2],'FormationViolation');
+  }]))[2],'FormatViolation');
 
   const outbound201 = once(v201,'message');
   const accepted201 = gateway.sendCommand(device201, '2.0.1', 'Reset', {type:'OnIdle'});

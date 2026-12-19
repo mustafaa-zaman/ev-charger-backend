@@ -736,7 +736,9 @@ export class OcppGatewayService implements OnModuleDestroy {
             ws.close(1012,'Charger lease lost');
             return;
           }
-          const code = error instanceof OcppPayloadError ? 'FormationViolation' :
+          // 2.0.1 Part 4 spells it FormatViolation; 1.6J keeps FormationViolation.
+          const code = error instanceof OcppPayloadError ?
+            (identity.version === '1.6J' ? 'FormationViolation' : 'FormatViolation') :
             error instanceof OcppUnsupportedActionError ? 'NotImplemented' :
               error instanceof InvalidStatusEvidenceError || error instanceof InvalidMeterEvidenceError ||
                 error instanceof UnmatchedTransactionEvidenceError ||
