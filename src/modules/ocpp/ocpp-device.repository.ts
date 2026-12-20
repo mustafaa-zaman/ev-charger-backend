@@ -1,19 +1,35 @@
+import { createHash } from 'node:crypto';
 import { Injectable } from '@nestjs/common';
 import { Prisma } from '../../generated/prisma/client.js';
 import { PrismaService } from '../../database/prisma.service.js';
 import type { ChargerIdentity } from './ocpp.types.js';
 import type { StatusEvidence } from './status-evidence.js';
 import { InvalidStatusEvidenceError } from './status-evidence.js';
-import { sanitizedOcppAudit } from './ocpp-audit.js';
+import { canonicalOcppFingerprint, sanitizedOcppAudit } from './ocpp-audit.js';
 import { MAX_ACTIVE_CHARGER_CREDENTIALS } from './charger-password.js';
 import { fenceOcppEvidence, lockDeviceLifecycle } from './device-lifecycle-lock.js';
 import { diagnosticId } from './ocpp-diagnostics.js';
 import { projectedEvseStatus } from './evse-status-projection.js';
 import { connectorHardwareEvidenceSafe, connectorStartEligible } from
   './connector-start-eligibility.js';
-import { connectionTimeoutMatches, type ConnectionTimeoutEvidence } from './pending-start-timeout.js';
+import { connectionTimeoutMatches } from './pending-start-timeout.js';
 
 const ACTIVE_EVIDENCE_GRACE_MS=24*60*60*1000;
+
+export interface RefusedStart16 { transactionId:number; idTagInfo:{status:'Invalid'} }
+
+type SampledFrame={transactionId?:number;transactionInfo?:{transactionId?:string};
+  meterValue?:Array<{timestamp:string;sampledValue?:unknown}>};
+
+/** Two readings of one transaction for the same instant that do not agree. */
+function conflictingSamples(stored:unknown,incoming:unknown):boolean{
+  const a=stored as SampledFrame|undefined,b=incoming as SampledFrame|undefined;
+  const transaction=(frame?:SampledFrame)=>frame?.transactionId??frame?.transactionInfo?.transactionId;
+  if(transaction(a)===undefined||transaction(a)!==transaction(b))return false;
+  return !!a!.meterValue?.some(old=>b!.meterValue?.some(next=>
+    Date.parse(old.timestamp)===Date.parse(next.timestamp)&&
+    canonicalOcppFingerprint(old.sampledValue)!==canonicalOcppFingerprint(next.sampledValue)));
+}
 
 @Injectable()
 export class OcppDeviceRepository {
@@ -68,25 +84,63 @@ export class OcppDeviceRepository {
     }));
   }
 
-  async recordConnectionTimeout(deviceId:string,epoch:bigint,
-    evidence:ConnectionTimeoutEvidence):Promise<void>{
-    await this.prisma.withPlatformTransaction(async tx=>{
+  async recordConnectionTimeout(deviceId:string,epoch:bigint,seconds:number):Promise<boolean>{
+    return this.prisma.withPlatformTransaction(async tx=>{
       await fenceOcppEvidence(tx,deviceId,epoch);
-      await tx.$executeRaw`
-        UPDATE charging_devices SET vendor_configuration=jsonb_set(
-          vendor_configuration,'{ocppConnectionTimeout}',
-          jsonb_build_object('seconds',${evidence.seconds}::integer,
-            'verifiedAt',${evidence.verifiedAt}::text),true)
-        WHERE id=${deviceId}::uuid AND last_connected_at<=${new Date(evidence.verifiedAt)}`;
+      return await tx.$executeRaw`
+        WITH receipt AS MATERIALIZED (SELECT clock_timestamp() AS verified_at)
+        UPDATE charging_devices d SET vendor_configuration=jsonb_set(
+          d.vendor_configuration,'{ocppConnectionTimeout}',
+          jsonb_build_object('seconds',${seconds}::integer, 'verifiedAt',
+            to_char(receipt.verified_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')),true)
+        FROM receipt WHERE d.id=${deviceId}::uuid AND d.last_connected_at<=receipt.verified_at`===1;
     });
   }
 
   /** Final new-work admission at the serialized socket boundary. A queued
    * SENDING command has no sent_at marker until every check below succeeds. */
   async commandTargetHardwareReady(deviceId:string,version:string,action:string,
-    commandId?:string,options?:{markDispatch?:boolean;wireTokenHash?:string}):Promise<boolean>{
+    commandId?:string,options?:{markDispatch?:boolean;wireTokenHash?:string;
+      fence?:{credentialId:string;epoch:bigint;sessionId:string}}):Promise<boolean>{
     if(!commandId)return false;
     return this.prisma.withPlatformTransaction(async tx=>{
+      const fence=options?.fence;
+      type Booking = {status:string|null;ends_at:Date|null;connector_id:string|null};
+      let lockedBooking: Booking|undefined;
+      if(fence){
+        await lockDeviceLifecycle(tx,deviceId);
+        await fenceOcppEvidence(tx,deviceId,fence.epoch);
+        // Reservation cancellation and settlement lock the booking before its
+        // token. Acquire the same order before sharing the token/auth rows.
+        const [authorized]=await tx.$queryRaw<Booking[]>`
+          WITH work AS MATERIALIZED (
+            SELECT id,charging_device_id,organization_id,station_id,reservation_id,
+              charging_token_id,authorization_id FROM charging_sessions
+            WHERE id=${fence.sessionId}::uuid AND charging_device_id=${deviceId}::uuid
+              AND status='START_REQUESTED' FOR UPDATE
+          ), booking AS MATERIALIZED (
+            SELECT r.id,r.status,r.ends_at,r.connector_id FROM reservations r
+            JOIN work ON work.reservation_id=r.id FOR SHARE OF r
+          )
+          SELECT b.status,b.ends_at,b.connector_id FROM charger_credentials c
+          JOIN charging_devices d ON d.id=c.charging_device_id
+          JOIN stations s ON s.id=d.station_id AND s.organization_id=d.organization_id
+          JOIN organizations o ON o.id=d.organization_id
+          JOIN work ON work.charging_device_id=d.id
+            AND work.organization_id=d.organization_id AND work.station_id=s.id
+          LEFT JOIN booking b ON b.id=work.reservation_id
+          JOIN charging_tokens token ON token.id=work.charging_token_id
+          JOIN charging_authorizations auth ON auth.id=work.authorization_id
+          WHERE c.id=${fence.credentialId}::uuid AND d.id=${deviceId}::uuid
+            AND (work.reservation_id IS NULL OR b.id IS NOT NULL)
+            AND c.credential_type='BASIC_AUTH' AND c.revoked_at IS NULL
+            AND (c.valid_from IS NULL OR c.valid_from<=clock_timestamp())
+            AND (c.valid_until IS NULL OR c.valid_until>clock_timestamp())
+            AND s.status='ACTIVE' AND o.status='ACTIVE'
+          FOR SHARE OF c,s,o,token,auth`;
+        if (!authorized)return false;
+        lockedBooking=authorized;
+      }
       const command=await tx.chargerCommand.findUnique({where:{id:commandId},select:{
           organization_id:true,charging_device_id:true,charging_session_id:true,
           command_type:true,command_payload:true,status:true,expires_at:true,
@@ -96,16 +150,18 @@ export class OcppDeviceRepository {
           organization_id:true,station_id:true,protocol_version:true,
           commissioned_at:true,security_profile:true,last_connected_at:true,
           last_heartbeat_at:true,vendor_configuration:true,
-          station:{select:{status:true,organization:{select:{status:true}}}},
+          // A fenced start already required and share-locked an active station and organization.
+          ...(fence?{}:{station:{select:{status:true,organization:{select:{status:true}}}}}),
         }});
       const now=new Date();
+      const station=(device as {station?:{status:string;organization?:{status:string}}}|null)?.station;
       if(!command||!device||command.charging_device_id!==deviceId||
+          (fence && command.charging_session_id!==fence.sessionId)||
           command.organization_id!==device.organization_id||
           command.status!=='SENDING'||!command.expires_at||command.expires_at<=now||
           device.protocol_version!==version||
           !device.commissioned_at||device.security_profile!==2||
-          device.station.status!=='ACTIVE'||
-          device.station.organization.status!=='ACTIVE'||
+          (!fence && (station?.status!=='ACTIVE'||station.organization?.status!=='ACTIVE'))||
           !device.last_heartbeat_at||
           now.getTime()-device.last_heartbeat_at.getTime()>180_000)return false;
       const finalize=async(eligible:boolean)=>{
@@ -113,6 +169,27 @@ export class OcppDeviceRepository {
         if(!options?.markDispatch)return true;
         // The update rechecks expiry after all reads, immediately before the
         // router attempts its socket write. No queued start has sent_at set.
+        if(fence){
+          return await tx.$executeRaw`
+            UPDATE charger_commands c SET sent_at=clock_timestamp(),updated_at=clock_timestamp()
+            WHERE c.id=${commandId}::uuid AND c.status='SENDING' AND c.sent_at IS NULL
+              AND c.acknowledged_at IS NULL AND c.completed_at IS NULL AND c.expires_at>clock_timestamp()
+              AND EXISTS (SELECT 1 FROM ocpp_connection_leases l
+                WHERE l.charging_device_id=${deviceId}::uuid AND l.epoch=${fence.epoch}
+                  AND l.expires_at>clock_timestamp())
+              AND EXISTS (SELECT 1 FROM charger_credentials k
+                WHERE k.id=${fence.credentialId}::uuid AND k.revoked_at IS NULL
+                  AND (k.valid_until IS NULL OR k.valid_until>clock_timestamp()))
+              AND EXISTS (SELECT 1 FROM charging_sessions s
+                JOIN charging_tokens t ON t.id=s.charging_token_id
+                JOIN charging_authorizations a ON a.id=s.authorization_id
+                WHERE s.id=c.charging_session_id AND s.status='START_REQUESTED'
+                  AND t.status='ACTIVE' AND (t.valid_until IS NULL OR t.valid_until>clock_timestamp())
+                  AND a.status='AUTHORIZED' AND a.expires_at>clock_timestamp()
+                  AND (s.reservation_id IS NULL OR EXISTS (SELECT 1 FROM reservations b
+                    WHERE b.id=s.reservation_id AND b.status='CONFIRMED'
+                      AND b.ends_at>clock_timestamp())))`===1;
+        }
         const marked=await tx.chargerCommand.updateMany({where:{id:commandId,
           status:'SENDING',sent_at:null,expires_at:{gt:new Date()}},
           data:{sent_at:new Date()}});
@@ -120,23 +197,25 @@ export class OcppDeviceRepository {
       };
       if(action==='RemoteStartTransaction'||action==='RequestStartTransaction'){
         if(command.command_type!=='REMOTE_START'||!command.charging_session_id)return false;
-        const session=await tx.chargingSession.findUnique({
-          where:{id:command.charging_session_id},select:{
-            user_id:true,organization_id:true,station_id:true,charging_device_id:true,
-            status:true,reservation_id:true,charging_token_id:true,
-            authorization_id:true,connector_id:true,
-          }});
+        const [session]=await tx.$queryRaw<Array<{
+          user_id:string;organization_id:string;station_id:string;charging_device_id:string;
+          status:string;reservation_id:string|null;charging_token_id:string|null;connector_id:string;
+          token_uid_hash:string|null;token_status:string|null;valid_from:Date|null;valid_until:Date|null;
+          auth_token_id:string|null;auth_status:string|null;authorized_at:Date|null;
+          auth_expires_at:Date|null}>>`
+          SELECT s.user_id,s.organization_id,s.station_id,s.charging_device_id,s.status,
+            s.reservation_id,s.charging_token_id,s.connector_id,
+            t.token_uid_hash,t.status AS token_status,t.valid_from,t.valid_until,
+            a.charging_token_id AS auth_token_id,a.status AS auth_status,a.authorized_at,
+            a.expires_at AS auth_expires_at
+          FROM charging_sessions s
+          LEFT JOIN charging_tokens t ON t.id=s.charging_token_id
+          LEFT JOIN charging_authorizations a ON a.id=s.authorization_id
+          WHERE s.id=${command.charging_session_id}::uuid`;
         if(!session)return false;
-        const token=session.charging_token_id?await tx.chargingToken.findUnique({
-          where:{id:session.charging_token_id},select:{token_uid_hash:true,
-            status:true,valid_from:true,valid_until:true}}):null;
-        const authorization=session.authorization_id?
-          await tx.chargingAuthorization.findUnique({
-            where:{id:session.authorization_id},select:{charging_token_id:true,
-              status:true,authorized_at:true,expires_at:true}}):null;
-        const reservation=session.reservation_id?await tx.reservation.findUnique({
-          where:{id:session.reservation_id},select:{status:true,ends_at:true,
-            connector_id:true}}):null;
+        const reservation=session.reservation_id ? lockedBooking ?? (await tx.$queryRaw<Booking[]>`
+          SELECT status,ends_at,connector_id FROM reservations
+          WHERE id=${session.reservation_id}::uuid`)[0] : null;
         const port=await tx.connector.findUnique({where:{id:session.connector_id},
           select:{id:true,evse_id:true,charging_device_id:true,connector_number:true,
             current_status:true,last_status_at:true,
@@ -148,18 +227,18 @@ export class OcppDeviceRepository {
           connectionTimeoutMatches(device.vendor_configuration,device.last_connected_at,
             target.connectionTimeoutSeconds,target.connectionTimeoutVerifiedAt);
         return finalize(!!port&&session.user_id===command.requested_by_user_id&&
-          !!token&&token.status==='ACTIVE'&&
-          (!token.valid_from||token.valid_from<=now)&&
-          (!token.valid_until||token.valid_until>now)&&
-          target.tokenFingerprint===token.token_uid_hash&&
-          (!options?.markDispatch||options.wireTokenHash===token.token_uid_hash)&&
-          !!authorization&&authorization.status==='AUTHORIZED'&&
-          authorization.charging_token_id===session.charging_token_id&&
-          !!authorization.authorized_at&&authorization.authorized_at<=now&&
-          authorization.expires_at>now&&
+          session.token_status==='ACTIVE'&&
+          (!session.valid_from||session.valid_from<=now)&&
+          (!session.valid_until||session.valid_until>now)&&
+          target.tokenFingerprint===session.token_uid_hash&&
+          (!options?.markDispatch||options.wireTokenHash===session.token_uid_hash)&&
+          session.auth_status==='AUTHORIZED'&&
+          session.auth_token_id===session.charging_token_id&&
+          !!session.authorized_at&&session.authorized_at<=now&&
+          !!session.auth_expires_at&&session.auth_expires_at>now&&
           (!session.reservation_id||!!reservation&&
             reservation.status==='CONFIRMED'&&
-            reservation.ends_at>now&&
+            !!reservation.ends_at&&reservation.ends_at>now&&
             (!reservation.connector_id||
               reservation.connector_id===port.id))&&
           session.organization_id===command.organization_id&&
@@ -231,7 +310,12 @@ export class OcppDeviceRepository {
 
   async connectionAuthorized(deviceId:string,credentialId:string,
     allowEvidenceRecovery=false):Promise<boolean>{
-    return this.prisma.withPlatformTransaction(async tx=>{
+    return this.prisma.withPlatformTransaction(tx=>
+      this.connectionAuthorizedIn(tx,deviceId,credentialId,allowEvidenceRecovery));
+  }
+
+  async connectionAuthorizedIn(tx:Prisma.TransactionClient,deviceId:string,credentialId:string,
+    allowEvidenceRecovery:boolean):Promise<boolean>{
       const device=await tx.chargingDevice.findUnique({where:{id:deviceId},select:{
         commissioned_at:true,security_profile:true,
         station:{select:{status:true,organization:{select:{status:true}}}}}});
@@ -270,7 +354,6 @@ export class OcppDeviceRepository {
           status:{in:['PENDING','CONFIRMED','ACTIVE']},
           created_at:{lte:credential.valid_until!}}});
       return sessions>0||reservations>0;
-    });
   }
 
   async markConnected(id: string): Promise<void> {
@@ -385,11 +468,14 @@ export class OcppDeviceRepository {
         status:evidence.status,reportedStatus:reported.status??reported.connectorStatus,
         errorCode:evidence.errorCode,reportedAt:evidence.reportedAt.toISOString(),
       }) });
-      await tx.connectorStatusHistory.create({ data: {
-        organization_id: connector.organization_id, connector_id: connector.id,
-        status: evidence.status, error_code: evidence.errorCode, info: null,
-        source: newer?'OCPP':'OCPP_STALE', recorded_at: evidence.reportedAt,
-      } });
+      const info=null;
+      // Receipt order is compared with other database-clock values during recovery.
+      await tx.$executeRaw`
+        INSERT INTO connector_status_history
+          (id,organization_id,connector_id,status,error_code,info,source,recorded_at,created_at)
+        VALUES (gen_random_uuid(),${connector.organization_id}::uuid,${connector.id}::uuid,
+          ${evidence.status},${evidence.errorCode},${info},${newer?'OCPP':'OCPP_STALE'},
+          ${evidence.reportedAt},clock_timestamp())`;
       if (newer) {
         await tx.connector.update({ where: { id: connector.id },
           data: { current_status: evidence.status, last_status_at: evidence.reportedAt } });
@@ -443,5 +529,102 @@ export class OcppDeviceRepository {
       protocol_version: identity.version, action, message_id: messageId, direction: 'IN',
       payload: payload as Prisma.InputJsonValue,
       received_at: new Date(), processed_at: new Date(), processing_status: 'PROCESSED' };
+  }
+
+  /** The key under which a transaction frame's evidence is stored. The wire reply keeps the
+   * charger's message ID. OCPP-J errata 2025-04 §3.1 forbids reusing an ID after a reconnect,
+   * but a charger that does so must not have new evidence mistaken for a replay: different
+   * content gets a key derived from it, and identical content keeps resolving to the same key.
+   * Where reuse cannot be told apart from conflicting evidence, the wire ID is kept, so the
+   * existing replay checks refuse it. */
+  async evidenceMessageId(identity:ChargerIdentity,action:string,messageId:string,raw:unknown):Promise<string>{
+    const audit=sanitizedOcppAudit(raw) as
+      {fingerprint:string;canonicalFingerprint:string;frame?:unknown};
+    const derived=`${messageId}~${audit.canonicalFingerprint.slice(-32)}`;
+    return this.prisma.withPlatformTransaction(async tx=>{
+      // Earlier frames with this wire ID are stored under it or under a key derived from it.
+      const sameWireId=(key:string|null|undefined)=>key===messageId||!!key?.startsWith(`${messageId}~`);
+      const rows=(await tx.chargerEvent.findMany({where:{organization_id:identity.organizationId,
+        charging_device_id:identity.id,action,direction:'IN',
+        OR:[{message_id:messageId},{message_id:{startsWith:`${messageId}~`}}]},
+        select:{message_id:true,payload:true}})).filter(row=>sameWireId(row.message_id));
+      if(rows.some(row=>row.message_id===derived))return derived;
+      const stored=rows.map(row=>row.payload as
+        {fingerprint?:string;canonicalFingerprint?:string;frame?:unknown});
+      if(!stored.length||stored.some(old=>old.canonicalFingerprint===audit.canonicalFingerprint||
+          old.fingerprint===audit.fingerprint))return messageId;
+      if(stored.some(old=>conflictingSamples(old.frame,audit.frame)))return messageId;
+      if(action!=='StartTransaction')return derived;
+      // A start resent with only a new timestamp, while its session is still running, is not
+      // a new transaction: keep its original key so the replay check returns the original answer.
+      const start=raw as {connectorId:number;idTag:string;meterStart:number};
+      const running=await tx.chargingSessionEvent.findMany({where:{
+        organization_id:identity.organizationId,event_type:'TRANSACTION_STARTED',
+        charging_session:{charging_device_id:identity.id,status:{in:['CHARGING','STOP_REQUESTED']},
+          connector:{connector_number:start.connectorId},
+          charging_token:{token_uid_hash:createHash('sha256').update(start.idTag).digest('hex')}},
+      },select:{event_data:true}});
+      const prefix=`${identity.id}:StartTransaction:`;
+      for(const event of running){
+        const data=event.event_data as {eventKey?:string;meterWh?:string};
+        const key=data.eventKey?.startsWith(prefix)?data.eventKey.slice(prefix.length):undefined;
+        if(sameWireId(key)&&data.meterWh===String(start.meterStart))return key!;
+      }
+      return derived;
+    });
+  }
+
+  /** The stored answer to a refused 1.6J start, so an exact replay cannot change it. */
+  async refusedStart16(identity:ChargerIdentity,messageId:string,raw:unknown):Promise<RefusedStart16|null>{
+    const old=await this.prisma.withPlatformTransaction(tx=>tx.chargerEvent.findFirst({where:{
+      charging_device_id:identity.id,action:'StartTransaction',message_id:messageId,
+      direction:'IN',processing_status:'REJECTED',
+    },select:{payload:true}}));
+    const stored=old?.payload as {canonicalFingerprint?:string;response?:Partial<RefusedStart16>}|undefined;
+    const answer=stored?.response;
+    // Only the protocol fields go back on the wire; the stored diagnostic reason stays internal.
+    return answer?.idTagInfo && answer.transactionId!==undefined &&
+      stored?.canonicalFingerprint===canonicalOcppFingerprint(raw)
+      ?{transactionId:answer.transactionId,idTagInfo:answer.idTagInfo}:null;
+  }
+
+  /** OCPP 1.6 §4.8: a refused start is still answered, with a transaction ID that no session
+   * uses. The answer exists only once the evidence that explains it is durable. */
+  async refuseStart16(identity:ChargerIdentity,messageId:string,raw:unknown,
+    diagnosticReason:string):Promise<RefusedStart16>{
+    const audit=sanitizedOcppAudit(raw) as {fingerprint:string;canonicalFingerprint:string};
+    return this.prisma.withPlatformTransaction(async tx=>{
+      await fenceOcppEvidence(tx,identity.id,identity.connectionEpoch);
+      await tx.$queryRaw`SELECT 1 FROM (SELECT pg_advisory_xact_lock(hashtextextended(
+        ${identity.id+':audit:StartTransaction:'+messageId},0))) AS locked`;
+      const old=await tx.chargerEvent.findFirst({where:{charging_device_id:identity.id,
+        action:'StartTransaction',message_id:messageId,direction:'IN',
+      },select:{id:true,payload:true,processing_status:true}});
+      const previous=old?.payload as {fingerprint?:string;canonicalFingerprint?:string}|undefined;
+      if(previous && previous.canonicalFingerprint!==audit.canonicalFingerprint &&
+          previous.fingerprint!==audit.fingerprint)
+        throw new Error('Raw OCPP event replay mismatch');
+      // A replay of a start that was once accepted keeps the ID the charger already holds.
+      const accepted=await tx.chargingSessionEvent.findFirst({where:{
+        organization_id:identity.organizationId,event_type:'TRANSACTION_STARTED',
+        event_data:{path:['eventKey'],equals:`${identity.id}:StartTransaction:${messageId}`},
+      },select:{charging_session:{select:{protocol_transaction_id:true}}}});
+      let transactionId=Number(accepted?.charging_session.protocol_transaction_id);
+      if(!Number.isSafeInteger(transactionId)||transactionId<1){
+        const [next]=await tx.$queryRaw<Array<{id:number}>>`
+          SELECT nextval('ocpp16_transaction_id_seq')::integer AS id`;
+        transactionId=next!.id;
+      }
+      const response:RefusedStart16={transactionId,idTagInfo:{status:'Invalid'}};
+      if(old?.processing_status==='PROCESSED')return response;
+      const data={payload:{...audit,response:{...response,diagnosticReason}} as Prisma.InputJsonValue,
+        processing_status:'REJECTED' as const,processed_at:new Date(),
+        error:'INVALID_OR_UNAUTHORIZED_TRANSACTION_EVIDENCE'};
+      if(old)await tx.chargerEvent.update({where:{id:old.id},data});
+      else await tx.chargerEvent.create({data:{...data,organization_id:identity.organizationId,
+        charging_device_id:identity.id,protocol_version:identity.version,action:'StartTransaction',
+        message_id:messageId,direction:'IN',received_at:new Date()}});
+      return response;
+    });
   }
 }

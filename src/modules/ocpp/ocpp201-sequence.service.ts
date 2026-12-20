@@ -104,8 +104,9 @@ export class Ocpp201SequenceService {
       {code:string;description:string}|undefined;
     if(event?.processing_status==='REJECTED'){
       if(callError?.code && callError.description)return {response:{},callError};
-      if((payload?.response?.idTokenInfo as {status?:string}|undefined)?.status==='Invalid')
-        return {response:payload?.response??{}};
+      // The audit row also keeps an internal diagnosticReason, which is never sent.
+      const idTokenInfo=payload?.response?.idTokenInfo as {status?:string}|undefined;
+      if(idTokenInfo?.status==='Invalid')return {response:{idTokenInfo}};
       throw new Ocpp201SequenceRejectedError('Rejected replay outcome unavailable');
     }
     const response=payload?.response;

@@ -6,6 +6,8 @@ const schema = z
     HOST: z.string().default('127.0.0.1'),
     PORT: z.coerce.number().int().min(1).max(65535).default(3000),
     DATABASE_URL: z.url().startsWith('postgresql://').optional(),
+    DATABASE_POOL_MAX: z.coerce.number().int().min(10).max(40).default(10),
+    OCPP_MAX_CONCURRENT_CHARGERS: z.coerce.number().int().min(2).max(32).default(5),
     AUTH_SIGNING_KEY_BASE64: z.string().optional(),
     OTP_HASH_KEY_BASE64: z.string().optional(),
     RESEND_API_KEY: z.string().optional(),

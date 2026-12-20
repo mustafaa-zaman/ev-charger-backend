@@ -52,6 +52,19 @@ export class ChargingDraftInvoiceService {
       });
       if (existing) return {invoiceId:existing.id,
         amount:existing.grand_total.toFixed(6),currency:existing.currency};
+      const boundaries=await tx.chargingSessionEvent.findMany({where:{
+        charging_session_id:sessionId,
+        event_type:{in:['TRANSACTION_STARTED','TRANSACTION_ENDED','METER_EVIDENCE_RECOVERED']},
+      },select:{event_type:true,event_data:true}});
+      // Only proven different registers block billing; older records carry no location.
+      const data=boundaries.map(row=>(row.event_data??{}) as
+        {meterLocation?:unknown;meterLocationMismatch?:unknown});
+      const locations=new Set(data.flatMap(d=>
+        typeof d.meterLocation==='string'&&d.meterLocationMismatch!==true?[d.meterLocation]:[]));
+      const unresolvedMismatch=data.some(d=>d.meterLocationMismatch===true) &&
+        !boundaries.some(row=>row.event_type==='METER_EVIDENCE_RECOVERED');
+      if(unresolvedMismatch||locations.size>1)
+        throw new UnbillableChargingSessionError('Opening and closing meter locations are not verified as the same register');
       const applied = await tx.sessionTariffSnapshot.findUnique({
         where:{charging_session_id:sessionId},
         select:{currency:true,snapshot:true},

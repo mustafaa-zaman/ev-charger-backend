@@ -224,10 +224,14 @@ export class OcppPendingStartService {
    * exists. The guard and platform transaction verify SUPER_ADMIN separately. */
   async operatorResolve(actorId:string,sessionId:string,
     evidenceReference:string,observedAt:Date):Promise<{sessionId:string;status:'CANCELLED'|'FAILED'}>{
-    if(!evidenceReference.trim() || !Number.isFinite(observedAt.getTime()) ||
-        observedAt>new Date())throw new ApiException('INVALID_RECOVERY_EVIDENCE',
+    if(!evidenceReference.trim() || !Number.isFinite(observedAt.getTime()))
+      throw new ApiException('INVALID_RECOVERY_EVIDENCE',
       'Verified charger evidence reference and time required',400);
     return this.prisma.withVerifiedPlatformTransaction(actorId,async tx=>{
+      const [receipt]=await tx.$queryRaw<Array<{valid:boolean}>>`
+        SELECT ${observedAt}::timestamptz<=clock_timestamp() AS valid`;
+      if(receipt?.valid!==true)throw new ApiException('INVALID_RECOVERY_EVIDENCE',
+        'Verified charger evidence reference and time required',400);
       const initial=await tx.chargingSession.findUnique({where:{id:sessionId},
         select:{charging_device_id:true}});
       if(!initial)throw new ApiException('CHARGING_SESSION_NOT_FOUND',

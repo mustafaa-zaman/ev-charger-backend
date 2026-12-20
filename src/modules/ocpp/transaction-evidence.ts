@@ -49,7 +49,7 @@ export interface TransactionEvent201Evidence {
 }
 
 /** Only explicit cumulative transaction-boundary registers can price a session. */
-export function transactionBoundary201(samples: PhysicalMeterSample[],
+function explicitTransactionBoundary(samples: PhysicalMeterSample[],
   eventType: 'Started' | 'Ended',eventAt?:Date): PhysicalMeterSample | undefined {
   const context = eventType === 'Started' ? 'Transaction.Begin' : 'Transaction.End';
   const matching = samples.filter(sample => sample.context === context);
@@ -59,10 +59,30 @@ export function transactionBoundary201(samples: PhysicalMeterSample[],
     throw new InvalidMeterEvidenceError('Transaction boundary timestamp is inconsistent');
   }
   if (matching.some(sample => !sample.meterWh.eq(first.meterWh) ||
-      sample.reportedAt.getTime() !== first.reportedAt.getTime())) {
+      sample.reportedAt.getTime() !== first.reportedAt.getTime() ||
+      (sample.location ?? 'Outlet') !== (first.location ?? 'Outlet'))) {
     throw new InvalidMeterEvidenceError('Conflicting transaction boundary registers');
   }
   return first;
+}
+
+export function transactionBoundary201(samples:PhysicalMeterSample[],
+  eventType:'Started'|'Ended',eventAt?:Date):PhysicalMeterSample|undefined {
+  return explicitTransactionBoundary(samples,eventType,eventAt);
+}
+
+/** OCPP 1.6's integer Wh field can carry the whole-Wh part of a more
+ * precise boundary supplied in transactionData. Never round a sample to
+ * manufacture a matching boundary. */
+export function preciseBoundary16(samples:PhysicalMeterSample[],eventType:'Started'|'Ended',
+  eventAt:Date,wholeWh:string):PhysicalMeterSample|undefined {
+  const precise=explicitTransactionBoundary(samples,eventType,eventAt);
+  if(!precise)return undefined;
+  if(precise.meterWh.floor().eq(wholeWh))return precise;
+  // meterStop is the required Wh register at the end of the transaction. A closing
+  // sample below it is kept as evidence, and the integer register is billed.
+  if(eventType==='Ended'?precise.meterWh.lt(wholeWh):precise.meterWh.gt(wholeWh))return undefined;
+  throw new InvalidMeterEvidenceError('Embedded boundary conflicts with OCPP 1.6 whole Wh');
 }
 
 function reportedAt(value: string): Date {
@@ -99,6 +119,7 @@ export function energyWh(value: string, unit: string = 'Wh', multiplier = 0): Pr
 
 interface SampledValue {
   value: string | number;
+  format?: 'Raw'|'SignedData';
   measurand?: string;
   context?: string;
   phase?: string;
@@ -149,9 +170,12 @@ function normalizedSamples(item:{timestamp:string;sampledValue:SampledValue[]},
   version:'1.6J'|'2.0.1'):
   {energy?:PhysicalMeterSample;telemetry:VerifiedTelemetrySample[]} {
   const measuredAt=reportedAt(item.timestamp);
-  const energy=cumulativeReading(item.sampledValue,version);
+  // OCPP 1.6 SignedData is a JSON signature envelope. Its validation belongs
+  // to the audit path and should never be interpreted as a numeric reading.
+  const rawSamples=version==='1.6J' ? item.sampledValue.filter(sample=>sample.format!=='SignedData') : item.sampledValue;
+  const energy=cumulativeReading(rawSamples,version);
   const telemetry=[] as VerifiedTelemetrySample[];
-  for(const sample of item.sampledValue){
+  for(const sample of rawSamples){
     try{
       const reading=instantaneousReading(sample,version);
       if(reading)telemetry.push({reportedAt:measuredAt,...reading});
@@ -170,10 +194,16 @@ function cumulativeReading(samples: SampledValue[], version: '1.6J' | '2.0.1'):
     (sample.measurand ?? 'Energy.Active.Import.Register') === 'Energy.Active.Import.Register' &&
     sample.phase === undefined);
   if (candidates.length === 0) return undefined;
-  if (candidates.length !== 1) {
+  // Location defaults to Outlet in both protocols. A simultaneous Inlet or
+  // Cable sample is independent evidence, not another billing register.
+  const outlets=candidates.filter(sample=>sample.location===undefined || sample.location==='Outlet');
+  const selected=outlets.length===1?outlets[0]:
+    outlets.length===0&&candidates.length===1?candidates[0]:undefined;
+  if (outlets.length>1) {
     throw new InvalidMeterEvidenceError('Ambiguous cumulative import readings');
   }
-  const sample = candidates[0]!;
+  if(!selected)return undefined;
+  const sample = selected;
   const unit = version === '1.6J' ? (sample.unit ?? 'Wh') : (sample.unitOfMeasure?.unit ?? 'Wh');
   if (version === '1.6J' && typeof sample.value !== 'string') {
     throw new InvalidMeterEvidenceError('OCPP 1.6 energy value must be a string');
@@ -196,13 +226,7 @@ export function normalizeMeterValues16(payload: {
   meterValue: { timestamp: string; sampledValue: SampledValue[] }[];
 }): { connectorNumber: number; transactionId?: string; samples: PhysicalMeterSample[];
   telemetry: VerifiedTelemetrySample[] } {
-  if (!Number.isInteger(payload.connectorId) || payload.connectorId < 0) {
-    throw new InvalidMeterEvidenceError('Invalid connector identity');
-  }
-  if (payload.transactionId !== undefined &&
-      (!Number.isSafeInteger(payload.transactionId) || payload.transactionId < 1)) {
-    throw new InvalidMeterEvidenceError('Invalid protocol transaction ID');
-  }
+  validateMeterValues16Envelope(payload);
   const samples: PhysicalMeterSample[] = [], telemetry:VerifiedTelemetrySample[]=[];
   for (const item of payload.meterValue) {
     const normalized=normalizedSamples(item,'1.6J');
@@ -212,6 +236,18 @@ export function normalizeMeterValues16(payload: {
   return { connectorNumber: payload.connectorId,
     ...(payload.transactionId !== undefined ? { transactionId: String(payload.transactionId) } : {}),
     samples,telemetry };
+}
+
+/** Identity checks shared with the -1 (unknown transaction) path. */
+export function validateMeterValues16Envelope(payload:Parameters<typeof normalizeMeterValues16>[0]):void {
+  if (!Number.isInteger(payload.connectorId) || payload.connectorId < 0) {
+    throw new InvalidMeterEvidenceError('Invalid connector identity');
+  }
+  if (payload.transactionId !== undefined &&
+      (!Number.isSafeInteger(payload.transactionId) ||
+        (payload.transactionId < 1 && payload.transactionId !== -1))) {
+    throw new InvalidMeterEvidenceError('Invalid protocol transaction ID');
+  }
 }
 
 export function normalizeTransactionEvent201(payload: {
@@ -265,4 +301,28 @@ export function normalizeMeterValues201(payload: {
     telemetry.push(...normalized.telemetry);
   }
   return {evseNumericId:payload.evseId,samples,telemetry};
+}
+
+/** Register location of a persisted meter row, read from its raw frame. `null`
+ * means the frame holds conflicting locations; `undefined` means the frame
+ * cannot tell (older records), which must not invalidate the reading. */
+export function rawSampleLocation(payload:unknown,protocol:string,transactionId:string|null,
+  row:{measured_at:Date;value:Prisma.Decimal;context:string|null}):string|null|undefined{
+  const frame=(payload as {frame?:{connectorId?:number;transactionId?:number;
+    transactionInfo?:{transactionId?:string};meterValue?:unknown[]}}|undefined)?.frame;
+  if(!Array.isArray(frame?.meterValue))return undefined;
+  const legacy=protocol==='1.6J'||protocol==='OCPP_1_6J';
+  const frameTransaction=legacy?String(frame.transactionId):frame.transactionInfo?.transactionId;
+  if(frameTransaction!==transactionId)return undefined;
+  try{
+    const samples=legacy?
+      normalizeMeterValues16({connectorId:frame.connectorId??0,transactionId:frame.transactionId,
+        meterValue:frame.meterValue as Parameters<typeof normalizeMeterValues16>[0]['meterValue']}).samples:
+      normalizeMeterValues201({evseId:0,
+        meterValue:frame.meterValue as Parameters<typeof normalizeMeterValues201>[0]['meterValue']}).samples;
+    const locations=new Set(samples.filter(sample=>sample.reportedAt.getTime()===row.measured_at.getTime()&&
+      sample.meterWh.eq(row.value)&&(sample.context??null)===row.context)
+      .map(sample=>sample.location??'Outlet'));
+    return locations.size>1?null:[...locations][0];
+  }catch{return undefined;}
 }

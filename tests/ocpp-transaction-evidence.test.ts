@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import {
   boundarySampleWithinEvent, boundarySamplesChronological, energyWh,
   InvalidMeterEvidenceError, normalizeMeterValues16, normalizeMeterValues201,
-  normalizeTransactionEvent201, transactionBoundary201,
+  normalizeTransactionEvent201, preciseBoundary16, transactionBoundary201,
 } from '../src/modules/ocpp/transaction-evidence.js';
 
 test('energy values preserve Wh exactly and reject unsupported precision', () => {
@@ -187,4 +187,22 @@ test('2.0.1 standalone MeterValues accepts EVSE 0 as non-session telemetry', () 
   assert.equal(measured.samples[0]!.meterWh.toString(),'1450');
   assert.throws(()=>normalizeMeterValues201({evseId:-1,meterValue:[]}),
     InvalidMeterEvidenceError);
+});
+
+test('1.6 whole-Wh registers match a fractional sample in either rounding direction', () => {
+  const at=new Date('2026-11-23T00:00:00Z');
+  const boundary=(type:'Started'|'Ended',wh:string,whole:string)=>preciseBoundary16([{reportedAt:at,
+    meterWh:energyWh(wh),context:type==='Started'?'Transaction.Begin':'Transaction.End'}],
+  type,at,whole)?.meterWh.toString();
+  assert.equal(boundary('Started','200.4','200'),'200.4');
+  assert.equal(boundary('Ended','1450.7','1450'),'1450.7');
+  assert.equal(boundary('Ended','1451','1451'),'1451');
+  // At or below meterStop: the integer meterStop stays the billing register.
+  for(const [wh,whole] of [['1450.7','1451'],['1450','1452'],['900','1451']] as const)
+    assert.equal(boundary('Ended',wh,whole),undefined,`${wh} / ${whole}`);
+  // Above meterStart: the integer meterStart stays the billing register.
+  for(const [wh,whole] of [['240','236'],['201','200'],['201.4','200']] as const)
+    assert.equal(boundary('Started',wh,whole),undefined,`${wh} / ${whole}`);
+  for(const [type,wh,whole] of [['Ended','1452.2','1451'],['Started','150','200']] as const)
+    assert.throws(()=>boundary(type,wh,whole),InvalidMeterEvidenceError,`${wh} / ${whole}`);
 });
