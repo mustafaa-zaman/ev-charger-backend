@@ -196,7 +196,7 @@ export class OrganizationsReadService {
         protocolVersion: row.protocol_version, connectionStatus: fresh ? 'CONNECTED' : 'UNKNOWN',
         lastHeartbeatAt: row.last_heartbeat_at, commissionedAt: row.commissioned_at,
         evses: row.evses.map(e => ({ id: e.id, evseUid: e.evse_uid,
-          status: e.status, connectors: e.connectors.map(c => ({ id: c.id,
+          status: fresh ? e.status : 'UNKNOWN', connectors: e.connectors.map(c => ({ id: c.id,
             number: c.connector_number, status: connectorStatus(c, fresh),
             standard: c.connector_standard })) })) };
     });

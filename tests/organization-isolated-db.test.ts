@@ -178,19 +178,23 @@ test('organization roles, RLS, station scope, finance and concurrent revocation'
       'UNKNOWN');
     let status = await reads.chargerStatus(userA, orgA, deviceA);
     assert.equal(status.connectionStatus, 'UNKNOWN');
+    assert.equal(status.evses[0]?.status, 'UNKNOWN');
     assert.equal(status.evses[0]?.connectors[0]?.status, 'UNKNOWN');
     await owner.query(`UPDATE charging_devices SET last_heartbeat_at=now() WHERE id=$1`, [deviceA]);
     await owner.query(`UPDATE connectors SET last_status_at=now()-interval '6 minutes' WHERE id=$1`,
       [connectorA]);
     status = await reads.chargerStatus(userA, orgA, deviceA);
     assert.equal(status.connectionStatus, 'CONNECTED');
+    assert.equal(status.evses[0]?.status, 'AVAILABLE');
     assert.equal(status.evses[0]?.connectors[0]?.status, 'UNKNOWN');
     await owner.query(`UPDATE connectors SET last_status_at=now() WHERE id=$1`, [connectorA]);
     status = await reads.chargerStatus(userA, orgA, deviceA);
+    assert.equal(status.evses[0]?.status, 'AVAILABLE');
     assert.equal(status.evses[0]?.connectors[0]?.status, 'AVAILABLE');
     await owner.query(`UPDATE charging_devices SET connection_status='DISCONNECTED' WHERE id=$1`, [deviceA]);
-    assert.equal((await reads.chargerStatus(userA, orgA, deviceA)).evses[0]?.connectors[0]?.status,
-      'UNKNOWN');
+    status = await reads.chargerStatus(userA, orgA, deviceA);
+    assert.equal(status.evses[0]?.status, 'UNKNOWN');
+    assert.equal(status.evses[0]?.connectors[0]?.status, 'UNKNOWN');
     await assert.rejects(reads.reportRevenue(userA, orgA, { from: now.toISOString() }),
       /Invalid report time range/);
     await assert.rejects(reads.reportCharging(userA, orgA, { to: now.toISOString() }),
@@ -236,6 +240,7 @@ test('organization roles, RLS, station scope, finance and concurrent revocation'
       const disconnected = await call(`${orgA}/chargers/${deviceA}/status`, ownerToken);
       assert.equal(disconnected.statusCode, 200, disconnected.body);
       assert.equal(disconnected.json().data.connectionStatus, 'UNKNOWN');
+      assert.equal(disconnected.json().data.evses[0].status, 'UNKNOWN');
       assert.equal(disconnected.json().data.evses[0].connectors[0].status, 'UNKNOWN');
       assert.equal((await call(`${orgA}/billing-settings`, managerToken)).statusCode, 200);
       assert.equal((await call(`${orgA}/members`, managerToken)).statusCode, 200);
