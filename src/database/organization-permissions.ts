@@ -8,8 +8,7 @@ export const ORGANIZATION_PERMISSIONS = {
   MANAGER: [
     'org.profile.read', 'org.billing.read', 'org.dashboard.read', 'org.staff.read',
     'org.stations.read', 'org.chargers.read', 'org.tariffs.read',
-    'org.reservations.read', 'org.sessions.read', 'org.invoices.read',
-    'org.reports.operations.read', 'org.reports.finance.read',
+    'org.reservations.read', 'org.sessions.read', 'org.reports.operations.read',
   ],
   OPERATOR: [
     'org.profile.read', 'org.dashboard.read', 'org.stations.read',

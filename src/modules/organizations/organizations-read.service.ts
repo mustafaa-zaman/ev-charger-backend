@@ -7,6 +7,7 @@ import { PrismaService } from '../../database/prisma.service.js';
 import type { OrganizationAccess, OrganizationPermission } from '../../database/organization-permissions.js';
 import { organizationBillingSettings } from '../charging/billing-settings.js';
 import { effectiveReservationPolicy } from '../reservations/reservations.service.js';
+import { connectorStatus, deviceStatus } from '../admin/admin-read.service.js';
 import type { OrganizationListQueryDto, OrganizationReportQueryDto } from './organizations.dto.js';
 
 type Tx = PrismaType.TransactionClient;
@@ -23,7 +24,8 @@ const scopedStation = (access: OrganizationAccess, id: string) => {
 function window(q: OrganizationReportQueryDto) {
   const from = q.from ? new Date(q.from) : null;
   const to = q.to ? new Date(q.to) : null;
-  if (from && to && (to <= from || to.getTime() - from.getTime() > 366 * 86_400_000))
+  if (Boolean(from) !== Boolean(to) || from && to &&
+    (to <= from || to.getTime() - from.getTime() > 366 * 86_400_000))
     throw new ApiException('INVALID_REPORT_WINDOW', 'Invalid report time range', 400);
   return { ...(from ? { gte: from } : {}), ...(to ? { lt: to } : {}) };
 }
@@ -84,10 +86,18 @@ export class OrganizationsReadService {
       const recent = await tx.chargingSession.findMany({ where: { organization_id: org,
         ...stationFilter(access) }, take: 5, orderBy: order,
         select: { id: true, station_id: true, status: true, created_at: true } });
+      const financeGranted = access.role === 'OWNER' && Boolean((await tx.$queryRaw<Array<{ allowed: boolean }>>`
+        SELECT true AS allowed FROM organization_members m
+        JOIN role_permissions rp ON rp.role_id = m.role_id
+        JOIN permissions p ON p.id = rp.permission_id
+        WHERE m.id = ${access.memberId}::uuid AND m.organization_id = ${org}::uuid
+          AND m.status = 'ACTIVE' AND p.key = 'org.reports.finance.read'
+        FOR SHARE OF m, rp, p
+      `)[0]);
       return { stations, chargers, activeSessions,
         recentSessions: recent.map(r => ({ id: r.id, stationId: r.station_id,
           status: r.status, createdAt: r.created_at })),
-        finance: access.role === 'OPERATOR' ? null : await this.finance(tx, org) };
+        finance: financeGranted ? await this.finance(tx, org) : null };
     });
   }
   members(actor: string, org: string, q: OrganizationListQueryDto) {
@@ -165,7 +175,7 @@ export class OrganizationsReadService {
             commissioned_at: true } });
       return paginated(rows.map(r => ({ id: r.id, stationId: r.station_id,
         manufacturer: r.manufacturer, model: r.model,
-        protocolVersion: r.protocol_version, connectionStatus: r.connection_status,
+        protocolVersion: r.protocol_version, connectionStatus: deviceStatus(r),
         lastHeartbeatAt: r.last_heartbeat_at, commissionedAt: r.commissioned_at })),
       q.page, q.limit, total);
     });
@@ -178,14 +188,16 @@ export class OrganizationsReadService {
         last_heartbeat_at: true, commissioned_at: true,
         evses: { select: { id: true, evse_uid: true, status: true,
           connectors: { select: { id: true, connector_number: true, current_status: true,
+            last_status_at: true,
             connector_standard: true } } } } } });
       if (!row) throw missing();
+      const fresh = deviceStatus(row) === 'CONNECTED';
       return { id: row.id, stationId: row.station_id,
-        protocolVersion: row.protocol_version, connectionStatus: row.connection_status,
+        protocolVersion: row.protocol_version, connectionStatus: fresh ? 'CONNECTED' : 'UNKNOWN',
         lastHeartbeatAt: row.last_heartbeat_at, commissionedAt: row.commissioned_at,
         evses: row.evses.map(e => ({ id: e.id, evseUid: e.evse_uid,
           status: e.status, connectors: e.connectors.map(c => ({ id: c.id,
-            number: c.connector_number, status: c.current_status,
+            number: c.connector_number, status: connectorStatus(c, fresh),
             standard: c.connector_standard })) })) };
     });
   }

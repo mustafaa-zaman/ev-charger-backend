@@ -11,7 +11,8 @@ transaction as the read. Suspended organizations have no CPO API access.
 | Read permission | OWNER | MANAGER | OPERATOR |
 | --- | --- | --- | --- |
 | Profile, dashboard, stations, chargers, tariffs, reservations, sessions, operations reports | Yes | Yes | Assigned stations only |
-| Billing settings, staff, invoices, revenue report | Yes | Yes | No |
+| Billing settings and staff | Yes | Yes | No |
+| Invoices and revenue report | Yes | No | No |
 
 OWNER and MANAGER require `ALL_STATIONS`. OPERATOR requires
 `ASSIGNED_STATIONS`. The exact 12 permission keys are defined in
@@ -35,13 +36,14 @@ All routes below are `GET /api/v1/organizations/:organizationId/...`.
 - `/invoices`, `/invoices/:invoiceId`
 - `/reports/charging`, `/reports/stations`, `/reports/revenue`
 
-List routes use `page` and `limit` (maximum 100). Reports accept an optional
-`from`/`to` ISO time range of at most 366 days where time filtering applies.
+List routes use `page` and `limit` (maximum 100). Report filters `from` and
+`to` must be supplied together as an ISO time range of at most 366
+days where time filtering applies. Omitting both returns the approved all-time report.
 Every query filters on the route organization; station resources also filter
 on assigned stations. Cross-organization access returns 403. An inaccessible
 resource ID returns 404. Charger credentials, raw QR payloads, payment provider
 IDs and customer contact details are omitted. Finance is organization-wide
-and is available only to OWNER and MANAGER.
+and is available only to OWNER.
 
 Revenue reports group by currency. `invoiced` is the sum of issued invoice
 grand totals, `collected` is applied customer invoice settlements, `credited`

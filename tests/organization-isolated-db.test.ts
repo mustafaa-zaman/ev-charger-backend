@@ -28,18 +28,20 @@ test('organization roles, RLS, station scope, finance and concurrent revocation'
   const prisma = new PrismaService();
   const adminService = new AdminConfigurationService(prisma);
   const reads = new OrganizationsReadService(prisma);
-  const admin = id(), userA = id(), userB = id(), operator = id(), customer = id();
+  const admin = id(), userA = id(), userB = id(), manager = id(), operator = id(), customer = id();
   const platformRole = id(), orgA = id(), orgB = id(), orgC = id(), stationA = id(), stationA2 = id();
-  const stationB = id(), deviceA = id(), evseA = id(), connectorA = id(), sessionA = id();
+  const stationB = id(), deviceA = id(), deviceA2 = id(), deviceB = id();
+  const evseA = id(), connectorA = id(), sessionA = id();
   const invoiceA = id(), tariffA = id(), elementA = id(), reservationA = id();
   try {
     await owner.query(`INSERT INTO users(id,first_name,email,status,email_verified_at) VALUES
       ($1,'Admin','org-admin@example.test','ACTIVE',now()),
       ($2,'Owner A','org-owner-a@example.test','ACTIVE',now()),
       ($3,'Owner B','org-owner-b@example.test','ACTIVE',now()),
-      ($4,'Operator','org-operator@example.test','ACTIVE',now()),
-      ($5,'Customer','org-customer@example.test','ACTIVE',now())`,
-    [admin, userA, userB, operator, customer]);
+      ($4,'Manager','org-manager@example.test','ACTIVE',now()),
+      ($5,'Operator','org-operator@example.test','ACTIVE',now()),
+      ($6,'Customer','org-customer@example.test','ACTIVE',now())`,
+    [admin, userA, userB, manager, operator, customer]);
     await owner.query(`INSERT INTO roles(id,key,name,scope,is_system) VALUES
       ($1,'SUPER_ADMIN','Super Admin','PLATFORM',true)`, [platformRole]);
     await owner.query(`INSERT INTO user_platform_roles(user_id,role_id) VALUES($1,$2)`,
@@ -59,8 +61,12 @@ test('organization roles, RLS, station scope, finance and concurrent revocation'
     await assert.rejects(adminService.assignFirstOwner(admin, orgA, operator),
       /First owner already assigned/);
     const roles = await owner.query(`SELECT id,key FROM roles WHERE organization_id=$1`, [orgA]);
+    const managerRole = roles.rows.find(r => r.key === 'MANAGER')?.id;
     const operatorRole = roles.rows.find(r => r.key === 'OPERATOR')?.id;
-    assert.ok(operatorRole);
+    assert.ok(managerRole && operatorRole);
+    await owner.query(`INSERT INTO organization_members(id,organization_id,user_id,role_id,
+      status,access_scope) VALUES($1,$2,$3,$4,'ACTIVE','ALL_STATIONS')`,
+    [id(), orgA, manager, managerRole]);
     const member = id();
     await owner.query(`INSERT INTO organization_members(id,organization_id,user_id,role_id,
       status,access_scope) VALUES($1,$2,$3,$4,'ACTIVE','ASSIGNED_STATIONS')`,
@@ -89,6 +95,11 @@ test('organization roles, RLS, station scope, finance and concurrent revocation'
     await owner.query(`INSERT INTO charging_devices(id,organization_id,station_id,
       protocol_version,charge_point_identity,connection_status) VALUES
       ($1,$2,$3,'1.6J','phase1-test-device','DISCONNECTED')`, [deviceA,orgA,stationA]);
+    await owner.query(`INSERT INTO charging_devices(id,organization_id,station_id,
+      protocol_version,charge_point_identity,connection_status) VALUES
+      ($1,$2,$3,'1.6J','phase1-test-device-2','DISCONNECTED'),
+      ($4,$5,$6,'1.6J','phase1-test-device-b','DISCONNECTED')`,
+    [deviceA2,orgA,stationA2,deviceB,orgB,stationB]);
     await owner.query(`INSERT INTO evses(id,organization_id,station_id,charging_device_id,
       evse_uid,status) VALUES($1,$2,$3,$4,'1','AVAILABLE')`, [evseA,orgA,stationA,deviceA]);
     await owner.query(`INSERT INTO connectors(id,organization_id,station_id,charging_device_id,
@@ -130,20 +141,63 @@ test('organization roles, RLS, station scope, finance and concurrent revocation'
     assert.equal((await reads.billing(userA, orgA)).chargingRatePerKwh, '25.000000');
     assert.equal((await reads.stations(operator, orgA, list)).meta.total, 1);
     assert.equal((await reads.stations(userA, orgA, list)).meta.total, 2);
+    assert.equal((await reads.stations(manager, orgA, list)).meta.total, 2);
     assert.equal((await reads.chargers(operator, orgA, list)).meta.total, 1);
+    assert.equal((await reads.chargers(manager, orgA, list)).meta.total, 2);
     assert.equal((await reads.tariffs(operator, orgA, list)).meta.total, 1);
     assert.equal((await reads.tariff(operator, orgA, tariffA)).elements.length, 1);
     assert.equal((await reads.station(operator, orgA, stationA)).hours.length, 1);
     assert.equal((await reads.reportRevenue(userA, orgA, {}))[0]?.outstanding, '85.000000');
+    assert.equal((await reads.dashboard(userA, orgA)).finance?.[0]?.outstanding, '85.000000');
+    assert.equal((await reads.dashboard(manager, orgA)).finance, null);
     assert.equal((await reads.dashboard(operator, orgA)).finance, null);
+    assert.equal((await reads.billing(manager, orgA)).chargingRateSource, 'PLATFORM');
+    const managerPermissions = (await reads.roles(userA, orgA))
+      .find(role => role.key === 'MANAGER')?.permissions;
+    assert.ok(managerPermissions?.includes('org.billing.read'));
+    assert.equal(managerPermissions?.includes('org.invoices.read'), false);
+    assert.equal(managerPermissions?.includes('org.reports.finance.read'), false);
     assert.equal((await reads.invoice(userA, orgA, invoiceA)).grandTotal, '115.000000');
     assert.equal((await reads.invoice(userA, orgA, invoiceA)).collected, '20.000000');
     await assert.rejects(reads.billing(operator, orgA), /Organization access denied/);
+    await assert.rejects(reads.invoice(manager, orgA, invoiceA), /Organization access denied/);
+    await assert.rejects(reads.reportRevenue(manager, orgA, {}), /Organization access denied/);
+    await assert.rejects(reads.stations(manager, orgB, list), /Organization access denied/);
     await assert.rejects(reads.stations(userA, orgB, list), /Organization access denied/);
     await assert.rejects(reads.station(operator, orgA, stationA2), /Record not found/);
     await assert.rejects(reads.station(userA, orgA, stationB), /Record not found/);
+    await assert.rejects(reads.chargerStatus(operator, orgA, deviceA2), /Record not found/);
+    await assert.rejects(reads.chargerStatus(userA, orgA, deviceB), /Record not found/);
     await assert.rejects(reads.invoice(userB, orgB, invoiceA), /Record not found/);
     await assert.rejects(reads.reportRevenue(operator, orgA, {}), /Organization access denied/);
+    const now = new Date();
+    await owner.query(`UPDATE charging_devices SET connection_status='CONNECTED',
+      last_heartbeat_at=$2 WHERE id=$1`, [deviceA, new Date(now.getTime() - 6 * 60_000)]);
+    await owner.query(`UPDATE connectors SET last_status_at=$2 WHERE id=$1`, [connectorA, now]);
+    assert.equal((await reads.chargers(userA, orgA, list)).data.find(r => r.id === deviceA)?.connectionStatus,
+      'UNKNOWN');
+    let status = await reads.chargerStatus(userA, orgA, deviceA);
+    assert.equal(status.connectionStatus, 'UNKNOWN');
+    assert.equal(status.evses[0]?.connectors[0]?.status, 'UNKNOWN');
+    await owner.query(`UPDATE charging_devices SET last_heartbeat_at=now() WHERE id=$1`, [deviceA]);
+    await owner.query(`UPDATE connectors SET last_status_at=now()-interval '6 minutes' WHERE id=$1`,
+      [connectorA]);
+    status = await reads.chargerStatus(userA, orgA, deviceA);
+    assert.equal(status.connectionStatus, 'CONNECTED');
+    assert.equal(status.evses[0]?.connectors[0]?.status, 'UNKNOWN');
+    await owner.query(`UPDATE connectors SET last_status_at=now() WHERE id=$1`, [connectorA]);
+    status = await reads.chargerStatus(userA, orgA, deviceA);
+    assert.equal(status.evses[0]?.connectors[0]?.status, 'AVAILABLE');
+    await owner.query(`UPDATE charging_devices SET connection_status='DISCONNECTED' WHERE id=$1`, [deviceA]);
+    assert.equal((await reads.chargerStatus(userA, orgA, deviceA)).evses[0]?.connectors[0]?.status,
+      'UNKNOWN');
+    await assert.rejects(reads.reportRevenue(userA, orgA, { from: now.toISOString() }),
+      /Invalid report time range/);
+    await assert.rejects(reads.reportCharging(userA, orgA, { to: now.toISOString() }),
+      /Invalid report time range/);
+    await assert.rejects(reads.reportRevenue(userA, orgA, { from: '2025-01-01T00:00:00Z',
+      to: '2026-02-01T00:00:00Z' }), /Invalid report time range/);
+    assert.equal((await reads.reportRevenue(userA, orgA, {}))[0]?.outstanding, '85.000000');
 
     // Exercise the actual HTTP authentication guard, DTO validation and route scope.
     const { AppModule } = await import('../dist/app.module.js');
@@ -160,6 +214,7 @@ test('organization roles, RLS, station scope, finance and concurrent revocation'
       const signingKey = Buffer.from(process.env.AUTH_SIGNING_KEY_BASE64!, 'base64');
       const sessions = new SessionTokenService(prisma, signingKey);
       const ownerToken = (await sessions.issue(userA)).accessToken;
+      const managerToken = (await sessions.issue(manager)).accessToken;
       const operatorToken = (await sessions.issue(operator)).accessToken;
       const call = (path: string, token?: string) => app.inject({ method: 'GET',
         url: `/api/v1/organizations/${path}`,
@@ -174,8 +229,23 @@ test('organization roles, RLS, station scope, finance and concurrent revocation'
       assert.equal((await call(`${orgB}/stations`, ownerToken)).statusCode, 403);
       assert.equal((await call(`${orgA}/stations/${stationA2}`, operatorToken)).statusCode, 404);
       assert.equal((await call(`${orgA}/stations/${stationA}`, operatorToken)).statusCode, 200);
+      assert.equal((await call(`${orgA}/stations/${stationA2}`, managerToken)).statusCode, 200);
+      assert.equal((await call(`${orgB}/stations`, managerToken)).statusCode, 403);
+      assert.equal((await call(`${orgA}/chargers/${deviceA2}/status`, operatorToken)).statusCode, 404);
+      assert.equal((await call(`${orgA}/chargers/${deviceB}/status`, ownerToken)).statusCode, 404);
+      const disconnected = await call(`${orgA}/chargers/${deviceA}/status`, ownerToken);
+      assert.equal(disconnected.statusCode, 200, disconnected.body);
+      assert.equal(disconnected.json().data.connectionStatus, 'UNKNOWN');
+      assert.equal(disconnected.json().data.evses[0].connectors[0].status, 'UNKNOWN');
+      assert.equal((await call(`${orgA}/billing-settings`, managerToken)).statusCode, 200);
+      assert.equal((await call(`${orgA}/members`, managerToken)).statusCode, 200);
+      assert.equal((await call(`${orgA}/reports/charging`, managerToken)).statusCode, 200);
+      assert.equal((await call(`${orgA}/invoices`, managerToken)).statusCode, 403);
+      assert.equal((await call(`${orgA}/reports/revenue`, managerToken)).statusCode, 403);
       assert.equal((await call(`${orgA}/tariffs/${tariffA}`, operatorToken)).statusCode, 200);
       assert.equal((await call(`${orgA}/reports/revenue`, operatorToken)).statusCode, 403);
+      assert.equal((await call(`${orgA}/reports/revenue?from=${encodeURIComponent(new Date().toISOString())}`,
+        ownerToken)).statusCode, 400);
       assert.equal((await call(`${orgA}/stations?limit=101`, ownerToken)).statusCode, 400);
       assert.equal((await call(`${orgA}/invoices/${invoiceA}`, ownerToken)).statusCode, 200);
       const sharedRoutes = [
@@ -257,6 +327,12 @@ test('organization roles, RLS, station scope, finance and concurrent revocation'
       assert.equal(await grantedRead, true);
       await revokePermission;
       await assert.rejects(reads.billing(userA, orgA), /Organization access denied/);
+      await revoker.query(`DELETE FROM role_permissions rp
+        USING roles r, permissions p WHERE rp.role_id=r.id AND rp.permission_id=p.id
+          AND r.organization_id=$1 AND r.key='OWNER' AND p.key='org.reports.finance.read'`, [orgA]);
+      assert.equal((await reads.dashboard(userA, orgA)).finance, null);
+      assert.equal((await reads.dashboard(manager, orgA)).finance, null);
+      await assert.rejects(reads.reportRevenue(userA, orgA, {}), /Organization access denied/);
       await owner.query(`UPDATE organizations SET status='SUSPENDED' WHERE id=$1`, [orgB]);
       await assert.rejects(reads.profile(userB, orgB), /Organization access denied/);
     } finally { await revoker.end(); }
