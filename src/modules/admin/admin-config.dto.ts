@@ -9,6 +9,9 @@ export class AdminOrganizationCreateDto {
   @ApiProperty() @Matches(/^[A-Z]{3}$/) currency!:string;
   @ApiProperty() @IsString() @Length(3,60) timezone!:string;
 }
+export class AdminFirstOrganizationOwnerDto {
+  @ApiProperty({format:'uuid'}) @IsUUID() userId!:string;
+}
 export class AdminOrganizationVerificationDto {
   @ApiProperty() @IsString() @Length(2,255) legalName!:string;
   @ApiProperty() @IsString() @Length(2,100) registrationNumber!:string;

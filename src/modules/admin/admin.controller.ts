@@ -11,7 +11,7 @@ import { AdminReadService } from './admin-read.service.js';
 import { AdminActionsService } from './admin-actions.service.js';
 import { AdminAccessGuard } from './admin-access.guard.js';
 import { AdminConfigurationService } from './admin-configuration.service.js';
-import { AdminOrganizationCreateDto, AdminOrganizationSettingsDto,
+import { AdminOrganizationCreateDto, AdminFirstOrganizationOwnerDto, AdminOrganizationSettingsDto,
   AdminOrganizationVerificationDto,
   AdminStationCreateDto, AdminStationUpdateDto, AdminStationHourDto,
   AdminStationClosureDto, AdminChargerCreateDto, AdminChargerCredentialDto, AdminHardwareCapabilityDto,
@@ -53,6 +53,12 @@ export class AdminController {
   createOrganization(@Req() r:AuthenticatedRequest,
     @Body() b:AdminOrganizationCreateDto){
     return this.configuration.createOrganization(this.actor(r),b);
+  }
+  @Post('organizations/:id/owner')
+  @ApiOperation({summary:'Assign the first verified organization owner'})
+  assignFirstOwner(@Req() r:AuthenticatedRequest, @Param('id',ParseUUIDPipe) id:string,
+    @Body() b:AdminFirstOrganizationOwnerDto){
+    return this.configuration.assignFirstOwner(this.actor(r),id,b.userId);
   }
   @Patch('organizations/:id/verify')
   verifyOrganization(@Req() r:AuthenticatedRequest,

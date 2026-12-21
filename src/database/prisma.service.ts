@@ -4,6 +4,8 @@ import { Prisma, PrismaClient } from '../generated/prisma/client.js';
 import { env } from '../config/env.js';
 import { ApiException } from '../common/api-exception.js';
 import { DatabaseAdmission, DatabaseCapacityError } from './database-admission.js';
+import { ORGANIZATION_PERMISSIONS, type OrganizationAccess, type OrganizationPermission,
+  type OrganizationRoleKey } from './organization-permissions.js';
 
 @Injectable()
 export class PrismaService implements OnApplicationShutdown {
@@ -52,6 +54,54 @@ export class PrismaService implements OnApplicationShutdown {
         if (!rows[0]?.allowed) throw new Error('Active organization membership required');
       }
       return work(tx);
+    });
+  }
+
+  // Keep the verified identity and permission rows locked until the scoped read completes.
+  // A concurrent suspension, role change, or assignment removal must wait for this request.
+  async withOrganizationTransaction<T>(userId: string, organizationId: string,
+    permission: OrganizationPermission,
+    work: (tx: Prisma.TransactionClient, access: OrganizationAccess) => Promise<T>): Promise<T> {
+    if (!this.client) throw new Error('Database is not configured');
+    const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    if (!uuid.test(userId) || !uuid.test(organizationId))
+      throw new ApiException('ORGANIZATION_ACCESS_DENIED', 'Organization access denied', 403);
+    return this.transaction(async tx => {
+      await this.setRlsContext(tx, userId, organizationId, false);
+      const rows = await tx.$queryRaw<Array<{
+        member_id: string; role_key: OrganizationRoleKey;
+        access_scope: 'ALL_STATIONS' | 'ASSIGNED_STATIONS';
+      }>>`
+        SELECT m.id AS member_id, r.key AS role_key, m.access_scope
+        FROM users u
+        JOIN organization_members m ON m.user_id = u.id
+        JOIN organizations o ON o.id = m.organization_id
+        JOIN roles r ON r.id = m.role_id AND r.organization_id = o.id
+        JOIN role_permissions rp ON rp.role_id = r.id
+        JOIN permissions p ON p.id = rp.permission_id
+        WHERE u.id = ${userId}::uuid AND u.status = 'ACTIVE'
+          AND o.id = ${organizationId}::uuid AND o.status = 'ACTIVE'
+          AND m.status = 'ACTIVE' AND r.scope = 'ORGANIZATION'
+          AND r.is_system = true AND r.key IN ('OWNER', 'MANAGER', 'OPERATOR')
+          AND ((r.key IN ('OWNER', 'MANAGER') AND m.access_scope = 'ALL_STATIONS')
+            OR (r.key = 'OPERATOR' AND m.access_scope = 'ASSIGNED_STATIONS'))
+          AND p.key = ${permission}
+        FOR SHARE OF u, m, o, r, rp, p
+      `;
+      const member = rows[0];
+      if (!member || !(ORGANIZATION_PERMISSIONS[member.role_key] as readonly string[])
+        .includes(permission)) throw new ApiException('ORGANIZATION_ACCESS_DENIED',
+        'Organization access denied', 403);
+      const stations = member.access_scope === 'ASSIGNED_STATIONS'
+        ? await tx.$queryRaw<Array<{ station_id: string }>>`
+            SELECT station_id FROM station_staff_assignments
+            WHERE organization_id = ${organizationId}::uuid
+              AND organization_member_id = ${member.member_id}::uuid
+            FOR SHARE
+          ` : null;
+      return work(tx, { organizationId, memberId: member.member_id,
+        role: member.role_key, accessScope: member.access_scope,
+        stationIds: stations?.map(row => row.station_id) ?? null });
     });
   }
 

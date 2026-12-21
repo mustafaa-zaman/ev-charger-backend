@@ -88,12 +88,12 @@ jobs:
           await owner.connect();
           await owner.query("CREATE ROLE ev_charger_app LOGIN PASSWORD 'ci_app'");
           for (const name of ['ev_charger_auth_http_verify', 'ev_charger_auth_verify',
-            'ev_charger_session_verify', 'ev_charger_review_verify', 'ev_charger_customer_verify', 'ev_charger_ocpp_verify', 'ev_charger_charging_verify', 'ev_charger_lease_verify', 'ev_charger_reservations_verify', 'ev_charger_sms_auth_verify', 'ev_charger_sms_budget_verify', 'ev_payment_test', 'ev_invoice_email_test']) {
+            'ev_charger_session_verify', 'ev_charger_review_verify', 'ev_charger_customer_verify', 'ev_charger_ocpp_verify', 'ev_charger_charging_verify', 'ev_charger_lease_verify', 'ev_charger_reservations_verify', 'ev_charger_sms_auth_verify', 'ev_charger_sms_budget_verify', 'ev_payment_test', 'ev_invoice_email_test', 'ev_organization_test']) {
             await owner.query(`CREATE DATABASE ${name}`);
           }
           await owner.end();
           for (const name of ['ev_charger_auth_http_verify', 'ev_charger_auth_verify',
-            'ev_charger_session_verify', 'ev_charger_review_verify', 'ev_charger_customer_verify', 'ev_charger_ocpp_verify', 'ev_charger_charging_verify', 'ev_charger_lease_verify', 'ev_charger_reservations_verify', 'ev_charger_sms_auth_verify', 'ev_charger_sms_budget_verify', 'ev_payment_test', 'ev_invoice_email_test']) {
+            'ev_charger_session_verify', 'ev_charger_review_verify', 'ev_charger_customer_verify', 'ev_charger_ocpp_verify', 'ev_charger_charging_verify', 'ev_charger_lease_verify', 'ev_charger_reservations_verify', 'ev_charger_sms_auth_verify', 'ev_charger_sms_budget_verify', 'ev_payment_test', 'ev_invoice_email_test', 'ev_organization_test']) {
             const url = new URL(process.env.MIGRATION_DATABASE_URL);
             url.pathname = `/${name}`;
             const result = spawnSync('npx', ['prisma', 'migrate', 'deploy'], {
@@ -101,7 +101,7 @@ jobs:
             });
             if (result.status !== 0) process.exit(result.status ?? 1);
           }
-          for (const name of ['ev_payment_test', 'ev_invoice_email_test']) {
+          for (const name of ['ev_payment_test', 'ev_invoice_email_test', 'ev_organization_test']) {
             const url = new URL(process.env.MIGRATION_DATABASE_URL);
             url.pathname = `/${name}`;
             const dbOwner = new pg.Client({ connectionString: url.toString() });
@@ -123,6 +123,13 @@ jobs:
           DATABASE_URL: postgresql://ev_charger_app:ci_app@127.0.0.1:5432/ev_invoice_email_test
           MIGRATION_DATABASE_URL: postgresql://postgres:ci_owner@127.0.0.1:5432/ev_invoice_email_test
         run: node --import tsx --test tests/invoice-email-isolated-db.test.ts
+      - name: Verify organization access on isolated PostgreSQL
+        env:
+          DATABASE_URL: postgresql://ev_charger_app:ci_app@127.0.0.1:5432/ev_organization_test
+          MIGRATION_DATABASE_URL: postgresql://postgres:ci_owner@127.0.0.1:5432/ev_organization_test
+          AUTH_SIGNING_KEY_BASE64: MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=
+          OTP_HASH_KEY_BASE64: MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=
+        run: node --import tsx --test tests/organization-isolated-db.test.ts
       - run: DB_VERIFY_DATABASE=ev_charger_auth_http_verify npx tsx scripts/verify-auth-http.ts
       - run: DB_VERIFY_DATABASE=ev_charger_sms_auth_verify npx tsx scripts/verify-sms-auth-http.ts
       - run: DB_VERIFY_DATABASE=ev_charger_sms_budget_verify SMS_DAILY_REQUEST_LIMIT=2 SMS_MONTHLY_REQUEST_LIMIT=10 npx tsx scripts/verify-sms-budget.ts daily
