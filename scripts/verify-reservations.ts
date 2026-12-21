@@ -47,6 +47,29 @@ try{
     await owner.query(`INSERT INTO organizations(
       id,name,slug,country_code,default_currency,default_timezone,status)
       VALUES($1,'Reservations Fixture','reservations-fixture','IN','INR','Asia/Kolkata','ACTIVE')`,[org]);
+    const cpoRole=randomUUID();
+    await owner.query(`INSERT INTO roles(id,organization_id,key,name,scope,is_system)
+      VALUES($1,$2,'OWNER','Owner','ORGANIZATION',true)`,[cpoRole,org]);
+    await owner.query(`INSERT INTO role_permissions(role_id,permission_id)
+      SELECT $1,id FROM permissions WHERE key='org.stations.manage'`,[cpoRole]);
+    await owner.query(`INSERT INTO organization_members(id,organization_id,user_id,
+      role_id,status,access_scope) VALUES($1,$2,$3,$4,'ACTIVE','ALL_STATIONS')`,
+      [randomUUID(),org,user,cpoRole]);
+    const alongsideCpoWrite=async <T>(label:string,operation:()=>Promise<T>):Promise<T>=>{
+      let entered!:()=>void;
+      const ready=new Promise<void>(resolve=>{entered=resolve;});
+      const writer=prisma.withOrganizationTransaction(user,org,'org.stations.manage',
+        async tx=>{entered();await tx.$queryRaw`SELECT pg_sleep(1.5)::text`;},{write:true});
+      await ready;
+      const start=performance.now();
+      try{
+        const result=await operation();
+        const elapsed=performance.now()-start;
+        assert.ok(elapsed<1200,`${label} blocked by concurrent CPO write (${elapsed} ms)`);
+        console.log(`PASS ${label} during CPO write: ${elapsed.toFixed(1)} ms`);
+        return result;
+      }finally{await writer;}
+    };
     await owner.query(`INSERT INTO organization_settings(
       id,organization_id,public_station_listing,reservation_enabled)
       VALUES($1,$2,true,true)`,[randomUUID(),org]);
@@ -711,7 +734,8 @@ try{
         (SELECT count(*)::int FROM reservations) AS reservations,
         (SELECT count(*)::int FROM charger_commands) AS commands,
         (SELECT count(*)::int FROM outbox_events) AS outbox`)).rows[0],beforeIncompatible);
-      const booked=await request('POST','/reservations',ownerToken,bookingBody);
+      const booked=await alongsideCpoWrite('reservation booking',()=>
+        request('POST','/reservations',ownerToken,bookingBody));
       assert.equal(booked.statusCode,201,booked.body);
       const bookedId=booked.json().data.id as string;
       assert.equal(booked.json().data.status,'PENDING');

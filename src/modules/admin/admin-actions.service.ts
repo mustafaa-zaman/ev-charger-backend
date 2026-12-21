@@ -2,15 +2,50 @@ import { Injectable } from '@nestjs/common';
 import { ApiException } from '../../common/api-exception.js';
 import { Prisma, type Prisma as PrismaType } from '../../generated/prisma/client.js';
 import { PrismaService } from '../../database/prisma.service.js';
+import type { OrganizationPermission } from '../../database/organization-permissions.js';
+import { organizationBillingSettings } from '../charging/billing-settings.js';
 
 type Tx = PrismaType.TransactionClient;
 import type { AdminReservationPolicyDto } from './admin.dto.js';
 const notFound = (name: string) => new ApiException(`${name}_NOT_FOUND`, 'Record not found', 404);
 const conflict = (name: string) => new ApiException(`${name}_STATUS_CONFLICT`, 'Status transition not allowed', 409);
 
+function reservationPolicyData(body:AdminReservationPolicyDto,currency:string){
+  if(body.slotMinutes>body.maxDurationMinutes ||
+    body.maxDurationMinutes%body.slotMinutes!==0 ||
+    body.feeMode==='FREE' && Number(body.reservationFee)!==0 ||
+    body.feeMode==='PAID' && Number(body.reservationFee)<=0 ||
+    !/^(0|[1-9]\d*)(\.\d{1,6})?$/.test(body.reservationFee) ||
+    !/^(0|[1-9]\d*)(\.\d{1,6})?$/.test(body.lateCancellationFee) ||
+    !/^(0|[1-9]\d*)(\.\d{1,6})?$/.test(body.noShowFee) ||
+    body.currency!==currency)
+    throw new ApiException('INVALID_RESERVATION_POLICY',
+      'Invalid reservation policy or organization currency',400);
+  return {enabled:body.enabled,max_duration_minutes:body.maxDurationMinutes,
+    max_advance_days:body.maxAdvanceDays,grace_period_minutes:body.gracePeriodMinutes,
+    cancellation_cutoff_minutes:body.cancellationCutoffMinutes,
+    no_show_behavior:body.noShowBehavior,
+    reservation_fee:body.feeMode==='FREE'?'0':body.reservationFee,
+    currency:body.currency,status:'ACTIVE',slot_minutes:body.slotMinutes,
+    reservation_required:body.reservationRequired??false,
+    late_cancellation_fee:body.lateCancellationFee,no_show_fee:body.noShowFee};
+}
+
 @Injectable()
 export class AdminActionsService {
   constructor(private readonly prisma: PrismaService) {}
+  private runAction<T>(actor:string,scope:string|undefined,permission:OrganizationPermission,
+    work:(tx:Tx)=>Promise<T>):Promise<T>{
+    return scope ? this.prisma.withOrganizationTransaction(actor,scope,permission,
+      tx=>work(tx),{write:true}) : this.prisma.withVerifiedPlatformTransaction(actor,work);
+  }
+  private assertScope(scope:string|undefined,organizationId:string|null){
+    if(scope && scope!==organizationId)
+      throw new ApiException('ORGANIZATION_RESOURCE_NOT_FOUND','Record not found',404);
+  }
+  private action(scope:string|undefined,name:string){
+    return scope ? name.replace(/^ADMIN_/,'ORG_') : name;
+  }
 
   private async audit(tx: Tx, actor: string, action: string, resourceType: string,
     resourceId: string, before: object, after: object, organizationId?: string | null) {
@@ -21,43 +56,29 @@ export class AdminActionsService {
   }
 
 
-  stationReservationPolicy(actor:string,stationId:string,body:AdminReservationPolicyDto){
-    return this.prisma.withVerifiedPlatformTransaction(actor, async tx=>{
+  stationReservationPolicy(actor:string,stationId:string,body:AdminReservationPolicyDto,scope?:string){
+    return this.runAction(actor,scope,'org.reservations.policy.manage', async tx=>{
       const station=await tx.station.findUnique({where:{id:stationId},
         select:{id:true,organization_id:true,organization:{select:{default_currency:true,status:true}}}});
       if(!station)throw notFound('STATION');
+      this.assertScope(scope,station.organization_id);
       if(station.organization.status!=='ACTIVE')throw conflict('ORGANIZATION');
-      if(body.slotMinutes>body.maxDurationMinutes ||
-        body.maxDurationMinutes%body.slotMinutes!==0 ||
-        body.feeMode==='FREE' && body.reservationFee!=='0' &&
-          Number(body.reservationFee)!==0 ||
-        body.feeMode==='PAID' && Number(body.reservationFee)<=0 ||
-        !/^(0|[1-9]\d*)(\.\d{1,6})?$/.test(body.reservationFee) ||
-        !/^(0|[1-9]\d*)(\.\d{1,6})?$/.test(body.lateCancellationFee) ||
-        !/^(0|[1-9]\d*)(\.\d{1,6})?$/.test(body.noShowFee) ||
-        body.currency!==station.organization.default_currency){
-        throw new ApiException('INVALID_RESERVATION_POLICY',
-          'Invalid station reservation policy or organization currency',400);
+      if(scope){
+        const settings=await organizationBillingSettings(tx,station.organization_id);
+        if(body.enabled && body.reservationRequired && !settings.reservationEnabled)
+          throw new ApiException('INVALID_RESERVATION_SETTINGS',
+            'Required reservations must have booking enabled',400);
       }
+      const data=reservationPolicyData(body,station.organization.default_currency);
       const existing=await tx.reservationPolicy.findFirst({
         where:{station_id:stationId},select:{id:true,enabled:true,
           reservation_fee:true,currency:true,slot_minutes:true}});
-      const data={enabled:body.enabled,max_duration_minutes:body.maxDurationMinutes,
-        max_advance_days:body.maxAdvanceDays,grace_period_minutes:body.gracePeriodMinutes,
-        cancellation_cutoff_minutes:body.cancellationCutoffMinutes,
-        no_show_behavior:body.noShowBehavior,
-        reservation_fee:body.feeMode==='FREE'?'0':body.reservationFee,
-        currency:body.currency,status:'ACTIVE',
-        slot_minutes:body.slotMinutes,
-        reservation_required:body.reservationRequired??false,
-        late_cancellation_fee:body.lateCancellationFee,
-        no_show_fee:body.noShowFee};
       const policy=existing?
         await tx.reservationPolicy.update({where:{id:existing.id},data}):
         await tx.reservationPolicy.create({data:{
           organization_id:station.organization_id,station_id:stationId,...data,
         }});
-      await this.audit(tx,actor,'ADMIN_RESERVATION_POLICY_UPDATED',
+      await this.audit(tx,actor,this.action(scope,'ADMIN_RESERVATION_POLICY_UPDATED'),
         'RESERVATION_POLICY',policy.id,
         existing?{enabled:existing.enabled,fee:existing.reservation_fee.toString(),
           currency:existing.currency,slotMinutes:existing.slot_minutes}:{},
@@ -72,6 +93,37 @@ export class AdminActionsService {
         reservationFee:policy.reservation_fee.toFixed(6),currency:policy.currency,
         slotMinutes:policy.slot_minutes,maxDurationMinutes:policy.max_duration_minutes,
         maxAdvanceDays:policy.max_advance_days};
+    });
+  }
+
+  organizationReservationPolicy(actor:string,organizationId:string,body:AdminReservationPolicyDto){
+    return this.runAction(actor,organizationId,'org.reservations.policy.manage',async tx=>{
+      const org=await tx.organization.findUnique({where:{id:organizationId},
+        select:{default_currency:true}});
+      if(!org)throw notFound('ORGANIZATION');
+      const settings=await organizationBillingSettings(tx,organizationId);
+      const effectiveEnabled=settings.reservationEnabledSource==='ORGANIZATION'?
+        settings.reservationEnabled:body.enabled;
+      const effectiveRequired=settings.reservationRequiredSource==='ORGANIZATION'?
+        settings.reservationRequired:body.reservationRequired??false;
+      if(effectiveEnabled && effectiveRequired && !settings.reservationEnabled)
+        throw new ApiException('INVALID_RESERVATION_SETTINGS',
+          'Required reservations must have booking enabled',400);
+      const data=reservationPolicyData(body,org.default_currency);
+      const existing=await tx.reservationPolicy.findMany({where:{organization_id:organizationId,
+        station_id:null},take:2});
+      if(existing.length>1)throw conflict('RESERVATION_POLICY');
+      const policy=existing[0] ? await tx.reservationPolicy.update({where:{id:existing[0].id},data})
+        : await tx.reservationPolicy.create({data:{organization_id:organizationId,
+          station_id:null,...data}});
+      await this.audit(tx,actor,'ORG_RESERVATION_POLICY_UPDATED','RESERVATION_POLICY',policy.id,
+        existing[0]?{enabled:existing[0].enabled}:{},
+        {enabled:policy.enabled,currency:policy.currency},organizationId);
+      await tx.outboxEvent.create({data:{aggregate_type:'RESERVATION_POLICY',
+        aggregate_id:policy.id,event_type:'RESERVATION_POLICY_UPDATED',
+        payload:{policyId:policy.id,organizationId},occurred_at:new Date()}});
+      return {id:policy.id,organizationId,enabled:policy.enabled,
+        currency:policy.currency,reservationFee:policy.reservation_fee.toFixed(6)};
     });
   }
 
@@ -160,12 +212,13 @@ export class AdminActionsService {
     });
   }
 
-  ticketStatus(actor: string, id: string, status: 'OPEN'|'IN_PROGRESS'|'RESOLVED'|'CLOSED') {
-    return this.prisma.withVerifiedPlatformTransaction(actor, async (tx) => {
+  ticketStatus(actor: string, id: string, status: 'OPEN'|'IN_PROGRESS'|'RESOLVED'|'CLOSED',scope?:string) {
+    return this.runAction(actor,scope,'org.support.respond', async (tx) => {
       const current = await tx.supportTicket.findUnique({ where: { id }, select: {
         id: true, status: true, organization_id: true,
       } });
       if (!current) throw notFound('SUPPORT_TICKET');
+      this.assertScope(scope,current.organization_id);
       if (current.status === status) return { id, status };
       const next: Record<string, string[]> = {
         OPEN: ['IN_PROGRESS','RESOLVED','CLOSED'],
@@ -176,24 +229,25 @@ export class AdminActionsService {
         status, resolved_at: status === 'RESOLVED' || status === 'CLOSED' ? new Date() : null,
       } });
       if (changed.count !== 1) throw conflict('SUPPORT_TICKET');
-      await this.audit(tx, actor, 'ADMIN_SUPPORT_TICKET_STATUS_CHANGED', 'SUPPORT_TICKET', id,
+      await this.audit(tx, actor, this.action(scope,'ADMIN_SUPPORT_TICKET_STATUS_CHANGED'), 'SUPPORT_TICKET', id,
         { status: current.status }, { status }, current.organization_id);
       return { id, status };
     });
   }
 
-  ticketMessage(actor: string, id: string, message: string) {
+  ticketMessage(actor: string, id: string, message: string,scope?:string) {
     if (!message.trim()) throw new ApiException('INVALID_SUPPORT_MESSAGE', 'Message cannot be blank', 400);
-    return this.prisma.withVerifiedPlatformTransaction(actor, async (tx) => {
+    return this.runAction(actor,scope,'org.support.respond', async (tx) => {
       const ticket = await tx.supportTicket.findUnique({ where: { id }, select: {
         id: true, status: true, organization_id: true,
       } });
       if (!ticket) throw notFound('SUPPORT_TICKET');
+      this.assertScope(scope,ticket.organization_id);
       if (!['OPEN','IN_PROGRESS'].includes(ticket.status)) throw conflict('SUPPORT_TICKET');
       const row = await tx.supportMessage.create({ data: { ticket_id: id,
         sender_user_id: actor, message: message.trim(), is_internal: false },
         select: { id: true, message: true, created_at: true } });
-      await this.audit(tx, actor, 'ADMIN_SUPPORT_MESSAGE_SENT', 'SUPPORT_TICKET', id,
+      await this.audit(tx, actor, this.action(scope,'ADMIN_SUPPORT_MESSAGE_SENT'), 'SUPPORT_TICKET', id,
         {}, { messageId: row.id }, ticket.organization_id);
       return { id: row.id, message: row.message, createdAt: row.created_at };
     });

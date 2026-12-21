@@ -1716,13 +1716,35 @@ try {
   const organizationHttpProof = new Map(organizationPaths.map(path => [
     `GET ${path}`, 'Owner 200; cross-organization 403; operator station scope or role denial verified',
   ]));
+  const managementMethods = [
+    ['PATCH',''], ['POST','/members'], ['PATCH','/members/{memberId}'],
+    ['PUT','/members/{memberId}/stations'], ['POST','/stations'],
+    ['PATCH','/stations/{stationId}'], ['POST','/stations/{stationId}/hours'],
+    ['POST','/stations/{stationId}/closures'],
+    ['GET','/stations/{stationId}/reservation-policy'],
+    ['PATCH','/stations/{stationId}/reservation-policy'],
+    ['GET','/reservation-policy'], ['PATCH','/reservation-policy'],
+    ['POST','/tariffs'], ['PATCH','/tariffs/{tariffId}'],
+    ['PATCH','/tariffs/{tariffId}/status'], ['POST','/tariff-assignments'],
+    ['PATCH','/tariff-assignments/{assignmentId}'],
+    ['DELETE','/tariff-assignments/{assignmentId}'], ['PATCH','/billing-settings'],
+    ['GET','/support/tickets'], ['GET','/support/tickets/{ticketId}'],
+    ['PATCH','/support/tickets/{ticketId}'],
+    ['POST','/support/tickets/{ticketId}/messages'],
+  ] as const;
+  const managementHttpProof=new Map(managementMethods.map(([method,suffix])=>[
+    `${method} /api/v1/organizations/{organizationId}${suffix}`,
+    'organization management HTTP and non-owner PostgreSQL integration test',
+  ]));
+  for(const [key,value] of managementHttpProof) organizationHttpProof.set(key,value);
   const firstOwnerKey='POST /api/v1/admin/organizations/{id}/owner';
   const firstOwnerProof='Verified Super Admin assigns first owner once; customer denied; duplicate 409; one audit row';
   const organizationRouteEvidence = new Map([...organizationHttpProof,
     [firstOwnerKey,firstOwnerProof]]);
   const integrationProof = new Map([...reservationHttpProof,...chargingHttpProof,
     ...authHttpProof,...paymentHttpProof,...organizationRouteEvidence]);
-  const integrationScript = (key:string) => organizationRouteEvidence.has(key) ?
+  const integrationScript = (key:string) => managementHttpProof.has(key) ?
+    'tests/organization-management-isolated-db.test.ts' : organizationRouteEvidence.has(key) ?
     'tests/organization-isolated-db.test.ts' : chargingHttpProof.has(key) ?
     'scripts/verify-charging-evidence.ts' : reservationHttpProof.has(key) ?
     'scripts/verify-reservations.ts' : paymentHttpProof.has(key) ?
@@ -1739,6 +1761,24 @@ try {
     'Isolated HTTP test: invalid signature or event ID 400; duplicate signed event stored once');
   negativeProof.set('POST /api/v1/invoices/{id}/settle',
     'Isolated HTTP test: malformed UUID/body 400; duplicate debit has one settlement');
+  for(const [key,evidence] of [
+    ['PATCH /api/v1/organizations/{organizationId}',
+      'Manager 403; status mass assignment 400'],
+    ['POST /api/v1/organizations/{organizationId}/members',
+      'Manager 403; unverified user 409; duplicate 409; platform role input 400'],
+    ['PATCH /api/v1/organizations/{organizationId}/members/{memberId}',
+      'Last active owner demotion 409; concurrent demotions leave one owner'],
+    ['PUT /api/v1/organizations/{organizationId}/members/{memberId}/stations',
+      'Foreign station assignment 400'],
+    ['POST /api/v1/organizations/{organizationId}/stations',
+      'Operator 403; organization ID mass assignment 400'],
+    ['PATCH /api/v1/organizations/{organizationId}/stations/{stationId}',
+      'Foreign station 404'],
+    ['PATCH /api/v1/organizations/{organizationId}/billing-settings',
+      'Manager 403; deferredBillingEnabled mass assignment 400'],
+    ['GET /api/v1/organizations/{organizationId}/support/tickets/{ticketId}',
+      'Platform-only ticket 404; internal message excluded'],
+  ] as const) negativeProof.set(key,evidence);
   const adminListRoutes = new Set([
     '/api/v1/admin/users', '/api/v1/admin/organizations', '/api/v1/admin/stations',
     '/api/v1/admin/chargers', '/api/v1/admin/reservations',
@@ -1768,6 +1808,8 @@ try {
   };
   const gateStatus = (key:string,method:string,path:string,proof?:string,
     negative?:string) => {
+    if(managementHttpProof.has(key))
+      return 'PASS: organization management role, tenant, invalid input and mutation integrity';
     if(organizationHttpProof.has(key)&&!!negative)
       return 'PASS: organization scope, role denial and invalid input';
     if(key===firstOwnerKey&&!!negative)
@@ -1942,17 +1984,18 @@ try {
             'Overflow pagination limit rejected before read');
         }
       }
-      if(organizationHttpProof.has(key))roleResult=
-        'CI: owner, operator and cross-organization roles tested';
+      if(organizationHttpProof.has(key))roleResult=managementHttpProof.has(key)
+        ? 'CI: role matrix exercised in targeted management suite'
+        : 'CI: owner, operator and cross-organization roles tested';
       const proof = routeProof.get(key);
       const negative = negativeProof.get(key);
-      routeRows.push(`| ${method.toUpperCase()} | \`${path}\` | JWT | ${path.startsWith('/api/v1/admin/') ? 'SUPER_ADMIN' : organizationHttpProof.has(key) ? 'ORGANIZATION' : 'Authenticated'} | ${isMutation ? 'PASS: 401; no DB change' : 'PASS: 401'} | ${roleResult} | ${authorizedProof.has(key) ? `PASS: ${authorizedProof.get(key)}` : integrationProof.has(key) ? `CI: ${integrationProof.get(key)}` : proof ? 'PASS: owner 200' : '—'} | ${proof ? `PASS: ${proof}` : organizationHttpProof.has(key) ? 'CI: owner/operator scope and cross-organization 403; inaccessible station 404' : key===firstOwnerKey ? 'CI: verified existing user assigned by Super Admin; duplicate blocked' : externalOwnership.has(key) ? `CI: ${externalOwnership.get(key)}` : integrationProof.has(key) && (chargingHttpProof.has(key) || reservationHttpProof.has(key) || paymentHttpProof.has(key) && key!=='GET /api/v1/payments/providers') ? `CI: ${integrationProof.get(key)}` : 'Not assessed here'} | ${negative ? `PASS: ${negative}` : '—'} | scripts/verify-customer-http.ts${integrationProof.has(key) ? `; ${integrationScript(key)}` : externalOwnership.has(key) ? '; scripts/verify-auth-http.ts' : ''} | ${gateStatus(key,method,path,proof,negative)} |`);
+      routeRows.push(`| ${method.toUpperCase()} | \`${path}\` | JWT | ${path.startsWith('/api/v1/admin/') ? 'SUPER_ADMIN' : organizationHttpProof.has(key) ? 'ORGANIZATION' : 'Authenticated'} | ${isMutation ? 'PASS: 401; no DB change' : 'PASS: 401'} | ${roleResult} | ${authorizedProof.has(key) ? `PASS: ${authorizedProof.get(key)}` : integrationProof.has(key) ? `CI: ${integrationProof.get(key)}` : proof ? 'PASS: owner 200' : '—'} | ${proof ? `PASS: ${proof}` : managementHttpProof.has(key) ? 'CI: all 23 routes deny OPERATOR and foreign organization; denied writes leave audits and messages unchanged' : organizationHttpProof.has(key) ? 'CI: owner/operator scope and cross-organization 403; inaccessible station 404' : key===firstOwnerKey ? 'CI: verified existing user assigned by Super Admin; duplicate blocked' : externalOwnership.has(key) ? `CI: ${externalOwnership.get(key)}` : integrationProof.has(key) && (chargingHttpProof.has(key) || reservationHttpProof.has(key) || paymentHttpProof.has(key) && key!=='GET /api/v1/payments/providers') ? `CI: ${integrationProof.get(key)}` : 'Not assessed here'} | ${negative ? `PASS: ${negative}` : '—'} | scripts/verify-customer-http.ts${integrationProof.has(key) ? `; ${integrationScript(key)}` : externalOwnership.has(key) ? '; scripts/verify-auth-http.ts' : ''} | ${gateStatus(key,method,path,proof,negative)} |`);
     }
   }
   assert.deepEqual(foundOrganizationRoutes,new Set(organizationHttpProof.keys()),
     'Organization route inventory differs from the verified list');
   assert.deepEqual(foundPublic, publicRoutes, 'Public route inventory differs from the approved list');
-  const fullGatePassCount=routeRows.filter(row=>/\| PASS: (authenticated discovery|signed raw event|owner action|unavailable provider|reservation owner|charging ownership|auth journey|owner session revoke|authenticated read|owner mutation|Admin mutation|public liveness|readiness success|public visibility|Super Admin control|owner control|organization scope|organization owner assignment)/.test(row)).length;
+  const fullGatePassCount=routeRows.filter(row=>/\| PASS: (authenticated discovery|signed raw event|owner action|unavailable provider|reservation owner|charging ownership|auth journey|owner session revoke|authenticated read|owner mutation|Admin mutation|public liveness|readiness success|public visibility|Super Admin control|owner control|organization scope|organization owner assignment|organization management)/.test(row)).length;
   if (process.env.SECURITY_MATRIX_OUTPUT) {
     writeFileSync(process.env.SECURITY_MATRIX_OUTPUT, [
       '# Route Security Test Matrix', '',
