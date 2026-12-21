@@ -303,11 +303,14 @@ export class PaymentCheckoutService implements OnModuleInit, OnModuleDestroy {
           ] });
         }
       } else {
-        const invoice = await tx.invoice.findFirst({ where: { user_id: current.user_id,
+        const invoiceRef = await tx.invoice.findFirst({ where: { user_id: current.user_id,
           organization_id: current.organization_id!, charging_session_id: current.charging_session_id,
-          reservation_id: current.reservation_id },
-          include: { invoice_settlements: true, credit_notes: true } });
-        if (!invoice || due(invoice).lt(current.amount)) {
+          reservation_id: current.reservation_id }, select: { id: true } });
+        if (invoiceRef) await tx.$queryRaw`SELECT id FROM invoices WHERE id=${invoiceRef.id}::uuid FOR UPDATE`;
+        const invoice = invoiceRef ? await tx.invoice.findUnique({ where: { id: invoiceRef.id },
+          include: { invoice_settlements: true, credit_notes: true } }) : null;
+        if (!invoice || !['ISSUED', 'PARTIALLY_PAID'].includes(invoice.status) ||
+          due(invoice).lt(current.amount)) {
           await tx.paymentIntent.update({ where: { id: current.id },
             data: { status: 'RECONCILIATION_REQUIRED' } });
           return { paymentId: attempt.id, status: 'RECONCILIATION_REQUIRED' };
@@ -362,7 +365,7 @@ export class PaymentCheckoutService implements OnModuleInit, OnModuleDestroy {
         data: { processing_status: 'RECEIVED' } }));
       const rows = await this.prisma.withPaymentTransaction(tx => tx.paymentWebhookEvent.findMany({
         where: { provider: this.active!.key, processing_status: 'RECEIVED' },
-        orderBy: { received_at: 'asc' }, take: 20 }));
+        orderBy: [{ updated_at: 'asc' }, { id: 'asc' }], take: 20 }));
       for (const row of rows) {
         const claim = await this.prisma.withPaymentTransaction(tx => tx.paymentWebhookEvent.updateMany({
           where: { id: row.id, processing_status: 'RECEIVED' },
@@ -378,7 +381,7 @@ export class PaymentCheckoutService implements OnModuleInit, OnModuleDestroy {
           this.logger.warn({ eventId: row.provider_event_id, code, status });
         }
         await this.prisma.withPaymentTransaction(tx => tx.paymentWebhookEvent.update({
-          where: { id: row.id }, data: { processing_status: status,
+          where: { id: row.id }, data: { processing_status: status, updated_at: new Date(),
             ...(status !== 'RECEIVED' ? { processed_at: new Date() } : {}) } }));
       }
     } catch { this.logger.warn({ code: 'PAYMENT_EVENT_DRAIN_FAILED' }); }
@@ -435,6 +438,24 @@ export class PaymentCheckoutService implements OnModuleInit, OnModuleDestroy {
     }
   }
   async settleInvoice(userId: string, invoiceId: string, idempotencyKey: string) {
+    const open = await this.prisma.withRlsContext({ userId }, async tx => {
+      const invoice = await tx.invoice.findFirst({ where: { id: invoiceId, user_id: userId },
+        select: { organization_id: true, charging_session_id: true, reservation_id: true } });
+      if (!invoice) return null;
+      const pending = await tx.paymentIntent.findFirst({ where: { user_id: userId,
+        organization_id: invoice.organization_id, charging_session_id: invoice.charging_session_id,
+        reservation_id: invoice.reservation_id,
+        status: { in: ['PENDING', 'AUTHORIZED', 'RECONCILIATION_REQUIRED'] } },
+        include: { payments: true }, orderBy: { created_at: 'desc' } });
+      return pending?.payments.find(payment => !payment.provider_payment_id) ?? null;
+    });
+    if (open?.provider_order_id && this.active?.key === open.provider) {
+      let attempts: ProviderPayment[];
+      try { attempts = await this.active.fetchOrderPayments(open.provider_order_id); }
+      catch { throw new ApiException('PAYMENT_PROVIDER_UNAVAILABLE', 'Payment status unavailable', 503); }
+      for (const attempt of attempts.filter(payment => payment.status === 'CAPTURED'))
+        await this.applyPayment(attempt);
+    }
     return this.prisma.withPaymentTransaction(async tx => {
       await tx.$queryRaw`SELECT id FROM invoices WHERE id=${invoiceId}::uuid FOR UPDATE`;
       const invoice = await tx.invoice.findFirst({ where: { id: invoiceId, user_id: userId },
@@ -444,6 +465,12 @@ export class PaymentCheckoutService implements OnModuleInit, OnModuleDestroy {
       if (previous) return { invoiceId, settlementId: previous.id, status: invoice.status };
       if (!['ISSUED', 'PARTIALLY_PAID'].includes(invoice.status))
         throw new ApiException('INVOICE_NOT_PAYABLE', 'Invoice cannot be paid', 409);
+      const pending = await tx.paymentIntent.findFirst({ where: { user_id: userId,
+        organization_id: invoice.organization_id, charging_session_id: invoice.charging_session_id,
+        reservation_id: invoice.reservation_id,
+        status: { in: ['PENDING', 'AUTHORIZED', 'RECONCILIATION_REQUIRED'] } } });
+      if (pending) throw new ApiException('INVOICE_PAYMENT_PENDING',
+        'Resume or reconcile the existing payment before wallet settlement', 409);
       const amount = due(invoice);
       const wallet = await tx.wallet.findUnique({ where: { user_id_currency: {
         user_id: userId, currency: invoice.currency } } });

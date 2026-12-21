@@ -516,6 +516,10 @@ try {
     'Unavailable payment provider created payment or financial records');
   authorizedProof.set('POST /api/v1/payments/intents',
     'Verified provider absent: 503 fail-closed with zero database writes');
+  authorizedProof.set('POST /api/v1/payments/webhooks/razorpay',
+    'Signed raw webhook storage verified by tests/payment-webhook-http.test.ts');
+  negativeProof.set('POST /api/v1/payments/webhooks/razorpay',
+    'Provider unavailable without credentials; no financial writes');
   const paymentStateBefore = { effects: await sideEffects(),
     intents: (await owner.query('SELECT count(*)::int AS n FROM payment_intents')).rows[0].n };
   const beforeInvalidPaymentAmounts=await databaseDigest();
@@ -1617,6 +1621,7 @@ try {
     'GET /api/v1/stations/{stationId}/reviews',
     'GET /api/v1/stations/{stationId}/reservation-slots',
     'GET /api/v1/tariffs/{id}', 'GET /api/v1/chargers/{id}/status',
+    'POST /api/v1/payments/webhooks/razorpay',
   ]);
   let routeCount = 0;
   let protectedRouteCount = 0;
