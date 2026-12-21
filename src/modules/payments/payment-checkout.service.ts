@@ -272,9 +272,6 @@ export class PaymentCheckoutService implements OnModuleInit, OnModuleDestroy {
         data: { status: 'AUTHORIZED' } });
       return { context: marker, mayCapture: intent.status === 'PENDING' || intent.status === 'AUTHORIZED' };
     });
-    if (verified.status === 'REFUNDED_CAPTURED')
-      throw new ApiException('PAYMENT_RECONCILIATION_REQUIRED',
-        'Captured payment was refunded before allocation; reconcile provider funds', 409);
     if (verified.status === 'AUTHORIZED' && mayCapture) {
       const originalId = verified.id;
       const originalOrderId = verified.orderId;
@@ -283,6 +280,9 @@ export class PaymentCheckoutService implements OnModuleInit, OnModuleDestroy {
       if (verified.id !== originalId || verified.orderId !== originalOrderId)
         throw new ApiException('PAYMENT_PROVIDER_MISMATCH', 'Provider capture mismatch', 409);
     }
+    if (verified.status === 'REFUNDED_CAPTURED')
+      throw new ApiException('PAYMENT_RECONCILIATION_REQUIRED',
+        'Captured payment was refunded before allocation; reconcile provider funds', 409);
     return this.prisma.withPaymentTransaction(async tx => {
       await tx.$queryRaw`SELECT id FROM payment_intents WHERE id=${context.payment_intent_id}::uuid FOR UPDATE`;
       const current = await tx.paymentIntent.findUniqueOrThrow({ where: { id: context.payment_intent_id } });

@@ -339,6 +339,7 @@ test('isolated Postgres payment, wallet, invoice, webhook and isolation flow', a
     const failedSessionId = randomUUID(), failedInvoiceId = randomUUID();
     const fullRefundSessionId = randomUUID(), fullRefundInvoiceId = randomUUID();
     const partialRefundSessionId = randomUUID(), partialRefundInvoiceId = randomUUID();
+    const fallbackRefundSessionId = randomUUID(), fallbackRefundInvoiceId = randomUUID();
     const gateSessionId = randomUUID(), gateInvoiceId = randomUUID();
     const noOrderSessionId = randomUUID(), noOrderInvoiceId = randomUUID();
     const inFlightSessionId = randomUUID(), inFlightInvoiceId = randomUUID();
@@ -375,6 +376,7 @@ test('isolated Postgres payment, wallet, invoice, webhook and isolation flow', a
       [failedSessionId, failedInvoiceId, 'PAY-9', '1.00'],
       [fullRefundSessionId, fullRefundInvoiceId, 'PAY-17', '2.00'],
       [partialRefundSessionId, partialRefundInvoiceId, 'PAY-18', '2.00'],
+      [fallbackRefundSessionId, fallbackRefundInvoiceId, 'PAY-19', '2.00'],
       [gateSessionId, gateInvoiceId, 'PAY-10', '6.00'],
       [noOrderSessionId, noOrderInvoiceId, 'PAY-11', '2.00'],
       [inFlightSessionId, inFlightInvoiceId, 'PAY-12', '2.00'],
@@ -573,6 +575,63 @@ test('isolated Postgres payment, wallet, invoice, webhook and isolation flow', a
     [userId]);
     assert.equal(afterRefundedTopup.rows[0]?.balance, beforeRefundedTopup.rows[0]?.balance);
     assert.equal(afterRefundedTopup.rows[0]?.credits, 1);
+    const captureBeforeRefundEdge = adapter.capturePayment;
+    const captureRefundCheckout = await service.initiate(userId, { purpose: 'WALLET_TOPUP',
+      amount: '3.00', currency: 'INR', idempotencyKey: randomUUID() });
+    const fallbackRefundCheckout = await service.initiate(userId, { purpose: 'INVOICE',
+      invoiceId: fallbackRefundInvoiceId, idempotencyKey: randomUUID() });
+    const captureRefundPayment: ProviderPayment = { id: `pay_capturereturn${runId}`,
+      orderId: captureRefundCheckout.checkout.order_id, amountMinor: 300,
+      currency: 'INR', status: 'AUTHORIZED' };
+    const fallbackRefundPayment: ProviderPayment = { id: `pay_capturefetch${runId}`,
+      orderId: fallbackRefundCheckout.checkout.order_id, amountMinor: 200,
+      currency: 'INR', status: 'AUTHORIZED' };
+    providerPayments.set(captureRefundPayment.id, captureRefundPayment);
+    providerPayments.set(fallbackRefundPayment.id, fallbackRefundPayment);
+    adapter.capturePayment = async (id, amountMinor, currency) => {
+      if (id !== captureRefundPayment.id && id !== fallbackRefundPayment.id)
+        return captureBeforeRefundEdge(id, amountMinor, currency);
+      const refunded = { ...providerPayments.get(id)!, status: 'REFUNDED_CAPTURED' as const };
+      providerPayments.set(id, refunded);
+      if (id === fallbackRefundPayment.id) throw new Error('capture response lost');
+      return refunded;
+    };
+    try {
+      for (const [payment, checkout, invoiceId, eventId] of [
+        [captureRefundPayment, captureRefundCheckout, null, `event_capture_return${runId}`],
+        [fallbackRefundPayment, fallbackRefundCheckout, fallbackRefundInvoiceId,
+          `event_capture_fetch${runId}`],
+      ] as const) {
+        await assert.rejects(service.applyPayment(payment),
+          (error: { code?: string }) => error.code === 'PAYMENT_RECONCILIATION_REQUIRED');
+        await assert.rejects(service.applyPayment(providerPayments.get(payment.id)!),
+          (error: { code?: string }) => error.code === 'PAYMENT_RECONCILIATION_REQUIRED');
+        await service.webhook(Buffer.from(JSON.stringify({ event: 'payment.refunded',
+          payload: { payment: { entity: { id: payment.id } } } })), 'valid', eventId);
+        await service.processPendingEvents();
+        const state = await owner.query(`SELECT
+          (SELECT balance_cached::text FROM wallets WHERE user_id=$1) AS balance,
+          (SELECT count(*)::int FROM wallet_transactions WHERE user_id=$1
+            AND transaction_type='TOPUP' AND status='POSTED') AS credits,
+          (SELECT count(*)::int FROM payments WHERE payment_intent_id=$2
+            AND provider_payment_id=$3) AS recorded_attempts,
+          (SELECT processing_status FROM payment_webhook_events
+            WHERE provider_event_id=$4) AS event_status,
+          (SELECT count(*)::int FROM invoice_settlements WHERE invoice_id=$5) AS settlements`,
+        [userId, checkout.paymentIntentId, payment.id, eventId, invoiceId]);
+        assert.equal(state.rows[0]?.balance, beforeRefundedTopup.rows[0]?.balance);
+        assert.equal(state.rows[0]?.credits, 1);
+        assert.equal(state.rows[0]?.recorded_attempts, 0);
+        assert.equal(state.rows[0]?.event_status, 'NEEDS_REVIEW');
+        assert.equal(state.rows[0]?.settlements, 0);
+      }
+      await assert.rejects(service.settleInvoice(userId, fallbackRefundInvoiceId,
+        'capture-fetch-refund-wallet'),
+      (error: { code?: string }) => error.code === 'INVOICE_PAYMENT_PENDING');
+      const invoiceState = await owner.query(`SELECT status FROM invoices WHERE id=$1`,
+        [fallbackRefundInvoiceId]);
+      assert.equal(invoiceState.rows[0]?.status, 'ISSUED');
+    } finally { adapter.capturePayment = captureBeforeRefundEdge; }
     const changedCheckout = await service.initiate(userId, { purpose: 'INVOICE',
       invoiceId: changedInvoiceId, idempotencyKey: randomUUID() });
     await owner.query(`UPDATE invoices SET grand_total=3 WHERE id=$1`, [changedInvoiceId]);
