@@ -91,7 +91,7 @@ export class PrismaService implements OnApplicationShutdown {
           throw new ApiException('ORGANIZATION_ACCESS_DENIED', 'Organization access denied', 403);
         // Advisory lock serializes CPO writes without conflicting with charger FOR SHARE
         // on the organization row. No identity/permission row lock precedes this lock.
-        await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtextextended('cpo:' || ${organizationId}, 0))::text`;
+        await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtextextended('cpo:' || ${organizationId.toLowerCase()}, 0))::text`;
       }
       const rows = await tx.$queryRaw<Array<{
         member_id: string; role_key: OrganizationRoleKey;

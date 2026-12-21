@@ -65,8 +65,7 @@ export class AdminActionsService {
       if(station.organization.status!=='ACTIVE')throw conflict('ORGANIZATION');
       if(scope){
         const settings=await organizationBillingSettings(tx,station.organization_id);
-        if(body.reservationRequired && (!body.enabled || !settings.reservationEnabled) ||
-          settings.reservationRequired && !body.enabled)
+        if(body.enabled && body.reservationRequired && !settings.reservationEnabled)
           throw new ApiException('INVALID_RESERVATION_SETTINGS',
             'Required reservations must have booking enabled',400);
       }
@@ -103,8 +102,11 @@ export class AdminActionsService {
         select:{default_currency:true}});
       if(!org)throw notFound('ORGANIZATION');
       const settings=await organizationBillingSettings(tx,organizationId);
-      if(body.reservationRequired && (!body.enabled || !settings.reservationEnabled) ||
-        settings.reservationRequired && !body.enabled)
+      const effectiveEnabled=settings.reservationEnabledSource==='ORGANIZATION'?
+        settings.reservationEnabled:body.enabled;
+      const effectiveRequired=settings.reservationRequiredSource==='ORGANIZATION'?
+        settings.reservationRequired:body.reservationRequired??false;
+      if(effectiveEnabled && effectiveRequired && !settings.reservationEnabled)
         throw new ApiException('INVALID_RESERVATION_SETTINGS',
           'Required reservations must have booking enabled',400);
       const data=reservationPolicyData(body,org.default_currency);

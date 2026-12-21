@@ -60,6 +60,31 @@ try {
     import('../dist/modules/ocpp/charger-password.js'),
   ]);
   const prisma = new PrismaService();
+  const cpoRole=randomUUID();
+  await owner.query(`INSERT INTO roles(id,organization_id,key,name,scope,is_system)
+    VALUES($1,$2,'OWNER','Owner','ORGANIZATION',true)`,[cpoRole,ids.org]);
+  await owner.query(`INSERT INTO role_permissions(role_id,permission_id)
+    SELECT $1,id FROM permissions WHERE key='org.stations.manage'`,[cpoRole]);
+  await owner.query(`INSERT INTO organization_members(id,organization_id,user_id,
+    role_id,status,access_scope) VALUES($1,$2,$3,$4,'ACTIVE','ALL_STATIONS')`,
+    [randomUUID(),ids.org,ids.user,cpoRole]);
+  const alongsideCpoWrite=async <T>(label:string,operation:()=>Promise<T>):Promise<T>=>{
+    let entered!:()=>void;
+    const ready=new Promise<void>(resolve=>{entered=resolve;});
+    const writer=prisma.withOrganizationTransaction(ids.user,ids.org,
+      'org.stations.manage',async tx=>{
+        entered();await tx.$queryRaw`SELECT pg_sleep(1.5)::text`;
+      },{write:true});
+    await ready;
+    const start=performance.now();
+    try{
+      const result=await operation();
+      const elapsed=performance.now()-start;
+      assert.ok(elapsed<1200,`${label} blocked by concurrent CPO write (${elapsed} ms)`);
+      console.log(`PASS ${label} during CPO write: ${elapsed.toFixed(1)} ms`);
+      return result;
+    }finally{await writer;}
+  };
   const admission=new OcppAdmissionState();
   const admissionCredentialId=randomUUID();
   await owner.query(`INSERT INTO charger_credentials(id,charging_device_id,
@@ -99,7 +124,8 @@ try {
     const { OcppCustomerStopService } =
       await import('../dist/modules/ocpp/ocpp-customer-stop.service.js');
     const userStops=new OcppCustomerStopService(prisma);
-    const requested=await userStops.requestStop(ids.user,ids.session,'user-stop-verified-123');
+    const requested=await alongsideCpoWrite('customer Stop',()=>
+      userStops.requestStop(ids.user,ids.session,'user-stop-verified-123'));
     assert.equal(requested.status,'STOP_REQUESTED');
     assert.deepEqual(await userStops.requestStop(ids.user,ids.session,'user-stop-verified-123'),
       requested);
@@ -209,7 +235,7 @@ try {
       [randomUUID(),ids.org,ids.session,JSON.stringify(approvedSnapshot)]);
     const { ChargingDraftInvoiceService }=await import('../dist/modules/charging/charging-draft-invoice.service.js');
     const invoices=new ChargingDraftInvoiceService(prisma);
-    const draft=await invoices.prepare(ids.session);
+    const draft=await alongsideCpoWrite('invoice draft',()=>invoices.prepare(ids.session));
     assert.equal(draft.amount,'15.750000');
     assert.equal(draft.currency,'INR');
     assert.deepEqual(await invoices.prepare(ids.session),draft);
@@ -419,14 +445,15 @@ try {
       [randomUUID(),ids.org,ids.station,freeEvse,freeConnector,
         createHash('sha256').update(qrCode).digest('hex')]);
     const { ChargingService }=await import('../dist/modules/charging/charging.service.js');
-    const qrResolved=await new ChargingService(prisma,{} as never,
-      new ChargingTariffSnapshotService()).resolveQr(ids.user,qrCode);
+    const qrResolved=await alongsideCpoWrite('QR resolve',()=>
+      new ChargingService(prisma,{} as never,
+        new ChargingTariffSnapshotService()).resolveQr(ids.user,qrCode));
     assert.equal(qrResolved.connectorId,freeConnector);
     assert.equal(qrResolved.canStart,true);
     assert.equal(qrResolved.reasonCode,null);
-    const initiated=await pilot.requestStart(ids.user,{
+    const initiated=await alongsideCpoWrite('customer Start',()=>pilot.requestStart(ids.user,{
       ...commandInput,connectorId:qrResolved.connectorId!,
-    });
+    }));
     assert.equal(initiated.status,'START_REQUESTED');
     assert.deepEqual(await pilot.requestStart(ids.user,commandInput),initiated);
     await assert.rejects(pilot.requestStart(randomUUID(),commandInput));

@@ -130,15 +130,17 @@ contact records. UUID path parameters are validated before service execution.
   and optional `reservationRequired`. Monetary fields are decimal strings with
   at most six fractional digits. GET responses include `source` and `policy`;
   an absent organization override returns `source: INHERITED` and `policy: null`.
-  A required policy cannot disable booking or require booking while the
-  effective organization setting disables it (400 `INVALID_RESERVATION_SETTINGS`).
+  An enabled policy cannot require booking while the effective organization
+  setting disables booking (400 `INVALID_RESERVATION_SETTINGS`). A disabled
+  station policy remains a valid station-level override.
 - Billing PATCH permits only `defaultTariffId`, `chargingRatePerKwh`,
   `reservationEnabled`, `reservationRequired`, `reservationFee`,
   `cancellationFee`, `taxRate` and `taxInclusive`. A nullable field can clear
   the organization override and restore platform inheritance. The response
   includes the effective values and their existing source fields.
-  Disabling booking while an existing policy requires it, or requiring booking
-  while a station policy disables it, returns 400 and rolls back the change.
+  Requiring booking while organization booking is disabled, or disabling
+  booking while an effective station policy still requires it, returns 400
+  and rolls back the change. Station policies retain their existing precedence.
 - Support list accepts `page` and `limit` (maximum 100). Status PATCH accepts
   `OPEN`, `IN_PROGRESS`, `RESOLVED` or `CLOSED` according to the existing
   transition rules. Replies require a nonblank message of 1–2000 characters.

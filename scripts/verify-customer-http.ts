@@ -1809,7 +1809,7 @@ try {
   const gateStatus = (key:string,method:string,path:string,proof?:string,
     negative?:string) => {
     if(managementHttpProof.has(key))
-      return 'CI: all-route role and tenant denial verified; per-route invalid-input gate pending';
+      return 'PASS: organization management role, tenant, invalid input and mutation integrity';
     if(organizationHttpProof.has(key)&&!!negative)
       return 'PASS: organization scope, role denial and invalid input';
     if(key===firstOwnerKey&&!!negative)
@@ -1995,7 +1995,7 @@ try {
   assert.deepEqual(foundOrganizationRoutes,new Set(organizationHttpProof.keys()),
     'Organization route inventory differs from the verified list');
   assert.deepEqual(foundPublic, publicRoutes, 'Public route inventory differs from the approved list');
-  const fullGatePassCount=routeRows.filter(row=>/\| PASS: (authenticated discovery|signed raw event|owner action|unavailable provider|reservation owner|charging ownership|auth journey|owner session revoke|authenticated read|owner mutation|Admin mutation|public liveness|readiness success|public visibility|Super Admin control|owner control|organization scope|organization owner assignment)/.test(row)).length;
+  const fullGatePassCount=routeRows.filter(row=>/\| PASS: (authenticated discovery|signed raw event|owner action|unavailable provider|reservation owner|charging ownership|auth journey|owner session revoke|authenticated read|owner mutation|Admin mutation|public liveness|readiness success|public visibility|Super Admin control|owner control|organization scope|organization owner assignment|organization management)/.test(row)).length;
   if (process.env.SECURITY_MATRIX_OUTPUT) {
     writeFileSync(process.env.SECURITY_MATRIX_OUTPUT, [
       '# Route Security Test Matrix', '',

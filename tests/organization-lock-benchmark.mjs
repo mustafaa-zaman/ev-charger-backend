@@ -26,12 +26,10 @@ try {
   await writer.query(`INSERT INTO organization_members(id,organization_id,user_id,
     role_id,status,access_scope) VALUES($1,$2,$3,$4,'ACTIVE','ALL_STATIONS')`,
     [member,org,actor,role]);
+  // This is a row-lock probe, not an application Start/Stop/booking/invoice benchmark.
+  // Integration scripts separately exercise actual QR, Start, Stop, booking and invoice paths.
   const probes={
-    QR:['SELECT id FROM organizations WHERE id=$1 FOR SHARE',[org]],
-    Start:['SELECT id FROM organizations WHERE id=$1',[org]],
-    Stop:['SELECT count(*) FROM charging_sessions WHERE organization_id=$1',[org]],
-    Reservation:['SELECT count(*) FROM reservations WHERE organization_id=$1',[org]],
-    Invoice:['SELECT count(*) FROM invoices WHERE organization_id=$1',[org]],
+    'OCPP organization FOR SHARE':['SELECT id FROM organizations WHERE id=$1 FOR SHARE',[org]],
   };
   const before=(await monitor.query(`SELECT deadlocks FROM pg_stat_database
     WHERE datname=current_database()`)).rows[0].deadlocks;

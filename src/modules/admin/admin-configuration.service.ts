@@ -209,7 +209,6 @@ export class AdminConfigurationService {
       const station=await tx.station.findUnique({where:{id},select:{organization_id:true}});
       if(!station)throw new ApiException('STATION_NOT_FOUND','Station missing',404);
       this.assertScope(scope,station.organization_id);
-      if(scope)await tx.$queryRaw`SELECT id FROM stations WHERE id=${id}::uuid FOR UPDATE`;
       const current=await tx.stationOperatingHour.findMany({where:{
         station_id:id,day_of_week:b.dayOfWeek,valid_from:null,valid_until:null},
         select:{id:true},take:2});
@@ -718,12 +717,26 @@ export class AdminConfigurationService {
       if(scope && next.reservationRequired && !next.reservationEnabled)
         throw new ApiException('INVALID_RESERVATION_SETTINGS',
           'Required reservations must have booking enabled',400);
-      if(scope && (!next.reservationEnabled || next.reservationRequired)){
-        const conflicting=await tx.reservationPolicy.count({where:{organization_id:id,
-          ...(!next.reservationEnabled?{reservation_required:true}:
-            {station_id:{not:null},enabled:false})}});
-        if(conflicting)throw new ApiException('INVALID_RESERVATION_SETTINGS',
-          'Existing reservation policies conflict with required booking',400);
+      if(scope && !next.reservationEnabled){
+        const specific=await tx.reservationPolicy.findFirst({where:{organization_id:id,
+          station_id:{not:null},enabled:true,reservation_required:true},select:{id:true}});
+        if(specific)throw new ApiException('INVALID_RESERVATION_SETTINGS',
+          'A station requires booking while organization booking is disabled',400);
+        const own=await tx.reservationPolicy.findFirst({where:{organization_id:id,
+          station_id:null},select:{enabled:true,reservation_required:true}});
+        const inheritedEnabled=next.reservationEnabledSource==='ORGANIZATION'?
+          next.reservationEnabled:own?.enabled;
+        const inheritedRequired=next.reservationRequiredSource==='ORGANIZATION'?
+          next.reservationRequired:own?.reservation_required;
+        if(inheritedEnabled && inheritedRequired){
+          const [rows]=await tx.$queryRaw<Array<{unoverridden:boolean}>>`
+            SELECT EXISTS (SELECT 1 FROM stations s WHERE s.organization_id=${id}::uuid
+              AND NOT EXISTS (SELECT 1 FROM reservation_policies p
+                WHERE p.organization_id=s.organization_id AND p.station_id=s.id))
+              AS unoverridden`;
+          if(rows?.unoverridden)throw new ApiException('INVALID_RESERVATION_SETTINGS',
+            'An inherited policy requires booking while booking is disabled',400);
+        }
       }
       await this.audit(tx,actor,id,this.action(scope,'ADMIN_ORG_BILLING_SETTINGS_UPDATED'),
         'ORGANIZATION',id,{changedFields:Object.keys(data)});

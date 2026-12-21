@@ -82,6 +82,17 @@ test('CPO management uses non-owner RLS, scoped roles, audit and existing workfl
       const stationBody={name:'CPO station',slug:`phase2-station-${tag}`,addressLine1:'Road',
         city:'Lahore',latitude:31.5,longitude:74.3,timezone:'Asia/Karachi',
         isPublic:true,openingType:'24_HOURS'};
+      await owner.query('BEGIN');
+      await owner.query("SELECT pg_advisory_xact_lock(hashtextextended('cpo:'||$1,0))",[org]);
+      let upperEntered=false;
+      const upperWork=prisma.withOrganizationTransaction(ownerId,org.toUpperCase(),
+        'org.staff.manage',async()=>{upperEntered=true;},{write:true});
+      await new Promise(resolve=>setTimeout(resolve,100));
+      const enteredWhileLocked=upperEntered;
+      await owner.query('COMMIT');
+      await upperWork;
+      assert.equal(enteredWhileLocked,false,
+        'Uppercase and lowercase organization UUIDs must share one write mutex');
       assert.equal((await call('PATCH','',tokens.manager,{name:'Bad'})).statusCode,403);
       await owner.query('BEGIN');
       await owner.query('SELECT id FROM organizations WHERE id=$1 FOR SHARE',[org]);
@@ -136,6 +147,31 @@ test('CPO management uses non-owner RLS, scoped roles, audit and existing workfl
       assert.equal(created.statusCode,201,created.body);
       const stationId=created.json().data.id as string;
       assert.equal(created.json().data.status,'DRAFT');
+      const readPaths=['/charging/sessions','/reservations','/invoices'];
+      const readTimings=()=>Promise.all(readPaths.map(async path=>{
+        const start=performance.now();
+        const response=await call('GET',path,tokens.owner);
+        return {path,status:response.statusCode,ms:performance.now()-start};
+      }));
+      await readTimings();
+      const idleReads=await readTimings();
+      for(const result of idleReads)assert.equal(result.status,200,result.path);
+      let writeEntered!:()=>void;
+      const writeReady=new Promise<void>(resolve=>{writeEntered=resolve;});
+      const concurrentWrite=prisma.withOrganizationTransaction(ownerId,org,
+        'org.stations.manage',async tx=>{
+          writeEntered();
+          await tx.$queryRaw`SELECT pg_sleep(0.75)::text`;
+        },{write:true});
+      await writeReady;
+      const actualReads=await readTimings();
+      await concurrentWrite;
+      for(const result of actualReads){
+        assert.equal(result.status,200,`${result.path} while CPO write is active`);
+        assert.ok(result.ms<600,`${result.path} waited for CPO write mutex`);
+      }
+      console.log('Charging/reservation/invoice HTTP reads: idle versus CPO write',
+        actualReads.map((r,i)=>`${r.path}=${idleReads[i]!.ms.toFixed(1)}/${r.ms.toFixed(1)}ms`).join(' '));
       assert.equal((await call('POST','/stations',tokens.manager,stationBody)).statusCode,409);
       assert.equal((await call('POST','/stations',tokens.manager,
         {...stationBody,slug:'wrong',organizationId:foreignOrg})).statusCode,400);
@@ -147,6 +183,25 @@ test('CPO management uses non-owner RLS, scoped roles, audit and existing workfl
         {dayOfWeek:1,opensAt:'09:00',closesAt:'18:00',isClosed:false})).statusCode,201);
       assert.equal((await call('POST',`/stations/${stationId}/hours`,tokens.manager,
         {dayOfWeek:1,opensAt:'10:00',closesAt:'18:00',isClosed:false})).statusCode,201);
+      const hour=(opensAt:string)=>({dayOfWeek:2,opensAt,closesAt:'18:00',isClosed:false});
+      const concurrentHours=await Promise.all([
+        call('POST',`/stations/${stationId}/hours`,tokens.manager,hour('09:00')),
+        call('POST',`/stations/${stationId}/hours`,tokens.manager,hour('10:00')),
+      ]);
+      assert.deepEqual(concurrentHours.map(r=>r.statusCode),[201,201]);
+      assert.equal((await owner.query(`SELECT count(*)::int n FROM station_operating_hours
+        WHERE station_id=$1 AND day_of_week=2`,[stationId])).rows[0].n,1);
+      await owner.query('BEGIN');
+      await owner.query('SELECT id FROM stations WHERE id=$1 FOR SHARE',[stationId]);
+      const releaseStation=(async()=>{await new Promise(resolve=>setTimeout(resolve,750));
+        await owner.query('COMMIT');})();
+      const hourAt=performance.now();
+      const thirdHour=await call('POST',`/stations/${stationId}/hours`,tokens.manager,
+        {dayOfWeek:3,opensAt:'09:00',closesAt:'18:00',isClosed:false});
+      const hourMs=performance.now()-hourAt;
+      await releaseStation;
+      assert.equal(thirdHour.statusCode,201,thirdHour.body);
+      assert.ok(hourMs<600,'Hours write must coexist with OCPP station FOR SHARE');
       const closureBody={startsAt:'2027-01-01T00:00:00Z',endsAt:'2027-01-02T00:00:00Z'};
       const firstClosure=await call('POST',`/stations/${stationId}/closures`,tokens.manager,
         closureBody);
@@ -194,7 +249,7 @@ test('CPO management uses non-owner RLS, scoped roles, audit and existing workfl
         cancellationCutoffMinutes:10,gracePeriodMinutes:5,noShowBehavior:'EXPIRE',
         lateCancellationFee:'0',noShowFee:'0'};
       assert.equal((await call('PATCH','/reservation-policy',tokens.manager,
-        {...policy,enabled:false,reservationRequired:true})).statusCode,400);
+        {...policy,enabled:false,reservationRequired:true})).statusCode,200);
       assert.equal((await call('PATCH','/reservation-policy',tokens.manager,policy)).statusCode,200);
       assert.equal((await call('GET','/reservation-policy',tokens.manager)).statusCode,200);
       assert.equal((await call('GET','/reservation-policy',tokens.operator)).statusCode,403);
@@ -206,17 +261,28 @@ test('CPO management uses non-owner RLS, scoped roles, audit and existing workfl
       assert.equal((await call('PATCH',`/stations/${stationId}/reservation-policy`,
         tokens.manager,policy)).statusCode,200);
       assert.equal((await call('PATCH',`/stations/${stationId}/reservation-policy`,
-        tokens.manager,{...policy,enabled:false,reservationRequired:true})).statusCode,400);
+        tokens.manager,{...policy,enabled:false,reservationRequired:true})).statusCode,200);
       assert.equal((await call('PATCH',`/stations/${stationId}/reservation-policy`,
         tokens.manager,{...policy,enabled:false})).statusCode,200);
       assert.equal((await call('PATCH','/billing-settings',tokens.owner,
         {reservationEnabled:true})).statusCode,200);
       assert.equal((await call('PATCH','/billing-settings',tokens.owner,
-        {reservationRequired:true})).statusCode,400);
+        {reservationRequired:true})).statusCode,200);
+      const stationOverride=await prisma.withRlsContext({userId:manager,organizationId:org},
+        tx=>effectiveReservationPolicy(tx,org,stationId));
+      assert.equal(stationOverride?.enabled,false);
       assert.equal((await call('PATCH',`/stations/${stationId}/reservation-policy`,
         tokens.manager,{...policy,reservationRequired:true})).statusCode,200);
       assert.equal((await call('PATCH','/billing-settings',tokens.owner,
         {reservationEnabled:false})).statusCode,400);
+      assert.equal((await call('PATCH','/billing-settings',tokens.owner,
+        {reservationRequired:false})).statusCode,200);
+      assert.equal((await call('PATCH','/billing-settings',tokens.owner,
+        {reservationEnabled:false})).statusCode,400);
+      assert.equal((await call('PATCH',`/stations/${stationId}/reservation-policy`,
+        tokens.manager,{...policy,enabled:false})).statusCode,200);
+      assert.equal((await call('PATCH','/billing-settings',tokens.owner,
+        {reservationEnabled:false})).statusCode,200);
       assert.equal((await call('GET',`/stations/${stationId}/reservation-policy`,
         tokens.manager)).statusCode,200);
       assert.equal((await call('GET',`/stations/${stationId}/reservation-policy`,
@@ -296,6 +362,18 @@ test('CPO management uses non-owner RLS, scoped roles, audit and existing workfl
         const foreign=await app.inject({method,url:`/api/v1/organizations/${foreignOrg}${path}`,
           headers:{authorization:`Bearer ${tokens.owner}`},payload:body});
         assert.equal(foreign.statusCode,403,`foreign ${method} ${path}`);
+        const invalidPath=path.includes(stationId)?path.replace(stationId,'bad-id'):
+          path.includes(operatorMemberId)?path.replace(operatorMemberId,'bad-id'):
+          path.includes(tariffId)?path.replace(tariffId,'bad-id'):
+          path.includes(assignmentId)?path.replace(assignmentId,'bad-id'):
+          path.includes(ticketId)?path.replace(ticketId,'bad-id'):
+          method==='GET' && path==='/support/tickets'?path+'?page=0':path;
+        const invalidOrg=method==='GET' && path==='/reservation-policy'?'bad-id':org;
+        const invalid=await app.inject({method,
+          url:`/api/v1/organizations/${invalidOrg}${invalidPath}`,
+          headers:{authorization:`Bearer ${tokens.owner}`},
+          payload:body?{...body,unexpected:true}:undefined});
+        assert.equal(invalid.statusCode,400,`invalid ${method} ${path}: ${invalid.body}`);
       }
       for(const [method,path,body] of routeCases.filter(([,path])=>
         path==='' || path==='/billing-settings' || path.startsWith('/members')))
@@ -389,7 +467,9 @@ test('CPO management uses non-owner RLS, scoped roles, audit and existing workfl
         WHERE id=$1`,[secondId]);
       const [a,b]=await Promise.all([
         call('PATCH',`/members/${ownerMember}`,tokens.owner,{role:'MANAGER'}),
-        call('PATCH',`/members/${secondId}`,tokens.second,{role:'MANAGER'}),
+        app.inject({method:'PATCH',
+          url:`/api/v1/organizations/${org.toUpperCase()}/members/${secondId}`,
+          headers:{authorization:`Bearer ${tokens.second}`},payload:{role:'MANAGER'}}),
       ]);
       assert.equal([a.statusCode,b.statusCode].filter(code=>code===200).length,1);
       assert.ok([403,409].includes(a.statusCode===200?b.statusCode:a.statusCode));
