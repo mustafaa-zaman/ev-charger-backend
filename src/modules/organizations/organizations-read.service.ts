@@ -93,14 +93,12 @@ export class OrganizationsReadService {
   members(actor: string, org: string, q: OrganizationListQueryDto) {
     return this.run(actor, org, 'org.staff.read', async tx => {
       const where = { organization_id: org };
-      const [total, rows] = await Promise.all([
-        tx.organizationMember.count({ where }),
-        tx.organizationMember.findMany({ where, ...page(q), orderBy: order,
+      const total = await tx.organizationMember.count({ where });
+      const rows = await tx.organizationMember.findMany({ where, ...page(q), orderBy: order,
           select: { id: true, user_id: true, status: true, access_scope: true,
             role: { select: { key: true } },
             user: { select: { first_name: true, last_name: true } },
-            station_staff_assignments: { select: { station_id: true } } } }),
-      ]);
+            station_staff_assignments: { select: { station_id: true } } } });
       return paginated(rows.map(r => ({ id: r.id, userId: r.user_id,
         name: [r.user.first_name, r.user.last_name].filter(Boolean).join(' '),
         status: r.status, role: r.role.key, accessScope: r.access_scope,
@@ -123,10 +121,10 @@ export class OrganizationsReadService {
     return this.run(actor, org, 'org.stations.read', async (tx, access) => {
       const where = { organization_id: org,
         ...(access.stationIds ? { id: { in: access.stationIds } } : {}) };
-      const [total, rows] = await Promise.all([tx.station.count({ where }),
-        tx.station.findMany({ where, ...page(q), orderBy: order,
+      const total = await tx.station.count({ where });
+      const rows = await tx.station.findMany({ where, ...page(q), orderBy: order,
           select: { id: true, name: true, city: true, country_code: true,
-            timezone: true, status: true, is_public: true, created_at: true } })]);
+            timezone: true, status: true, is_public: true, created_at: true } });
       return paginated(rows.map(r => ({ id: r.id, name: r.name, city: r.city,
         countryCode: r.country_code, timezone: r.timezone, status: r.status,
         isPublic: r.is_public, createdAt: r.created_at })), q.page, q.limit, total);
@@ -160,11 +158,11 @@ export class OrganizationsReadService {
   chargers(actor: string, org: string, q: OrganizationListQueryDto) {
     return this.run(actor, org, 'org.chargers.read', async (tx, access) => {
       const where = { organization_id: org, ...stationFilter(access) };
-      const [total, rows] = await Promise.all([tx.chargingDevice.count({ where }),
-        tx.chargingDevice.findMany({ where, ...page(q), orderBy: order,
+      const total = await tx.chargingDevice.count({ where });
+      const rows = await tx.chargingDevice.findMany({ where, ...page(q), orderBy: order,
           select: { id: true, station_id: true, manufacturer: true, model: true,
             protocol_version: true, connection_status: true, last_heartbeat_at: true,
-            commissioned_at: true } })]);
+            commissioned_at: true } });
       return paginated(rows.map(r => ({ id: r.id, stationId: r.station_id,
         manufacturer: r.manufacturer, model: r.model,
         protocolVersion: r.protocol_version, connectionStatus: r.connection_status,
@@ -194,16 +192,14 @@ export class OrganizationsReadService {
   private async tariffIds(tx: Tx, org: string, access: OrganizationAccess) {
     if (!access.stationIds) return null;
     if (access.stationIds.length === 0) return [];
-    const [rows, settings] = await Promise.all([
-      tx.tariffAssignment.findMany({ where: { organization_id: org,
+    const rows = await tx.tariffAssignment.findMany({ where: { organization_id: org,
         OR: [{ station_id: { in: access.stationIds } },
           { evse: { station_id: { in: access.stationIds } } },
           { connector: { station_id: { in: access.stationIds } } },
           { station_id: null, evse_id: null, connector_id: null }] },
-        select: { tariff_id: true } }),
-      tx.organizationSetting.findUnique({ where: { organization_id: org },
-        select: { default_tariff_id: true } }),
-    ]);
+        select: { tariff_id: true } });
+    const settings = await tx.organizationSetting.findUnique({ where: { organization_id: org },
+      select: { default_tariff_id: true } });
     return [...new Set([...rows.map(r => r.tariff_id),
       ...(settings?.default_tariff_id ? [settings.default_tariff_id] : [])])];
   }
@@ -211,10 +207,10 @@ export class OrganizationsReadService {
     return this.run(actor, org, 'org.tariffs.read', async (tx, access) => {
       const ids = await this.tariffIds(tx, org, access);
       const where = { organization_id: org, ...(ids ? { id: { in: ids } } : {}) };
-      const [total, rows] = await Promise.all([tx.tariff.count({ where }),
-        tx.tariff.findMany({ where, ...page(q), orderBy: order,
+      const total = await tx.tariff.count({ where });
+      const rows = await tx.tariff.findMany({ where, ...page(q), orderBy: order,
           select: { id: true, name: true, currency: true, status: true,
-            is_public: true, valid_from: true, valid_to: true } })]);
+            is_public: true, valid_from: true, valid_to: true } });
       return paginated(rows.map(r => ({ id: r.id, name: r.name, currency: r.currency,
         status: r.status, isPublic: r.is_public,
         validFrom: r.valid_from, validTo: r.valid_to })), q.page, q.limit, total);
@@ -248,10 +244,10 @@ export class OrganizationsReadService {
           { evse: { station_id: { in: access.stationIds ?? [] } } },
           { connector: { station_id: { in: access.stationIds ?? [] } } },
           { station_id: null, evse_id: null, connector_id: null }] } : {}) };
-      const [total, rows] = await Promise.all([tx.tariffAssignment.count({ where }),
-        tx.tariffAssignment.findMany({ where, ...page(q), orderBy: order,
+      const total = await tx.tariffAssignment.count({ where });
+      const rows = await tx.tariffAssignment.findMany({ where, ...page(q), orderBy: order,
           select: { id: true, tariff_id: true, station_id: true, evse_id: true,
-            connector_id: true, priority: true, valid_from: true, valid_to: true } })]);
+            connector_id: true, priority: true, valid_from: true, valid_to: true } });
       return paginated(rows.map(r => ({ id: r.id, tariffId: r.tariff_id,
         stationId: r.station_id, evseId: r.evse_id, connectorId: r.connector_id,
         priority: r.priority, validFrom: r.valid_from, validTo: r.valid_to })),
@@ -261,11 +257,11 @@ export class OrganizationsReadService {
   reservations(actor: string, org: string, q: OrganizationListQueryDto) {
     return this.run(actor, org, 'org.reservations.read', async (tx, access) => {
       const where = { organization_id: org, ...stationFilter(access) };
-      const [total, rows] = await Promise.all([tx.reservation.count({ where }),
-        tx.reservation.findMany({ where, ...page(q), orderBy: order,
+      const total = await tx.reservation.count({ where });
+      const rows = await tx.reservation.findMany({ where, ...page(q), orderBy: order,
           select: { id: true, station_id: true, evse_id: true, status: true,
             starts_at: true, ends_at: true, reservation_fee: true,
-            currency: true, created_at: true } })]);
+            currency: true, created_at: true } });
       return paginated(rows.map(r => ({ id: r.id, stationId: r.station_id,
         evseId: r.evse_id, status: r.status, startsAt: r.starts_at,
         endsAt: r.ends_at, reservationFee: r.reservation_fee.toFixed(6),
@@ -289,11 +285,11 @@ export class OrganizationsReadService {
   sessions(actor: string, org: string, q: OrganizationListQueryDto) {
     return this.run(actor, org, 'org.sessions.read', async (tx, access) => {
       const where = { organization_id: org, ...stationFilter(access) };
-      const [total, rows] = await Promise.all([tx.chargingSession.count({ where }),
-        tx.chargingSession.findMany({ where, ...page(q), orderBy: order,
+      const total = await tx.chargingSession.count({ where });
+      const rows = await tx.chargingSession.findMany({ where, ...page(q), orderBy: order,
           select: { id: true, station_id: true, evse_id: true,
             connector_id: true, status: true, energy_kwh: true, started_at: true,
-            stopped_at: true, created_at: true } })]);
+            stopped_at: true, created_at: true } });
       return paginated(rows.map(r => ({ id: r.id, stationId: r.station_id,
         evseId: r.evse_id, connectorId: r.connector_id, status: r.status,
         energyKwh: r.energy_kwh?.toString() ?? null,
@@ -320,11 +316,11 @@ export class OrganizationsReadService {
   invoices(actor: string, org: string, q: OrganizationListQueryDto) {
     return this.run(actor, org, 'org.invoices.read', async tx => {
       const where = { organization_id: org };
-      const [total, rows] = await Promise.all([tx.invoice.count({ where }),
-        tx.invoice.findMany({ where, ...page(q), orderBy: order,
+      const total = await tx.invoice.count({ where });
+      const rows = await tx.invoice.findMany({ where, ...page(q), orderBy: order,
           select: { id: true, invoice_number: true, status: true,
             currency: true, grand_total: true, tax_total: true, issued_at: true,
-            charging_session_id: true, reservation_id: true } })]);
+            charging_session_id: true, reservation_id: true } });
       return paginated(rows.map(r => ({ id: r.id, invoiceNumber: r.invoice_number,
         status: r.status, currency: r.currency,
         grandTotal: r.grand_total.toFixed(6), taxTotal: r.tax_total.toFixed(6),
@@ -380,14 +376,12 @@ export class OrganizationsReadService {
     const where = { organization_id: org,
       status: { in: ['ISSUED', 'PARTIALLY_PAID', 'PAID', 'CREDITED'] },
       ...(q?.from || q?.to ? { issued_at: window(q) } : {}) };
-    const [invoices, settlements, credits] = await Promise.all([
-      tx.invoice.groupBy({ by: ['currency'], where,
-        _sum: { grand_total: true } }),
-      tx.invoiceSettlement.groupBy({ by: ['currency'], where: { invoice: where },
-        _sum: { amount_applied: true } }),
-      tx.creditNote.groupBy({ by: ['currency'], where: { invoice: where },
-        _sum: { amount: true } }),
-    ]);
+    const invoices = await tx.invoice.groupBy({ by: ['currency'], where,
+      _sum: { grand_total: true } });
+    const settlements = await tx.invoiceSettlement.groupBy({ by: ['currency'],
+      where: { invoice: where }, _sum: { amount_applied: true } });
+    const credits = await tx.creditNote.groupBy({ by: ['currency'],
+      where: { invoice: where }, _sum: { amount: true } });
     const zero = new Prisma.Decimal(0);
     return invoices.map(row => {
       const invoiced = row._sum.grand_total ?? zero;

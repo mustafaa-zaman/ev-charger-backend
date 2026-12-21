@@ -31,7 +31,7 @@ test('organization roles, RLS, station scope, finance and concurrent revocation'
   const admin = id(), userA = id(), userB = id(), operator = id(), customer = id();
   const platformRole = id(), orgA = id(), orgB = id(), orgC = id(), stationA = id(), stationA2 = id();
   const stationB = id(), deviceA = id(), evseA = id(), connectorA = id(), sessionA = id();
-  const invoiceA = id(), tariffA = id(), elementA = id();
+  const invoiceA = id(), tariffA = id(), elementA = id(), reservationA = id();
   try {
     await owner.query(`INSERT INTO users(id,first_name,email,status,email_verified_at) VALUES
       ($1,'Admin','org-admin@example.test','ACTIVE',now()),
@@ -99,6 +99,12 @@ test('organization roles, RLS, station scope, finance and concurrent revocation'
       charging_device_id,evse_id,connector_id,status,start_source)
       VALUES($1,$2,$3,$4,$5,$6,$7,'COMPLETED','APP')`,
     [sessionA,orgA,customer,stationA,deviceA,evseA,connectorA]);
+    await owner.query(`INSERT INTO reservations(id,organization_id,user_id,station_id,
+      charging_device_id,evse_id,reservation_code,status,starts_at,ends_at,
+      policy_snapshot,currency)
+      VALUES($1,$2,$3,$4,$5,$6,'ORG-PHASE1-RES','CONFIRMED',
+      now()+interval '1 day',now()+interval '1 day 1 hour','{}','PKR')`,
+      [reservationA,orgA,customer,stationA,deviceA,evseA]);
     await owner.query(`INSERT INTO invoices(id,organization_id,user_id,charging_session_id,
       invoice_number,currency,subtotal,tax_total,grand_total,status,issued_at,billing_snapshot)
       VALUES($1,$2,$3,$4,'ORG-PHASE1-INV','PKR',100,15,115,'ISSUED',now(),'{}')`,
@@ -172,6 +178,29 @@ test('organization roles, RLS, station scope, finance and concurrent revocation'
       assert.equal((await call(`${orgA}/reports/revenue`, operatorToken)).statusCode, 403);
       assert.equal((await call(`${orgA}/stations?limit=101`, ownerToken)).statusCode, 400);
       assert.equal((await call(`${orgA}/invoices/${invoiceA}`, ownerToken)).statusCode, 200);
+      const sharedRoutes = [
+        '', 'dashboard', 'stations', `stations/${stationA}`, 'chargers',
+        `chargers/${deviceA}/status`, 'tariffs', `tariffs/${tariffA}`,
+        'tariff-assignments', 'reservations', `reservations/${reservationA}`,
+        'charging/sessions', `charging/sessions/${sessionA}`,
+        'reports/charging', 'reports/stations',
+      ];
+      for (const route of sharedRoutes) {
+        const path = `${orgA}${route ? `/${route}` : ''}`;
+        assert.equal((await call(path, ownerToken)).statusCode, 200, `Owner ${route}`);
+        assert.equal((await call(path, operatorToken)).statusCode, 200, `Operator ${route}`);
+        assert.equal((await call(path.replace(orgA, orgB), ownerToken)).statusCode,
+          403, `Cross-organization ${route}`);
+      }
+      for (const route of ['billing-settings', 'members', 'roles', 'invoices',
+        `invoices/${invoiceA}`, 'reports/revenue']) {
+        assert.equal((await call(`${orgA}/${route}`, ownerToken)).statusCode, 200,
+          `Owner ${route}`);
+        assert.equal((await call(`${orgA}/${route}`, operatorToken)).statusCode, 403,
+          `Operator ${route}`);
+        assert.equal((await call(`${orgB}/${route}`, ownerToken)).statusCode, 403,
+          `Cross-organization ${route}`);
+      }
       const adminToken = (await sessions.issue(admin)).accessToken;
       const firstOwner = await app.inject({ method: 'POST',
         url: `/api/v1/admin/organizations/${orgC}/owner`,
