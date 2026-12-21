@@ -21,9 +21,12 @@ function missing<T>(row: T | null, code: string): T {
   if (!row) throw new ApiException(code, 'Record not found', 404);
   return row;
 }
-const deviceStatus = (row: { connection_status: string; last_heartbeat_at: Date | null }) =>
+export const deviceStatus = (row: { connection_status: string; last_heartbeat_at: Date | null }) =>
   row.connection_status === 'CONNECTED' && row.last_heartbeat_at &&
   Date.now() - row.last_heartbeat_at.getTime() <= 5 * 60_000 ? 'CONNECTED' : 'UNKNOWN';
+export const connectorStatus = (row: { current_status: string; last_status_at: Date | null }, fresh: boolean) =>
+  fresh && row.last_status_at && Date.now() - row.last_status_at.getTime() <= 5 * 60_000
+    ? row.current_status : 'UNKNOWN';
 
 @Injectable()
 export class AdminReadService {
@@ -374,8 +377,7 @@ export class AdminReadService {
         lastHeartbeatAt: r.last_heartbeat_at, lastConnectedAt: r.last_connected_at,
         evses: r.evses.map((e) => ({ id: e.id, evseNumericId: e.evse_numeric_id,
           connectors: e.connectors.map((c) => ({ id: c.id, connectorNumber: c.connector_number,
-            status: fresh && c.last_status_at && Date.now() - c.last_status_at.getTime() <= 5 * 60_000
-              ? c.current_status : 'UNKNOWN', lastStatusAt: c.last_status_at })) })) };
+            status: connectorStatus(c, fresh), lastStatusAt: c.last_status_at })) })) };
     });
   }
 

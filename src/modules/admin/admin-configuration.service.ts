@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
+import { ORGANIZATION_PERMISSIONS, type OrganizationRoleKey } from '../../database/organization-permissions.js';
 import { Injectable } from '@nestjs/common';
 import { Prisma } from '../../generated/prisma/client.js';
 import { ApiException } from '../../common/api-exception.js';
@@ -51,6 +52,57 @@ export class AdminConfigurationService {
       return {id:org.id,slug:org.slug,status:org.status};
     });
   }
+  async assignFirstOwner(actor:string,id:string,userId:string){
+    return this.prisma.withVerifiedPlatformTransaction(actor,async tx=>{
+      const locked=await tx.$queryRaw<Array<{id:string}>>`
+        SELECT id FROM organizations WHERE id=${id}::uuid FOR UPDATE`;
+      if(!locked.length)throw new ApiException('ORGANIZATION_NOT_FOUND','Organization missing',404);
+      const user=await tx.user.findUnique({where:{id:userId},select:{id:true,status:true,
+        email_verified_at:true,phone_verified_at:true}});
+      if(!user || user.status!=='ACTIVE' ||
+          (!user.email_verified_at && !user.phone_verified_at))
+        throw new ApiException('VERIFIED_USER_REQUIRED','Verified active user required',409);
+      const existingOwner=await tx.organizationMember.findFirst({where:{organization_id:id,
+        status:'ACTIVE',role:{key:'OWNER',scope:'ORGANIZATION',is_system:true}}});
+      if(existingOwner)throw new ApiException('ORGANIZATION_OWNER_EXISTS',
+        'First owner already assigned',409);
+      const keys=[...new Set(Object.values(ORGANIZATION_PERMISSIONS).flat())];
+      const permissions=await tx.permission.findMany({where:{key:{in:keys}},
+        select:{id:true,key:true}});
+      if(permissions.length!==keys.length)throw new ApiException('ORGANIZATION_PERMISSIONS_MISSING',
+        'Organization permissions are not configured',503);
+      const roles=new Map<OrganizationRoleKey,string>();
+      for(const key of ['OWNER','MANAGER','OPERATOR'] as const){
+        const found=await tx.role.findMany({where:{organization_id:id,key,scope:'ORGANIZATION'},
+          include:{role_permissions:{select:{permission:{select:{key:true}}}}}});
+        if(found.length>1 || found[0] && !found[0].is_system)
+          throw new ApiException('ORGANIZATION_ROLE_CONFLICT',
+            'Reserved organization role conflicts with existing roles',409);
+        const grants=ORGANIZATION_PERMISSIONS[key] as readonly string[];
+        if(found[0]?.role_permissions.some(rp=>!grants.includes(rp.permission.key)))
+          throw new ApiException('ORGANIZATION_ROLE_CONFLICT',
+            'Reserved organization role has unexpected permissions',409);
+        const role=found[0]??await tx.role.create({data:{organization_id:id,key,name:key,
+          scope:'ORGANIZATION',is_system:true}});
+        roles.set(key,role.id);
+        await tx.rolePermission.createMany({data:permissions.filter(p=>
+          grants.includes(p.key)).map(p=>({role_id:role.id,
+          permission_id:p.id})),skipDuplicates:true});
+      }
+      const current=await tx.organizationMember.findUnique({where:{
+        organization_id_user_id:{organization_id:id,user_id:userId}}});
+      if(current && current.status==='ACTIVE')
+        throw new ApiException('ORGANIZATION_MEMBER_EXISTS','Active membership exists',409);
+      const data={role_id:roles.get('OWNER')!,status:'ACTIVE',access_scope:'ALL_STATIONS',
+        invited_by_user_id:actor,joined_at:new Date()};
+      const member=current?await tx.organizationMember.update({where:{id:current.id},data}):
+        await tx.organizationMember.create({data:{organization_id:id,user_id:userId,...data}});
+      await this.audit(tx,actor,id,'ADMIN_ORGANIZATION_FIRST_OWNER_ASSIGNED',
+        'ORGANIZATION_MEMBER',member.id,{userId,role:'OWNER'});
+      return {organizationId:id,userId,memberId:member.id,role:'OWNER'};
+    });
+  }
+
   async verifyOrganization(actor:string,id:string,b:AdminOrganizationVerificationDto){
     return this.prisma.withVerifiedPlatformTransaction(actor,async tx=>{
       const org=await tx.organization.findUnique({where:{id},
