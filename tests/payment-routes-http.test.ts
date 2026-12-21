@@ -6,6 +6,7 @@ import { ValidationPipe, VersioningType } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
 import pg from 'pg';
+import { Prisma } from '../src/generated/prisma/client.js';
 import type { PaymentProvider, ProviderOrder, ProviderPayment } from '../src/modules/payments/payment-provider.js';
 
 const appUrl = new URL(process.env.DATABASE_URL ?? '');
@@ -38,7 +39,15 @@ test('payment routes enforce ownership, signatures, input validation and one fin
   const webhookSecret = 'isolated-webhook-secret';
   const checkoutSecret = 'isolated-checkout-secret';
   const provider: PaymentProvider = {
-    key: `RZP_${runId.slice(0, 16)}`, checkoutKey: 'rzp_test_public', mode: 'test',
+    key: `RZP_${runId.slice(0, 16)}`, checkoutKey: 'rzp_test_public', mode: 'test', currency: 'INR',
+    supportsCurrency: currency => currency === 'INR',
+    toMinor: amount => {
+      const units = amount.mul(100);
+      if (!units.isInteger() || units.lt(100)) throw new Error('Unsupported amount');
+      return units.toNumber();
+    },
+    fromMinor: units => new Prisma.Decimal(units).div(100),
+    parseWebhook: payload => ({ event: String(payload.event ?? ''), kind: 'ignored' }),
     createOrder: async input => {
       const order = { ...input, id: `order_${randomUUID().replaceAll('-', '')}`, status: 'created' };
       orders.set(order.id, order);

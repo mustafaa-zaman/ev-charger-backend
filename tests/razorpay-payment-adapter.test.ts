@@ -4,6 +4,7 @@ import { createServer } from 'node:http';
 import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
 import Razorpay from 'razorpay';
+import { Prisma } from '../src/generated/prisma/client.js';
 import { RazorpayAdapter } from '../src/modules/payments/razorpay.adapter.js';
 
 const key = 'rzp_test_public';
@@ -95,6 +96,23 @@ test('uses SDK signature utilities with the stored order and original webhook bo
   const signature = createHmac('sha256', webhookSecret).update(raw).digest('hex');
   assert.equal(gateway.verifyWebhook(raw, signature), true);
   assert.equal(gateway.verifyWebhook(Buffer.from(JSON.stringify(JSON.parse(raw.toString()))), signature), false);
+  assert.equal(gateway.verifyCheckout('bad-order', 'pay_success', checkout), false);
+  assert.equal(gateway.verifyCheckout('order_123', 'bad-payment', checkout), false);
+});
+
+test('keeps Razorpay INR precision and interprets only Razorpay webhook fields', () => {
+  const gateway = adapter();
+  assert.equal(gateway.currency, 'INR');
+  assert.equal(gateway.toMinor(new Prisma.Decimal('2.12')), 212);
+  assert.equal(gateway.fromMinor(212).toString(), '2.12');
+  assert.throws(() => gateway.toMinor(new Prisma.Decimal('2.123456')));
+  assert.throws(() => gateway.toMinor(new Prisma.Decimal('0.99')));
+  assert.deepEqual(gateway.parseWebhook({ event: 'payment.captured',
+    payload: { payment: { entity: { id: 'pay_success' } } } }),
+  { event: 'payment.captured', kind: 'payment', providerId: 'pay_success' });
+  assert.deepEqual(gateway.parseWebhook({ event: 'refund.processed',
+    payload: { refund: { entity: { id: 'rfnd_123' } } } }),
+  { event: 'refund.processed', kind: 'refund', providerId: 'rfnd_123' });
 });
 
 test('bounds SDK network waits and treats a network error as an unresolved order', async () => {

@@ -10,12 +10,6 @@ import { configuredPaymentProvider } from './payment-provider.factory.js';
 type Initiate = { purpose: 'WALLET_TOPUP' | 'INVOICE'; amount?: string; currency?: string;
   invoiceId?: string; idempotencyKey: string };
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-function minor(amount: Prisma.Decimal): number {
-  const value = amount.mul(100);
-  if (!value.isInteger() || !Number.isSafeInteger(value.toNumber()) || value.lt(100))
-    throw new ApiException('PAYMENT_AMOUNT_UNSUPPORTED', 'Payment amount is not supported', 409);
-  return value.toNumber();
-}
 function due(invoice: { grand_total: Prisma.Decimal;
   invoice_settlements: Array<{ amount_applied: Prisma.Decimal }>;
   credit_notes: Array<{ amount: Prisma.Decimal }> }) {
@@ -43,19 +37,24 @@ export class PaymentCheckoutService implements OnModuleInit, OnModuleDestroy {
     return this.active;
   }
   private checkout(intentId: string, paymentId: string, orderId: string, amount: Prisma.Decimal,
+    currency: string,
     status = 'PENDING') {
     const selected = this.selected();
     return { paymentIntentId: intentId, paymentId, provider: selected.key,
       checkout: { key: selected.checkoutKey,
-        order_id: orderId, amount: minor(amount), currency: 'INR' }, status };
+        order_id: orderId, amount: selected.toMinor(amount), currency }, status };
   }
   async initiate(userId: string, input: Initiate) {
     const selected = this.selected();
     if (input.purpose === 'INVOICE' && (!input.invoiceId || !uuid.test(input.invoiceId)))
       throw new ApiException('INVOICE_NOT_FOUND', 'Invoice not found', 404);
-    if (input.purpose === 'WALLET_TOPUP' && (input.currency !== 'INR' || !input.amount ||
-      !/^[1-9]\d{0,13}(?:\.\d{1,2})?$/.test(input.amount)))
-      throw new ApiException('PAYMENT_AMOUNT_INVALID', 'Valid INR top-up amount required', 400);
+    if (input.purpose === 'WALLET_TOPUP') {
+      if (!input.currency || !selected.supportsCurrency(input.currency) || !input.amount ||
+        !/^[1-9]\d{0,13}(?:\.\d{1,6})?$/.test(input.amount))
+        throw new ApiException('PAYMENT_AMOUNT_INVALID', 'Valid top-up amount and currency required', 400);
+      try { selected.toMinor(new Prisma.Decimal(input.amount)); }
+      catch { throw new ApiException('PAYMENT_AMOUNT_INVALID', 'Valid top-up amount required', 400); }
+    }
     const context = await this.prisma.withPaymentTransaction(async tx => {
       const user = await tx.user.findFirst({ where: { id: userId, status: 'ACTIVE' }, select: { id: true } });
       if (!user) throw new ApiException('USER_NOT_FOUND', 'User not found', 404);
@@ -86,7 +85,7 @@ export class PaymentCheckoutService implements OnModuleInit, OnModuleDestroy {
         return { intent: existing, marker };
       }
       let amount: Prisma.Decimal;
-      let currency = 'INR';
+      let currency = selected.currency;
       let walletId: string | null = null;
       let organizationId: string | null = null;
       let chargingSessionId: string | null = null;
@@ -105,7 +104,7 @@ export class PaymentCheckoutService implements OnModuleInit, OnModuleDestroy {
         const invoice = await tx.invoice.findFirst({ where: { id: input.invoiceId, user_id: userId },
           include: { invoice_settlements: true, credit_notes: true } });
         if (!invoice) throw new ApiException('INVOICE_NOT_FOUND', 'Invoice not found', 404);
-        if (!['ISSUED', 'PARTIALLY_PAID'].includes(invoice.status) || invoice.currency !== 'INR')
+        if (!['ISSUED', 'PARTIALLY_PAID'].includes(invoice.status) || !selected.supportsCurrency(invoice.currency))
           throw new ApiException('INVOICE_NOT_PAYABLE', 'Invoice cannot be paid', 409);
         amount = due(invoice);
         if (amount.lte(0)) throw new ApiException('INVOICE_PAID', 'Invoice is already paid', 409);
@@ -127,7 +126,7 @@ export class PaymentCheckoutService implements OnModuleInit, OnModuleDestroy {
         reservationId = invoice.reservation_id;
         currency = invoice.currency;
       }
-      minor(amount);
+      selected.toMinor(amount);
       const intent = await tx.paymentIntent.create({ data: { user_id: userId,
         organization_id: organizationId, charging_session_id: chargingSessionId,
         reservation_id: reservationId, wallet_id: walletId,
@@ -140,7 +139,7 @@ export class PaymentCheckoutService implements OnModuleInit, OnModuleDestroy {
     });
     if (context.marker.provider_order_id)
       return this.checkout(context.intent.id, context.marker.id, context.marker.provider_order_id,
-        context.intent.amount, context.intent.status);
+        context.intent.amount, context.intent.currency, context.intent.status);
     const claimed = await this.prisma.withPaymentTransaction(tx => tx.payment.updateMany({
       where: { id: context.marker.id, status: 'PENDING', provider_order_id: null },
       data: { status: 'REQUIRES_ACTION' } }));
@@ -149,7 +148,7 @@ export class PaymentCheckoutService implements OnModuleInit, OnModuleDestroy {
     let searchedEmpty = false;
     if (claimed.count === 1) {
       try {
-        order = await selected.createOrder({ amountMinor: minor(context.intent.amount),
+        order = await selected.createOrder({ amountMinor: selected.toMinor(context.intent.amount),
           currency: context.intent.currency, receipt: context.intent.id });
       } catch (error) { definitiveFailure = error instanceof ProviderOrderError && error.definitive; }
     }
@@ -181,7 +180,7 @@ export class PaymentCheckoutService implements OnModuleInit, OnModuleDestroy {
       throw new ApiException('PAYMENT_ORDER_REJECTED', 'Payment order rejected; start a new payment', 409);
     }
     if (!order || order.receipt !== context.intent.id ||
-      order.amountMinor !== minor(context.intent.amount) || order.currency !== context.intent.currency) {
+      order.amountMinor !== selected.toMinor(context.intent.amount) || order.currency !== context.intent.currency) {
       this.logger.warn({ paymentId: context.marker.id, code: 'PAYMENT_ORDER_UNRESOLVED',
         status: 'REQUIRES_ACTION' });
       throw new ApiException('PAYMENT_ORDER_UNRESOLVED', 'Order creation is being reconciled; retry with the same idempotency key', 503);
@@ -213,7 +212,8 @@ export class PaymentCheckoutService implements OnModuleInit, OnModuleDestroy {
       if (saved.count !== 1)
         throw new ApiException('PAYMENT_ORDER_UNRESOLVED', 'Order requires reconciliation', 503);
     });
-    return this.checkout(context.intent.id, context.marker.id, order.id, context.intent.amount);
+    return this.checkout(context.intent.id, context.marker.id, order.id,
+      context.intent.amount, context.intent.currency);
   }
   async confirm(userId: string, input: { paymentId: string; orderId?: string; providerPaymentId?: string; signature?: string }) {
     if (!input.orderId && !input.providerPaymentId && !input.signature)
@@ -242,7 +242,7 @@ export class PaymentCheckoutService implements OnModuleInit, OnModuleDestroy {
     if (!marker.provider_order_id) {
       const matches = await selected.findOrdersByReceipt(marker.payment_intent_id);
       if (matches.length !== 1) throw new ApiException('PAYMENT_ORDER_UNRESOLVED', 'Order reconciliation required', 503);
-      if (matches[0]!.amountMinor !== minor(marker.payment_intent.amount) ||
+      if (matches[0]!.amountMinor !== selected.toMinor(marker.payment_intent.amount) ||
         matches[0]!.currency !== marker.payment_intent.currency)
         throw new ApiException('PAYMENT_PROVIDER_MISMATCH', 'Provider order mismatch', 409);
       await this.prisma.withPaymentTransaction(tx => tx.payment.update({
@@ -262,7 +262,7 @@ export class PaymentCheckoutService implements OnModuleInit, OnModuleDestroy {
         provider_order_id: verified.orderId, provider_payment_id: null },
         include: { payment_intent: true } });
       if (!marker) throw new ApiException('PAYMENT_ORDER_UNKNOWN', 'Unknown payment order', 409);
-      if (verified.amountMinor !== minor(marker.payment_intent.amount) ||
+      if (verified.amountMinor !== selected.toMinor(marker.payment_intent.amount) ||
         verified.currency !== marker.payment_intent.currency)
         throw new ApiException('PAYMENT_PROVIDER_MISMATCH', 'Provider amount or currency mismatch', 409);
       if (verified.status !== 'AUTHORIZED') return { context: marker, mayCapture: false };
@@ -387,7 +387,7 @@ export class PaymentCheckoutService implements OnModuleInit, OnModuleDestroy {
     let payload: Record<string, unknown>;
     try { payload = JSON.parse(raw.toString('utf8')) as Record<string, unknown>; }
     catch { throw new ApiException('PAYMENT_EVENT_INVALID', 'Invalid event', 400); }
-    const event = String(payload.event ?? '');
+    const event = selected.parseWebhook(payload).event;
     await this.prisma.withPaymentTransaction(tx => tx.paymentWebhookEvent.upsert({
       where: { provider_provider_event_id: { provider: selected.key, provider_event_id: eventId } },
       create: { provider: selected.key, provider_event_id: eventId, event_type: event,
@@ -448,14 +448,12 @@ export class PaymentCheckoutService implements OnModuleInit, OnModuleDestroy {
   }
   private async processEvent(payload: Record<string, unknown>) {
     const selected = this.selected();
-    const event = String(payload.event ?? '');
-    if (event.startsWith('payment.')) {
-      const entity = (payload.payload as { payment?: { entity?: { id?: string } } } | undefined)?.payment?.entity;
-      if (entity?.id) await this.applyPayment(await selected.fetchPayment(entity.id));
-    } else if (event.startsWith('refund.')) {
-      const entity = (payload.payload as { refund?: { entity?: { id?: string } } } | undefined)?.refund?.entity;
-      if (entity?.id) {
-        const refund = await selected.fetchRefund(entity.id);
+    const event = selected.parseWebhook(payload);
+    if (event.kind === 'payment') {
+      if (event.providerId) await this.applyPayment(await selected.fetchPayment(event.providerId));
+    } else if (event.kind === 'refund') {
+      if (event.providerId) {
+        const refund = await selected.fetchRefund(event.providerId);
         const status = refund.status;
         await this.prisma.withPaymentTransaction(async tx => {
           const source = await tx.payment.findFirst({ where: { provider: selected.key,
@@ -475,11 +473,11 @@ export class PaymentCheckoutService implements OnModuleInit, OnModuleDestroy {
             status: { in: ['PROCESSING', 'SUCCEEDED'] },
             ...(existing ? { id: { not: existing.id } } : {}) }, _sum: { amount: true } });
           if (refund.amountMinor <= 0 || (reserved._sum.amount ?? new Prisma.Decimal(0))
-            .plus(new Prisma.Decimal(refund.amountMinor).div(100)).gt(source.amount_captured))
+            .plus(selected.fromMinor(refund.amountMinor)).gt(source.amount_captured))
             throw new ApiException('PAYMENT_RECONCILIATION_REQUIRED', 'Refund exceeds captured funds', 409);
           if (!existing) await tx.refund.create({ data: {
             payment_id: source.id, provider: selected.key, provider_refund_id: refund.id,
-            amount: new Prisma.Decimal(refund.amountMinor).div(100), currency: source.currency,
+            amount: selected.fromMinor(refund.amountMinor), currency: source.currency,
             status, idempotency_key: `provider:${refund.id}`,
             ...(status === 'SUCCEEDED' ? { processed_at: new Date() } : {}) } });
           else if (existing.status !== 'SUCCEEDED') await tx.refund.update({
@@ -542,7 +540,7 @@ export class PaymentCheckoutService implements OnModuleInit, OnModuleDestroy {
           continue;
         }
         const recovered = matches[0]!;
-        if (recovered.receipt !== intent.id || recovered.amountMinor !== minor(intent.amount) ||
+        if (recovered.receipt !== intent.id || recovered.amountMinor !== this.active.toMinor(intent.amount) ||
           recovered.currency !== intent.currency)
           throw new ApiException('PAYMENT_PROVIDER_MISMATCH', 'Provider order mismatch', 409);
         await this.prisma.withPaymentTransaction(async tx => {
@@ -560,7 +558,7 @@ export class PaymentCheckoutService implements OnModuleInit, OnModuleDestroy {
       try { state = await this.active.fetchOrderState(orderId); }
       catch { throw new ApiException('PAYMENT_PROVIDER_UNAVAILABLE', 'Payment status unavailable', 503); }
       if (state.order.id !== orderId || state.order.receipt !== intent.id ||
-        state.order.amountMinor !== minor(intent.amount) || state.order.currency !== intent.currency)
+        state.order.amountMinor !== this.active.toMinor(intent.amount) || state.order.currency !== intent.currency)
         throw new ApiException('PAYMENT_PROVIDER_MISMATCH', 'Provider order mismatch', 409);
       for (const payment of state.payments.filter(attempt => attempt.status === 'CAPTURED'))
         await this.applyPayment(payment);

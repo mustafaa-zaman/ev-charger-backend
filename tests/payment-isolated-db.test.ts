@@ -4,7 +4,9 @@ import { createHmac, randomUUID } from 'node:crypto';
 import { test } from 'node:test';
 import pg from 'pg';
 import Razorpay from 'razorpay';
+import { Prisma } from '../src/generated/prisma/client.js';
 import { PrismaService } from '../src/database/prisma.service.js';
+import { ApiException } from '../src/common/api-exception.js';
 import { PaymentCheckoutService } from '../src/modules/payments/payment-checkout.service.js';
 import { ProviderOrderError, type PaymentProvider, type ProviderOrder, type ProviderPayment,
   type ProviderRefund } from '../src/modules/payments/payment-provider.js';
@@ -30,7 +32,23 @@ test('isolated Postgres payment, wallet, invoice, webhook and isolation flow', a
   let ambiguousNoOrder = false;
   let definitive = false;
   const adapter: PaymentProvider = {
-    key: providerKey, checkoutKey: 'rzp_test_public', mode: 'test',
+    key: providerKey, checkoutKey: 'rzp_test_public', mode: 'test', currency: 'INR',
+    supportsCurrency: currency => currency === 'INR',
+    toMinor: amount => {
+      const units = amount.mul(100);
+      if (!units.isInteger() || !Number.isSafeInteger(units.toNumber()) || units.lt(100))
+        throw new ApiException('PAYMENT_AMOUNT_UNSUPPORTED', 'Unsupported mock amount', 409);
+      return units.toNumber();
+    },
+    fromMinor: units => new Prisma.Decimal(units).div(100),
+    parseWebhook: payload => {
+      const event = String(payload.event ?? '');
+      const kind: 'payment' | 'refund' | 'ignored' = event.startsWith('payment.') ? 'payment' :
+        event.startsWith('refund.') ? 'refund' : 'ignored';
+      const entity = (payload.payload as Record<string, { entity?: { id?: unknown } }> | undefined)
+        ?.[kind]?.entity;
+      return { event, kind, providerId: typeof entity?.id === 'string' ? entity.id : undefined };
+    },
     createOrder: async input => {
       created++;
       if (definitive) { definitive = false; throw new ProviderOrderError(true); }
@@ -856,6 +874,115 @@ test('isolated Postgres payment, wallet, invoice, webhook and isolation flow', a
         WHERE provider_event_id=$1`, [blockedEventId]);
       assert.equal(blocked.rows[0]?.processing_status, 'NEEDS_REVIEW');
     }
+    const pkrProvider: PaymentProvider = {
+      ...adapter, key: `MOCK_PKR_${runId.slice(0, 12)}`, checkoutKey: 'mock_public', currency: 'PKR',
+      supportsCurrency: currency => currency === 'PKR',
+      toMinor: amount => {
+        const units = amount.mul(100);
+        if (!units.isInteger() || !Number.isSafeInteger(units.toNumber()) || units.lt(1))
+          throw new ApiException('PAYMENT_AMOUNT_UNSUPPORTED', 'Unsupported mock amount', 409);
+        return units.toNumber();
+      },
+      fromMinor: units => new Prisma.Decimal(units).div(100),
+      parseWebhook: payload => ({ event: String(payload.kind ?? ''),
+        kind: payload.kind === 'mock.payment' ? 'payment' :
+          payload.kind === 'mock.refund' ? 'refund' : 'ignored',
+        providerId: typeof payload.id === 'string' ? payload.id : undefined }),
+    };
+    (service as unknown as { active: PaymentProvider }).active = pkrProvider;
+    assert.equal(pkrProvider.toMinor(new Prisma.Decimal('2.12')), 212);
+    assert.equal(pkrProvider.fromMinor(212).toString(), '2.12');
+    assert.throws(() => pkrProvider.toMinor(new Prisma.Decimal('2.123456')));
+    await assert.rejects(service.initiate(userId, { purpose: 'WALLET_TOPUP', amount: '1.001',
+      currency: 'PKR', idempotencyKey: randomUUID() }),
+    (error: { code?: string }) => error.code === 'PAYMENT_AMOUNT_INVALID');
+    await assert.rejects(service.initiate(userId, { purpose: 'WALLET_TOPUP', amount: '2.00',
+      currency: 'INR', idempotencyKey: randomUUID() }),
+    (error: { code?: string }) => error.code === 'PAYMENT_AMOUNT_INVALID');
+    await assert.rejects(service.reconcile(userId, topup.paymentId),
+    (error: { code?: string }) => error.code === 'PAYMENT_NOT_FOUND');
+    await assert.rejects(service.initiate(userId, { purpose: 'INVOICE', invoiceId: partialRefundInvoiceId,
+      idempotencyKey: randomUUID() }),
+    (error: { code?: string }) => error.code === 'INVOICE_NOT_PAYABLE');
+    const pkrTopup = await service.initiate(userId, { purpose: 'WALLET_TOPUP', amount: '10.00',
+      currency: 'PKR', idempotencyKey: randomUUID() });
+    assert.equal(pkrTopup.checkout.currency, 'PKR');
+    assert.equal(pkrTopup.checkout.amount, 1000);
+    const pkrPayment: ProviderPayment = { id: `mock_pay_${runId}`, orderId: pkrTopup.checkout.order_id,
+      amountMinor: 1000, currency: 'PKR', status: 'CAPTURED' };
+    providerPayments.set(pkrPayment.id, pkrPayment);
+    const pkrSignature = createHmac('sha256', 'checkout')
+      .update(`${pkrPayment.orderId}|${pkrPayment.id}`).digest('hex');
+    assert.equal((await service.confirm(userId, { paymentId: pkrTopup.paymentId,
+      orderId: pkrPayment.orderId, providerPaymentId: pkrPayment.id, signature: pkrSignature })).status, 'CAPTURED');
+    await service.webhook(Buffer.from(JSON.stringify({ kind: 'mock.payment', id: pkrPayment.id })),
+      'valid', `mock_event_${runId}`);
+    await service.processPendingEvents();
+    const pkrWallet = await owner.query(`SELECT balance_cached::text AS balance FROM wallets
+      WHERE user_id=$1 AND currency='PKR'`, [userId]);
+    assert.equal(pkrWallet.rows[0]?.balance, '10.000000');
+    const pkrSession = randomUUID(), pkrInvoice = randomUUID();
+    await owner.query(`INSERT INTO charging_sessions(id,organization_id,user_id,station_id,
+      charging_device_id,evse_id,connector_id,status,start_source)
+      VALUES($1,$2,$3,$4,$5,$6,$7,'COMPLETED','APP')`,
+    [pkrSession, orgId, userId, stationId, deviceId, evseId, connectorId]);
+    await owner.query(`INSERT INTO invoices(id,organization_id,user_id,charging_session_id,
+      invoice_number,currency,subtotal,tax_total,grand_total,status,billing_snapshot,issued_at)
+      VALUES($1,$2,$3,$4,$5,'PKR',2.123456,0,2.123456,'ISSUED','{}',now())`,
+    [pkrInvoice, orgId, userId, pkrSession, `PAY-PKR-${runId.slice(0, 12)}`]);
+    await assert.rejects(service.initiate(userId, { purpose: 'INVOICE', invoiceId: pkrInvoice,
+      idempotencyKey: randomUUID() }),
+    (error: { code?: string }) => error.code === 'PAYMENT_AMOUNT_UNSUPPORTED');
+    assert.equal((await service.settleInvoice(userId, pkrInvoice, 'mock-wallet')).status, 'PAID');
+    assert.equal((await service.settleInvoice(userId, pkrInvoice, 'mock-wallet')).status, 'PAID');
+    const pkrSettled = await owner.query(`SELECT w.balance_cached::text AS balance,
+      (SELECT count(*)::int FROM invoice_settlements WHERE invoice_id=$2) AS settlements
+      FROM wallets w WHERE w.user_id=$1 AND w.currency='PKR'`, [userId, pkrInvoice]);
+    assert.equal(pkrSettled.rows[0]?.balance, '7.876544');
+    assert.equal(pkrSettled.rows[0]?.settlements, 1);
+    const pkrRefundCheckout = await service.initiate(userId, { purpose: 'WALLET_TOPUP',
+      amount: '2.00', currency: 'PKR', idempotencyKey: randomUUID() });
+    const pkrRefundedPaymentId = `mock_refunded_${runId}`;
+    providerPayments.set(pkrRefundedPaymentId, { id: pkrRefundedPaymentId,
+      orderId: pkrRefundCheckout.checkout.order_id, amountMinor: 200,
+      currency: 'PKR', status: 'REFUNDED_CAPTURED' });
+    await service.webhook(Buffer.from(JSON.stringify({ kind: 'mock.payment', id: pkrRefundedPaymentId })),
+      'valid', `mock_refund_event_${runId}`);
+    await service.processPendingEvents();
+    const pkrRefundState = await owner.query(`SELECT
+      (SELECT processing_status FROM payment_webhook_events WHERE provider_event_id=$1) AS event_status,
+      (SELECT balance_cached::text FROM wallets WHERE user_id=$2 AND currency='PKR') AS balance`,
+    [`mock_refund_event_${runId}`, userId]);
+    assert.equal(pkrRefundState.rows[0]?.event_status, 'NEEDS_REVIEW');
+    assert.equal(pkrRefundState.rows[0]?.balance, '7.876544');
+    const pkrSpareIntent = randomUUID(), pkrSparePayment = randomUUID();
+    const pkrSpareProviderPayment = `mock_spare_${runId}`;
+    await owner.query(`INSERT INTO payment_intents(id,user_id,wallet_id,purpose,amount,
+      currency,status,idempotency_key) SELECT $1,$2,id,'WALLET_TOPUP',2,'PKR','CAPTURED',$3
+      FROM wallets WHERE user_id=$2 AND currency='PKR'`,
+    [pkrSpareIntent, userId, `mock-spare:${runId}`]);
+    await owner.query(`INSERT INTO payments(id,payment_intent_id,user_id,provider,
+      provider_payment_id,amount_captured,currency,status,captured_at)
+      VALUES($1,$2,$3,$4,$5,2,'PKR','CAPTURED',now())`,
+    [pkrSparePayment, pkrSpareIntent, userId, pkrProvider.key, pkrSpareProviderPayment]);
+    const pkrRefundId = `mock_rfnd_${runId}`;
+    providerRefunds.set(pkrRefundId, { id: pkrRefundId, paymentId: pkrSpareProviderPayment,
+      amountMinor: 75, currency: 'PKR', status: 'SUCCEEDED' });
+    await service.webhook(Buffer.from(JSON.stringify({ kind: 'mock.refund', id: pkrRefundId })),
+      'valid', `mock_refund_posted_${runId}`);
+    await service.processPendingEvents();
+    const pkrRefundPosted = await owner.query(`SELECT amount::text AS amount FROM refunds
+      WHERE provider=$1 AND provider_refund_id=$2`, [pkrProvider.key, pkrRefundId]);
+    assert.equal(pkrRefundPosted.rows[0]?.amount, '0.750000');
+    const isolatedEventId = `razorpay_idle_${runId}`;
+    await owner.query(`INSERT INTO payment_webhook_events(id,provider,provider_event_id,
+      event_type,payload,signature_verified,processing_status,received_at)
+      VALUES($1,$2,$3,'payment.captured','{}',true,'RECEIVED',now())`,
+    [randomUUID(), providerKey, isolatedEventId]);
+    await service.processPendingEvents();
+    const isolatedEvent = await owner.query(`SELECT processing_status FROM payment_webhook_events
+      WHERE provider_event_id=$1`, [isolatedEventId]);
+    assert.equal(isolatedEvent.rows[0]?.processing_status, 'RECEIVED');
   } finally {
     await prisma.onApplicationShutdown();
     await owner.end();

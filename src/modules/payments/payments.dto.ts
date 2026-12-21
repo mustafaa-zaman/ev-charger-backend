@@ -11,18 +11,18 @@ export class PaymentHistoryQueryDto {
 export class CreatePaymentIntentDto {
   @ApiProperty({ enum: ['WALLET_TOPUP', 'INVOICE'] })
   @IsIn(['WALLET_TOPUP', 'INVOICE']) purpose!: 'WALLET_TOPUP' | 'INVOICE';
-  @ApiPropertyOptional({ description: 'Customer-selected top-up amount in INR' })
-  @IsOptional() @Matches(/^(?:[1-9]\d{0,13})(?:\.\d{1,2})?$/) amount?: string;
-  @ApiPropertyOptional({ example: 'INR' }) @IsOptional() @Matches(/^INR$/) currency?: string;
+  @ApiPropertyOptional({ description: 'Customer-selected top-up amount' })
+  @IsOptional() @Matches(/^(?:[1-9]\d{0,13})(?:\.\d{1,6})?$/) amount?: string;
+  @ApiPropertyOptional({ example: 'INR' }) @IsOptional() @Matches(/^[A-Z]{3}$/) currency?: string;
   @ApiPropertyOptional({ description: 'Owned issued invoice; amount is calculated on the server' })
   @IsOptional() @IsUUID() invoiceId?: string;
   @ApiProperty() @IsString() @Length(1, 150) idempotencyKey!: string;
 }
 export class ConfirmPaymentDto {
   @ApiProperty() @IsUUID() paymentId!: string;
-  @ApiPropertyOptional() @IsOptional() @Matches(/^order_[A-Za-z0-9]+$/) orderId?: string;
-  @ApiPropertyOptional() @IsOptional() @Matches(/^pay_[A-Za-z0-9]+$/) providerPaymentId?: string;
-  @ApiPropertyOptional() @IsOptional() @Matches(/^[a-f0-9]{64}$/i) signature?: string;
+  @ApiPropertyOptional() @IsOptional() @IsString() @Length(1, 255) orderId?: string;
+  @ApiPropertyOptional() @IsOptional() @IsString() @Length(1, 255) providerPaymentId?: string;
+  @ApiPropertyOptional() @IsOptional() @IsString() @Length(1, 255) signature?: string;
 }
 export class PaymentProviderResponseDto {
   @ApiProperty() provider!: string;
@@ -33,7 +33,7 @@ export class PaymentProviderResponseDto {
 export class CheckoutOptionsDto {
   @ApiProperty({ description: 'Public key for the provider SDK' }) key!: string;
   @ApiProperty() order_id!: string;
-  @ApiProperty({ type: 'integer', description: 'Amount in paise' }) amount!: number;
+  @ApiProperty({ type: 'integer', description: 'Amount in provider minor units' }) amount!: number;
   @ApiProperty() currency!: string;
 }
 export class InitiatePaymentResponseDto {

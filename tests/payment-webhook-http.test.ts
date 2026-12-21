@@ -31,6 +31,7 @@ test('Fastify verifies the original webhook bytes before durable storage', async
     const service = app.get(PaymentCheckoutService);
     (service as unknown as { active: PaymentProvider }).active = {
       key: 'RAZORPAY_TEST', checkoutKey: 'rzp_test_public',
+      parseWebhook: payload => ({ event: String(payload.event ?? ''), kind: 'ignored' }),
       verifyWebhook: (body: Buffer, signature: string) =>
         createHmac('sha256', 'webhook-test-only').update(body).digest('hex') === signature,
     } as PaymentProvider;

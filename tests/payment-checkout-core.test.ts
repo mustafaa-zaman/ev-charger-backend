@@ -50,6 +50,7 @@ function fixture() {
   const service = new PaymentCheckoutService(db as never);
   (service as unknown as { active: PaymentProvider }).active = {
     key: 'RAZORPAY', checkoutKey: 'rzp_test_public',
+    toMinor: (value: Prisma.Decimal) => value.mul(100).toNumber(),
   } as PaymentProvider;
   return { service, intent, attempts, get credits() { return credits; },
     get ledgers() { return ledgers; } };

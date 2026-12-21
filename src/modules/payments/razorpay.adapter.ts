@@ -1,7 +1,9 @@
 import Razorpay from 'razorpay';
 import { validatePaymentVerification } from 'razorpay/dist/utils/razorpay-utils.js';
+import { Prisma } from '../../generated/prisma/client.js';
+import { ApiException } from '../../common/api-exception.js';
 import { ProviderOrderError, type PaymentProvider, type ProviderOrder, type ProviderPayment,
-  type ProviderOrderState, type ProviderRefund } from './payment-provider.js';
+  type ProviderOrderState, type ProviderRefund, type ProviderWebhookEvent } from './payment-provider.js';
 
 const idPattern = /^(?:order|pay|rfnd)_[A-Za-z0-9]+$/;
 function record(value: unknown): Record<string, unknown> {
@@ -58,6 +60,8 @@ export class RazorpayAdapter implements PaymentProvider {
   readonly key: string;
   readonly checkoutKey: string;
   readonly mode: 'test' | 'live';
+  readonly currency = 'INR';
+  supportsCurrency(currency: string): boolean { return currency === this.currency; }
   private readonly sdk: Razorpay;
   constructor(keyId: string, private readonly secret: string,
     private readonly webhookSecret: string, sdk?: Razorpay) {
@@ -76,6 +80,25 @@ export class RazorpayAdapter implements PaymentProvider {
   private async call<T>(operation: () => Promise<T>): Promise<T> {
     try { return await operation(); }
     catch { throw new Error('Payment provider request failed'); }
+  }
+  toMinor(amount: Prisma.Decimal): number {
+    const value = amount.mul(100);
+    if (!value.isInteger() || !Number.isSafeInteger(value.toNumber()) || value.lt(100))
+      throw new ApiException('PAYMENT_AMOUNT_UNSUPPORTED', 'Payment amount is not supported', 409);
+    return value.toNumber();
+  }
+  fromMinor(amountMinor: number): Prisma.Decimal {
+    if (!Number.isSafeInteger(amountMinor) || amountMinor < 0)
+      throw new Error('Invalid provider amount');
+    return new Prisma.Decimal(amountMinor).div(100);
+  }
+  parseWebhook(payload: Record<string, unknown>): ProviderWebhookEvent {
+    const event = String(payload.event ?? '');
+    const kind = event.startsWith('payment.') ? 'payment' :
+      event.startsWith('refund.') ? 'refund' : 'ignored';
+    const entity = (payload.payload as Record<string, { entity?: { id?: unknown } }> | undefined)
+      ?.[kind]?.entity;
+    return { event, kind, providerId: typeof entity?.id === 'string' ? entity.id : undefined };
   }
   async createOrder(input: { amountMinor: number; currency: string; receipt: string }) {
     let created: unknown;
@@ -143,7 +166,8 @@ export class RazorpayAdapter implements PaymentProvider {
     return result;
   }
   verifyCheckout(orderId: string, paymentId: string, signature: string) {
-    if (!/^[a-f0-9]{64}$/i.test(signature)) return false;
+    if (!/^order_[A-Za-z0-9]+$/.test(orderId) || !/^pay_[A-Za-z0-9]+$/.test(paymentId) ||
+      !/^[a-f0-9]{64}$/i.test(signature)) return false;
     return validatePaymentVerification({ order_id: orderId, payment_id: paymentId }, signature, this.secret);
   }
   verifyWebhook(raw: Buffer, signature: string) {
