@@ -12,7 +12,7 @@ type Initiate = { purpose: 'WALLET_TOPUP' | 'INVOICE'; amount?: string; currency
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 function minor(amount: Prisma.Decimal): number {
   const value = amount.mul(100);
-  if (!value.isInteger() || !Number.isSafeInteger(value.toNumber()) || value.lte(0))
+  if (!value.isInteger() || !Number.isSafeInteger(value.toNumber()) || value.lt(100))
     throw new ApiException('PAYMENT_AMOUNT_UNSUPPORTED', 'Payment amount is not supported', 409);
   return value.toNumber();
 }
@@ -182,7 +182,31 @@ export class PaymentCheckoutService implements OnModuleInit, OnModuleDestroy {
       throw new ApiException('PAYMENT_ORDER_UNRESOLVED', 'Order creation is being reconciled; retry with the same idempotency key', 503);
     }
     await this.prisma.withPaymentTransaction(async tx => {
-      await tx.payment.update({ where: { id: context.marker.id }, data: { provider_order_id: order!.id } });
+      if (context.intent.purpose !== 'WALLET_TOPUP') {
+        const invoice = await tx.invoice.findFirst({ where: { user_id: context.intent.user_id,
+          organization_id: context.intent.organization_id!,
+          charging_session_id: context.intent.charging_session_id,
+          reservation_id: context.intent.reservation_id }, select: { id: true } });
+        if (!invoice) throw new ApiException('INVOICE_NOT_PAYABLE', 'Invoice cannot be paid', 409);
+        await tx.$queryRaw`SELECT id FROM invoices WHERE id=${invoice.id}::uuid FOR UPDATE`;
+        const payable = await tx.invoice.findUniqueOrThrow({ where: { id: invoice.id },
+          include: { invoice_settlements: true, credit_notes: true } });
+        if (!['ISSUED', 'PARTIALLY_PAID'].includes(payable.status) ||
+          !due(payable).equals(context.intent.amount))
+          throw new ApiException('INVOICE_NOT_PAYABLE', 'Invoice amount changed', 409);
+      }
+      await tx.$queryRaw`SELECT id FROM payment_intents WHERE id=${context.intent.id}::uuid FOR UPDATE`;
+      const intent = await tx.paymentIntent.findUniqueOrThrow({ where: { id: context.intent.id } });
+      const marker = await tx.payment.findUniqueOrThrow({ where: { id: context.marker.id } });
+      if (intent.status !== 'PENDING' || marker.status === 'FAILED')
+        throw new ApiException('PAYMENT_ORDER_REJECTED', 'Payment order is no longer payable', 409);
+      if (marker.provider_order_id === order!.id) return;
+      if (marker.provider_order_id || marker.status !== 'REQUIRES_ACTION')
+        throw new ApiException('PAYMENT_ORDER_UNRESOLVED', 'Order requires reconciliation', 503);
+      const saved = await tx.payment.updateMany({ where: { id: marker.id,
+        status: 'REQUIRES_ACTION', provider_order_id: null }, data: { provider_order_id: order!.id } });
+      if (saved.count !== 1)
+        throw new ApiException('PAYMENT_ORDER_UNRESOLVED', 'Order requires reconciliation', 503);
     });
     return this.checkout(context.intent.id, context.marker.id, order.id, context.intent.amount);
   }
@@ -285,7 +309,8 @@ export class PaymentCheckoutService implements OnModuleInit, OnModuleDestroy {
       }
       if (verified.status !== 'CAPTURED') return { status: 'PENDING' };
       if (attempt && ['CAPTURED', 'PARTIALLY_REFUNDED', 'REFUNDED'].includes(attempt.status))
-        return { paymentId: attempt.id, status: attempt.status };
+        return { paymentId: attempt.id, status: current.status === 'RECONCILIATION_REQUIRED'
+          ? 'RECONCILIATION_REQUIRED' : attempt.status };
       if (current.status === 'CAPTURED')
         throw new ApiException('PAYMENT_RECONCILIATION_REQUIRED', 'Order already funded by another payment', 409);
       if (!attempt) attempt = await tx.payment.create({ data: { payment_intent_id: current.id,
@@ -370,20 +395,33 @@ export class PaymentCheckoutService implements OnModuleInit, OnModuleDestroy {
     if (!this.active || this.draining) return;
     this.draining = true;
     try {
+      // Six attempts, spaced by 30 seconds, bound provider traffic without an
+      // age cutoff. Exhausted events remain durable for operator reconciliation.
+      for (let attempt = 1; attempt <= 6; attempt++) {
+        await this.prisma.withPaymentTransaction(tx => tx.paymentWebhookEvent.updateMany({
+          where: { provider: this.active!.key, processing_status: `PROCESSING_${attempt}`,
+            updated_at: { lt: new Date(Date.now() - 60_000) } },
+          data: { processing_status: attempt === 6 ? 'NEEDS_REVIEW' : `RETRY_${attempt}`,
+            ...(attempt === 6 ? { processed_at: new Date() } : {}) } }));
+      }
       await this.prisma.withPaymentTransaction(tx => tx.paymentWebhookEvent.updateMany({
         where: { provider: this.active!.key, processing_status: 'PROCESSING',
           updated_at: { lt: new Date(Date.now() - 60_000) } },
-        data: { processing_status: 'RETRY' } }));
+        data: { processing_status: 'RETRY_1' } }));
       const rows = await this.prisma.withPaymentTransaction(tx => tx.paymentWebhookEvent.findMany({
         where: { provider: this.active!.key, OR: [
           { processing_status: 'RECEIVED' },
-          { processing_status: 'RETRY', updated_at: { lt: new Date(Date.now() - 30_000) } },
+          { processing_status: { in: ['RETRY', 'RETRY_1', 'RETRY_2', 'RETRY_3',
+            'RETRY_4', 'RETRY_5'] }, updated_at: { lt: new Date(Date.now() - 30_000) } },
         ] },
         orderBy: [{ updated_at: 'asc' }, { id: 'asc' }], take: 20 }));
       for (const row of rows) {
+        const previousAttempt = row.processing_status === 'RECEIVED' ? 0 :
+          row.processing_status === 'RETRY' ? 0 : Number(row.processing_status.split('_')[1]);
+        const attempt = previousAttempt + 1;
         const claim = await this.prisma.withPaymentTransaction(tx => tx.paymentWebhookEvent.updateMany({
           where: { id: row.id, processing_status: row.processing_status },
-          data: { processing_status: 'PROCESSING' } }));
+          data: { processing_status: `PROCESSING_${attempt}` } }));
         if (!claim.count) continue;
         let status = 'PROCESSED';
         try { await this.processEvent(row.payload as Record<string, unknown>); }
@@ -391,12 +429,12 @@ export class PaymentCheckoutService implements OnModuleInit, OnModuleDestroy {
           const code = error instanceof ApiException ? error.code : 'PAYMENT_PROCESSING_FAILED';
           status = error instanceof ApiException && ['PAYMENT_ORDER_UNKNOWN', 'PAYMENT_NOT_FOUND',
             'PAYMENT_PROVIDER_MISMATCH', 'PAYMENT_RECONCILIATION_REQUIRED'].includes(error.code)
-            ? 'NEEDS_REVIEW' : 'RETRY';
+            ? 'NEEDS_REVIEW' : attempt === 6 ? 'NEEDS_REVIEW' : `RETRY_${attempt}`;
           this.logger.warn({ eventId: row.provider_event_id, code, status });
         }
         await this.prisma.withPaymentTransaction(tx => tx.paymentWebhookEvent.update({
           where: { id: row.id }, data: { processing_status: status, updated_at: new Date(),
-            ...(status !== 'RETRY' ? { processed_at: new Date() } : {}) } }));
+            ...(!status.startsWith('RETRY') ? { processed_at: new Date() } : {}) } }));
       }
     } catch { this.logger.warn({ code: 'PAYMENT_EVENT_DRAIN_FAILED' }); }
     finally { this.draining = false; }
@@ -476,18 +514,45 @@ export class PaymentCheckoutService implements OnModuleInit, OnModuleDestroy {
       throw new ApiException('INVOICE_NOT_FOUND', 'Invoice not found', 404);
     if (open.payable === false)
       throw new ApiException('INVOICE_NOT_PAYABLE', 'Invoice cannot be paid', 409);
-    const safe = new Map<string, string>();
+    const safe = new Map<string, { status: string; markerId: string; markerStatus: string;
+      orderId: string | null }>();
     for (const { intent, marker } of open.intents) {
-      if (!marker?.provider_order_id) {
-        if (intent.status === 'FAILED') safe.set(intent.id, intent.status);
-        continue;
-      }
-      if (!this.active || marker.provider !== this.active.key)
+      if (!marker || !this.active || marker.provider !== this.active.key)
         throw new ApiException('PAYMENT_MODE_MISMATCH', 'Payment belongs to another credential mode', 409);
+      let orderId = marker.provider_order_id;
+      if (!orderId) {
+        let matches: ProviderOrder[];
+        try { matches = await this.active.findOrdersByReceipt(intent.id); }
+        catch { throw new ApiException('PAYMENT_PROVIDER_UNAVAILABLE', 'Order recovery unavailable', 503); }
+        if (matches.length > 1)
+          throw new ApiException('PAYMENT_ORDER_UNRESOLVED', 'Multiple provider orders require reconciliation', 503);
+        if (matches.length === 0) {
+          if (marker.status === 'PENDING' || marker.status === 'FAILED' ||
+            marker.status === 'REQUIRES_ACTION' &&
+            Date.now() - marker.updated_at.getTime() > 120_000)
+            safe.set(intent.id, { status: intent.status, markerId: marker.id,
+              markerStatus: marker.status, orderId: null });
+          continue;
+        }
+        const recovered = matches[0]!;
+        if (recovered.receipt !== intent.id || recovered.amountMinor !== minor(intent.amount) ||
+          recovered.currency !== intent.currency)
+          throw new ApiException('PAYMENT_PROVIDER_MISMATCH', 'Provider order mismatch', 409);
+        await this.prisma.withPaymentTransaction(async tx => {
+          await tx.$queryRaw`SELECT id FROM invoices WHERE id=${invoiceId}::uuid FOR UPDATE`;
+          const current = await tx.paymentIntent.findUniqueOrThrow({ where: { id: intent.id } });
+          const saved = await tx.payment.updateMany({ where: { id: marker.id,
+            status: marker.status, provider_order_id: null },
+            data: { provider_order_id: recovered.id } });
+          if (current.status !== intent.status || saved.count !== 1)
+            throw new ApiException('INVOICE_PAYMENT_PENDING', 'Payment state changed during recovery', 409);
+        });
+        orderId = recovered.id;
+      }
       let state;
-      try { state = await this.active.fetchOrderState(marker.provider_order_id); }
+      try { state = await this.active.fetchOrderState(orderId); }
       catch { throw new ApiException('PAYMENT_PROVIDER_UNAVAILABLE', 'Payment status unavailable', 503); }
-      if (state.order.id !== marker.provider_order_id || state.order.receipt !== intent.id ||
+      if (state.order.id !== orderId || state.order.receipt !== intent.id ||
         state.order.amountMinor !== minor(intent.amount) || state.order.currency !== intent.currency)
         throw new ApiException('PAYMENT_PROVIDER_MISMATCH', 'Provider order mismatch', 409);
       for (const payment of state.payments.filter(attempt => attempt.status === 'CAPTURED'))
@@ -495,7 +560,8 @@ export class PaymentCheckoutService implements OnModuleInit, OnModuleDestroy {
       if (intent.status !== 'RECONCILIATION_REQUIRED' &&
         ['created', 'attempted'].includes(state.order.status) &&
         state.payments.every(payment => payment.status === 'FAILED'))
-        safe.set(intent.id, intent.status);
+        safe.set(intent.id, { status: intent.status, markerId: marker.id,
+          markerStatus: marker.status, orderId });
     }
     return this.prisma.withPaymentTransaction(async tx => {
       await tx.$queryRaw`SELECT id FROM invoices WHERE id=${invoiceId}::uuid FOR UPDATE`;
@@ -511,13 +577,28 @@ export class PaymentCheckoutService implements OnModuleInit, OnModuleDestroy {
         reservation_id: invoice.reservation_id,
         status: { in: ['PENDING', 'AUTHORIZED', 'RECONCILIATION_REQUIRED', 'FAILED'] } },
         include: { payments: true } });
-      if (pending.some(intent => intent.status !== 'FAILED' && safe.get(intent.id) !== intent.status ||
-        intent.status === 'FAILED' && intent.payments.some(payment =>
-          payment.provider_order_id && safe.get(intent.id) !== intent.status)))
-        throw new ApiException('INVOICE_PAYMENT_PENDING',
-        'Resume or reconcile the existing payment before wallet settlement', 409);
-      await tx.paymentIntent.updateMany({ where: { id: { in: pending.filter(intent =>
-        intent.status !== 'FAILED').map(intent => intent.id) } }, data: { status: 'FAILED' } });
+      for (const intent of pending) {
+        const verified = safe.get(intent.id);
+        const marker = intent.payments.find(payment => !payment.provider_payment_id);
+        if (!verified || !marker || verified.status !== intent.status ||
+          verified.markerId !== marker.id || verified.markerStatus !== marker.status ||
+          verified.orderId !== marker.provider_order_id ||
+          intent.status === 'RECONCILIATION_REQUIRED')
+          throw new ApiException('INVOICE_PAYMENT_PENDING',
+            'Resume or reconcile the existing payment before wallet settlement', 409);
+        if (intent.status !== 'FAILED') {
+          const retired = await tx.paymentIntent.updateMany({ where: { id: intent.id,
+            status: intent.status }, data: { status: 'FAILED' } });
+          if (retired.count !== 1) throw new ApiException('INVOICE_PAYMENT_PENDING',
+            'Payment changed during wallet settlement', 409);
+        }
+        if (!marker.provider_order_id && marker.status !== 'FAILED') {
+          const retired = await tx.payment.updateMany({ where: { id: marker.id,
+            status: marker.status, provider_order_id: null }, data: { status: 'FAILED' } });
+          if (retired.count !== 1) throw new ApiException('INVOICE_PAYMENT_PENDING',
+            'Order creation changed during wallet settlement', 409);
+        }
+      }
       const amount = due(invoice);
       const wallet = await tx.wallet.findUnique({ where: { user_id_currency: {
         user_id: userId, currency: invoice.currency } } });
