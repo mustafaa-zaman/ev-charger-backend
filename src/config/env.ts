@@ -28,6 +28,9 @@ const schema = z
     TLS_CERT_PATH: z.string().min(1).optional(),
     TLS_KEY_PATH: z.string().min(1).optional(),
     OCPP_PUBLIC_WSS_BASE_URL: z.string().url().startsWith('wss://').optional(),
+    RAZORPAY_KEY_ID: z.string().optional(),
+    RAZORPAY_KEY_SECRET: z.string().optional(),
+    RAZORPAY_WEBHOOK_SECRET: z.string().optional(),
   })
   .superRefine((value, context) => {
     if (value.NODE_ENV === 'production' && !value.DATABASE_URL) {
@@ -45,6 +48,17 @@ const schema = z
       context.addIssue({code:'custom',path:['OCPP_PUBLIC_WSS_BASE_URL'],
         message:'Public OCPP WSS endpoint is required in production'});
     }
+    const configured = [value.RAZORPAY_KEY_ID, value.RAZORPAY_KEY_SECRET,
+      value.RAZORPAY_WEBHOOK_SECRET].filter(Boolean).length;
+    if (configured !== 0 && configured !== 3)
+      context.addIssue({ code: 'custom', path: ['RAZORPAY_KEY_ID'],
+        message: 'All three Razorpay credentials must be configured together' });
+    if (value.RAZORPAY_KEY_ID && !/^rzp_(?:test|live)_[A-Za-z0-9]+$/.test(value.RAZORPAY_KEY_ID))
+      context.addIssue({ code: 'custom', path: ['RAZORPAY_KEY_ID'],
+        message: 'Razorpay key must identify test or live mode' });
+    if (value.NODE_ENV === 'production' && value.RAZORPAY_KEY_ID?.startsWith('rzp_test_'))
+      context.addIssue({ code: 'custom', path: ['RAZORPAY_KEY_ID'],
+        message: 'Razorpay test credentials cannot fund production wallets' });
   });
 
 const result = schema.safeParse(process.env);

@@ -1,6 +1,15 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
-import { IsIn, IsInt, IsOptional, Max, Min } from 'class-validator';
+import { IsIn, IsInt, IsOptional, IsString, Length, Max, Min } from 'class-validator';
+
+export class SettleInvoiceDto {
+  @ApiProperty() @IsString() @Length(1, 150) idempotencyKey!: string;
+}
+export class SettleInvoiceResponseDto {
+  @ApiProperty() invoiceId!: string;
+  @ApiProperty() settlementId!: string;
+  @ApiProperty() status!: string;
+}
 
 export class InvoiceListQueryDto {
   @ApiPropertyOptional({ type: 'integer', default: 1 }) @Type(() => Number) @IsInt() @Min(1) @Max(1000000) page = 1;

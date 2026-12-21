@@ -516,6 +516,10 @@ try {
     'Unavailable payment provider created payment or financial records');
   authorizedProof.set('POST /api/v1/payments/intents',
     'Verified provider absent: 503 fail-closed with zero database writes');
+  authorizedProof.set('POST /api/v1/payments/webhooks/razorpay',
+    'Signed raw webhook storage verified by tests/payment-webhook-http.test.ts');
+  negativeProof.set('POST /api/v1/payments/webhooks/razorpay',
+    'Provider unavailable without credentials; no financial writes');
   const paymentStateBefore = { effects: await sideEffects(),
     intents: (await owner.query('SELECT count(*)::int AS n FROM payment_intents')).rows[0].n };
   const beforeInvalidPaymentAmounts=await databaseDigest();
@@ -1617,6 +1621,7 @@ try {
     'GET /api/v1/stations/{stationId}/reviews',
     'GET /api/v1/stations/{stationId}/reservation-slots',
     'GET /api/v1/tariffs/{id}', 'GET /api/v1/chargers/{id}/status',
+    'POST /api/v1/payments/webhooks/razorpay',
   ]);
   let routeCount = 0;
   let protectedRouteCount = 0;
@@ -1652,6 +1657,16 @@ try {
     ['DELETE /api/v1/users/me','Owner closure 202; stored CLOSED; token invalidated'],
     ['GET /api/v1/users/me/sessions','Owner session lists isolated; filters/sort/pagination and invalid query'],
   ]);
+  const paymentHttpProof = new Map<string,string>([
+    ['GET /api/v1/payments/providers',
+      'Authenticated discovery returns only the public checkout key; anonymous 401'],
+    ['POST /api/v1/payments/confirm',
+      'Owner capture and replay credit once; foreign owner 404; invalid ID and signature 400'],
+    ['POST /api/v1/payments/webhooks/razorpay',
+      'Signed raw event stored once; invalid signature or event ID 400; replay credits no second wallet movement'],
+    ['POST /api/v1/invoices/{id}/settle',
+      'Owner fractional invoice debit and replay settle once; foreign owner 404; invalid input 400'],
+  ]);
   const externalOwnership = new Map<string,string>([
     ['POST /api/v1/auth/social/link',
       'scripts/verify-auth-http.ts: JWT owner links explicitly; another owner cannot claim bound Google subject'],
@@ -1672,16 +1687,24 @@ try {
     ['DELETE /api/v1/users/me/sessions/{id}',
       'scripts/verify-auth-http.ts: owner revoke 200; other user 404 and target session unchanged'],
   ]);
-  const integrationProof = new Map([...reservationHttpProof,...chargingHttpProof,...authHttpProof]);
+  const integrationProof = new Map([...reservationHttpProof,...chargingHttpProof,
+    ...authHttpProof,...paymentHttpProof]);
   const integrationScript = (key:string) => chargingHttpProof.has(key) ?
     'scripts/verify-charging-evidence.ts' : reservationHttpProof.has(key) ?
-    'scripts/verify-reservations.ts' : key.startsWith('POST /api/v1/auth/phone/link/') ?
+    'scripts/verify-reservations.ts' : paymentHttpProof.has(key) ?
+    'tests/payment-routes-http.test.ts' : key.startsWith('POST /api/v1/auth/phone/link/') ?
     'scripts/verify-sms-auth-http.ts' : key.startsWith('POST /api/v1/auth/otp/') ?
     'scripts/verify-auth-http.ts; scripts/verify-sms-auth-http.ts' : 'scripts/verify-auth-http.ts';
   negativeProof.set('POST /api/v1/auth/phone/link/request',
     'scripts/verify-sms-auth-http.ts: anonymous 401, stale/admin 403, owned phone 409; no link writes');
   negativeProof.set('POST /api/v1/auth/phone/link/verify',
     'scripts/verify-sms-auth-http.ts: cross-purpose/user/replay 401; concurrent loser 409 without second identity or audit');
+  negativeProof.set('POST /api/v1/payments/confirm',
+    'Isolated HTTP test: invalid UUID/signature 400; duplicate confirmation has one wallet credit');
+  negativeProof.set('POST /api/v1/payments/webhooks/razorpay',
+    'Isolated HTTP test: invalid signature or event ID 400; duplicate signed event stored once');
+  negativeProof.set('POST /api/v1/invoices/{id}/settle',
+    'Isolated HTTP test: malformed UUID/body 400; duplicate debit has one settlement');
   const adminListRoutes = new Set([
     '/api/v1/admin/users', '/api/v1/admin/organizations', '/api/v1/admin/stations',
     '/api/v1/admin/chargers', '/api/v1/admin/reservations',
@@ -1711,6 +1734,12 @@ try {
   };
   const gateStatus = (key:string,method:string,path:string,proof?:string,
     negative?:string) => {
+    if(key==='GET /api/v1/payments/providers')
+      return 'PASS: authenticated discovery exposes public key only';
+    if(key==='POST /api/v1/payments/webhooks/razorpay')
+      return 'PASS: signed raw event, duplicate handling and finance integrity';
+    if(paymentHttpProof.has(key))
+      return 'PASS: owner action, invalid input, replay and finance integrity';
     if(authHttpProof.has(key)&&key!=='GET /api/v1/health/live'&&
         key!=='GET /api/v1/health/ready')
       return 'PASS: auth journey, adversarial input and database integrity';
@@ -1872,11 +1901,11 @@ try {
       }
       const proof = routeProof.get(key);
       const negative = negativeProof.get(key);
-      routeRows.push(`| ${method.toUpperCase()} | \`${path}\` | JWT | ${path.startsWith('/api/v1/admin/') ? 'SUPER_ADMIN' : 'Authenticated'} | ${isMutation ? 'PASS: 401; no DB change' : 'PASS: 401'} | ${roleResult} | ${authorizedProof.has(key) ? `PASS: ${authorizedProof.get(key)}` : integrationProof.has(key) ? `CI: ${integrationProof.get(key)}` : proof ? 'PASS: owner 200' : '—'} | ${proof ? `PASS: ${proof}` : externalOwnership.has(key) ? `CI: ${externalOwnership.get(key)}` : integrationProof.has(key) && (chargingHttpProof.has(key) || reservationHttpProof.has(key)) ? `CI: ${integrationProof.get(key)}` : 'Not assessed here'} | ${negative ? `PASS: ${negative}` : '—'} | scripts/verify-customer-http.ts${integrationProof.has(key) ? `; ${integrationScript(key)}` : externalOwnership.has(key) ? '; scripts/verify-auth-http.ts' : ''} | ${gateStatus(key,method,path,proof,negative)} |`);
+      routeRows.push(`| ${method.toUpperCase()} | \`${path}\` | JWT | ${path.startsWith('/api/v1/admin/') ? 'SUPER_ADMIN' : 'Authenticated'} | ${isMutation ? 'PASS: 401; no DB change' : 'PASS: 401'} | ${roleResult} | ${authorizedProof.has(key) ? `PASS: ${authorizedProof.get(key)}` : integrationProof.has(key) ? `CI: ${integrationProof.get(key)}` : proof ? 'PASS: owner 200' : '—'} | ${proof ? `PASS: ${proof}` : externalOwnership.has(key) ? `CI: ${externalOwnership.get(key)}` : integrationProof.has(key) && (chargingHttpProof.has(key) || reservationHttpProof.has(key) || paymentHttpProof.has(key) && key!=='GET /api/v1/payments/providers') ? `CI: ${integrationProof.get(key)}` : 'Not assessed here'} | ${negative ? `PASS: ${negative}` : '—'} | scripts/verify-customer-http.ts${integrationProof.has(key) ? `; ${integrationScript(key)}` : externalOwnership.has(key) ? '; scripts/verify-auth-http.ts' : ''} | ${gateStatus(key,method,path,proof,negative)} |`);
     }
   }
   assert.deepEqual(foundPublic, publicRoutes, 'Public route inventory differs from the approved list');
-  const fullGatePassCount=routeRows.filter(row=>/\| PASS: (unavailable provider|reservation owner|charging ownership|auth journey|owner session revoke|authenticated read|owner mutation|Admin mutation|public liveness|readiness success|public visibility|Super Admin control|owner control)/.test(row)).length;
+  const fullGatePassCount=routeRows.filter(row=>/\| PASS: (authenticated discovery|signed raw event|owner action|unavailable provider|reservation owner|charging ownership|auth journey|owner session revoke|authenticated read|owner mutation|Admin mutation|public liveness|readiness success|public visibility|Super Admin control|owner control)/.test(row)).length;
   if (process.env.SECURITY_MATRIX_OUTPUT) {
     writeFileSync(process.env.SECURITY_MATRIX_OUTPUT, [
       '# Route Security Test Matrix', '',
@@ -1891,7 +1920,8 @@ try {
       'invalid-input rejection with unchanged DB, and admin audit evidence where applicable.',
       'The payment-intent POST is tested only in its configured fail-closed state:',
       'without a verified payment provider it returns 503 and makes no database writes.',
-      'Provider-enabled payment collection, real charger interoperability and OCA certification',
+      'Provider-enabled payment collection uses an isolated provider double.',
+      'Live gateway interoperability, real charger interoperability and OCA certification',
       'are outside the tested behavior; this matrix does not assert production readiness.', '',
       `Routes: ${routeCount}; anonymous denials: ${protectedRouteCount}; admin role denials: ${adminRoleChecks}; full gate PASS: ${fullGatePassCount}.`, '',
       '| Method | Route | Auth | Role | Anonymous test | Role test | Authorized control | Ownership | Negative input | Test reference | Full gate |',

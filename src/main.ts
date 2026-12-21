@@ -17,11 +17,12 @@ async function bootstrap(): Promise<void> {
     AppModule,
     new FastifyAdapter({ logger: { redact: {
       paths:['req.headers.authorization','req.headers.cookie','req.body.password',
-        'res.body.password','response.body.password'],censor:'[Redacted]',
+        'req.headers.x-razorpay-signature','res.body.password','response.body.password'],censor:'[Redacted]',
     } }, trustProxy: false,
       ...(env.TLS_CERT_PATH && env.TLS_KEY_PATH ? { https: {
         cert: readFileSync(env.TLS_CERT_PATH), key: readFileSync(env.TLS_KEY_PATH),
       } } : {}) }),
+    { rawBody: true },
   );
 
   await app.register(helmet);

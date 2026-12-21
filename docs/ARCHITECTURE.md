@@ -1,6 +1,6 @@
 # EV Charging Platform — Backend Architecture
 
-**Status:** Backend foundation, Auth/User, customer Vehicle, Station, financial read, support, review, promotion, history/SSE and platform Super Admin oversight HTTP APIs are implemented. Authenticated OCPP 1.6J/2.0.1 WebSocket transport, charger provisioning, status/transaction evidence, customer start/stop, durable command outbox and deferred billing are implemented; physical charger interoperability still requires supervised validation. Google is the only enabled social provider; Apple/Facebook, operator dashboards, payment collection and OCPI remain future work.
+**Status:** Backend foundation, Auth/User, customer Vehicle, Station, financial read, support, review, promotion, history/SSE and platform Super Admin oversight HTTP APIs are implemented. Authenticated OCPP 1.6J/2.0.1 WebSocket transport, charger provisioning, status/transaction evidence, customer start/stop, durable command outbox and deferred billing are implemented; physical charger interoperability still requires supervised validation. Google is the only enabled social provider; Apple/Facebook, operator dashboards and OCPI remain future work. Customer Razorpay payment collection is implemented on the payment branch and requires credentialed provider validation before release.
 **Related:** [Project requirements](PROJECT-DETAILS.md), [database](DATABASE.md), [rules](RULES.md), [safety](SAFETY.md).
 
 ## Product and ownership model
@@ -38,7 +38,7 @@ src/
     vehicles/           owned vehicle profiles and declared connectors
     stations/           public discovery, availability, tariffs and favorites
     wallet/             owned balance and transaction reads
-    payments/           masked methods and payment history; intent unavailable
+    payments/           provider checkout, verification, webhook reconciliation and history
     invoices/           owned invoice reads; PDF storage unavailable
     reviews/            moderated station reviews
     support/            customer tickets and messages
