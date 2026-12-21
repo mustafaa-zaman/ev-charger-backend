@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import { createServer } from 'node:http';
+import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
 import Razorpay from 'razorpay';
 import { RazorpayAdapter } from '../src/modules/payments/razorpay.adapter.js';
@@ -44,8 +45,19 @@ test('uses official SDK order methods, validates amount, and recovers exact rece
 
 test('uses official SDK payment and refund methods and maps provider statuses', async () => {
   const gateway = adapter();
-  assert.deepEqual((await gateway.fetchOrderPayments('order_123')).map(row => row.status),
+  const state = await gateway.fetchOrderState('order_123');
+  assert.equal(state.order.status, 'attempted');
+  assert.deepEqual(state.payments.map(row => row.status),
     ['FAILED', 'CAPTURED']);
+  const incomplete = adapter(client({ orders: {
+    fetch: async () => ({ id: 'order_123', amount: 50000, currency: 'INR',
+      receipt: 'receipt_123', status: 'attempted', attempts: 2 }),
+    fetchPayments: async () => ({ items: [
+      { id: 'pay_failed', order_id: 'order_123', amount: 50000,
+        currency: 'INR', status: 'failed' },
+    ] }),
+  } }));
+  await assert.rejects(incomplete.fetchOrderState('order_123'), /incomplete/);
   assert.equal((await gateway.fetchPayment('pay_success')).status, 'CAPTURED');
   assert.equal((await gateway.capturePayment('pay_success', 50000, 'INR')).status, 'CAPTURED');
   assert.equal((await gateway.fetchRefund('rfnd_123')).status, 'SUCCEEDED');
@@ -114,4 +126,16 @@ test('namespaces test and live records by credential mode', () => {
   assert.equal(adapter().key, 'RAZORPAY_TEST');
   assert.equal(new RazorpayAdapter('rzp_live_public', secret, webhookSecret, client()).key,
     'RAZORPAY_LIVE');
+});
+
+test('production configuration rejects test credentials before payments can run', () => {
+  const result = spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module',
+    '-e', "import('./src/config/env.ts')"], { cwd: process.cwd(), encoding: 'utf8',
+    env: { ...process.env, NODE_ENV: 'production',
+      DATABASE_URL: 'postgresql://example:example@127.0.0.1:5432/example',
+      OCPP_PUBLIC_WSS_BASE_URL: 'wss://ocpp.example.test',
+      RAZORPAY_KEY_ID: 'rzp_test_public', RAZORPAY_KEY_SECRET: 'test-only',
+      RAZORPAY_WEBHOOK_SECRET: 'test-only' } });
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /Razorpay test credentials cannot fund production wallets/);
 });

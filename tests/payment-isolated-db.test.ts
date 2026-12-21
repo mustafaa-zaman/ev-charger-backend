@@ -39,7 +39,12 @@ test('isolated Postgres payment, wallet, invoice, webhook and isolation flow', a
       return order;
     },
     findOrdersByReceipt: async receipt => [...orders.values()].filter(row => row.receipt === receipt),
-    fetchOrderPayments: async id => [...providerPayments.values()].filter(row => row.orderId === id),
+    fetchOrderState: async id => {
+      const payments = [...providerPayments.values()].filter(row => row.orderId === id);
+      const existing = orders.get(id)!;
+      return { order: { ...existing, status: payments.some(row => row.status === 'CAPTURED') ?
+        'paid' : payments.length ? 'attempted' : 'created' }, payments };
+    },
     fetchPayment: async id => providerPayments.get(id)!,
     capturePayment: async id => { const payment = providerPayments.get(id)!;
       payment.status = 'CAPTURED'; return payment; },
@@ -128,13 +133,18 @@ test('isolated Postgres payment, wallet, invoice, webhook and isolation flow', a
     assert.equal(unknownState.rows[0]?.processing_status, 'NEEDS_REVIEW');
     const retryEventId = `event_retry${runId}`;
     const originalFetch = adapter.fetchPayment;
-    adapter.fetchPayment = async () => { throw new Error('temporary provider outage'); };
+    let providerCalls = 0;
+    adapter.fetchPayment = async () => { providerCalls++; throw new Error('temporary provider outage'); };
     await service.webhook(webhook, 'valid', retryEventId);
     await service.processPendingEvents();
     const pendingEvent = await owner.query(`SELECT processing_status FROM payment_webhook_events
       WHERE provider_event_id=$1`, [retryEventId]);
-    assert.equal(pendingEvent.rows[0]?.processing_status, 'RECEIVED');
+    assert.equal(pendingEvent.rows[0]?.processing_status, 'RETRY');
+    await service.processPendingEvents();
+    assert.equal(providerCalls, 1, 'Retry cooldown must avoid repeated provider calls');
     adapter.fetchPayment = originalFetch;
+    await owner.query(`UPDATE payment_webhook_events SET updated_at=now()-interval '31 seconds'
+      WHERE provider_event_id=$1`, [retryEventId]);
     await service.processPendingEvents();
     const retriedEvent = await owner.query(`SELECT processing_status FROM payment_webhook_events
       WHERE provider_event_id=$1`, [retryEventId]);
@@ -177,6 +187,8 @@ test('isolated Postgres payment, wallet, invoice, webhook and isolation flow', a
     adapter.fetchPayment = async id => id.startsWith('pay_poison') ? {
       id, orderId: `order_unknown${runId}`, amountMinor: 50000,
       currency: 'INR', status: 'FAILED' } : fetchBeforePoison(id);
+    await owner.query(`UPDATE payment_webhook_events SET updated_at=now()-interval '31 seconds'
+      WHERE provider=$1 AND processing_status='RETRY'`, [providerKey]);
     await service.processPendingEvents();
     await service.processPendingEvents();
     adapter.fetchPayment = fetchBeforePoison;
@@ -225,6 +237,10 @@ test('isolated Postgres payment, wallet, invoice, webhook and isolation flow', a
     const racingSessionId = randomUUID(), racingInvoiceId = randomUUID();
     const walletSessionId = randomUUID(), walletInvoiceId = randomUUID();
     const voidSessionId = randomUUID(), voidInvoiceId = randomUUID();
+    const providerSessionId = randomUUID(), providerInvoiceId = randomUUID();
+    const fractionalSessionId = randomUUID(), fractionalInvoiceId = randomUUID();
+    const failedSessionId = randomUUID(), failedInvoiceId = randomUUID();
+    const gateSessionId = randomUUID(), gateInvoiceId = randomUUID();
     await owner.query(`INSERT INTO organizations(id,name,slug,country_code,default_currency,
       default_timezone,status) VALUES($1,'Payment fixture',$2,'IN','INR',
       'Asia/Kolkata','ACTIVE')`, [orgId, `payment-fixture-${orgId.slice(0,8)}`]);
@@ -249,6 +265,10 @@ test('isolated Postgres payment, wallet, invoice, webhook and isolation flow', a
       [racingSessionId, racingInvoiceId, 'PAY-4', '6.00'],
       [walletSessionId, walletInvoiceId, 'PAY-5', '5.00'],
       [voidSessionId, voidInvoiceId, 'PAY-6', '3.00'],
+      [providerSessionId, providerInvoiceId, 'PAY-7', '5.00'],
+      [fractionalSessionId, fractionalInvoiceId, 'PAY-8', '2.123456'],
+      [failedSessionId, failedInvoiceId, 'PAY-9', '1.00'],
+      [gateSessionId, gateInvoiceId, 'PAY-10', '6.00'],
     ]) {
       await owner.query(`INSERT INTO charging_sessions(id,organization_id,user_id,station_id,
         charging_device_id,evse_id,connector_id,status,start_source)
@@ -276,19 +296,43 @@ test('isolated Postgres payment, wallet, invoice, webhook and isolation flow', a
       (error: { code?: string }) => error.code === 'INVOICE_NOT_FOUND');
     const lateCheckout = await service.initiate(userId, { purpose: 'INVOICE',
       invoiceId: secondInvoiceId, idempotencyKey: randomUUID() });
-    await assert.rejects(service.settleInvoice(userId, secondInvoiceId, 'blocked-wallet'),
-      (error: { code?: string }) => error.code === 'INVOICE_PAYMENT_PENDING');
     const reopened = await service.initiate(userId, { purpose: 'INVOICE',
       invoiceId: secondInvoiceId, idempotencyKey: randomUUID() });
     assert.equal(reopened.checkout.order_id, lateCheckout.checkout.order_id);
-    const providerCapture = { id: `pay_late${runId}`, orderId: lateCheckout.checkout.order_id,
+    const abandoned = await service.settleInvoice(userId, secondInvoiceId, 'abandoned-wallet');
+    assert.equal(abandoned.status, 'PAID');
+    assert.equal((await service.settleInvoice(userId, secondInvoiceId, 'abandoned-wallet')).settlementId,
+      abandoned.settlementId);
+    const retiredIntent = await owner.query(`SELECT status FROM payment_intents WHERE id=$1`,
+      [lateCheckout.paymentIntentId]);
+    assert.equal(retiredIntent.rows[0]?.status, 'FAILED');
+    const lateAuthorized = { id: `pay_lateauth${runId}`, orderId: lateCheckout.checkout.order_id,
+      amountMinor: 500, currency: 'INR', status: 'AUTHORIZED' as const };
+    providerPayments.set(lateAuthorized.id, lateAuthorized);
+    assert.equal((await service.applyPayment(lateAuthorized)).status, 'AUTHORIZED');
+    assert.equal(providerPayments.get(lateAuthorized.id)?.status, 'AUTHORIZED',
+      'Retired provider order must not be captured by this service');
+    providerPayments.set(lateAuthorized.id, { ...lateAuthorized, status: 'CAPTURED' });
+    assert.equal((await service.applyPayment(providerPayments.get(lateAuthorized.id)!)).status,
+      'RECONCILIATION_REQUIRED');
+    const lateState = await owner.query(`SELECT pi.status, p.status AS attempt_status,
+      (SELECT count(*)::int FROM invoice_settlements WHERE invoice_id=$2) AS settlements
+      FROM payment_intents pi JOIN payments p ON p.payment_intent_id=pi.id
+      WHERE pi.id=$1 AND p.provider_payment_id=$3`,
+    [lateCheckout.paymentIntentId, secondInvoiceId, lateAuthorized.id]);
+    assert.equal(lateState.rows[0]?.status, 'RECONCILIATION_REQUIRED');
+    assert.equal(lateState.rows[0]?.attempt_status, 'CAPTURED');
+    assert.equal(lateState.rows[0]?.settlements, 1);
+    const providerCheckout = await service.initiate(userId, { purpose: 'INVOICE',
+      invoiceId: providerInvoiceId, idempotencyKey: randomUUID() });
+    const providerCapture = { id: `pay_provider${runId}`, orderId: providerCheckout.checkout.order_id,
       amountMinor: 500, currency: 'INR', status: 'CAPTURED' as const };
     providerPayments.set(providerCapture.id, providerCapture);
-    await assert.rejects(service.settleInvoice(userId, secondInvoiceId, 'captured-wallet'),
+    await assert.rejects(service.settleInvoice(userId, providerInvoiceId, 'captured-wallet'),
       (error: { code?: string }) => error.code === 'INVOICE_NOT_PAYABLE');
     const providerState = await owner.query(`SELECT status,
       (SELECT count(*)::int FROM invoice_settlements WHERE invoice_id=$1) AS settlements
-      FROM invoices WHERE id=$1`, [secondInvoiceId]);
+      FROM invoices WHERE id=$1`, [providerInvoiceId]);
     assert.equal(providerState.rows[0]?.status, 'PAID');
     assert.equal(providerState.rows[0]?.settlements, 1);
     const settled = await service.settleInvoice(userId, walletInvoiceId, 'wallet-settle');
@@ -296,7 +340,23 @@ test('isolated Postgres payment, wallet, invoice, webhook and isolation flow', a
     assert.equal((await service.settleInvoice(userId, walletInvoiceId, 'wallet-settle')).settlementId,
       settled.settlementId);
     const afterSettle = await owner.query(`SELECT balance_cached::text AS balance FROM wallets WHERE user_id=$1`, [userId]);
-    assert.equal(afterSettle.rows[0]?.balance, '495.000000');
+    assert.equal(afterSettle.rows[0]?.balance, '490.000000');
+    const fractional = await service.settleInvoice(userId, fractionalInvoiceId, 'fractional-wallet');
+    assert.equal(fractional.status, 'PAID');
+    const fractionalState = await owner.query(`SELECT w.balance_cached::text AS balance,
+      s.amount_applied::text AS applied, wt.amount::text AS debited
+      FROM wallets w JOIN invoice_settlements s ON s.invoice_id=$2
+      JOIN wallet_transactions wt ON wt.id=s.wallet_transaction_id WHERE w.user_id=$1`,
+    [userId, fractionalInvoiceId]);
+    assert.equal(fractionalState.rows[0]?.applied, '2.123456');
+    assert.equal(fractionalState.rows[0]?.debited, '2.123456');
+    assert.equal(fractionalState.rows[0]?.balance, '487.876544');
+    const failedCheckout = await service.initiate(userId, { purpose: 'INVOICE',
+      invoiceId: failedInvoiceId, idempotencyKey: randomUUID() });
+    providerPayments.set(`pay_onlyfailed${runId}`, { id: `pay_onlyfailed${runId}`,
+      orderId: failedCheckout.checkout.order_id, amountMinor: 100,
+      currency: 'INR', status: 'FAILED' });
+    assert.equal((await service.settleInvoice(userId, failedInvoiceId, 'failed-wallet')).status, 'PAID');
     const changedCheckout = await service.initiate(userId, { purpose: 'INVOICE',
       invoiceId: changedInvoiceId, idempotencyKey: randomUUID() });
     await owner.query(`UPDATE invoices SET grand_total=3 WHERE id=$1`, [changedInvoiceId]);
@@ -327,10 +387,46 @@ test('isolated Postgres payment, wallet, invoice, webhook and isolation flow', a
     assert.equal(voidState.rows[0]?.intent_status, 'RECONCILIATION_REQUIRED');
     assert.equal(voidState.rows[0]?.attempt_status, 'CAPTURED');
     assert.equal(voidState.rows[0]?.settlements, 0);
+    const gateCheckout = await service.initiate(userId, { purpose: 'INVOICE',
+      invoiceId: gateInvoiceId, idempotencyKey: randomUUID() });
+    const originalState = adapter.fetchOrderState;
+    const originalCapture = adapter.capturePayment;
+    let fetched!: () => void, releaseFetch!: () => void, captureStarted!: () => void;
+    let releaseCapture!: () => void;
+    const fetchObserved = new Promise<void>(resolve => { fetched = resolve; });
+    const fetchGate = new Promise<void>(resolve => { releaseFetch = resolve; });
+    const captureObserved = new Promise<void>(resolve => { captureStarted = resolve; });
+    const captureGate = new Promise<void>(resolve => { releaseCapture = resolve; });
+    adapter.fetchOrderState = async id => {
+      const state = await originalState(id);
+      if (id === gateCheckout.checkout.order_id) { fetched(); await fetchGate; }
+      return state;
+    };
+    const gateWallet = service.settleInvoice(userId, gateInvoiceId, 'gated-wallet');
+    await fetchObserved;
+    const gatePayment = { id: `pay_gate${runId}`, orderId: gateCheckout.checkout.order_id,
+      amountMinor: 600, currency: 'INR', status: 'AUTHORIZED' as const };
+    providerPayments.set(gatePayment.id, gatePayment);
+    adapter.capturePayment = async (id, amountMinor, currency) => {
+      if (id === gatePayment.id) { captureStarted(); await captureGate; }
+      return originalCapture(id, amountMinor, currency);
+    };
+    const gateCapture = service.applyPayment(gatePayment);
+    await captureObserved;
+    releaseFetch();
+    await assert.rejects(gateWallet,
+      (error: { code?: string }) => error.code === 'INVOICE_PAYMENT_PENDING');
+    releaseCapture();
+    assert.equal((await gateCapture).status, 'CAPTURED');
+    adapter.fetchOrderState = originalState;
+    adapter.capturePayment = originalCapture;
     const racingCheckout = await service.initiate(userId, { purpose: 'INVOICE',
       invoiceId: racingInvoiceId, idempotencyKey: randomUUID() });
     const racingPayment = { id: `pay_racing${runId}`, orderId: racingCheckout.checkout.order_id,
       amountMinor: 600, currency: 'INR', status: 'CAPTURED' as const };
+    providerPayments.set(racingPayment.id, { ...racingPayment, status: 'PENDING' });
+    await assert.rejects(service.settleInvoice(userId, racingInvoiceId, 'in-progress-wallet'),
+      (error: { code?: string }) => error.code === 'INVOICE_PAYMENT_PENDING');
     providerPayments.set(racingPayment.id, { ...racingPayment, status: 'AUTHORIZED' });
     await assert.rejects(service.settleInvoice(userId, racingInvoiceId, 'authorized-wallet'),
       (error: { code?: string }) => error.code === 'INVOICE_PAYMENT_PENDING');

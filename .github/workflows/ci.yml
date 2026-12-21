@@ -114,7 +114,7 @@ jobs:
           DATABASE_URL: postgresql://ev_charger_app:ci_app@127.0.0.1:5432/ev_payment_test
           MIGRATION_DATABASE_URL: postgresql://postgres:ci_owner@127.0.0.1:5432/ev_payment_test
           PAYMENT_VERIFY_DATABASE_URL: postgresql://postgres:ci_owner@127.0.0.1:5432/ev_payment_test
-        run: node --import tsx --test tests/payment-isolated-db.test.ts tests/payment-webhook-http.test.ts
+        run: node --import tsx --test tests/payment-isolated-db.test.ts tests/payment-webhook-http.test.ts tests/payment-routes-http.test.ts
       - run: DB_VERIFY_DATABASE=ev_charger_auth_http_verify npx tsx scripts/verify-auth-http.ts
       - run: DB_VERIFY_DATABASE=ev_charger_sms_auth_verify npx tsx scripts/verify-sms-auth-http.ts
       - run: DB_VERIFY_DATABASE=ev_charger_sms_budget_verify SMS_DAILY_REQUEST_LIMIT=2 SMS_MONTHLY_REQUEST_LIMIT=10 npx tsx scripts/verify-sms-budget.ts daily

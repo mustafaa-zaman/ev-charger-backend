@@ -1,7 +1,7 @@
 import Razorpay from 'razorpay';
 import { validatePaymentVerification } from 'razorpay/dist/utils/razorpay-utils.js';
 import { ProviderOrderError, type PaymentProvider, type ProviderOrder, type ProviderPayment,
-  type ProviderRefund } from './payment-provider.js';
+  type ProviderOrderState, type ProviderRefund } from './payment-provider.js';
 
 const idPattern = /^(?:order|pay|rfnd)_[A-Za-z0-9]+$/;
 function record(value: unknown): Record<string, unknown> {
@@ -96,7 +96,7 @@ export class RazorpayAdapter implements PaymentProvider {
     if (result.id !== requested) throw new Error('Provider payment mismatch');
     return result;
   }
-  async fetchOrderPayments(id: string) {
+  async fetchOrderState(id: string): Promise<ProviderOrderState> {
     const orderId = providerId(id, 'order');
     const [collection, orderRecord] = await Promise.all([
       this.call(() => this.sdk.orders.fetchPayments(orderId)),
@@ -104,15 +104,16 @@ export class RazorpayAdapter implements PaymentProvider {
     ]);
     const rows = record(collection);
     if (!Array.isArray(rows.items)) throw new Error('Invalid payment collection');
-    const fetchedOrder = record(orderRecord);
+    const fetchedOrder = order(orderRecord);
     if (fetchedOrder.id !== orderId) throw new Error('Provider order mismatch');
-    const attempts = money(fetchedOrder.attempts);
+    const attempts = money(record(orderRecord).attempts);
     if (rows.items.length < attempts) throw new Error('Order payment search incomplete');
-    return rows.items.map(item => {
+    const payments = rows.items.map(item => {
       const candidate = payment(item);
       if (candidate.orderId !== orderId) throw new Error('Order payment mismatch');
       return candidate;
     });
+    return { order: fetchedOrder, payments };
   }
   async capturePayment(id: string, amountMinor: number, currency: string) {
     const paymentId = providerId(id, 'pay');
