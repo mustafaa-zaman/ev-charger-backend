@@ -691,7 +691,7 @@ export class AdminConfigurationService {
     if(b.taxRate!==undefined && b.taxRate!==null && new Prisma.Decimal(b.taxRate).gt(1))
       throw new ApiException('INVALID_TAX_RATE','Tax rate must be at most 1',400);
     return this.runConfig(actor,scope,'org.billing.manage',async tx=>{
-      await tx.$queryRaw`SELECT id FROM organizations WHERE id=${id}::uuid FOR UPDATE`;
+      if(!scope)await tx.$queryRaw`SELECT id FROM organizations WHERE id=${id}::uuid FOR UPDATE`;
       const org=await tx.organization.findUnique({where:{id},
         select:{default_currency:true}});
       if(!org)throw new ApiException('ORGANIZATION_NOT_FOUND','Organization missing',404);
@@ -715,6 +715,16 @@ export class AdminConfigurationService {
       await tx.organizationSetting.upsert({where:{organization_id:id},
         create:{organization_id:id,...data},update:data});
       const next=await organizationBillingSettings(tx,id);
+      if(scope && next.reservationRequired && !next.reservationEnabled)
+        throw new ApiException('INVALID_RESERVATION_SETTINGS',
+          'Required reservations must have booking enabled',400);
+      if(scope && (!next.reservationEnabled || next.reservationRequired)){
+        const conflicting=await tx.reservationPolicy.count({where:{organization_id:id,
+          ...(!next.reservationEnabled?{reservation_required:true}:
+            {station_id:{not:null},enabled:false})}});
+        if(conflicting)throw new ApiException('INVALID_RESERVATION_SETTINGS',
+          'Existing reservation policies conflict with required booking',400);
+      }
       await this.audit(tx,actor,id,this.action(scope,'ADMIN_ORG_BILLING_SETTINGS_UPDATED'),
         'ORGANIZATION',id,{changedFields:Object.keys(data)});
       return {organizationId:id,...this.settingsResponse(next)};

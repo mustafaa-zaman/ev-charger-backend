@@ -69,10 +69,30 @@ export class PrismaService implements OnApplicationShutdown {
       throw new ApiException('ORGANIZATION_ACCESS_DENIED', 'Organization access denied', 403);
     return this.transaction(async tx => {
       await this.setRlsContext(tx, userId, organizationId, false);
-      // Serialize organization writes before locking membership and permission rows.
-      // This also serializes simultaneous owner demotions and revocations.
-      if (options?.write) await tx.$queryRaw`
-        SELECT id FROM organizations WHERE id = ${organizationId}::uuid FOR UPDATE`;
+      if (options?.write) {
+        // Deny unprivileged callers before they can acquire the organization write mutex.
+        // Recheck with row locks below after waiting, since grants can change meanwhile.
+        const preflight = await tx.$queryRaw<Array<{ role_key: OrganizationRoleKey }>>`
+            SELECT r.key AS role_key FROM users u
+            JOIN organization_members m ON m.user_id = u.id
+            JOIN organizations o ON o.id = m.organization_id
+            JOIN roles r ON r.id = m.role_id AND r.organization_id = o.id
+            JOIN role_permissions rp ON rp.role_id = r.id
+            JOIN permissions p ON p.id = rp.permission_id
+            WHERE u.id = ${userId}::uuid AND u.status = 'ACTIVE'
+              AND o.id = ${organizationId}::uuid AND o.status = 'ACTIVE'
+              AND m.status = 'ACTIVE' AND r.scope = 'ORGANIZATION'
+              AND r.is_system = true AND r.key IN ('OWNER', 'MANAGER')
+              AND m.access_scope = 'ALL_STATIONS' AND p.key = ${permission}
+            LIMIT 1`;
+        if (!preflight[0] ||
+          !(ORGANIZATION_PERMISSIONS[preflight[0].role_key] as readonly string[])
+            .includes(permission))
+          throw new ApiException('ORGANIZATION_ACCESS_DENIED', 'Organization access denied', 403);
+        // Advisory lock serializes CPO writes without conflicting with charger FOR SHARE
+        // on the organization row. No identity/permission row lock precedes this lock.
+        await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtextextended('cpo:' || ${organizationId}, 0))::text`;
+      }
       const rows = await tx.$queryRaw<Array<{
         member_id: string; role_key: OrganizationRoleKey;
         access_scope: 'ALL_STATIONS' | 'ASSIGNED_STATIONS';

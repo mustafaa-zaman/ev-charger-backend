@@ -103,9 +103,21 @@ export class OrganizationsManageService {
       const nextStatus=b.status??row.status;
       if(row.role.key==='OWNER' && row.status==='ACTIVE' &&
         (nextRole!=='OWNER' || nextStatus!=='ACTIVE')){
-        const activeOwners=await tx.organizationMember.count({where:{organization_id:org,
-          status:'ACTIVE',role:{key:'OWNER',scope:'ORGANIZATION',is_system:true}}});
-        if(activeOwners<=1)throw new ApiException('LAST_ORGANIZATION_OWNER',
+        const [owners]=await tx.$queryRaw<Array<{others:bigint;target_usable:boolean}>>`
+          SELECT count(DISTINCT m.id) FILTER (WHERE m.id<>${id}::uuid) AS others,
+            coalesce(bool_or(m.id=${id}::uuid),false) AS target_usable
+          FROM organization_members m
+          JOIN users u ON u.id=m.user_id
+          JOIN roles r ON r.id=m.role_id AND r.organization_id=m.organization_id
+          JOIN role_permissions rp ON rp.role_id=r.id
+          JOIN permissions p ON p.id=rp.permission_id
+          WHERE m.organization_id=${org}::uuid AND m.status='ACTIVE'
+            AND m.access_scope='ALL_STATIONS' AND u.status='ACTIVE'
+            AND (u.email_verified_at IS NOT NULL OR u.phone_verified_at IS NOT NULL)
+            AND r.scope='ORGANIZATION' AND r.is_system AND r.key='OWNER'
+            AND p.key='org.staff.manage'`;
+        if(owners?.target_usable && owners.others===0n)
+          throw new ApiException('LAST_ORGANIZATION_OWNER',
           'Cannot remove the last active owner',409);
       }
       if(nextRole!=='OPERATOR' && b.stationIds?.length)throw invalid();

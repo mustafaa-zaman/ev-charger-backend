@@ -1,16 +1,16 @@
 import { ApiProperty, ApiPropertyOptional, OmitType } from '@nestjs/swagger';
 import { IsArray, IsEmail, IsHexColor, IsIn, IsOptional, IsString, IsUrl, IsUUID,
-  Length, Matches } from 'class-validator';
+  Length, Matches, ValidateIf } from 'class-validator';
 import { AdminBillingSettingsDto, AdminStationCreateDto, AdminTariffCreateDto } from
   '../admin/admin-config.dto.js';
 
 export class OrganizationProfileUpdateDto {
-  @ApiPropertyOptional() @IsOptional() @IsString() @Length(2, 200) name?: string;
-  @ApiPropertyOptional() @IsOptional() @IsEmail() supportEmail?: string;
-  @ApiPropertyOptional() @IsOptional() @Matches(/^\+[1-9]\d{1,14}$/) supportPhoneE164?: string;
-  @ApiPropertyOptional() @IsOptional() @IsUrl({ protocols: ['https'], require_protocol: true })
+  @ApiPropertyOptional() @ValidateIf((_, value) => value !== undefined) @IsString() @Length(2, 200) name?: string;
+  @ApiPropertyOptional() @ValidateIf((_, value) => value !== undefined) @IsEmail() supportEmail?: string;
+  @ApiPropertyOptional() @ValidateIf((_, value) => value !== undefined) @Matches(/^\+[1-9]\d{1,14}$/) supportPhoneE164?: string;
+  @ApiPropertyOptional() @ValidateIf((_, value) => value !== undefined) @IsUrl({ protocols: ['https'], require_protocol: true })
   logoUrl?: string;
-  @ApiPropertyOptional() @IsOptional() @IsHexColor() brandColor?: string;
+  @ApiPropertyOptional() @ValidateIf((_, value) => value !== undefined) @IsHexColor() brandColor?: string;
 }
 
 export class OrganizationMemberCreateDto {

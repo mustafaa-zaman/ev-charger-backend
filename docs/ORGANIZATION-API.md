@@ -101,7 +101,8 @@ contact records. UUID path parameters are validated before service execution.
 
 - Profile fields are optional. `name` is 2–200 characters; `supportEmail` must
   be an email address, `supportPhoneE164` must be E.164, `logoUrl` must be HTTPS,
-  and `brandColor` must be a hex color. Unspecified fields are retained.
+  and `brandColor` must be a hex color. Explicit `null` is invalid; unspecified
+  fields are retained.
   `GET /` also returns `brandColor` when configured.
 - `POST /members` requires an existing `userId` UUID and `role` of OWNER,
   MANAGER or OPERATOR. OPERATOR may include `stationIds` UUIDs from this
@@ -129,11 +130,15 @@ contact records. UUID path parameters are validated before service execution.
   and optional `reservationRequired`. Monetary fields are decimal strings with
   at most six fractional digits. GET responses include `source` and `policy`;
   an absent organization override returns `source: INHERITED` and `policy: null`.
+  A required policy cannot disable booking or require booking while the
+  effective organization setting disables it (400 `INVALID_RESERVATION_SETTINGS`).
 - Billing PATCH permits only `defaultTariffId`, `chargingRatePerKwh`,
   `reservationEnabled`, `reservationRequired`, `reservationFee`,
   `cancellationFee`, `taxRate` and `taxInclusive`. A nullable field can clear
   the organization override and restore platform inheritance. The response
   includes the effective values and their existing source fields.
+  Disabling booking while an existing policy requires it, or requiring booking
+  while a station policy disables it, returns 400 and rolls back the change.
 - Support list accepts `page` and `limit` (maximum 100). Status PATCH accepts
   `OPEN`, `IN_PROGRESS`, `RESOLVED` or `CLOSED` according to the existing
   transition rules. Replies require a nonblank message of 1–2000 characters.

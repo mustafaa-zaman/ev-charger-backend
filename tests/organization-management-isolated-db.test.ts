@@ -83,7 +83,20 @@ test('CPO management uses non-owner RLS, scoped roles, audit and existing workfl
         city:'Lahore',latitude:31.5,longitude:74.3,timezone:'Asia/Karachi',
         isPublic:true,openingType:'24_HOURS'};
       assert.equal((await call('PATCH','',tokens.manager,{name:'Bad'})).statusCode,403);
+      await owner.query('BEGIN');
+      await owner.query('SELECT id FROM organizations WHERE id=$1 FOR SHARE',[org]);
+      const release= (async()=>{await new Promise(resolve=>setTimeout(resolve,750));
+        await owner.query('COMMIT');})();
+      const deniedAt=performance.now();
+      const denied=await call('PATCH','',tokens.manager,{name:'Bad'});
+      const deniedMs=performance.now()-deniedAt;
+      await release;
+      assert.equal(denied.statusCode,403);
+      assert.ok(deniedMs<600,
+        'Unauthorized write must not wait for an exclusive organization row lock');
       assert.equal((await call('PATCH','',tokens.owner,{status:'ACTIVE'})).statusCode,400);
+      for(const field of ['name','supportEmail','supportPhoneE164','logoUrl','brandColor'])
+        assert.equal((await call('PATCH','',tokens.owner,{[field]:null})).statusCode,400);
       assert.equal((await call('PATCH','',tokens.owner,{name:'Updated CPO',
         supportEmail:'support@example.test',brandColor:'#0055aa'})).statusCode,200);
       assert.equal((await call('GET','',tokens.owner)).json().data.brandColor,'#0055aa');
@@ -92,6 +105,16 @@ test('CPO management uses non-owner RLS, scoped roles, audit and existing workfl
       const createdManager=await call('POST','/members',tokens.owner,{userId:manager,
         role:'MANAGER'});
       assert.equal(createdManager.statusCode,201,createdManager.body);
+      await owner.query('BEGIN');
+      await owner.query("SELECT pg_advisory_xact_lock(hashtextextended('cpo:'||$1,0))",[org]);
+      const releaseMutex=(async()=>{await new Promise(resolve=>setTimeout(resolve,750));
+        await owner.query('COMMIT');})();
+      const deniedRoleAt=performance.now();
+      const deniedRole=await call('PATCH','',tokens.manager,{name:'Bad'});
+      const deniedRoleMs=performance.now()-deniedRoleAt;
+      await releaseMutex;
+      assert.equal(deniedRole.statusCode,403);
+      assert.ok(deniedRoleMs<600,'Unauthorized role must not wait on CPO write mutex');
       assert.equal((await call('POST','/members',tokens.owner,{userId:manager,
         role:'MANAGER'})).statusCode,409);
       assert.equal((await call('POST','/members',tokens.manager,{userId:operator,
@@ -101,7 +124,15 @@ test('CPO management uses non-owner RLS, scoped roles, audit and existing workfl
       assert.equal((await call('POST','/stations',tokens.operator,stationBody)).statusCode,403);
       assert.equal((await call('POST','/tariffs',tokens.operator,
         {name:'Forbidden',pricePerKwh:'1'})).statusCode,403);
+      await owner.query('BEGIN');
+      await owner.query('SELECT id FROM organizations WHERE id=$1 FOR SHARE',[org]);
+      const releaseShared=(async()=>{await new Promise(resolve=>setTimeout(resolve,750));
+        await owner.query('COMMIT');})();
+      const createAt=performance.now();
       const created=await call('POST','/stations',tokens.manager,stationBody);
+      const createMs=performance.now()-createAt;
+      await releaseShared;
+      assert.ok(createMs<600,'CPO station creation must coexist with charger organization FOR SHARE');
       assert.equal(created.statusCode,201,created.body);
       const stationId=created.json().data.id as string;
       assert.equal(created.json().data.status,'DRAFT');
@@ -132,6 +163,8 @@ test('CPO management uses non-owner RLS, scoped roles, audit and existing workfl
         {deferredBillingEnabled:false})).statusCode,400);
       assert.equal((await call('PATCH','/billing-settings',tokens.owner,
         {chargingRatePerKwh:'26.123456'})).statusCode,200);
+      assert.equal((await call('PATCH','/billing-settings',tokens.owner,
+        {reservationRequired:true,reservationEnabled:false})).statusCode,400);
       const billing=await prisma.withRlsContext({userId:ownerId,organizationId:org},
         tx=>organizationBillingSettings(tx,org));
       assert.equal(billing.chargingRatePerKwh?.toFixed(6),'26.123456');
@@ -160,6 +193,8 @@ test('CPO management uses non-owner RLS, scoped roles, audit and existing workfl
         slotMinutes:30,maxDurationMinutes:60,maxAdvanceDays:30,
         cancellationCutoffMinutes:10,gracePeriodMinutes:5,noShowBehavior:'EXPIRE',
         lateCancellationFee:'0',noShowFee:'0'};
+      assert.equal((await call('PATCH','/reservation-policy',tokens.manager,
+        {...policy,enabled:false,reservationRequired:true})).statusCode,400);
       assert.equal((await call('PATCH','/reservation-policy',tokens.manager,policy)).statusCode,200);
       assert.equal((await call('GET','/reservation-policy',tokens.manager)).statusCode,200);
       assert.equal((await call('GET','/reservation-policy',tokens.operator)).statusCode,403);
@@ -170,6 +205,18 @@ test('CPO management uses non-owner RLS, scoped roles, audit and existing workfl
       assert.equal(inherited?.currency,'PKR');
       assert.equal((await call('PATCH',`/stations/${stationId}/reservation-policy`,
         tokens.manager,policy)).statusCode,200);
+      assert.equal((await call('PATCH',`/stations/${stationId}/reservation-policy`,
+        tokens.manager,{...policy,enabled:false,reservationRequired:true})).statusCode,400);
+      assert.equal((await call('PATCH',`/stations/${stationId}/reservation-policy`,
+        tokens.manager,{...policy,enabled:false})).statusCode,200);
+      assert.equal((await call('PATCH','/billing-settings',tokens.owner,
+        {reservationEnabled:true})).statusCode,200);
+      assert.equal((await call('PATCH','/billing-settings',tokens.owner,
+        {reservationRequired:true})).statusCode,400);
+      assert.equal((await call('PATCH',`/stations/${stationId}/reservation-policy`,
+        tokens.manager,{...policy,reservationRequired:true})).statusCode,200);
+      assert.equal((await call('PATCH','/billing-settings',tokens.owner,
+        {reservationEnabled:false})).statusCode,400);
       assert.equal((await call('GET',`/stations/${stationId}/reservation-policy`,
         tokens.manager)).statusCode,200);
       assert.equal((await call('GET',`/stations/${stationId}/reservation-policy`,
@@ -207,6 +254,66 @@ test('CPO management uses non-owner RLS, scoped roles, audit and existing workfl
         {message:'We can help'})).statusCode,201);
       assert.equal((await call('PATCH',`/support/tickets/${ticketId}`,tokens.manager,
         {status:'RESOLVED'})).statusCode,200);
+      const routeCases: Array<['GET'|'POST'|'PATCH'|'PUT'|'DELETE',string,object?]>=[
+        ['PATCH','',{name:'Denied'}],
+        ['POST','/members',{userId:unverified,role:'MANAGER'}],
+        ['PATCH',`/members/${operatorMemberId}`,{status:'SUSPENDED'}],
+        ['PUT',`/members/${operatorMemberId}/stations`,{stationIds:[stationId]}],
+        ['POST','/stations',stationBody],['PATCH',`/stations/${stationId}`,{name:'Denied'}],
+        ['POST',`/stations/${stationId}/hours`,{dayOfWeek:1,opensAt:'09:00',
+          closesAt:'18:00',isClosed:false}],
+        ['POST',`/stations/${stationId}/closures`,closureBody],
+        ['GET','/reservation-policy'],['PATCH','/reservation-policy',policy],
+        ['GET',`/stations/${stationId}/reservation-policy`],
+        ['PATCH',`/stations/${stationId}/reservation-policy`,policy],
+        ['POST','/tariffs',{name:'Denied',pricePerKwh:'1'}],
+        ['PATCH',`/tariffs/${tariffId}`,{name:'Denied'}],
+        ['PATCH',`/tariffs/${tariffId}/status`,{status:'ACTIVE'}],
+        ['POST','/tariff-assignments',{stationId,tariffId}],
+        ['PATCH',`/tariff-assignments/${assignmentId}`,{priority:6}],
+        ['DELETE',`/tariff-assignments/${assignmentId}`],
+        ['PATCH','/billing-settings',{chargingRatePerKwh:'1'}],
+        ['GET','/support/tickets'],['GET',`/support/tickets/${ticketId}`],
+        ['PATCH',`/support/tickets/${ticketId}`,{status:'OPEN'}],
+        ['POST',`/support/tickets/${ticketId}/messages`,{message:'Denied'}],
+      ];
+      assert.equal(routeCases.length,23);
+      const beforeDenied=(await owner.query(`SELECT
+        (SELECT count(*)::int FROM audit_logs WHERE organization_id=$1) AS audits,
+        (SELECT count(*)::int FROM support_messages WHERE ticket_id=$2) AS messages,
+        (SELECT count(*)::int FROM organization_members WHERE organization_id=$1) AS members,
+        (SELECT count(*)::int FROM stations WHERE organization_id=$1) AS stations,
+        (SELECT count(*)::int FROM station_operating_hours WHERE station_id=$3) AS hours,
+        (SELECT count(*)::int FROM station_closures WHERE station_id=$3) AS closures,
+        (SELECT count(*)::int FROM tariffs WHERE organization_id=$1) AS tariffs,
+        (SELECT count(*)::int FROM tariff_assignments WHERE organization_id=$1) AS assignments,
+        (SELECT name FROM organizations WHERE id=$1) AS name,
+        (SELECT name FROM stations WHERE id=$3) AS station_name`,
+        [org,ticketId,stationId])).rows[0];
+      for(const [method,path,body] of routeCases){
+        assert.equal((await call(method,path,tokens.operator,body)).statusCode,403,
+          `OPERATOR ${method} ${path}`);
+        const foreign=await app.inject({method,url:`/api/v1/organizations/${foreignOrg}${path}`,
+          headers:{authorization:`Bearer ${tokens.owner}`},payload:body});
+        assert.equal(foreign.statusCode,403,`foreign ${method} ${path}`);
+      }
+      for(const [method,path,body] of routeCases.filter(([,path])=>
+        path==='' || path==='/billing-settings' || path.startsWith('/members')))
+        assert.equal((await call(method,path,tokens.manager,body)).statusCode,403,
+          `MANAGER ${method} ${path}`);
+      const afterDenied=(await owner.query(`SELECT
+        (SELECT count(*)::int FROM audit_logs WHERE organization_id=$1) AS audits,
+        (SELECT count(*)::int FROM support_messages WHERE ticket_id=$2) AS messages,
+        (SELECT count(*)::int FROM organization_members WHERE organization_id=$1) AS members,
+        (SELECT count(*)::int FROM stations WHERE organization_id=$1) AS stations,
+        (SELECT count(*)::int FROM station_operating_hours WHERE station_id=$3) AS hours,
+        (SELECT count(*)::int FROM station_closures WHERE station_id=$3) AS closures,
+        (SELECT count(*)::int FROM tariffs WHERE organization_id=$1) AS tariffs,
+        (SELECT count(*)::int FROM tariff_assignments WHERE organization_id=$1) AS assignments,
+        (SELECT name FROM organizations WHERE id=$1) AS name,
+        (SELECT name FROM stations WHERE id=$3) AS station_name`,
+        [org,ticketId,stationId])).rows[0];
+      assert.deepEqual(afterDenied,beforeDenied);
       assert.equal((await call('DELETE',`/tariff-assignments/${assignmentId}`,
         tokens.manager)).statusCode,200);
       const policyNames=(await owner.query(`SELECT policyname FROM pg_policies
@@ -266,11 +373,26 @@ test('CPO management uses non-owner RLS, scoped roles, audit and existing workfl
         {userId:secondOwner,role:'OWNER'});
       assert.equal(addedOwner.statusCode,201,addedOwner.body);
       const secondId=addedOwner.json().data.id as string;
+      await owner.query(`UPDATE users SET status='SUSPENDED' WHERE id=$1`,[secondOwner]);
+      assert.equal((await call('PATCH',`/members/${ownerMember}`,tokens.owner,
+        {role:'MANAGER'})).statusCode,409);
+      assert.equal((await call('PATCH',`/members/${secondId}`,tokens.owner,
+        {role:'MANAGER'})).statusCode,200);
+      await owner.query(`UPDATE users SET status='ACTIVE' WHERE id=$1`,[secondOwner]);
+      assert.equal((await call('PATCH',`/members/${secondId}`,tokens.owner,
+        {role:'OWNER'})).statusCode,200);
+      await owner.query(`UPDATE organization_members SET access_scope='ASSIGNED_STATIONS'
+        WHERE id=$1`,[secondId]);
+      assert.equal((await call('PATCH',`/members/${ownerMember}`,tokens.owner,
+        {role:'MANAGER'})).statusCode,409);
+      await owner.query(`UPDATE organization_members SET access_scope='ALL_STATIONS'
+        WHERE id=$1`,[secondId]);
       const [a,b]=await Promise.all([
         call('PATCH',`/members/${ownerMember}`,tokens.owner,{role:'MANAGER'}),
         call('PATCH',`/members/${secondId}`,tokens.second,{role:'MANAGER'}),
       ]);
-      assert.deepEqual([a.statusCode,b.statusCode].sort(),[200,409]);
+      assert.equal([a.statusCode,b.statusCode].filter(code=>code===200).length,1);
+      assert.ok([403,409].includes(a.statusCode===200?b.statusCode:a.statusCode));
       assert.equal((await owner.query(`SELECT count(*)::int n FROM organization_members m
         JOIN roles r ON r.id=m.role_id WHERE m.organization_id=$1
         AND m.status='ACTIVE' AND r.key='OWNER'`,[org])).rows[0].n,1);

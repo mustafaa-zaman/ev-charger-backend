@@ -3,6 +3,7 @@ import { ApiException } from '../../common/api-exception.js';
 import { Prisma, type Prisma as PrismaType } from '../../generated/prisma/client.js';
 import { PrismaService } from '../../database/prisma.service.js';
 import type { OrganizationPermission } from '../../database/organization-permissions.js';
+import { organizationBillingSettings } from '../charging/billing-settings.js';
 
 type Tx = PrismaType.TransactionClient;
 import type { AdminReservationPolicyDto } from './admin.dto.js';
@@ -62,6 +63,13 @@ export class AdminActionsService {
       if(!station)throw notFound('STATION');
       this.assertScope(scope,station.organization_id);
       if(station.organization.status!=='ACTIVE')throw conflict('ORGANIZATION');
+      if(scope){
+        const settings=await organizationBillingSettings(tx,station.organization_id);
+        if(body.reservationRequired && (!body.enabled || !settings.reservationEnabled) ||
+          settings.reservationRequired && !body.enabled)
+          throw new ApiException('INVALID_RESERVATION_SETTINGS',
+            'Required reservations must have booking enabled',400);
+      }
       const data=reservationPolicyData(body,station.organization.default_currency);
       const existing=await tx.reservationPolicy.findFirst({
         where:{station_id:stationId},select:{id:true,enabled:true,
@@ -94,6 +102,11 @@ export class AdminActionsService {
       const org=await tx.organization.findUnique({where:{id:organizationId},
         select:{default_currency:true}});
       if(!org)throw notFound('ORGANIZATION');
+      const settings=await organizationBillingSettings(tx,organizationId);
+      if(body.reservationRequired && (!body.enabled || !settings.reservationEnabled) ||
+        settings.reservationRequired && !body.enabled)
+        throw new ApiException('INVALID_RESERVATION_SETTINGS',
+          'Required reservations must have booking enabled',400);
       const data=reservationPolicyData(body,org.default_currency);
       const existing=await tx.reservationPolicy.findMany({where:{organization_id:organizationId,
         station_id:null},take:2});

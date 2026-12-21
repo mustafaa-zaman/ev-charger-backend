@@ -1809,7 +1809,7 @@ try {
   const gateStatus = (key:string,method:string,path:string,proof?:string,
     negative?:string) => {
     if(managementHttpProof.has(key))
-      return 'CI: scoped integration verified; full per-route side-effect gate pending';
+      return 'CI: all-route role and tenant denial verified; per-route invalid-input gate pending';
     if(organizationHttpProof.has(key)&&!!negative)
       return 'PASS: organization scope, role denial and invalid input';
     if(key===firstOwnerKey&&!!negative)
@@ -1989,7 +1989,7 @@ try {
         : 'CI: owner, operator and cross-organization roles tested';
       const proof = routeProof.get(key);
       const negative = negativeProof.get(key);
-      routeRows.push(`| ${method.toUpperCase()} | \`${path}\` | JWT | ${path.startsWith('/api/v1/admin/') ? 'SUPER_ADMIN' : organizationHttpProof.has(key) ? 'ORGANIZATION' : 'Authenticated'} | ${isMutation ? 'PASS: 401; no DB change' : 'PASS: 401'} | ${roleResult} | ${authorizedProof.has(key) ? `PASS: ${authorizedProof.get(key)}` : integrationProof.has(key) ? `CI: ${integrationProof.get(key)}` : proof ? 'PASS: owner 200' : '—'} | ${proof ? `PASS: ${proof}` : managementHttpProof.has(key) ? 'CI: selected route scope and RLS cases; see targeted integration test' : organizationHttpProof.has(key) ? 'CI: owner/operator scope and cross-organization 403; inaccessible station 404' : key===firstOwnerKey ? 'CI: verified existing user assigned by Super Admin; duplicate blocked' : externalOwnership.has(key) ? `CI: ${externalOwnership.get(key)}` : integrationProof.has(key) && (chargingHttpProof.has(key) || reservationHttpProof.has(key) || paymentHttpProof.has(key) && key!=='GET /api/v1/payments/providers') ? `CI: ${integrationProof.get(key)}` : 'Not assessed here'} | ${negative ? `PASS: ${negative}` : '—'} | scripts/verify-customer-http.ts${integrationProof.has(key) ? `; ${integrationScript(key)}` : externalOwnership.has(key) ? '; scripts/verify-auth-http.ts' : ''} | ${gateStatus(key,method,path,proof,negative)} |`);
+      routeRows.push(`| ${method.toUpperCase()} | \`${path}\` | JWT | ${path.startsWith('/api/v1/admin/') ? 'SUPER_ADMIN' : organizationHttpProof.has(key) ? 'ORGANIZATION' : 'Authenticated'} | ${isMutation ? 'PASS: 401; no DB change' : 'PASS: 401'} | ${roleResult} | ${authorizedProof.has(key) ? `PASS: ${authorizedProof.get(key)}` : integrationProof.has(key) ? `CI: ${integrationProof.get(key)}` : proof ? 'PASS: owner 200' : '—'} | ${proof ? `PASS: ${proof}` : managementHttpProof.has(key) ? 'CI: all 23 routes deny OPERATOR and foreign organization; denied writes leave audits and messages unchanged' : organizationHttpProof.has(key) ? 'CI: owner/operator scope and cross-organization 403; inaccessible station 404' : key===firstOwnerKey ? 'CI: verified existing user assigned by Super Admin; duplicate blocked' : externalOwnership.has(key) ? `CI: ${externalOwnership.get(key)}` : integrationProof.has(key) && (chargingHttpProof.has(key) || reservationHttpProof.has(key) || paymentHttpProof.has(key) && key!=='GET /api/v1/payments/providers') ? `CI: ${integrationProof.get(key)}` : 'Not assessed here'} | ${negative ? `PASS: ${negative}` : '—'} | scripts/verify-customer-http.ts${integrationProof.has(key) ? `; ${integrationScript(key)}` : externalOwnership.has(key) ? '; scripts/verify-auth-http.ts' : ''} | ${gateStatus(key,method,path,proof,negative)} |`);
     }
   }
   assert.deepEqual(foundOrganizationRoutes,new Set(organizationHttpProof.keys()),
