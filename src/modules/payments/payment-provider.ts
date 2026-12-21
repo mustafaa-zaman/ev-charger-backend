@@ -1,0 +1,23 @@
+export interface ProviderOrder { id: string; amountMinor: number; currency: string; receipt: string; status: string }
+export interface ProviderPayment { id: string; orderId: string; amountMinor: number; currency: string;
+  status: 'PENDING' | 'AUTHORIZED' | 'CAPTURED' | 'FAILED' }
+export interface ProviderRefund { id: string; paymentId: string; amountMinor: number; currency: string;
+  status: 'PROCESSING' | 'SUCCEEDED' | 'FAILED' }
+
+export class ProviderOrderError extends Error {
+  constructor(readonly definitive: boolean) { super('Payment provider order request failed'); }
+}
+
+export interface PaymentProvider {
+  readonly key: string;
+  readonly checkoutKey: string;
+  readonly mode?: string;
+  createOrder(input: { amountMinor: number; currency: string; receipt: string }): Promise<ProviderOrder>;
+  findOrdersByReceipt(receipt: string): Promise<ProviderOrder[]>;
+  fetchPayment(id: string): Promise<ProviderPayment>;
+  fetchOrderPayments(id: string): Promise<ProviderPayment[]>;
+  capturePayment(id: string, amountMinor: number, currency: string): Promise<ProviderPayment>;
+  fetchRefund(id: string): Promise<ProviderRefund>;
+  verifyCheckout(orderId: string, paymentId: string, signature: string): boolean;
+  verifyWebhook(raw: Buffer, signature: string): boolean;
+}

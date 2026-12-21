@@ -38,9 +38,27 @@ export class PaymentsService {
   }
   async get(userId: string, id: string) {
     const row = await this.prisma.withRlsContext({ userId }, (tx) => tx.payment.findFirst({
-      where: { id, user_id: userId }, select: paymentSelect }));
+      where: { id, user_id: userId }, include: {
+        payment_intent: { select: { status: true } },
+        refunds: { select: { id: true, amount: true, currency: true, status: true,
+          processed_at: true, created_at: true } },
+      } }));
     if (!row) throw new ApiException('PAYMENT_NOT_FOUND', 'Payment not found', 404);
-    return payment(row);
+    const attempts = row.provider_payment_id ? [] : await this.prisma.withRlsContext({ userId }, tx =>
+      tx.payment.findMany({ where: { user_id: userId, payment_intent_id: row.payment_intent_id,
+        provider: row.provider, provider_payment_id: { not: null } }, select: paymentSelect,
+        orderBy: { created_at: 'asc' } }));
+    return { ...payment(row), providerOrderId: row.provider_order_id,
+      providerPaymentId: row.provider_payment_id,
+      receipt: row.status === 'CAPTURED' ? {
+        paymentId: row.id, providerPaymentId: row.provider_payment_id,
+        amount: row.amount_captured.toString(), currency: row.currency,
+        capturedAt: row.captured_at } : null,
+      paymentIntentStatus: row.payment_intent.status,
+      attempts: attempts.map(payment),
+      refunds: row.refunds.map(refund => ({ id: refund.id, amount: refund.amount.toString(),
+        currency: refund.currency, status: refund.status, processedAt: refund.processed_at,
+        createdAt: refund.created_at })) };
   }
   createIntent(): never {
     throw new ApiException('PAYMENT_PROVIDER_UNAVAILABLE',

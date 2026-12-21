@@ -73,6 +73,16 @@ export class PrismaService implements OnApplicationShutdown {
     });
   }
 
+  // Only trusted payment workflows receive the additional finance write context.
+  async withPaymentTransaction<T>(work: (tx: Prisma.TransactionClient) => Promise<T>): Promise<T> {
+    if (!this.client) throw new Error('Database is not configured');
+    return this.transaction(async (tx) => {
+      await this.setRlsContext(tx, '', '', true);
+      await tx.$queryRaw`SELECT set_config('app.payment_writer', 'true', true)`;
+      return work(tx);
+    });
+  }
+
   // Platform API entry point: verify an explicit active SUPER_ADMIN assignment
   // before invoking any caller-supplied query under platform-wide RLS context.
   async withVerifiedPlatformTransaction<T>(userId: string,

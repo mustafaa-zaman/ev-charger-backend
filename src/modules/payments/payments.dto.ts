@@ -1,6 +1,6 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
-import { IsIn, IsInt, IsOptional, IsString, Length, Matches, Max, Min } from 'class-validator';
+import { IsIn, IsInt, IsOptional, IsString, IsUUID, Length, Matches, Max, Min } from 'class-validator';
 
 export class PaymentHistoryQueryDto {
   @ApiPropertyOptional({ type: 'integer', default: 1 }) @Type(() => Number) @IsInt() @Min(1) @Max(1000000) page = 1;
@@ -9,12 +9,46 @@ export class PaymentHistoryQueryDto {
   @IsOptional() @IsIn(['asc', 'desc']) sortOrder: 'asc'|'desc' = 'desc';
 }
 export class CreatePaymentIntentDto {
-  @ApiProperty({ enum: ['CHARGING', 'RESERVATION', 'WALLET_TOPUP'] })
-  @IsIn(['CHARGING', 'RESERVATION', 'WALLET_TOPUP']) purpose!: string;
-  @ApiProperty({ description: 'Positive decimal amount, in major currency units' })
-  @Matches(/^(?:[1-9]\d{0,13})(?:\.\d{1,6})?$/) amount!: string;
-  @ApiProperty({ example: 'INR' }) @Matches(/^[A-Z]{3}$/) currency!: string;
+  @ApiProperty({ enum: ['WALLET_TOPUP', 'INVOICE'] })
+  @IsIn(['WALLET_TOPUP', 'INVOICE']) purpose!: 'WALLET_TOPUP' | 'INVOICE';
+  @ApiPropertyOptional({ description: 'Customer-selected top-up amount in INR' })
+  @IsOptional() @Matches(/^(?:[1-9]\d{0,13})(?:\.\d{1,2})?$/) amount?: string;
+  @ApiPropertyOptional({ example: 'INR' }) @IsOptional() @Matches(/^INR$/) currency?: string;
+  @ApiPropertyOptional({ description: 'Owned issued invoice; amount is calculated on the server' })
+  @IsOptional() @IsUUID() invoiceId?: string;
   @ApiProperty() @IsString() @Length(1, 150) idempotencyKey!: string;
+}
+export class ConfirmPaymentDto {
+  @ApiProperty() @IsUUID() paymentId!: string;
+  @ApiPropertyOptional() @IsOptional() @Matches(/^order_[A-Za-z0-9]+$/) orderId?: string;
+  @ApiPropertyOptional() @IsOptional() @Matches(/^pay_[A-Za-z0-9]+$/) providerPaymentId?: string;
+  @ApiPropertyOptional() @IsOptional() @Matches(/^[a-f0-9]{64}$/i) signature?: string;
+}
+export class PaymentProviderResponseDto {
+  @ApiProperty() provider!: string;
+  @ApiProperty() enabled!: boolean;
+  @ApiProperty({ description: 'Public checkout key only' }) checkoutKey!: string;
+  @ApiPropertyOptional() mode?: string;
+}
+export class CheckoutOptionsDto {
+  @ApiProperty({ description: 'Public key for the provider SDK' }) key!: string;
+  @ApiProperty() order_id!: string;
+  @ApiProperty({ type: 'integer', description: 'Amount in paise' }) amount!: number;
+  @ApiProperty() currency!: string;
+}
+export class InitiatePaymentResponseDto {
+  @ApiProperty() paymentIntentId!: string;
+  @ApiProperty() paymentId!: string;
+  @ApiProperty() provider!: string;
+  @ApiProperty({ type: CheckoutOptionsDto }) checkout!: CheckoutOptionsDto;
+  @ApiProperty() status!: string;
+}
+export class ConfirmPaymentResponseDto {
+  @ApiPropertyOptional() paymentId?: string;
+  @ApiProperty() status!: string;
+}
+export class PaymentWebhookResponseDto {
+  @ApiProperty() received!: boolean;
 }
 export class PaymentMethodResponseDto {
   @ApiProperty() id!: string;
@@ -35,4 +69,10 @@ export class PaymentResponseDto {
   @ApiPropertyOptional({ nullable: true }) amountAuthorized!: string | null;
   @ApiPropertyOptional({ nullable: true }) capturedAt!: Date | null;
   @ApiProperty() createdAt!: Date;
+  @ApiPropertyOptional({ nullable: true }) providerOrderId?: string | null;
+  @ApiPropertyOptional({ nullable: true }) providerPaymentId?: string | null;
+  @ApiPropertyOptional({ type: 'object', additionalProperties: true, nullable: true }) receipt?: unknown;
+  @ApiPropertyOptional() paymentIntentStatus?: string;
+  @ApiPropertyOptional({ type: [PaymentResponseDto] }) attempts?: PaymentResponseDto[];
+  @ApiPropertyOptional({ type: 'array', items: { type: 'object' } }) refunds?: unknown[];
 }

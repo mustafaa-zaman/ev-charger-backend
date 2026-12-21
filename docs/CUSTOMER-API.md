@@ -70,8 +70,12 @@ All paths below also use `/api/v1`. Bearer JWT is required except public station
 | GET | `/reservations/notifications`, `/reservations/:id/events` | Owned booking notices and status history |
 | POST | `/reservations/:id/cancel` | Cancels an unsent pending booking or returns `CANCEL_REQUESTED` for a confirmed booking; hardware cancellation and fee effects follow the existing policy |
 | GET | `/wallet`, `/wallet/transactions`, `/wallet/transactions/:id` | Owned balances and recorded transaction history; amounts are decimal strings |
-| GET | `/payment-methods`, `/payments/history`, `/payments/:id` | Masked methods and owned recorded payment attempts |
-| POST | `/payments/intents` | 503 `PAYMENT_PROVIDER_UNAVAILABLE`; no provider configured and no fake capture |
+| GET | `/payment-methods`, `/payments/history`, `/payments/:id` | Masked methods, owned attempts, receipts, refunds and payment intent status; reads do not capture or credit funds |
+| GET | `/payments/providers` | Available provider and public Checkout key; secret credentials are never returned |
+| POST | `/payments/intents` | Create or resume an owned wallet top-up or outstanding-invoice Checkout order |
+| POST | `/payments/confirm` | Verify Checkout result, or recover using only the internal initiation `paymentId` |
+| POST | `/payments/webhooks/razorpay` | Provider-only signed raw-body webhook; durably stores verified events before acknowledgement |
+| POST | `/invoices/:id/settle` | Settle an owned payable invoice from available wallet balance |
 | GET | `/invoices`, `/invoices/:id` | Owned recorded invoices, line items, applied settlements and outstanding amount |
 | GET | `/invoices/:id/download` | 404 if no PDF; 503 if storage is unavailable; no fabricated file |
 | GET | `/stations/:id/reviews` | Published reviews for an eligible public station |
@@ -83,7 +87,15 @@ All paths below also use `/api/v1`. Bearer JWT is required except public station
 | GET | `/promotions` | Currently public, active offers only |
 | POST | `/coupons/validate` | Check a supplied public coupon and current global/per-user redemption limits; no redemption or final discount quote |
 
-Example: `GET /api/v1/wallet` returns `{"success":true,"message":"Operation successful","data":{"wallets":[{"id":"uuid","currency":"INR","balance":"0","status":"ACTIVE"}]}}`. `POST /api/v1/payments/intents` with a valid body currently returns HTTP 503 and `{ "success": false, "message": "Verified payment provider is not configured", "data": null, "error": { "code": "PAYMENT_PROVIDER_UNAVAILABLE" } }`.
+Example: `GET /api/v1/wallet` returns `{"success":true,"message":"Operation successful","data":{"wallets":[{"id":"uuid","currency":"INR","balance":"0","status":"ACTIVE"}]}}`. When all three Razorpay credentials are absent, `POST /api/v1/payments/intents` returns HTTP 503 with code `PAYMENT_PROVIDER_UNAVAILABLE`.
+
+### Customer payments
+
+All customer routes use bearer authentication. Send `POST /payments/intents` with `{ "purpose":"WALLET_TOPUP", "amount":"500.00", "currency":"INR", "idempotencyKey":"stable-client-key" }` for a preset or custom top-up, or `{ "purpose":"INVOICE", "invoiceId":"uuid", "idempotencyKey":"stable-client-key" }` for direct payment of an owned outstanding invoice. The server computes invoice due. The response data is `{ paymentIntentId, paymentId, provider, checkout: { key, order_id, amount, currency }, status }`; `checkout.amount` is in paise and `key` is public. Pass `checkout` to official Razorpay Standard Checkout. Enabled UPI, card, net banking and external wallet methods are managed by the provider.
+
+After Checkout, send `POST /payments/confirm` with `{ paymentId, orderId, providerPaymentId, signature }`, using the provider's returned order ID, payment ID and signature. On app restart or missed callback, send `{ paymentId }` to the same POST route to reconcile server-owned order attempts. This may capture and credit funds; `GET /payments/:id` only reads recorded state. The initiation payment detail includes `paymentIntentStatus`, `attempts[]`, `receipt` and `refunds[]`; `GET /payments/history` paginates recorded attempts. Read `GET /wallet` or `GET /invoices/:id` for the resulting balance or invoice status. `POST /invoices/:id/settle` accepts `{ idempotencyKey }` and returns `{ invoiceId, settlementId, status }`.
+
+Verified but unprocessed provider events remain in the existing webhook event table for retry or operator reconciliation. Funded refunds cannot be posted without an accounting reversal under the existing financial guards.
 
 Charging start/stop and reservation creation require the persistent OCPP command worker to be enabled; otherwise start/stop return `CHARGING_INTEGRATION_UNAVAILABLE` (503) and booking creation returns `RESERVATION_INTEGRATION_UNAVAILABLE` (503). A connected commissioned charger, current hardware evidence, verified capabilities and applicable organization/reservation policy are still required. Ineligible starts can return `CONNECTOR_UNAVAILABLE`, `RESERVATION_REQUIRED` or `EVSE_BUSY` (409); an unowned stop returns `CHARGING_SESSION_NOT_FOUND` (404), and a non-active stop returns `CHARGING_NOT_ACTIVE` (409). An unavailable booking slot returns `RESERVATION_SLOT_UNAVAILABLE` (409). Commands, meter evidence and deferred invoices remain separate from payment capture. The `is_public` coupon flag defaults to false; an operator must explicitly publish an offer before public listing.
 
