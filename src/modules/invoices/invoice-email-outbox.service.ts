@@ -1,4 +1,5 @@
 import { Injectable, Logger, type OnModuleDestroy, type OnModuleInit } from '@nestjs/common';
+import { randomUUID } from 'node:crypto';
 import { PrismaService } from '../../database/prisma.service.js';
 import { Prisma } from '../../generated/prisma/client.js';
 import { ResendInvoiceDelivery, type InvoiceEmailRequest } from '../../integrations/email/resend-invoice.delivery.js';
@@ -17,7 +18,7 @@ const RETRY_DELAYS_MS = [60_000, 5 * 60_000, 15 * 60_000, 60 * 60_000,
   3 * 60 * 60_000, 6 * 60 * 60_000, 12 * 60 * 60_000];
 
 type Claim = { id: string; aggregate_id: string; payload: Prisma.JsonValue;
-  publish_attempts: number; occurred_at: Date };
+  publish_attempts: number; occurred_at: Date; claim_token: string };
 type Snapshot = { body: string; recipient: string; firstAttemptAt: string;
   uncertain?: boolean };
 function snapshot(payload: Prisma.JsonValue): Snapshot | null {
@@ -33,7 +34,13 @@ function snapshot(payload: Prisma.JsonValue): Snapshot | null {
 function originalPayload(payload: Prisma.JsonValue): Record<string, Prisma.JsonValue> {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return {};
   return Object.fromEntries(Object.entries(payload).filter(([key]) =>
-    key !== 'invoiceEmail' && key !== 'invoiceEmailRetryAt')) as Record<string, Prisma.JsonValue>;
+    key !== 'invoiceEmail' && key !== 'invoiceEmailRetryAt' &&
+    key !== 'invoiceEmailClaimToken')) as Record<string, Prisma.JsonValue>;
+}
+
+function ownedWhere(event: Claim): Prisma.OutboxEventWhereInput {
+  return { id: event.id, publish_attempts: event.publish_attempts,
+    published_at: null, payload: { path: ['invoiceEmailClaimToken'], equals: event.claim_token } };
 }
 
 function retryDelayMs(attempts: number, retryAfterMs?: number): number {
@@ -90,11 +97,13 @@ export class InvoiceEmailOutboxService implements OnModuleInit, OnModuleDestroy 
 
   private claim(): Promise<Claim | null> {
     const cutoff = this.rolloutAt!;
+    const claimToken = randomUUID();
     return this.prisma.withPlatformTransaction(async tx => {
       const rows = await tx.$queryRaw<Claim[]>`
         UPDATE outbox_events e SET
           publish_attempts=e.publish_attempts+CASE WHEN e.last_error='CLAIMED' THEN 0 ELSE 1 END,
-          last_error='CLAIMED',updated_at=now()
+          last_error='CLAIMED',updated_at=now(),
+          payload=jsonb_set(e.payload,'{invoiceEmailClaimToken}',to_jsonb(${claimToken}::text),true)
         WHERE e.id=(
           SELECT candidate.id FROM outbox_events candidate
           WHERE candidate.aggregate_type='INVOICE'
@@ -117,7 +126,8 @@ export class InvoiceEmailOutboxService implements OnModuleInit, OnModuleDestroy 
           ORDER BY candidate.occurred_at,candidate.id LIMIT 1
           FOR UPDATE OF candidate SKIP LOCKED
         )
-        RETURNING e.id,e.aggregate_id,e.payload,e.publish_attempts,e.occurred_at`;
+        RETURNING e.id,e.aggregate_id,e.payload,e.publish_attempts,e.occurred_at,
+          e.payload->>'invoiceEmailClaimToken' AS claim_token`;
       return rows[0] ?? null;
     });
   }
@@ -156,7 +166,7 @@ export class InvoiceEmailOutboxService implements OnModuleInit, OnModuleDestroy 
       const payload = event.payload && typeof event.payload === 'object' &&
         !Array.isArray(event.payload) ? event.payload : {};
       const saved = await this.prisma.withPlatformTransaction(tx => tx.outboxEvent.updateMany({
-        where: { id: event.id, publish_attempts: event.publish_attempts, published_at: null },
+        where: ownedWhere(event),
         data: { payload: { ...payload, invoiceEmail: prepared } as Prisma.InputJsonValue },
       }));
       if (saved.count !== 1) return;
@@ -193,8 +203,7 @@ export class InvoiceEmailOutboxService implements OnModuleInit, OnModuleDestroy 
       const payload = row.payload && typeof row.payload === 'object' &&
         !Array.isArray(row.payload) ? row.payload : {};
       const nextPayload = { ...payload, invoiceEmail: { ...prepared, uncertain: true } } as Prisma.InputJsonValue;
-      const saved = await tx.outboxEvent.updateMany({ where: { id: event.id,
-        publish_attempts: event.publish_attempts, published_at: null },
+      const saved = await tx.outboxEvent.updateMany({ where: ownedWhere(event),
         data: { payload: nextPayload } });
       return saved.count === 1;
     });
@@ -203,6 +212,14 @@ export class InvoiceEmailOutboxService implements OnModuleInit, OnModuleDestroy 
       `invoice-issued/${event.aggregate_id}`);
     if (result.kind === 'SENT') {
       await this.prisma.withPlatformTransaction(async tx => {
+        const owned = await tx.$queryRaw<Array<{ payload: Prisma.JsonValue;
+          publish_attempts: number; published_at: Date | null }>>`
+          SELECT payload,publish_attempts,published_at FROM outbox_events
+          WHERE id=${event.id}::uuid FOR UPDATE`;
+        if (owned[0]?.publish_attempts !== event.publish_attempts ||
+          owned[0].published_at || !owned[0].payload ||
+          typeof owned[0].payload !== 'object' || Array.isArray(owned[0].payload) ||
+          owned[0].payload.invoiceEmailClaimToken !== event.claim_token) return;
         await tx.$queryRaw`SELECT id FROM invoices WHERE id=${event.aggregate_id}::uuid FOR UPDATE`;
         const marker = await tx.outboxEvent.findFirst({ where: { aggregate_type: 'INVOICE',
           aggregate_id: event.aggregate_id, event_type: 'INVOICE_EMAIL_SENT' }, select: { id: true } });
@@ -211,12 +228,9 @@ export class InvoiceEmailOutboxService implements OnModuleInit, OnModuleDestroy 
           payload: { invoiceId: event.aggregate_id, sourceEventId: event.id,
             providerMessageId: result.providerId }, occurred_at: new Date(),
           published_at: new Date() } });
-        const row = await tx.outboxEvent.findUnique({ where: { id: event.id },
-          select: { payload: true } });
-        await tx.outboxEvent.updateMany({ where: { id: event.id,
-          publish_attempts: event.publish_attempts, published_at: null },
+        await tx.outboxEvent.updateMany({ where: ownedWhere(event),
           data: { published_at: new Date(), last_error: null,
-            payload: originalPayload(row?.payload ?? {}) as Prisma.InputJsonValue } });
+            payload: originalPayload(owned[0].payload) as Prisma.InputJsonValue } });
       });
       return;
     }
@@ -226,8 +240,8 @@ export class InvoiceEmailOutboxService implements OnModuleInit, OnModuleDestroy 
       return;
     }
     const uncertain = previousUncertain || result.uncertain;
-    if (uncertain && event.publish_attempts >= MAX_ATTEMPTS)
-      await this.terminal(event, `DELIVERY_UNCERTAIN:RETRY_EXHAUSTED_${result.code}`);
+    if (event.publish_attempts >= MAX_ATTEMPTS)
+      await this.terminal(event, `${uncertain ? 'DELIVERY_UNCERTAIN' : 'DEAD'}:RETRY_EXHAUSTED_${result.code}`);
     else await this.scheduleRetry(event, result.code, uncertain, result.retryAfterMs);
   }
 
@@ -242,22 +256,20 @@ export class InvoiceEmailOutboxService implements OnModuleInit, OnModuleDestroy 
     await this.prisma.withPlatformTransaction(async tx => {
       const row = await tx.outboxEvent.findUnique({ where: { id: event.id },
         select: { payload: true } });
-      await tx.outboxEvent.updateMany({ where: { id: event.id,
-        publish_attempts: event.publish_attempts, published_at: null },
+      await tx.outboxEvent.updateMany({ where: ownedWhere(event),
         data: { published_at: new Date(), last_error: reason,
           payload: originalPayload(row?.payload ?? {}) as Prisma.InputJsonValue } });
     });
   }
   private async terminal(event: Claim, reason: string): Promise<void> {
-    await this.prisma.withPlatformTransaction(async tx => {
+    const updated = await this.prisma.withPlatformTransaction(async tx => {
       const row = await tx.outboxEvent.findUnique({ where: { id: event.id },
         select: { payload: true } });
-      await tx.outboxEvent.updateMany({ where: { id: event.id,
-        publish_attempts: event.publish_attempts, published_at: null },
+      return tx.outboxEvent.updateMany({ where: ownedWhere(event),
         data: { last_error: reason,
           payload: originalPayload(row?.payload ?? {}) as Prisma.InputJsonValue } });
     });
-    this.logger.warn({
+    if (updated.count === 1) this.logger.warn({
       message: 'Invoice email delivery needs operator review',
       invoiceId: event.aggregate_id, eventId: event.id, reason });
   }
@@ -278,11 +290,11 @@ export class InvoiceEmailOutboxService implements OnModuleInit, OnModuleDestroy 
       !Array.isArray(row.payload) ? row.payload : {};
     const nextPayload = { ...payload, invoiceEmailRetryAt: next.toISOString(),
       ...(prepared ? { invoiceEmail: { ...prepared, uncertain } } : {}) } as Prisma.InputJsonValue;
-    await this.prisma.withPlatformTransaction(tx => tx.outboxEvent.updateMany({
-      where: { id: event.id, publish_attempts: event.publish_attempts, published_at: null },
+    const updated = await this.prisma.withPlatformTransaction(tx => tx.outboxEvent.updateMany({
+      where: ownedWhere(event),
       data: { last_error: `RETRY:${code}`, payload: nextPayload },
     }));
-    if (code.startsWith('CONFIG_HTTP_')) this.logger.warn({
+    if (updated.count === 1 && code.startsWith('CONFIG_HTTP_')) this.logger.warn({
       message: 'Invoice email provider configuration rejected; retry scheduled',
       eventId: event.id, code });
   }
@@ -296,7 +308,7 @@ export class InvoiceEmailOutboxService implements OnModuleInit, OnModuleDestroy 
       if (Date.now() - Date.parse(prepared.firstAttemptAt) >= PROVIDER_WINDOW_MS)
         await this.terminal(event, 'DELIVERY_UNCERTAIN:PROCESSING_ERROR');
       else await this.prisma.withPlatformTransaction(tx => tx.outboxEvent.updateMany({
-        where: { id: event.id, publish_attempts: event.publish_attempts, published_at: null },
+        where: ownedWhere(event),
         data: { last_error: 'CLAIMED' },
       }));
     } else if (event.publish_attempts >= MAX_ATTEMPTS)

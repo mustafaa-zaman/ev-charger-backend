@@ -308,6 +308,94 @@ test('invoice outbox: both types, concurrency, old events, verified recipient an
       FROM outbox_events WHERE id=$1`, [exhausted.eventId]);
     assert.match(exhaustedState.rows[0]?.last_error, /^DELIVERY_UNCERTAIN:RETRY_EXHAUSTED/);
     assert.equal(exhaustedState.rows[0]?.has_snapshot, false);
+
+    for (const status of [401, 429]) {
+      const confirmed = await create('CHARGING_INVOICE_ISSUED', verified, issued,
+        { tariff: { legal: { supplierName: 'Test Supplier' } } });
+      (first as unknown as { delivery: ResendInvoiceDelivery }).delivery =
+        new ResendInvoiceDelivery('test-only', async () => new Response('', { status }));
+      await first.drain(1);
+      await owner.query(`UPDATE outbox_events SET publish_attempts=8,last_error='CLAIMED',
+        updated_at=now()-interval '2 minutes',
+        payload=jsonb_set(payload,'{invoiceEmailRetryAt}',
+          to_jsonb((now()-interval '1 minute')::text)) WHERE id=$1`, [confirmed.eventId]);
+      await first.drain(1);
+      const state = await owner.query(`SELECT last_error,payload ? 'invoiceEmail' AS has_snapshot
+        FROM outbox_events WHERE id=$1`, [confirmed.eventId]);
+      assert.equal(state.rows[0]?.last_error, `DEAD:RETRY_EXHAUSTED_${status === 401
+        ? 'CONFIG_HTTP_401' : 'HTTP_429'}`);
+      assert.equal(state.rows[0]?.has_snapshot, false);
+    }
+
+    // A reclaimed claim keeps its retry count but must receive a new ownership
+    // token. Hold both provider calls to deterministically exercise the stale write.
+    for (const staleStatus of [429, 200]) {
+      const raced = await create('CHARGING_INVOICE_ISSUED', verified, issued,
+        { tariff: { legal: { supplierName: 'Test Supplier' } } });
+      let firstEntered!: () => void, secondEntered!: () => void;
+      let releaseFirst!: () => void, releaseSecond!: () => void;
+      const firstAtProvider = new Promise<void>(resolve => { firstEntered = resolve; });
+      const secondAtProvider = new Promise<void>(resolve => { secondEntered = resolve; });
+      const firstHeld = new Promise<void>(resolve => { releaseFirst = resolve; });
+      const secondHeld = new Promise<void>(resolve => { releaseSecond = resolve; });
+      let racedCalls = 0;
+      const racedProvider = new ResendInvoiceDelivery('test-only', async () => {
+        racedCalls++;
+        if (racedCalls === 1) {
+          firstEntered();
+          await firstHeld;
+          return new Response(staleStatus === 200 ? JSON.stringify({ id: 'stale-owner' }) : '',
+            { status: staleStatus });
+        }
+        secondEntered();
+        await secondHeld;
+        return new Response(JSON.stringify({ id: 'reclaimed-owner' }), { status: 200 });
+      });
+      for (const worker of [first, second])
+        (worker as unknown as { delivery: ResendInvoiceDelivery }).delivery = racedProvider;
+      const staleDrain = first.drain(1);
+      await firstAtProvider;
+      const originalClaim = await owner.query(`SELECT publish_attempts,
+        payload->>'invoiceEmailClaimToken' AS token FROM outbox_events WHERE id=$1`,
+      [raced.eventId]);
+      await owner.query(`UPDATE outbox_events SET updated_at=now()-interval '2 minutes'
+        WHERE id=$1`, [raced.eventId]);
+      const activeDrain = second.drain(1);
+      await secondAtProvider;
+      const activeClaim = await owner.query(`SELECT publish_attempts,last_error,
+        payload->>'invoiceEmailClaimToken' AS token FROM outbox_events WHERE id=$1`,
+      [raced.eventId]);
+      assert.equal(activeClaim.rows[0]?.publish_attempts,
+        originalClaim.rows[0]?.publish_attempts);
+      assert.notEqual(activeClaim.rows[0]?.token, originalClaim.rows[0]?.token);
+      releaseFirst();
+      await staleDrain;
+      const afterStale = await owner.query(`SELECT last_error,published_at,
+        payload->>'invoiceEmailClaimToken' AS token,
+        payload ? 'invoiceEmailRetryAt' AS has_retry FROM outbox_events WHERE id=$1`,
+      [raced.eventId]);
+      assert.equal(afterStale.rows[0]?.last_error, 'CLAIMED');
+      assert.equal(afterStale.rows[0]?.published_at, null);
+      assert.equal(afterStale.rows[0]?.token, activeClaim.rows[0]?.token);
+      assert.equal(afterStale.rows[0]?.has_retry, false);
+      const prematureMarkers = await owner.query(`SELECT count(*)::int AS n FROM outbox_events
+        WHERE aggregate_id=$1 AND event_type='INVOICE_EMAIL_SENT'`, [raced.invoiceId]);
+      assert.equal(prematureMarkers.rows[0]?.n, 0);
+      releaseSecond();
+      await activeDrain;
+      const afterActive = await owner.query(`SELECT published_at,
+        payload ? 'invoiceEmailClaimToken' AS has_token FROM outbox_events WHERE id=$1`,
+      [raced.eventId]);
+      assert.ok(afterActive.rows[0]?.published_at);
+      assert.equal(afterActive.rows[0]?.has_token, false);
+      const raceMarkers = await owner.query(`SELECT count(*)::int AS n FROM outbox_events
+        WHERE aggregate_id=$1 AND event_type='INVOICE_EMAIL_SENT'`, [raced.invoiceId]);
+      assert.equal(raceMarkers.rows[0]?.n, 1);
+      const marker = await owner.query(`SELECT payload->>'providerMessageId' AS provider_id
+        FROM outbox_events WHERE aggregate_id=$1 AND event_type='INVOICE_EMAIL_SENT'`,
+      [raced.invoiceId]);
+      assert.equal(marker.rows[0]?.provider_id, 'reclaimed-owner');
+    }
   } finally {
     await prisma.onApplicationShutdown();
     await owner.end();
