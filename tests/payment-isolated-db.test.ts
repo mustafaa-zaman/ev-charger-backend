@@ -123,6 +123,17 @@ test('isolated Postgres payment, wallet, invoice, webhook and isolation flow', a
     const eventCount = await owner.query(`SELECT count(*)::int AS count FROM payment_webhook_events
       WHERE provider_event_id=$1`, [`event_${runId}`]);
     assert.equal(eventCount.rows[0]?.count, 1);
+    const originalTransaction = prisma.withPaymentTransaction.bind(prisma);
+    let idleTransactions = 0;
+    (prisma as unknown as { withPaymentTransaction: unknown }).withPaymentTransaction =
+      (async (work: Parameters<typeof originalTransaction>[0]) => {
+        idleTransactions++;
+        return originalTransaction(work);
+      }) as typeof prisma.withPaymentTransaction;
+    await service.processPendingEvents();
+    (prisma as unknown as { withPaymentTransaction: unknown }).withPaymentTransaction =
+      originalTransaction;
+    assert.equal(idleTransactions, 1, 'Idle webhook drain uses one payment transaction');
     const unknownId = `pay_unknown${runId}`;
     providerPayments.set(unknownId, { id: unknownId, orderId: `order_unknown${runId}`,
       amountMinor: 50000, currency: 'INR', status: 'CAPTURED' });
@@ -168,6 +179,29 @@ test('isolated Postgres payment, wallet, invoice, webhook and isolation flow', a
     await service.processPendingEvents();
     assert.equal(providerCalls - beforeExhausted, 6, 'Exhausted events need operator review');
     adapter.fetchPayment = originalFetch;
+    const staleLeaseId = `event_stale${runId}`;
+    await service.webhook(webhook, 'valid', staleLeaseId);
+    await owner.query(`UPDATE payment_webhook_events SET processing_status='PROCESSING_6',
+      updated_at=now()-interval '61 seconds' WHERE provider_event_id=$1`, [staleLeaseId]);
+    await service.processPendingEvents();
+    const staleLease = await owner.query(`SELECT processing_status, processed_at IS NOT NULL AS reviewed
+      FROM payment_webhook_events WHERE provider_event_id=$1`, [staleLeaseId]);
+    assert.equal(staleLease.rows[0]?.processing_status, 'NEEDS_REVIEW');
+    assert.equal(staleLease.rows[0]?.reviewed, true);
+    const resumableLeaseId = `event_resumable${runId}`;
+    await service.webhook(webhook, 'valid', resumableLeaseId);
+    await owner.query(`UPDATE payment_webhook_events SET processing_status='PROCESSING_2',
+      updated_at=now()-interval '61 seconds' WHERE provider_event_id=$1`, [resumableLeaseId]);
+    await service.processPendingEvents();
+    const cooledLease = await owner.query(`SELECT processing_status FROM payment_webhook_events
+      WHERE provider_event_id=$1`, [resumableLeaseId]);
+    assert.equal(cooledLease.rows[0]?.processing_status, 'RETRY_2');
+    await owner.query(`UPDATE payment_webhook_events SET updated_at=now()-interval '31 seconds'
+      WHERE provider_event_id=$1`, [resumableLeaseId]);
+    await service.processPendingEvents();
+    const resumedLease = await owner.query(`SELECT processing_status FROM payment_webhook_events
+      WHERE provider_event_id=$1`, [resumableLeaseId]);
+    assert.equal(resumedLease.rows[0]?.processing_status, 'PROCESSED');
     const databaseRetryId = `event_db_retry${runId}`;
     await service.webhook(webhook, 'valid', databaseRetryId);
     const originalPaymentTransaction = prisma.withPaymentTransaction.bind(prisma);
@@ -248,6 +282,47 @@ test('isolated Postgres payment, wallet, invoice, webhook and isolation flow', a
     assert.equal(retired.rows[0]?.status, 'FAILED');
     const renewed = await service.initiate(userId, { ...lostRequest, idempotencyKey: randomUUID() });
     assert.equal(renewed.checkout.amount, 3100);
+    ambiguousNoOrder = true;
+    const raceRequest = { ...request, amount: '32.00', idempotencyKey: randomUUID() };
+    await assert.rejects(service.initiate(userId, raceRequest),
+      (error: { code?: string }) => error.code === 'PAYMENT_ORDER_UNRESOLVED');
+    const raceIntent = await owner.query(`SELECT pi.id, p.id AS marker_id FROM payment_intents pi
+      JOIN payments p ON p.payment_intent_id=pi.id AND p.provider_payment_id IS NULL
+      WHERE pi.user_id=$1 AND pi.idempotency_key=$2`, [userId, raceRequest.idempotencyKey]);
+    const raceIntentId = raceIntent.rows[0]?.id as string;
+    await owner.query(`UPDATE payments SET updated_at=now()-interval '3 minutes' WHERE id=$1`,
+      [raceIntent.rows[0]?.marker_id]);
+    const originalReceiptSearch = adapter.findOrdersByReceipt;
+    let searchStarted!: () => void, releaseSearch!: () => void;
+    const firstSearch = new Promise<void>(resolve => { searchStarted = resolve; });
+    const searchGate = new Promise<void>(resolve => { releaseSearch = resolve; });
+    let gated = false;
+    adapter.findOrdersByReceipt = async receipt => {
+      if (receipt === raceIntentId && !gated) {
+        gated = true;
+        searchStarted();
+        await searchGate;
+        return [];
+      }
+      return originalReceiptSearch(receipt);
+    };
+    const retiring = service.initiate(userId, raceRequest);
+    await firstSearch;
+    const savedOrder = { id: `order_saved${runId}`, amountMinor: 3200,
+      currency: 'INR', receipt: raceIntentId, status: 'created' };
+    orders.set(savedOrder.id, savedOrder);
+    const recoveredRace = await service.initiate(userId, raceRequest);
+    assert.equal(recoveredRace.checkout.order_id, savedOrder.id);
+    releaseSearch();
+    await assert.rejects(retiring,
+      (error: { code?: string }) => error.code === 'PAYMENT_ORDER_UNRESOLVED');
+    adapter.findOrdersByReceipt = originalReceiptSearch;
+    const raceState = await owner.query(`SELECT pi.status, p.status AS marker_status,
+      p.provider_order_id FROM payment_intents pi JOIN payments p ON p.payment_intent_id=pi.id
+      WHERE pi.id=$1 AND p.provider_payment_id IS NULL`, [raceIntentId]);
+    assert.equal(raceState.rows[0]?.status, 'PENDING');
+    assert.equal(raceState.rows[0]?.marker_status, 'REQUIRES_ACTION');
+    assert.equal(raceState.rows[0]?.provider_order_id, savedOrder.id);
 
     const orgId = randomUUID(), stationId = randomUUID(), deviceId = randomUUID();
     const evseId = randomUUID(), connectorId = randomUUID(), sessionId = randomUUID();
@@ -367,7 +442,16 @@ test('isolated Postgres payment, wallet, invoice, webhook and isolation flow', a
     const lateAuthorized = { id: `pay_lateauth${runId}`, orderId: lateCheckout.checkout.order_id,
       amountMinor: 500, currency: 'INR', status: 'AUTHORIZED' as const };
     providerPayments.set(lateAuthorized.id, lateAuthorized);
+    let authorizedTransactions = 0;
+    (prisma as unknown as { withPaymentTransaction: unknown }).withPaymentTransaction =
+      (async (work: Parameters<typeof originalTransaction>[0]) => {
+        authorizedTransactions++;
+        return originalTransaction(work);
+      }) as typeof prisma.withPaymentTransaction;
     assert.equal((await service.applyPayment(lateAuthorized)).status, 'AUTHORIZED');
+    (prisma as unknown as { withPaymentTransaction: unknown }).withPaymentTransaction =
+      originalTransaction;
+    assert.equal(authorizedTransactions, 2, 'Authorized payment uses a gate and application transaction');
     assert.equal(providerPayments.get(lateAuthorized.id)?.status, 'AUTHORIZED',
       'Retired provider order must not be captured by this service');
     providerPayments.set(lateAuthorized.id, { ...lateAuthorized, status: 'CAPTURED' });

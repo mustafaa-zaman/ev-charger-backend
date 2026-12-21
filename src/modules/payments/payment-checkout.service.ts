@@ -93,9 +93,7 @@ export class PaymentCheckoutService implements OnModuleInit, OnModuleDestroy {
       let reservationId: string | null = null;
       if (input.purpose === 'WALLET_TOPUP') {
         if (input.invoiceId) throw new ApiException('PAYMENT_REQUEST_INVALID', 'Top-up cannot reference an invoice', 400);
-        if (input.currency !== 'INR' || !input.amount || !/^[1-9]\d{0,13}(?:\.\d{1,2})?$/.test(input.amount))
-          throw new ApiException('PAYMENT_AMOUNT_INVALID', 'Valid INR top-up amount required', 400);
-        amount = new Prisma.Decimal(input.amount);
+        amount = new Prisma.Decimal(input.amount!);
         const wallet = await tx.wallet.upsert({ where: { user_id_currency: { user_id: userId, currency } },
           create: { user_id: userId, currency, status: 'ACTIVE' }, update: {} });
         if (wallet.status !== 'ACTIVE') throw new ApiException('WALLET_UNAVAILABLE', 'Wallet unavailable', 409);
@@ -169,8 +167,15 @@ export class PaymentCheckoutService implements OnModuleInit, OnModuleDestroy {
       (context.marker.status === 'REQUIRES_ACTION' &&
         Date.now() - context.marker.updated_at.getTime() > 120_000))) {
       await this.prisma.withPaymentTransaction(async tx => {
-        await tx.payment.update({ where: { id: context.marker.id }, data: { status: 'FAILED' } });
-        await tx.paymentIntent.update({ where: { id: context.intent.id }, data: { status: 'FAILED' } });
+        await tx.$queryRaw`SELECT id FROM payment_intents WHERE id=${context.intent.id}::uuid FOR UPDATE`;
+        const marker = await tx.payment.updateMany({ where: { id: context.marker.id,
+          status: 'REQUIRES_ACTION', provider_order_id: null,
+          ...(!definitiveFailure ? { updated_at: { lt: new Date(Date.now() - 120_000) } } : {}) },
+        data: { status: 'FAILED' } });
+        const intent = marker.count === 1 ? await tx.paymentIntent.updateMany({
+          where: { id: context.intent.id, status: 'PENDING' }, data: { status: 'FAILED' } }) : null;
+        if (marker.count !== 1 || intent?.count !== 1)
+          throw new ApiException('PAYMENT_ORDER_UNRESOLVED', 'Order state changed during recovery', 503);
       });
       this.logger.warn({ paymentId: context.marker.id, code: 'PAYMENT_ORDER_REJECTED', status: 'FAILED' });
       throw new ApiException('PAYMENT_ORDER_REJECTED', 'Payment order rejected; start a new payment', 409);
@@ -252,32 +257,28 @@ export class PaymentCheckoutService implements OnModuleInit, OnModuleDestroy {
   }
   async applyPayment(verified: ProviderPayment) {
     const selected = this.selected();
-    const context = await this.prisma.withPaymentTransaction(async tx => {
+    const { context, mayCapture } = await this.prisma.withPaymentTransaction(async tx => {
       const marker = await tx.payment.findFirst({ where: { provider: selected.key,
         provider_order_id: verified.orderId, provider_payment_id: null },
         include: { payment_intent: true } });
       if (!marker) throw new ApiException('PAYMENT_ORDER_UNKNOWN', 'Unknown payment order', 409);
-      return marker;
+      if (verified.amountMinor !== minor(marker.payment_intent.amount) ||
+        verified.currency !== marker.payment_intent.currency)
+        throw new ApiException('PAYMENT_PROVIDER_MISMATCH', 'Provider amount or currency mismatch', 409);
+      if (verified.status !== 'AUTHORIZED') return { context: marker, mayCapture: false };
+      await tx.$queryRaw`SELECT id FROM payment_intents WHERE id=${marker.payment_intent_id}::uuid FOR UPDATE`;
+      const intent = await tx.paymentIntent.findUniqueOrThrow({ where: { id: marker.payment_intent_id } });
+      if (intent.status === 'PENDING') await tx.paymentIntent.update({ where: { id: intent.id },
+        data: { status: 'AUTHORIZED' } });
+      return { context: marker, mayCapture: intent.status === 'PENDING' || intent.status === 'AUTHORIZED' };
     });
-    if (verified.amountMinor !== minor(context.payment_intent.amount) ||
-      verified.currency !== context.payment_intent.currency)
-      throw new ApiException('PAYMENT_PROVIDER_MISMATCH', 'Provider amount or currency mismatch', 409);
-    if (verified.status === 'AUTHORIZED') {
-      const mayCapture = await this.prisma.withPaymentTransaction(async tx => {
-        await tx.$queryRaw`SELECT id FROM payment_intents WHERE id=${context.payment_intent_id}::uuid FOR UPDATE`;
-        const intent = await tx.paymentIntent.findUniqueOrThrow({ where: { id: context.payment_intent_id } });
-        if (intent.status === 'PENDING') await tx.paymentIntent.update({ where: { id: intent.id },
-          data: { status: 'AUTHORIZED' } });
-        return intent.status === 'PENDING' || intent.status === 'AUTHORIZED';
-      });
-      if (mayCapture) {
-        const originalId = verified.id;
-        const originalOrderId = verified.orderId;
-        try { verified = await selected.capturePayment(verified.id, verified.amountMinor, verified.currency); }
-        catch { verified = await selected.fetchPayment(verified.id); }
-        if (verified.id !== originalId || verified.orderId !== originalOrderId)
-          throw new ApiException('PAYMENT_PROVIDER_MISMATCH', 'Provider capture mismatch', 409);
-      }
+    if (verified.status === 'AUTHORIZED' && mayCapture) {
+      const originalId = verified.id;
+      const originalOrderId = verified.orderId;
+      try { verified = await selected.capturePayment(verified.id, verified.amountMinor, verified.currency); }
+      catch { verified = await selected.fetchPayment(verified.id); }
+      if (verified.id !== originalId || verified.orderId !== originalOrderId)
+        throw new ApiException('PAYMENT_PROVIDER_MISMATCH', 'Provider capture mismatch', 409);
     }
     return this.prisma.withPaymentTransaction(async tx => {
       await tx.$queryRaw`SELECT id FROM payment_intents WHERE id=${context.payment_intent_id}::uuid FOR UPDATE`;
@@ -395,26 +396,29 @@ export class PaymentCheckoutService implements OnModuleInit, OnModuleDestroy {
     if (!this.active || this.draining) return;
     this.draining = true;
     try {
-      // Six attempts, spaced by 30 seconds, bound provider traffic without an
-      // age cutoff. Exhausted events remain durable for operator reconciliation.
-      for (let attempt = 1; attempt <= 6; attempt++) {
-        await this.prisma.withPaymentTransaction(tx => tx.paymentWebhookEvent.updateMany({
-          where: { provider: this.active!.key, processing_status: `PROCESSING_${attempt}`,
-            updated_at: { lt: new Date(Date.now() - 60_000) } },
-          data: { processing_status: attempt === 6 ? 'NEEDS_REVIEW' : `RETRY_${attempt}`,
-            ...(attempt === 6 ? { processed_at: new Date() } : {}) } }));
-      }
-      await this.prisma.withPaymentTransaction(tx => tx.paymentWebhookEvent.updateMany({
-        where: { provider: this.active!.key, processing_status: 'PROCESSING',
-          updated_at: { lt: new Date(Date.now() - 60_000) } },
-        data: { processing_status: 'RETRY_1' } }));
-      const rows = await this.prisma.withPaymentTransaction(tx => tx.paymentWebhookEvent.findMany({
-        where: { provider: this.active!.key, OR: [
-          { processing_status: 'RECEIVED' },
-          { processing_status: { in: ['RETRY', 'RETRY_1', 'RETRY_2', 'RETRY_3',
-            'RETRY_4', 'RETRY_5'] }, updated_at: { lt: new Date(Date.now() - 30_000) } },
-        ] },
-        orderBy: [{ updated_at: 'asc' }, { id: 'asc' }], take: 20 }));
+      // Keep the stale lease reset and pending read in one transaction. Six
+      // attempts and the existing 30-second cooldown still bound provider calls.
+      const rows = await this.prisma.withPaymentTransaction(async tx => {
+        await tx.$executeRaw`UPDATE payment_webhook_events
+          SET processing_status = CASE
+              WHEN processing_status = 'PROCESSING_6' THEN 'NEEDS_REVIEW'
+              WHEN processing_status = 'PROCESSING' THEN 'RETRY_1'
+              ELSE replace(processing_status, 'PROCESSING_', 'RETRY_') END,
+            processed_at = CASE WHEN processing_status = 'PROCESSING_6'
+              THEN now() ELSE processed_at END,
+            updated_at = now()
+          WHERE provider = ${this.active!.key}
+            AND (processing_status = 'PROCESSING' OR
+              processing_status ~ '^PROCESSING_[1-6]$')
+            AND updated_at < ${new Date(Date.now() - 60_000)}`;
+        return tx.paymentWebhookEvent.findMany({
+          where: { provider: this.active!.key, OR: [
+            { processing_status: 'RECEIVED' },
+            { processing_status: { in: ['RETRY', 'RETRY_1', 'RETRY_2', 'RETRY_3',
+              'RETRY_4', 'RETRY_5'] }, updated_at: { lt: new Date(Date.now() - 30_000) } },
+          ] },
+          orderBy: [{ updated_at: 'asc' }, { id: 'asc' }], take: 20 });
+      });
       for (const row of rows) {
         const previousAttempt = row.processing_status === 'RECEIVED' ? 0 :
           row.processing_status === 'RETRY' ? 0 : Number(row.processing_status.split('_')[1]);

@@ -60,8 +60,4 @@ export class PaymentsService {
         currency: refund.currency, status: refund.status, processedAt: refund.processed_at,
         createdAt: refund.created_at })) };
   }
-  createIntent(): never {
-    throw new ApiException('PAYMENT_PROVIDER_UNAVAILABLE',
-      'Verified payment provider is not configured', 503);
-  }
 }
