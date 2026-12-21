@@ -43,12 +43,18 @@ export class OrganizationsReadService {
         id: true, name: true, slug: true, country_code: true, default_currency: true,
         default_timezone: true, support_email: true, support_phone_e164: true,
         logo_url: true, status: true,
+        organization_setting: { select: { branding_settings: true } },
       } });
       if (!row) throw missing();
       return { id: row.id, name: row.name, slug: row.slug, countryCode: row.country_code,
         currency: row.default_currency, timezone: row.default_timezone,
         supportEmail: row.support_email, supportPhoneE164: row.support_phone_e164,
-        logoUrl: row.logo_url, status: row.status, role: access.role,
+        logoUrl: row.logo_url,
+        brandColor: row.organization_setting?.branding_settings &&
+          typeof row.organization_setting.branding_settings === 'object' &&
+          !Array.isArray(row.organization_setting.branding_settings)
+          ? String(row.organization_setting.branding_settings.primaryColor ?? '') || null : null,
+        status: row.status, role: access.role,
         accessScope: access.accessScope };
     });
   }

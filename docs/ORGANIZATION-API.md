@@ -58,5 +58,103 @@ country/currency platform settings row. No organization write policy is added.
 The application still applies explicit organization and station filters because
 PostgreSQL combines permissive SELECT policies.
 
-Phase 2 management routes are deferred until Phase 1 review. Platform
-activation, charger credentials and commissioning remain Super Admin actions.
+## Phase 2 management
+
+All routes below use the existing customer bearer token and prefix
+`/api/v1/organizations/:organizationId`. Bodies are validated with an allowlist;
+unknown fields return 400. Organization or station IDs from a different tenant
+are rejected. Writes and their audit rows commit together. An OWNER can manage
+profile, staff, billing, stations, tariffs, reservation policies and support.
+A MANAGER can manage stations, tariffs, reservation policies and support.
+OPERATOR retains assigned-station reads only. Invoices and finance remain OWNER-only.
+
+| Method and path | Body or query | Result |
+| --- | --- | --- |
+| `PATCH /` | Optional `name`, `supportEmail`, `supportPhoneE164`, HTTPS `logoUrl`, `brandColor` | Updated public organization profile |
+| `POST /members` | `userId`, `role`, optional `stationIds` for OPERATOR | Membership and station scope |
+| `PATCH /members/:memberId` | Optional `role`, `status`, `stationIds` | Updated membership; last active OWNER cannot be removed |
+| `PUT /members/:memberId/stations` | `stationIds` | Replaced OPERATOR assignments |
+| `POST /stations` | Admin station-create fields except organization and country | Own-organization DRAFT station |
+| `PATCH /stations/:stationId` | Admin station-update fields | Updated own station |
+| `POST /stations/:stationId/hours` | `dayOfWeek`, `opensAt`, `closesAt`, `isClosed` | Weekly hours row |
+| `POST /stations/:stationId/closures` | `startsAt`, `endsAt`, optional `reason` | Closure row; confirmed booking overlap is rejected |
+| `POST /tariffs` | `name`, `pricePerKwh` | ENERGY tariff in organization currency |
+| `PATCH /tariffs/:tariffId` | Optional `name`, `pricePerKwh` | New successor tariff for rate changes; old tariff remains historical |
+| `PATCH /tariffs/:tariffId/status` | `status`: ACTIVE or INACTIVE | Tariff status |
+| `POST /tariff-assignments` | `stationId`, `tariffId`, optional EVSE/connector, priority and dates | Assignment |
+| `PATCH /tariff-assignments/:assignmentId` | Optional priority and dates | Updated assignment |
+| `DELETE /tariff-assignments/:assignmentId` | None | `{id, removed:true}` |
+| `GET/PATCH /reservation-policy` | Full existing reservation-policy DTO on PATCH | Organization default policy or inherited marker |
+| `GET/PATCH /stations/:stationId/reservation-policy` | Full existing reservation-policy DTO on PATCH | Effective station policy and source |
+| `PATCH /billing-settings` | Existing billing fields except `deferredBillingEnabled` | Effective settings and inheritance sources |
+| `GET /support/tickets` | `page`, `limit` | Paginated organization tickets without customer contact fields |
+| `GET /support/tickets/:ticketId` | None | Ticket and customer-visible messages only |
+| `PATCH /support/tickets/:ticketId` | `status` | Existing allowed support state transition |
+| `POST /support/tickets/:ticketId/messages` | `message` | Customer-visible reply |
+
+### Write payloads and responses
+
+The normal API envelope wraps results in `data`. List results also include
+`meta` with `page`, `limit`, `total` and `totalPages`. New write routes return
+the IDs and fields shown above; they do not return database models or customer
+contact records. UUID path parameters are validated before service execution.
+
+- Profile fields are optional. `name` is 2–200 characters; `supportEmail` must
+  be an email address, `supportPhoneE164` must be E.164, `logoUrl` must be HTTPS,
+  and `brandColor` must be a hex color. Unspecified fields are retained.
+  `GET /` also returns `brandColor` when configured.
+- `POST /members` requires an existing `userId` UUID and `role` of OWNER,
+  MANAGER or OPERATOR. OPERATOR may include `stationIds` UUIDs from this
+  organization. `PATCH /members/:memberId` accepts optional `role`, `status`
+  (`ACTIVE`, `SUSPENDED`, `REVOKED`) and `stationIds`; role and assignments change
+  atomically. `PUT /members/:memberId/stations` requires a `stationIds` array
+  and only applies to an active OPERATOR. A revoked membership is terminal.
+- Station creation requires `name`, `slug`, `addressLine1`, `city`, `latitude`,
+  `longitude`, IANA `timezone`, `isPublic` and `openingType` (`24_HOURS` or
+  `SCHEDULED`). The server supplies organization and country. Station updates
+  accept only `name`, `addressLine1`, `city`, `latitude`, `longitude`, `isPublic`
+  and `openingType`. Neither route accepts station status or charger fields.
+  Hours use ISO `dayOfWeek` 1–7 and `HH:mm` opening/closing times. Closures use
+  ISO timestamps; repeating an identical closure returns its existing ID.
+- Tariff creation requires `name` and `pricePerKwh` as a positive decimal with
+  at most six fractional digits. The server supplies organization currency.
+  Updates accept `name` and/or `pricePerKwh`; a rate change returns the
+  successor ID and `previousTariffId`. Assignments require own `stationId`
+  and `tariffId`, with optional own `evseId`, `connectorId`, `priority`,
+  `validFrom` and `validTo`. Assignment updates accept priority and dates.
+- Reservation policy writes use the existing contract: `enabled`, `feeMode`
+  (`FREE` or `PAID`), `reservationFee`, organization `currency`, `slotMinutes`,
+  `maxDurationMinutes`, `maxAdvanceDays`, `cancellationCutoffMinutes`,
+  `gracePeriodMinutes`, `noShowBehavior`, `lateCancellationFee`, `noShowFee`,
+  and optional `reservationRequired`. Monetary fields are decimal strings with
+  at most six fractional digits. GET responses include `source` and `policy`;
+  an absent organization override returns `source: INHERITED` and `policy: null`.
+- Billing PATCH permits only `defaultTariffId`, `chargingRatePerKwh`,
+  `reservationEnabled`, `reservationRequired`, `reservationFee`,
+  `cancellationFee`, `taxRate` and `taxInclusive`. A nullable field can clear
+  the organization override and restore platform inheritance. The response
+  includes the effective values and their existing source fields.
+- Support list accepts `page` and `limit` (maximum 100). Status PATCH accepts
+  `OPEN`, `IN_PROGRESS`, `RESOLVED` or `CLOSED` according to the existing
+  transition rules. Replies require a nonblank message of 1–2000 characters.
+  The ticket detail returns customer-visible messages without sender user IDs.
+
+Malformed or unknown fields return 400. Unauthorized roles, suspended
+organizations and revoked membership return 403; suspended user sessions fail
+authentication with 401. A foreign or inaccessible resource returns 404.
+Duplicate membership, a last-owner removal, invalid state transitions and
+confirmed booking conflicts return 409. The server applies the same response
+envelope and versioning as the Phase 1 routes.
+
+Existing-user membership requires the user's UUID obtained from an existing
+verified account through a trusted offline handoff. The CPO API does not expose
+a global customer directory or an invitation workflow. Duplicate membership
+returns 409; a revoked membership cannot be edited. For OPERATOR, role changes
+and station assignments are atomic. A suspended user is rejected by authentication;
+suspended organizations and revoked memberships fail organization authorization.
+
+`deferredBillingEnabled`, organization legal identity, verification, activation,
+charger provisioning and credentials, commissioning, capabilities, QR credential
+operations and platform settings remain Super Admin-only. The CPO station-create
+route creates DRAFT stations; Super Admin activation remains required. Customer
+charging, reservation execution and invoice generation contracts are unchanged.

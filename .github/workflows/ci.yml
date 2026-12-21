@@ -129,7 +129,7 @@ jobs:
           MIGRATION_DATABASE_URL: postgresql://postgres:ci_owner@127.0.0.1:5432/ev_organization_test
           AUTH_SIGNING_KEY_BASE64: MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=
           OTP_HASH_KEY_BASE64: MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=
-        run: node --import tsx --test tests/organization-isolated-db.test.ts
+        run: node --import tsx --test --test-concurrency=1 tests/organization-isolated-db.test.ts tests/organization-management-isolated-db.test.ts
       - run: DB_VERIFY_DATABASE=ev_charger_auth_http_verify npx tsx scripts/verify-auth-http.ts
       - run: DB_VERIFY_DATABASE=ev_charger_sms_auth_verify npx tsx scripts/verify-sms-auth-http.ts
       - run: DB_VERIFY_DATABASE=ev_charger_sms_budget_verify SMS_DAILY_REQUEST_LIMIT=2 SMS_MONTHLY_REQUEST_LIMIT=10 npx tsx scripts/verify-sms-budget.ts daily

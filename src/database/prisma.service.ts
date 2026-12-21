@@ -61,13 +61,18 @@ export class PrismaService implements OnApplicationShutdown {
   // A concurrent suspension, role change, or assignment removal must wait for this request.
   async withOrganizationTransaction<T>(userId: string, organizationId: string,
     permission: OrganizationPermission,
-    work: (tx: Prisma.TransactionClient, access: OrganizationAccess) => Promise<T>): Promise<T> {
+    work: (tx: Prisma.TransactionClient, access: OrganizationAccess) => Promise<T>,
+    options?: { write?: boolean }): Promise<T> {
     if (!this.client) throw new Error('Database is not configured');
     const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
     if (!uuid.test(userId) || !uuid.test(organizationId))
       throw new ApiException('ORGANIZATION_ACCESS_DENIED', 'Organization access denied', 403);
     return this.transaction(async tx => {
       await this.setRlsContext(tx, userId, organizationId, false);
+      // Serialize organization writes before locking membership and permission rows.
+      // This also serializes simultaneous owner demotions and revocations.
+      if (options?.write) await tx.$queryRaw`
+        SELECT id FROM organizations WHERE id = ${organizationId}::uuid FOR UPDATE`;
       const rows = await tx.$queryRaw<Array<{
         member_id: string; role_key: OrganizationRoleKey;
         access_scope: 'ALL_STATIONS' | 'ASSIGNED_STATIONS';

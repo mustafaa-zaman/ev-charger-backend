@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { ORGANIZATION_PERMISSIONS, type OrganizationRoleKey } from '../../database/organization-permissions.js';
+import { ORGANIZATION_PERMISSIONS, type OrganizationPermission,
+  type OrganizationRoleKey } from '../../database/organization-permissions.js';
 import { Injectable } from '@nestjs/common';
 import { Prisma } from '../../generated/prisma/client.js';
 import { ApiException } from '../../common/api-exception.js';
@@ -29,6 +30,18 @@ function dateWindow(from?:string|null,to?:string|null) {
 @Injectable()
 export class AdminConfigurationService {
   constructor(private readonly prisma:PrismaService){}
+  private runConfig<T>(actor:string,scope:string|undefined,permission:OrganizationPermission,
+    work:(tx:Prisma.TransactionClient)=>Promise<T>):Promise<T>{
+    return scope ? this.prisma.withOrganizationTransaction(actor,scope,permission,
+      tx=>work(tx),{write:true}) : this.prisma.withVerifiedPlatformTransaction(actor,work);
+  }
+  private assertScope(scope:string|undefined,organizationId:string){
+    if(scope && scope!==organizationId)
+      throw new ApiException('ORGANIZATION_RESOURCE_NOT_FOUND','Record not found',404);
+  }
+  private action(scope:string|undefined,name:string){
+    return scope ? name.replace(/^ADMIN_ORG_/,'ORG_').replace(/^ADMIN_/,'ORG_') : name;
+  }
   private async audit(tx:Prisma.TransactionClient,actor:string,organizationId:string|null,
     action:string,resourceType:string,resourceId:string,after:object){
     await tx.auditLog.create({data:{actor_user_id:actor,
@@ -144,31 +157,36 @@ export class AdminConfigurationService {
         reservationEnabled:value.reservation_enabled,walletEnabled:value.wallet_enabled};
     });
   }
-  async createStation(actor:string,b:AdminStationCreateDto){
+  async createStation(actor:string,b:AdminStationCreateDto,scope?:string){
     try{new Intl.DateTimeFormat('en',{timeZone:b.timezone});}
     catch{throw new ApiException('INVALID_TIMEZONE','Invalid IANA timezone',400);}
-    return this.prisma.withVerifiedPlatformTransaction(actor,async tx=>{
+    this.assertScope(scope,b.organizationId);
+    return this.runConfig(actor,scope,'org.stations.manage',async tx=>{
       const org=await tx.organization.findUnique({where:{id:b.organizationId},
         select:{id:true,country_code:true}});
       if(!org)throw new ApiException('ORGANIZATION_NOT_FOUND','Organization missing',404);
       if(org.country_code!==b.countryCode)
         throw new ApiException('STATION_COUNTRY_MISMATCH','Station country differs from organization',409);
+      if(scope && await tx.station.findFirst({where:{organization_id:scope,slug:b.slug},
+        select:{id:true}}))
+        throw new ApiException('STATION_SLUG_EXISTS','Station slug already exists',409);
       const station=await tx.station.create({data:{
         organization_id:b.organizationId,name:b.name,slug:b.slug,
         address_line_1:b.addressLine1,city:b.city,country_code:b.countryCode,
         latitude:b.latitude,longitude:b.longitude,timezone:b.timezone,
         is_public:b.isPublic,opening_type:b.openingType,status:'DRAFT',
       }});
-      await this.audit(tx,actor,b.organizationId,'ADMIN_STATION_CREATED',
+      await this.audit(tx,actor,b.organizationId,this.action(scope,'ADMIN_STATION_CREATED'),
         'STATION',station.id,{slug:station.slug,status:station.status});
       return {id:station.id,organizationId:station.organization_id,status:station.status};
     });
   }
-  async updateStation(actor:string,id:string,b:AdminStationUpdateDto){
-    return this.prisma.withVerifiedPlatformTransaction(actor,async tx=>{
+  async updateStation(actor:string,id:string,b:AdminStationUpdateDto,scope?:string){
+    return this.runConfig(actor,scope,'org.stations.manage',async tx=>{
       const station=await tx.station.findUnique({where:{id},
         select:{organization_id:true,status:true}});
       if(!station)throw new ApiException('STATION_NOT_FOUND','Station missing',404);
+      this.assertScope(scope,station.organization_id);
       const updated=await tx.station.update({where:{id},data:{
         ...(b.name!==undefined?{name:b.name}:{}),
         ...(b.addressLine1!==undefined?{address_line_1:b.addressLine1}:{}),
@@ -178,18 +196,20 @@ export class AdminConfigurationService {
         ...(b.isPublic!==undefined?{is_public:b.isPublic}:{}),
         ...(b.openingType!==undefined?{opening_type:b.openingType}:{}),
       }});
-      await this.audit(tx,actor,station.organization_id,'ADMIN_STATION_UPDATED',
+      await this.audit(tx,actor,station.organization_id,this.action(scope,'ADMIN_STATION_UPDATED'),
         'STATION',id,{name:updated.name,isPublic:updated.is_public});
       return {id,name:updated.name,isPublic:updated.is_public,
         status:updated.status};
     });
   }
-  async setStationHour(actor:string,id:string,b:AdminStationHourDto){
+  async setStationHour(actor:string,id:string,b:AdminStationHourDto,scope?:string){
     if(!b.isClosed&&b.opensAt>=b.closesAt)throw new ApiException(
       'INVALID_STATION_HOURS','Time window must be increasing',400);
-    return this.prisma.withVerifiedPlatformTransaction(actor,async tx=>{
+    return this.runConfig(actor,scope,'org.stations.manage',async tx=>{
       const station=await tx.station.findUnique({where:{id},select:{organization_id:true}});
       if(!station)throw new ApiException('STATION_NOT_FOUND','Station missing',404);
+      this.assertScope(scope,station.organization_id);
+      if(scope)await tx.$queryRaw`SELECT id FROM stations WHERE id=${id}::uuid FOR UPDATE`;
       const current=await tx.stationOperatingHour.findMany({where:{
         station_id:id,day_of_week:b.dayOfWeek,valid_from:null,valid_until:null},
         select:{id:true},take:2});
@@ -203,18 +223,24 @@ export class AdminConfigurationService {
         await tx.stationOperatingHour.create({data:{
           station_id:id,day_of_week:b.dayOfWeek,...data,
         }});
-      await this.audit(tx,actor,station.organization_id,'ADMIN_STATION_HOURS',
+      await this.audit(tx,actor,station.organization_id,this.action(scope,'ADMIN_STATION_HOURS'),
         'STATION',id,{dayOfWeek:hour.day_of_week,isClosed:hour.is_closed});
       return {id:hour.id,stationId:id,dayOfWeek:hour.day_of_week};
     });
   }
-  async addClosure(actor:string,id:string,b:AdminStationClosureDto){
+  async addClosure(actor:string,id:string,b:AdminStationClosureDto,scope?:string){
     const start=new Date(b.startsAt),end=new Date(b.endsAt);
     if(!Number.isFinite(start.getTime())||!Number.isFinite(end.getTime())||end<=start)
       throw new ApiException('INVALID_CLOSURE','Invalid closure range',400);
-    return this.prisma.withVerifiedPlatformTransaction(actor,async tx=>{
+    return this.runConfig(actor,scope,'org.stations.manage',async tx=>{
       const station=await tx.station.findUnique({where:{id},select:{organization_id:true}});
       if(!station)throw new ApiException('STATION_NOT_FOUND','Station missing',404);
+      this.assertScope(scope,station.organization_id);
+      if(scope){
+        const duplicate=await tx.stationClosure.findFirst({where:{station_id:id,
+          starts_at:start,ends_at:end,reason:b.reason??null},select:{id:true}});
+        if(duplicate)return {id:duplicate.id,stationId:id};
+      }
       if(await tx.reservation.findFirst({where:{station_id:id,
         status:{in:['CONFIRMED','ACTIVE']},starts_at:{lt:end},ends_at:{gt:start}},
         select:{id:true}}))
@@ -222,7 +248,7 @@ export class AdminConfigurationService {
           'Resolve existing confirmed reservations before closing',409);
       const row=await tx.stationClosure.create({data:{station_id:id,starts_at:start,
         ends_at:end,reason:b.reason,created_by_user_id:actor}});
-      await this.audit(tx,actor,station.organization_id,'ADMIN_STATION_CLOSURE',
+      await this.audit(tx,actor,station.organization_id,this.action(scope,'ADMIN_STATION_CLOSURE'),
         'STATION',id,{closureId:row.id});
       return {id:row.id,stationId:id};
     });
@@ -541,11 +567,12 @@ export class AdminConfigurationService {
       return {id,status:'REVOKED'};
     });
   }
-  async createEnergyTariff(actor:string,b:AdminTariffCreateDto){
+  async createEnergyTariff(actor:string,b:AdminTariffCreateDto,scope?:string){
     if(!/^(0|[1-9]\d*)(\.\d{1,6})?$/.test(b.pricePerKwh)||
       new Prisma.Decimal(b.pricePerKwh).lte(0))
       throw new ApiException('INVALID_TARIFF_RATE','Rate must be positive',400);
-    return this.prisma.withVerifiedPlatformTransaction(actor,async tx=>{
+    this.assertScope(scope,b.organizationId);
+    return this.runConfig(actor,scope,'org.tariffs.manage',async tx=>{
       const org=await tx.organization.findUnique({where:{id:b.organizationId},
         select:{default_currency:true}});
       if(!org)throw new ApiException('ORGANIZATION_NOT_FOUND','Organization missing',404);
@@ -560,14 +587,14 @@ export class AdminConfigurationService {
             price_per_unit:b.pricePerKwh,step_size:1,tax_rate:0,
           }]}}]},
       }});
-      await this.audit(tx,actor,b.organizationId,'ADMIN_TARIFF_CREATED',
+      await this.audit(tx,actor,b.organizationId,this.action(scope,'ADMIN_TARIFF_CREATED'),
         'TARIFF',tariff.id,{rate:b.pricePerKwh,currency:tariff.currency,taxPercent:0});
       return {id:tariff.id,rate:b.pricePerKwh,currency:tariff.currency};
     });
   }
-  async assignTariff(actor:string,b:AdminTariffAssignmentDto){
+  async assignTariff(actor:string,b:AdminTariffAssignmentDto,scope?:string){
     const {start,end}=dateWindow(b.validFrom,b.validTo);
-    return this.prisma.withVerifiedPlatformTransaction(actor,async tx=>{
+    return this.runConfig(actor,scope,'org.tariffs.manage',async tx=>{
       const station=await tx.station.findUnique({where:{id:b.stationId},
         select:{organization_id:true}});
       const tariff=await tx.tariff.findUnique({where:{id:b.tariffId},
@@ -575,6 +602,7 @@ export class AdminConfigurationService {
       if(!station||!tariff||station.organization_id!==tariff.organization_id||
         tariff.status!=='ACTIVE')
         throw new ApiException('TARIFF_TARGET_INVALID','Tariff or station mismatch',409);
+      this.assertScope(scope,station.organization_id);
       if(b.evseId&&!(await tx.evse.findFirst({where:{
         id:b.evseId,station_id:b.stationId},select:{id:true}})))
         throw new ApiException('EVSE_MISMATCH','EVSE station mismatch',409);
@@ -590,22 +618,23 @@ export class AdminConfigurationService {
           {evse_id:b.evseId}:{station_id:b.stationId}),
         priority:b.priority??100,valid_from:start,valid_to:end,
       }});
-      await this.audit(tx,actor,station.organization_id,'ADMIN_TARIFF_ASSIGNED',
+      await this.audit(tx,actor,station.organization_id,this.action(scope,'ADMIN_TARIFF_ASSIGNED'),
         'TARIFF_ASSIGNMENT',row.id,{tariffId:b.tariffId,stationId:b.stationId});
       return {id:row.id,tariffId:b.tariffId,stationId:b.stationId,
         scope:b.connectorId?'CONNECTOR':b.evseId?'EVSE':'STATION',
         priority:row.priority};
     });
   }
-  async updateTariff(actor:string,id:string,b:AdminTariffUpdateDto){
+  async updateTariff(actor:string,id:string,b:AdminTariffUpdateDto,scope?:string){
     if(b.pricePerKwh!==undefined && new Prisma.Decimal(b.pricePerKwh).lte(0))
       throw new ApiException('INVALID_TARIFF_RATE','Rate must be positive',400);
-    return this.prisma.withVerifiedPlatformTransaction(actor,async tx=>{
+    return this.runConfig(actor,scope,'org.tariffs.manage',async tx=>{
       await tx.$queryRaw`SELECT id FROM tariffs WHERE id=${id}::uuid FOR UPDATE`;
       const row=await tx.tariff.findUnique({where:{id},include:{
         tariff_elements:{include:{tariff_price_components:true}},
       }});
       if(!row)throw new ApiException('TARIFF_NOT_FOUND','Tariff missing',404);
+      this.assertScope(scope,row.organization_id);
       if(b.pricePerKwh!==undefined){
         const components=row.tariff_elements.flatMap(e=>e.tariff_price_components);
         if(components.length!==1||components[0]!.component_type!=='ENERGY'||
@@ -630,34 +659,38 @@ export class AdminConfigurationService {
           data:{default_tariff_id:successor.id},
         });
         await tx.tariff.update({where:{id},data:{status:'INACTIVE'}});
-        await this.audit(tx,actor,row.organization_id,'ADMIN_TARIFF_UPDATED',
+        await this.audit(tx,actor,row.organization_id,this.action(scope,'ADMIN_TARIFF_UPDATED'),
           'TARIFF',successor.id,{previousTariffId:id,rateChanged:true});
         return {id:successor.id,previousTariffId:id,name:successor.name,
           status:successor.status};
       }
       const updated=await tx.tariff.update({where:{id},data:{...(b.name!==undefined?{name:b.name}:{})}});
-      await this.audit(tx,actor,row.organization_id,'ADMIN_TARIFF_UPDATED','TARIFF',id,
+      await this.audit(tx,actor,row.organization_id,this.action(scope,'ADMIN_TARIFF_UPDATED'),'TARIFF',id,
         {name:updated.name,rateChanged:b.pricePerKwh!==undefined});
       return {id,name:updated.name,status:updated.status};
     });
   }
-  async tariffStatus(actor:string,id:string,status:'ACTIVE'|'INACTIVE'){
-    return this.prisma.withVerifiedPlatformTransaction(actor,async tx=>{
+  async tariffStatus(actor:string,id:string,status:'ACTIVE'|'INACTIVE',scope?:string){
+    return this.runConfig(actor,scope,'org.tariffs.manage',async tx=>{
       const row=await tx.tariff.findUnique({where:{id},select:{organization_id:true,status:true}});
       if(!row)throw new ApiException('TARIFF_NOT_FOUND','Tariff missing',404);
+      this.assertScope(scope,row.organization_id);
       const updated=await tx.tariff.update({where:{id},data:{status}});
-      await this.audit(tx,actor,row.organization_id,'ADMIN_TARIFF_STATUS_CHANGED',
+      await this.audit(tx,actor,row.organization_id,this.action(scope,'ADMIN_TARIFF_STATUS_CHANGED'),
         'TARIFF',id,{from:row.status,to:status});
       return {id,status:updated.status};
     });
   }
-  async billing(actor:string,id:string,b:AdminBillingSettingsDto){
+  async billing(actor:string,id:string,b:AdminBillingSettingsDto,scope?:string){
+    if(scope && b.deferredBillingEnabled!==undefined)
+      throw new ApiException('BILLING_FIELD_RESTRICTED','Deferred billing is platform-controlled',400);
+    this.assertScope(scope,id);
     if(b.chargingRatePerKwh!==undefined && b.chargingRatePerKwh!==null &&
       new Prisma.Decimal(b.chargingRatePerKwh).lt(0))
       throw new ApiException('INVALID_TARIFF_RATE','Charging rate cannot be negative',400);
     if(b.taxRate!==undefined && b.taxRate!==null && new Prisma.Decimal(b.taxRate).gt(1))
       throw new ApiException('INVALID_TAX_RATE','Tax rate must be at most 1',400);
-    return this.prisma.withVerifiedPlatformTransaction(actor,async tx=>{
+    return this.runConfig(actor,scope,'org.billing.manage',async tx=>{
       await tx.$queryRaw`SELECT id FROM organizations WHERE id=${id}::uuid FOR UPDATE`;
       const org=await tx.organization.findUnique({where:{id},
         select:{default_currency:true}});
@@ -682,7 +715,7 @@ export class AdminConfigurationService {
       await tx.organizationSetting.upsert({where:{organization_id:id},
         create:{organization_id:id,...data},update:data});
       const next=await organizationBillingSettings(tx,id);
-      await this.audit(tx,actor,id,'ADMIN_ORG_BILLING_SETTINGS_UPDATED',
+      await this.audit(tx,actor,id,this.action(scope,'ADMIN_ORG_BILLING_SETTINGS_UPDATED'),
         'ORGANIZATION',id,{changedFields:Object.keys(data)});
       return {organizationId:id,...this.settingsResponse(next)};
     });
@@ -752,28 +785,30 @@ export class AdminConfigurationService {
       return {id,countryCode:row.country_code,currency:row.currency};
     });
   }
-  async updateAssignment(actor:string,id:string,b:AdminTariffAssignmentUpdateDto){
-    return this.prisma.withVerifiedPlatformTransaction(actor,async tx=>{
+  async updateAssignment(actor:string,id:string,b:AdminTariffAssignmentUpdateDto,scope?:string){
+    return this.runConfig(actor,scope,'org.tariffs.manage',async tx=>{
       await tx.$queryRaw`SELECT id FROM tariff_assignments WHERE id=${id}::uuid FOR UPDATE`;
       const row=await tx.tariffAssignment.findUnique({where:{id}});
       if(!row)throw new ApiException('TARIFF_ASSIGNMENT_NOT_FOUND','Assignment missing',404);
+      this.assertScope(scope,row.organization_id);
       const {start,end}=dateWindow(b.validFrom===undefined?row.valid_from?.toISOString():b.validFrom,
         b.validTo===undefined?row.valid_to?.toISOString():b.validTo);
       const changed=await tx.tariffAssignment.update({where:{id},data:{
         ...(b.priority!==undefined?{priority:b.priority}:{}),valid_from:start,valid_to:end,
       }});
-      await this.audit(tx,actor,row.organization_id,'ADMIN_TARIFF_ASSIGNMENT_UPDATED',
+      await this.audit(tx,actor,row.organization_id,this.action(scope,'ADMIN_TARIFF_ASSIGNMENT_UPDATED'),
         'TARIFF_ASSIGNMENT',id,{priority:changed.priority,validFrom:start,validTo:end});
       return {id,tariffId:changed.tariff_id,priority:changed.priority,
         validFrom:changed.valid_from,validTo:changed.valid_to};
     });
   }
-  async deleteAssignment(actor:string,id:string){
-    return this.prisma.withVerifiedPlatformTransaction(actor,async tx=>{
+  async deleteAssignment(actor:string,id:string,scope?:string){
+    return this.runConfig(actor,scope,'org.tariffs.manage',async tx=>{
       const row=await tx.tariffAssignment.findUnique({where:{id}});
       if(!row)throw new ApiException('TARIFF_ASSIGNMENT_NOT_FOUND','Assignment missing',404);
+      this.assertScope(scope,row.organization_id);
       await tx.tariffAssignment.delete({where:{id}});
-      await this.audit(tx,actor,row.organization_id,'ADMIN_TARIFF_ASSIGNMENT_REMOVED',
+      await this.audit(tx,actor,row.organization_id,this.action(scope,'ADMIN_TARIFF_ASSIGNMENT_REMOVED'),
         'TARIFF_ASSIGNMENT',id,{tariffId:row.tariff_id});
       return {id,removed:true};
     });
