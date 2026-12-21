@@ -12,7 +12,7 @@ export class CreatePaymentIntentDto {
   @ApiProperty({ enum: ['WALLET_TOPUP', 'INVOICE'] })
   @IsIn(['WALLET_TOPUP', 'INVOICE']) purpose!: 'WALLET_TOPUP' | 'INVOICE';
   @ApiPropertyOptional({ description: 'Customer-selected top-up amount' })
-  @IsOptional() @Matches(/^(?:[1-9]\d{0,13})(?:\.\d{1,6})?$/) amount?: string;
+  @IsOptional() @Matches(/^(?!0(?:\.0{1,6})?$)(?:0|[1-9]\d{0,13})(?:\.\d{1,6})?$/) amount?: string;
   @ApiPropertyOptional({ example: 'INR' }) @IsOptional() @Matches(/^[A-Z]{3}$/) currency?: string;
   @ApiPropertyOptional({ description: 'Owned issued invoice; amount is calculated on the server' })
   @IsOptional() @IsUUID() invoiceId?: string;

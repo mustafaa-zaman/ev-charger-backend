@@ -121,6 +121,13 @@ test('payment routes enforce ownership, signatures, input validation and one fin
     assert.equal(providers.body.includes(checkoutSecret), false);
     assert.equal(providers.body.includes(webhookSecret), false);
 
+    for (const amount of ['0', '0.000000', '-1', 'abc', '0.0000001',
+      '123456789012345.00', '0.50']) {
+      const rejected = await call('POST', '/payments/intents', { purpose: 'WALLET_TOPUP',
+        amount, currency: 'INR', idempotencyKey: `invalid-${amount}-${runId}` }, token);
+      assert.equal(rejected.statusCode, 400, `${amount}: ${rejected.body}`);
+    }
+
     const start = await call('POST', '/payments/intents', { purpose: 'WALLET_TOPUP',
       amount: '20.00', currency: 'INR', idempotencyKey: `http-${runId}` }, token);
     assert.equal(start.statusCode, 201, start.body);

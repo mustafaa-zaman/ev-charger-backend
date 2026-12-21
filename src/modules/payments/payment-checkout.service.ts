@@ -49,8 +49,9 @@ export class PaymentCheckoutService implements OnModuleInit, OnModuleDestroy {
     if (input.purpose === 'INVOICE' && (!input.invoiceId || !uuid.test(input.invoiceId)))
       throw new ApiException('INVOICE_NOT_FOUND', 'Invoice not found', 404);
     if (input.purpose === 'WALLET_TOPUP') {
-      if (!input.currency || !selected.supportsCurrency(input.currency) || !input.amount ||
-        !/^[1-9]\d{0,13}(?:\.\d{1,6})?$/.test(input.amount))
+      if (!input.currency || input.currency !== selected.currency ||
+        !selected.supportsCurrency(input.currency) || !input.amount ||
+        !/^(?!0(?:\.0{1,6})?$)(?:0|[1-9]\d{0,13})(?:\.\d{1,6})?$/.test(input.amount))
         throw new ApiException('PAYMENT_AMOUNT_INVALID', 'Valid top-up amount and currency required', 400);
       try { selected.toMinor(new Prisma.Decimal(input.amount)); }
       catch { throw new ApiException('PAYMENT_AMOUNT_INVALID', 'Valid top-up amount required', 400); }

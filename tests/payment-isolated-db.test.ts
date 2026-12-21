@@ -899,6 +899,17 @@ test('isolated Postgres payment, wallet, invoice, webhook and isolation flow', a
     await assert.rejects(service.initiate(userId, { purpose: 'WALLET_TOPUP', amount: '2.00',
       currency: 'INR', idempotencyKey: randomUUID() }),
     (error: { code?: string }) => error.code === 'PAYMENT_AMOUNT_INVALID');
+    const pkrSupportsCurrency = pkrProvider.supportsCurrency;
+    pkrProvider.supportsCurrency = () => true;
+    const mismatchKey = `mismatched-currency:${runId}`;
+    try {
+      await assert.rejects(service.initiate(userId, { purpose: 'WALLET_TOPUP', amount: '2.00',
+        currency: 'INR', idempotencyKey: mismatchKey }),
+      (error: { code?: string }) => error.code === 'PAYMENT_AMOUNT_INVALID');
+    } finally { pkrProvider.supportsCurrency = pkrSupportsCurrency; }
+    const mismatchedIntent = await owner.query(`SELECT count(*)::int AS count FROM payment_intents
+      WHERE user_id=$1 AND idempotency_key=$2`, [userId, mismatchKey]);
+    assert.equal(mismatchedIntent.rows[0]?.count, 0);
     await assert.rejects(service.reconcile(userId, topup.paymentId),
     (error: { code?: string }) => error.code === 'PAYMENT_NOT_FOUND');
     await assert.rejects(service.initiate(userId, { purpose: 'INVOICE', invoiceId: partialRefundInvoiceId,
@@ -983,6 +994,53 @@ test('isolated Postgres payment, wallet, invoice, webhook and isolation flow', a
     const isolatedEvent = await owner.query(`SELECT processing_status FROM payment_webhook_events
       WHERE provider_event_id=$1`, [isolatedEventId]);
     assert.equal(isolatedEvent.rows[0]?.processing_status, 'RECEIVED');
+    const pkrDirectSession = randomUUID(), pkrDirectInvoice = randomUUID();
+    await owner.query(`INSERT INTO charging_sessions(id,organization_id,user_id,station_id,
+      charging_device_id,evse_id,connector_id,status,start_source)
+      VALUES($1,$2,$3,$4,$5,$6,$7,'COMPLETED','APP')`,
+    [pkrDirectSession, orgId, userId, stationId, deviceId, evseId, connectorId]);
+    await owner.query(`INSERT INTO invoices(id,organization_id,user_id,charging_session_id,
+      invoice_number,currency,subtotal,tax_total,grand_total,status,billing_snapshot,issued_at)
+      VALUES($1,$2,$3,$4,$5,'PKR',2,0,2,'ISSUED','{}',now())`,
+    [pkrDirectInvoice, orgId, userId, pkrDirectSession, `PAY-PKR-DIRECT-${runId.slice(0, 12)}`]);
+    const pkrDirectCheckout = await service.initiate(userId, { purpose: 'INVOICE',
+      invoiceId: pkrDirectInvoice, idempotencyKey: randomUUID() });
+    assert.equal(pkrDirectCheckout.checkout.amount, 200);
+    assert.equal(pkrDirectCheckout.checkout.currency, 'PKR');
+    const pkrDirectPayment: ProviderPayment = { id: `mock_invoice_${runId}`,
+      orderId: pkrDirectCheckout.checkout.order_id, amountMinor: 200,
+      currency: 'PKR', status: 'CAPTURED' };
+    providerPayments.set(pkrDirectPayment.id, pkrDirectPayment);
+    assert.equal((await service.confirm(userId, { paymentId: pkrDirectCheckout.paymentId })).status,
+      'CAPTURED');
+    assert.equal((await service.confirm(userId, { paymentId: pkrDirectCheckout.paymentId })).status,
+      'CAPTURED');
+    await service.webhook(Buffer.from(JSON.stringify({ kind: 'mock.payment', id: pkrDirectPayment.id })),
+      'valid', `mock_direct_event_${runId}`);
+    await service.processPendingEvents();
+    const pkrDirectState = await owner.query(`SELECT i.status,
+      (SELECT count(*)::int FROM invoice_settlements WHERE invoice_id=$1) AS settlements
+      FROM invoices i WHERE i.id=$1`, [pkrDirectInvoice]);
+    assert.equal(pkrDirectState.rows[0]?.status, 'PAID');
+    assert.equal(pkrDirectState.rows[0]?.settlements, 1);
+    const fractionalTopup = await service.initiate(userId, { purpose: 'WALLET_TOPUP',
+      amount: '0.50', currency: 'PKR', idempotencyKey: randomUUID() });
+    assert.equal(fractionalTopup.checkout.amount, 50);
+    const fractionalPayment: ProviderPayment = { id: `mock_fractional_${runId}`,
+      orderId: fractionalTopup.checkout.order_id, amountMinor: 50,
+      currency: 'PKR', status: 'CAPTURED' };
+    providerPayments.set(fractionalPayment.id, fractionalPayment);
+    assert.equal((await service.confirm(userId, { paymentId: fractionalTopup.paymentId })).status,
+      'CAPTURED');
+    await service.webhook(Buffer.from(JSON.stringify({ kind: 'mock.payment', id: fractionalPayment.id })),
+      'valid', `mock_fractional_event_${runId}`);
+    await service.processPendingEvents();
+    const pkrFractionalState = await owner.query(`SELECT balance_cached::text AS balance,
+      (SELECT count(*)::int FROM wallet_transactions WHERE user_id=$1 AND currency='PKR'
+        AND transaction_type='TOPUP' AND status='POSTED') AS credits
+      FROM wallets WHERE user_id=$1 AND currency='PKR'`, [userId]);
+    assert.equal(pkrFractionalState.rows[0]?.balance, '8.376544');
+    assert.equal(pkrFractionalState.rows[0]?.credits, 2);
   } finally {
     await prisma.onApplicationShutdown();
     await owner.end();
