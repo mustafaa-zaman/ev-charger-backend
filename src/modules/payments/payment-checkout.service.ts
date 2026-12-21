@@ -272,6 +272,9 @@ export class PaymentCheckoutService implements OnModuleInit, OnModuleDestroy {
         data: { status: 'AUTHORIZED' } });
       return { context: marker, mayCapture: intent.status === 'PENDING' || intent.status === 'AUTHORIZED' };
     });
+    if (verified.status === 'REFUNDED_CAPTURED')
+      throw new ApiException('PAYMENT_RECONCILIATION_REQUIRED',
+        'Captured payment was refunded before allocation; reconcile provider funds', 409);
     if (verified.status === 'AUTHORIZED' && mayCapture) {
       const originalId = verified.id;
       const originalOrderId = verified.orderId;

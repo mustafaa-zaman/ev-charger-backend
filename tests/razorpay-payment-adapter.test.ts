@@ -63,6 +63,29 @@ test('uses official SDK payment and refund methods and maps provider statuses', 
   assert.equal((await gateway.fetchRefund('rfnd_123')).status, 'SUCCEEDED');
 });
 
+test('distinguishes uncaptured refunds from full and partial captured refunds', async () => {
+  const uncaptured = { id: 'pay_uncaptured', order_id: 'order_123', amount: 50000,
+    currency: 'INR', status: 'refunded', captured: false, refund_status: 'full',
+    amount_refunded: 50000 };
+  const full = { ...uncaptured, id: 'pay_full', captured: true };
+  const partial = { ...uncaptured, id: 'pay_partial', status: 'captured', captured: true,
+    refund_status: 'partial', amount_refunded: 12500 };
+  const records = new Map([uncaptured, full, partial].map(row => [row.id, row]));
+  const gateway = adapter(client({ payments: { fetch: async (id: string) => records.get(id) },
+    orders: { fetch: async () => ({ id: 'order_123', amount: 50000, currency: 'INR',
+      receipt: 'receipt_123', status: 'paid', attempts: 1 }),
+    fetchPayments: async () => ({ items: [full] }) } }));
+  assert.equal((await gateway.fetchPayment('pay_uncaptured')).status, 'FAILED');
+  assert.equal((await gateway.fetchPayment('pay_full')).status, 'REFUNDED_CAPTURED');
+  assert.equal((await gateway.fetchPayment('pay_partial')).status, 'REFUNDED_CAPTURED');
+  const state = await gateway.fetchOrderState('order_123');
+  assert.equal(state.order.status, 'paid');
+  assert.deepEqual(state.payments.map(row => row.status), ['REFUNDED_CAPTURED']);
+  const ambiguous = adapter(client({ payments: { fetch: async () =>
+    ({ ...uncaptured, captured: undefined }) } }));
+  await assert.rejects(ambiguous.fetchPayment('pay_uncaptured'), /Ambiguous provider refund state/);
+});
+
 test('uses SDK signature utilities with the stored order and original webhook body', () => {
   const gateway = adapter();
   const checkout = createHmac('sha256', secret).update('order_123|pay_success').digest('hex');

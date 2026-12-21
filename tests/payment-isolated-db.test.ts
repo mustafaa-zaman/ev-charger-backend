@@ -3,10 +3,12 @@ import assert from 'node:assert/strict';
 import { createHmac, randomUUID } from 'node:crypto';
 import { test } from 'node:test';
 import pg from 'pg';
+import Razorpay from 'razorpay';
 import { PrismaService } from '../src/database/prisma.service.js';
 import { PaymentCheckoutService } from '../src/modules/payments/payment-checkout.service.js';
 import { ProviderOrderError, type PaymentProvider, type ProviderOrder, type ProviderPayment,
   type ProviderRefund } from '../src/modules/payments/payment-provider.js';
+import { RazorpayAdapter } from '../src/modules/payments/razorpay.adapter.js';
 
 const ownerUrl = process.env.PAYMENT_VERIFY_DATABASE_URL;
 if (!ownerUrl || new URL(ownerUrl).hostname !== '127.0.0.1' ||
@@ -42,7 +44,8 @@ test('isolated Postgres payment, wallet, invoice, webhook and isolation flow', a
     fetchOrderState: async id => {
       const payments = [...providerPayments.values()].filter(row => row.orderId === id);
       const existing = orders.get(id)!;
-      return { order: { ...existing, status: payments.some(row => row.status === 'CAPTURED') ?
+      return { order: { ...existing, status: payments.some(row =>
+        row.status === 'CAPTURED' || row.status === 'REFUNDED_CAPTURED') ?
         'paid' : payments.length ? 'attempted' : 'created' }, payments };
     },
     fetchPayment: async id => providerPayments.get(id)!,
@@ -334,6 +337,8 @@ test('isolated Postgres payment, wallet, invoice, webhook and isolation flow', a
     const providerSessionId = randomUUID(), providerInvoiceId = randomUUID();
     const fractionalSessionId = randomUUID(), fractionalInvoiceId = randomUUID();
     const failedSessionId = randomUUID(), failedInvoiceId = randomUUID();
+    const fullRefundSessionId = randomUUID(), fullRefundInvoiceId = randomUUID();
+    const partialRefundSessionId = randomUUID(), partialRefundInvoiceId = randomUUID();
     const gateSessionId = randomUUID(), gateInvoiceId = randomUUID();
     const noOrderSessionId = randomUUID(), noOrderInvoiceId = randomUUID();
     const inFlightSessionId = randomUUID(), inFlightInvoiceId = randomUUID();
@@ -368,6 +373,8 @@ test('isolated Postgres payment, wallet, invoice, webhook and isolation flow', a
       [providerSessionId, providerInvoiceId, 'PAY-7', '5.00'],
       [fractionalSessionId, fractionalInvoiceId, 'PAY-8', '2.123456'],
       [failedSessionId, failedInvoiceId, 'PAY-9', '1.00'],
+      [fullRefundSessionId, fullRefundInvoiceId, 'PAY-17', '2.00'],
+      [partialRefundSessionId, partialRefundInvoiceId, 'PAY-18', '2.00'],
       [gateSessionId, gateInvoiceId, 'PAY-10', '6.00'],
       [noOrderSessionId, noOrderInvoiceId, 'PAY-11', '2.00'],
       [inFlightSessionId, inFlightInvoiceId, 'PAY-12', '2.00'],
@@ -498,12 +505,74 @@ test('isolated Postgres payment, wallet, invoice, webhook and isolation flow', a
     assert.equal(fractionalState.rows[0]?.applied, '2.123456');
     assert.equal(fractionalState.rows[0]?.debited, '2.123456');
     assert.equal(fractionalState.rows[0]?.balance, '483.876544');
+    const rawProviderPayments = new Map<string, Record<string, unknown>>();
+    const verifiedProvider = new RazorpayAdapter('rzp_test_public', 'test-secret', 'webhook-secret',
+      { payments: { fetch: async (id: string) => rawProviderPayments.get(id) } } as unknown as Razorpay);
     const failedCheckout = await service.initiate(userId, { purpose: 'INVOICE',
       invoiceId: failedInvoiceId, idempotencyKey: randomUUID() });
-    providerPayments.set(`pay_onlyfailed${runId}`, { id: `pay_onlyfailed${runId}`,
-      orderId: failedCheckout.checkout.order_id, amountMinor: 100,
-      currency: 'INR', status: 'FAILED' });
+    const uncapturedId = `pay_autorefund${runId}`;
+    rawProviderPayments.set(uncapturedId, { id: uncapturedId,
+      order_id: failedCheckout.checkout.order_id, amount: 100, currency: 'INR',
+      status: 'refunded', captured: false, refund_status: 'full', amount_refunded: 100 });
+    const uncapturedRefund = await verifiedProvider.fetchPayment(uncapturedId);
+    assert.equal(uncapturedRefund.status, 'FAILED');
+    providerPayments.set(uncapturedRefund.id, uncapturedRefund);
+    assert.equal((await service.applyPayment(uncapturedRefund)).status, 'FAILED');
     assert.equal((await service.settleInvoice(userId, failedInvoiceId, 'failed-wallet')).status, 'PAID');
+    const uncapturedState = await owner.query(`SELECT
+      (SELECT count(*)::int FROM invoice_settlements WHERE invoice_id=$1) AS settlements,
+      (SELECT count(*)::int FROM payments WHERE payment_intent_id=$2
+        AND provider_payment_id=$3 AND status='FAILED') AS failed_attempts`,
+    [failedInvoiceId, failedCheckout.paymentIntentId, uncapturedRefund.id]);
+    assert.equal(uncapturedState.rows[0]?.settlements, 1);
+    assert.equal(uncapturedState.rows[0]?.failed_attempts, 1);
+    for (const [invoice, kind] of [[fullRefundInvoiceId, 'full'],
+      [partialRefundInvoiceId, 'partial']] as const) {
+      const checkout = await service.initiate(userId, { purpose: 'INVOICE',
+        invoiceId: invoice, idempotencyKey: randomUUID() });
+      const refundedId = `pay_${kind}refund${runId}`;
+      rawProviderPayments.set(refundedId, { id: refundedId,
+        order_id: checkout.checkout.order_id, amount: 200, currency: 'INR',
+        status: kind === 'full' ? 'refunded' : 'captured', captured: true,
+        refund_status: kind, amount_refunded: kind === 'full' ? 200 : 50 });
+      const refunded = await verifiedProvider.fetchPayment(refundedId);
+      assert.equal(refunded.status, 'REFUNDED_CAPTURED');
+      providerPayments.set(refunded.id, refunded);
+      await assert.rejects(service.applyPayment(refunded),
+        (error: { code?: string }) => error.code === 'PAYMENT_RECONCILIATION_REQUIRED');
+      await assert.rejects(service.settleInvoice(userId, invoice, `${kind}-refund-wallet`),
+        (error: { code?: string }) => error.code === 'INVOICE_PAYMENT_PENDING');
+      const eventId = `event_${kind}_captured_refund${runId}`;
+      await service.webhook(Buffer.from(JSON.stringify({ event: 'payment.refunded',
+        payload: { payment: { entity: { id: refunded.id } } } })), 'valid', eventId);
+      await service.processPendingEvents();
+      const state = await owner.query(`SELECT i.status,
+        (SELECT count(*)::int FROM invoice_settlements WHERE invoice_id=$1) AS settlements,
+        (SELECT count(*)::int FROM payments WHERE payment_intent_id=$2
+          AND provider_payment_id=$3) AS recorded_attempts,
+        (SELECT processing_status FROM payment_webhook_events WHERE provider_event_id=$4) AS event_status
+        FROM invoices i WHERE i.id=$1`, [invoice, checkout.paymentIntentId, refunded.id, eventId]);
+      assert.equal(state.rows[0]?.status, 'ISSUED');
+      assert.equal(state.rows[0]?.settlements, 0);
+      assert.equal(state.rows[0]?.recorded_attempts, 0);
+      assert.equal(state.rows[0]?.event_status, 'NEEDS_REVIEW');
+    }
+    const beforeRefundedTopup = await owner.query(`SELECT balance_cached::text AS balance FROM wallets
+      WHERE user_id=$1`, [userId]);
+    const refundedTopup = await service.initiate(userId, { purpose: 'WALLET_TOPUP',
+      amount: '3.00', currency: 'INR', idempotencyKey: randomUUID() });
+    const refundedTopupId = `pay_topuprefunded${runId}`;
+    rawProviderPayments.set(refundedTopupId, { id: refundedTopupId,
+      order_id: refundedTopup.checkout.order_id, amount: 300, currency: 'INR',
+      status: 'refunded', captured: true, refund_status: 'full', amount_refunded: 300 });
+    await assert.rejects(service.applyPayment(await verifiedProvider.fetchPayment(refundedTopupId)),
+    (error: { code?: string }) => error.code === 'PAYMENT_RECONCILIATION_REQUIRED');
+    const afterRefundedTopup = await owner.query(`SELECT balance_cached::text AS balance,
+      (SELECT count(*)::int FROM wallet_transactions WHERE user_id=$1
+        AND transaction_type='TOPUP' AND status='POSTED') AS credits FROM wallets WHERE user_id=$1`,
+    [userId]);
+    assert.equal(afterRefundedTopup.rows[0]?.balance, beforeRefundedTopup.rows[0]?.balance);
+    assert.equal(afterRefundedTopup.rows[0]?.credits, 1);
     const changedCheckout = await service.initiate(userId, { purpose: 'INVOICE',
       invoiceId: changedInvoiceId, idempotencyKey: randomUUID() });
     await owner.query(`UPDATE invoices SET grand_total=3 WHERE id=$1`, [changedInvoiceId]);

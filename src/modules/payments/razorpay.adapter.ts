@@ -26,10 +26,24 @@ function order(value: unknown): ProviderOrder {
 }
 function payment(value: unknown): ProviderPayment {
   const row = record(value);
-  const status = row.status === 'authorized' ? 'AUTHORIZED' :
+  const amountMinor = money(row.amount);
+  const refundedMinor = row.amount_refunded === undefined ? 0 : money(row.amount_refunded);
+  if (refundedMinor > amountMinor || (row.refund_status !== null &&
+    row.refund_status !== undefined && row.refund_status !== 'partial' && row.refund_status !== 'full'))
+    throw new Error('Invalid provider refund state');
+  const hasRefund = row.status === 'refunded' || refundedMinor > 0 ||
+    row.refund_status === 'partial' || row.refund_status === 'full';
+  let status: ProviderPayment['status'] = row.status === 'authorized' ? 'AUTHORIZED' :
     row.status === 'captured' ? 'CAPTURED' : row.status === 'failed' ? 'FAILED' : 'PENDING';
+  if (hasRefund) {
+    if (row.captured === true) status = 'REFUNDED_CAPTURED';
+    else if (row.status === 'refunded' && row.captured === false &&
+      row.refund_status !== 'partial' && (refundedMinor === 0 || refundedMinor === amountMinor))
+      status = 'FAILED';
+    else throw new Error('Ambiguous provider refund state');
+  }
   return { id: providerId(row.id, 'pay'), orderId: providerId(row.order_id, 'order'),
-    amountMinor: money(row.amount), currency: String(row.currency), status };
+    amountMinor, currency: String(row.currency), status };
 }
 function refund(value: unknown): ProviderRefund {
   const row = record(value);

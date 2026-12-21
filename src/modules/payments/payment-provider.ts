@@ -1,6 +1,6 @@
 export interface ProviderOrder { id: string; amountMinor: number; currency: string; receipt: string; status: string }
 export interface ProviderPayment { id: string; orderId: string; amountMinor: number; currency: string;
-  status: 'PENDING' | 'AUTHORIZED' | 'CAPTURED' | 'FAILED' }
+  status: 'PENDING' | 'AUTHORIZED' | 'CAPTURED' | 'FAILED' | 'REFUNDED_CAPTURED' }
 export interface ProviderOrderState { order: ProviderOrder; payments: ProviderPayment[] }
 export interface ProviderRefund { id: string; paymentId: string; amountMinor: number; currency: string;
   status: 'PROCESSING' | 'SUCCEEDED' | 'FAILED' }
