@@ -8,9 +8,6 @@ import { invoiceDocumentSelect, invoicePdfData } from './invoice-document.js';
 import { invoiceEmailContent } from './invoice-email.template.js';
 import { renderInvoicePdf } from './invoice-pdf.js';
 
-// Set this once to the owner-approved UTC activation instant before deployment.
-// A null value is a safe rollout gate: no invoice email claims or sends.
-export const INVOICE_EMAIL_ROLLOUT_AT: Date | null = null;
 const EVENT_TYPES = ['CHARGING_INVOICE_ISSUED', 'RESERVATION_INVOICE_ISSUED'];
 const PROVIDER_WINDOW_MS = 23 * 60 * 60_000; // margin inside Resend's 24-hour window
 const MAX_ATTEMPTS = 8;
@@ -58,12 +55,20 @@ export class InvoiceEmailOutboxService implements OnModuleInit, OnModuleDestroy 
     ? new ResendInvoiceDelivery(env.RESEND_API_KEY) : null;
   private timer?: ReturnType<typeof setInterval>;
   private draining = false;
-  private rolloutAt: Date | null = INVOICE_EMAIL_ROLLOUT_AT;
+  private readonly enabled = env.INVOICE_EMAIL_WORKER_ENABLED === 'true';
 
   constructor(private readonly prisma: PrismaService) {}
 
   onModuleInit() {
-    if (!this.delivery || !this.rolloutAt) return;
+    if (!this.enabled) {
+      this.logger.log('Invoice email worker disabled');
+      return;
+    }
+    if (!this.delivery) {
+      this.logger.warn('Invoice email worker enabled but Resend provider configuration missing');
+      return;
+    }
+    this.logger.log('Invoice email worker enabled');
     this.timer = setInterval(() => void this.run(), 30_000);
     this.timer.unref();
     void this.run();
@@ -76,7 +81,7 @@ export class InvoiceEmailOutboxService implements OnModuleInit, OnModuleDestroy 
   }
 
   async drain(limit = 5): Promise<number> {
-    if (!this.delivery || !this.rolloutAt || this.draining) return 0;
+    if (!this.enabled || !this.delivery || this.draining) return 0;
     this.draining = true;
     let processed = 0;
     try {
@@ -96,7 +101,6 @@ export class InvoiceEmailOutboxService implements OnModuleInit, OnModuleDestroy 
   }
 
   private claim(): Promise<Claim | null> {
-    const cutoff = this.rolloutAt!;
     const claimToken = randomUUID();
     return this.prisma.withPlatformTransaction(async tx => {
       const rows = await tx.$queryRaw<Claim[]>`
@@ -108,7 +112,6 @@ export class InvoiceEmailOutboxService implements OnModuleInit, OnModuleDestroy 
           SELECT candidate.id FROM outbox_events candidate
           WHERE candidate.aggregate_type='INVOICE'
             AND candidate.event_type IN ('CHARGING_INVOICE_ISSUED','RESERVATION_INVOICE_ISSUED')
-            AND candidate.occurred_at>=${cutoff}
             AND candidate.published_at IS NULL
             AND (candidate.last_error IS NULL OR
               candidate.last_error NOT LIKE 'DEAD:%' AND
@@ -139,12 +142,11 @@ export class InvoiceEmailOutboxService implements OnModuleInit, OnModuleDestroy 
     }
     let prepared = snapshot(event.payload);
     if (!prepared) {
-      const cutoff = this.rolloutAt!;
       const invoice = await this.prisma.withPlatformTransaction(async tx => {
         const row = await tx.invoice.findUnique({ where: { id: event.aggregate_id },
           select: { ...invoiceDocumentSelect, id: true, user_id: true,
             user: { select: { email: true, email_verified_at: true, status: true } } } });
-        if (!row || !row.issued_at || row.issued_at < cutoff ||
+        if (!row || !row.issued_at ||
           !['ISSUED', 'PARTIALLY_PAID', 'PAID', 'CREDITED'].includes(row.status)) return null;
         if (!row.user.email || !row.user.email_verified_at || row.user.status !== 'ACTIVE') return null;
         const disabled = await tx.notificationPreference.findFirst({ where: {

@@ -9,12 +9,12 @@ import { InvoiceEmailOutboxService } from
 import { ResendInvoiceDelivery } from '../src/integrations/email/resend-invoice.delivery.js';
 
 const ownerUrl = process.env.MIGRATION_DATABASE_URL;
-const TEST_ROLLOUT_AT = new Date('2026-12-22T00:00:00.000Z');
+const TEST_ISSUED_AT = new Date('2026-12-22T00:00:00.000Z');
 if (!ownerUrl || new URL(ownerUrl).hostname !== '127.0.0.1' ||
   new URL(ownerUrl).pathname !== '/ev_invoice_email_test')
   throw new Error('Invoice email test requires the disposable ev_invoice_email_test database');
 
-test('invoice outbox: both types, concurrency, old events, verified recipient and crash retry', async () => {
+test('invoice outbox: both types, historical events, verified recipient and crash retry', async () => {
   const owner = new pg.Client({ connectionString: ownerUrl });
   await owner.connect();
   await owner.query(`TRUNCATE TABLE outbox_events, invoice_items, invoices,
@@ -32,15 +32,15 @@ test('invoice outbox: both types, concurrency, old events, verified recipient an
   for (const worker of [first, second]) {
     (worker as unknown as { delivery: ResendInvoiceDelivery; from: string }).delivery = provider;
     (worker as unknown as { from: string }).from = 'billing@example.test';
-    (worker as unknown as { rolloutAt: Date }).rolloutAt = TEST_ROLLOUT_AT;
+    (worker as unknown as { enabled: boolean }).enabled = true;
   }
   const org = randomUUID(), verified = randomUUID(), unverified = randomUUID();
   const noEmail = randomUUID();
   const station = randomUUID(), device = randomUUID(), evse = randomUUID(), connector = randomUUID();
   const verifiedEmail = `verified-${verified.slice(0, 8)}@example.test`;
   const unverifiedEmail = `unverified-${unverified.slice(0, 8)}@example.test`;
-  const issued = new Date(TEST_ROLLOUT_AT.getTime() + 60_000);
-  const old = new Date(TEST_ROLLOUT_AT.getTime() - 60_000);
+  const issued = new Date(TEST_ISSUED_AT.getTime() + 60_000);
+  const old = new Date(TEST_ISSUED_AT.getTime() - 60_000);
   const create = async (eventType: string, userId: string, date: Date, snapshot: object) => {
     const invoiceId = randomUUID(), eventId = randomUUID(), sessionId = randomUUID();
     await owner.query(`INSERT INTO charging_sessions(id,organization_id,user_id,station_id,
@@ -87,8 +87,6 @@ test('invoice outbox: both types, concurrency, old events, verified recipient an
       { tariff: { legal: { supplierName: 'Test Supplier' } } });
     const reservation = await create('RESERVATION_INVOICE_ISSUED', verified, issued,
       { legal: { supplierName: 'Test Supplier' } });
-    const oldEvent = await create('CHARGING_INVOICE_ISSUED', verified, old,
-      { tariff: { legal: { supplierName: 'Test Supplier' } } });
     const missingEmail = await create('CHARGING_INVOICE_ISSUED', unverified, issued,
       { tariff: { legal: { supplierName: 'Test Supplier' } } });
     const nullEmail = await create('CHARGING_INVOICE_ISSUED', noEmail, issued,
@@ -114,8 +112,7 @@ test('invoice outbox: both types, concurrency, old events, verified recipient an
         .equals(Buffer.from('%PDF')));
     }
     const states = await owner.query(`SELECT id,published_at,last_error FROM outbox_events
-      WHERE id=ANY($1::uuid[])`, [[oldEvent.eventId, missingEmail.eventId, nullEmail.eventId]]);
-    assert.equal(states.rows.find(row => row.id === oldEvent.eventId)?.published_at, null);
+      WHERE id=ANY($1::uuid[])`, [[missingEmail.eventId, nullEmail.eventId]]);
     assert.match(states.rows.find(row => row.id === missingEmail.eventId)?.last_error,
       /^SKIPPED:/);
     assert.match(states.rows.find(row => row.id === nullEmail.eventId)?.last_error,
@@ -395,6 +392,18 @@ test('invoice outbox: both types, concurrency, old events, verified recipient an
         FROM outbox_events WHERE aggregate_id=$1 AND event_type='INVOICE_EMAIL_SENT'`,
       [raced.invoiceId]);
       assert.equal(marker.rows[0]?.provider_id, 'reclaimed-owner');
+    }
+    (first as unknown as { delivery: ResendInvoiceDelivery }).delivery = provider;
+    const historical = await create('CHARGING_INVOICE_ISSUED', verified, old,
+      { tariff: { legal: { supplierName: 'Test Supplier' } } });
+    const newlyIssued = await create('RESERVATION_INVOICE_ISSUED', verified, new Date(),
+      { legal: { supplierName: 'Test Supplier' } });
+    await first.drain(2);
+    for (const event of [historical, newlyIssued]) {
+      assert.ok(sent.some(item => item.key === `invoice-issued/${event.invoiceId}`));
+      const delivered = await owner.query(`SELECT published_at FROM outbox_events WHERE id=$1`,
+        [event.eventId]);
+      assert.ok(delivered.rows[0]?.published_at);
     }
   } finally {
     await prisma.onApplicationShutdown();
