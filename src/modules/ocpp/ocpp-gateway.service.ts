@@ -2,7 +2,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { OcppCommandNotSentError, OcppCommandPreconditionError, OcppCommandRouter,
   type OcppCommandTrace } from './ocpp-command-router.js';
 import { diagnosticAction, diagnosticCode, diagnosticId, diagnosticPort,
-  diagnosticUntrustedIdentity } from './ocpp-diagnostics.js';
+  diagnosticFrameEnvelope, diagnosticUntrustedIdentity } from './ocpp-diagnostics.js';
 import type { Server as HttpServer, IncomingMessage } from 'node:http';
 import type { Duplex } from 'node:stream';
 import type { TLSSocket } from 'node:tls';
@@ -435,7 +435,22 @@ export class OcppGatewayService implements OnModuleDestroy {
     leaseCheck.unref();
     let chain = connectWrite;
     let queuedFrames = 0;
+    let inboundFrameSequence = 0;
     ws.on('message', (data: RawData, isBinary: boolean) => {
+      // Global test diagnostics run at socket receipt, before lease, schema,
+      // boot and lifecycle admission. This proves whether a frame reached us
+      // even when no charger_events row can be written. Never log raw payloads.
+      const frameBytes = Array.isArray(data) ? Buffer.concat(data) :
+        Buffer.isBuffer(data) ? data : Buffer.from(data);
+      const raw = isBinary ? undefined : frameBytes.toString('utf8');
+      const frameSequence = ++inboundFrameSequence;
+      this.logger.log({message:'OCPP inbound WebSocket frame',...charger,
+        protocolVersion:identity.version,connectionEpoch:epoch?.toString()??null,
+        frameSequence,receivedAt:new Date().toISOString(),isBinary,
+        byteLength:frameBytes.byteLength,
+        ...(raw?diagnosticFrameEnvelope(raw):{frameType:'BINARY'}),
+        frameSha256:createHash('sha256').update(frameBytes).digest('hex'),
+      });
       // Bound memory with TCP backpressure: closing here would discard the
       // queued frames of a charger replaying its buffered transactions.
       if (++queuedFrames >= MAX_QUEUED_INBOUND_FRAMES) ws.pause();
