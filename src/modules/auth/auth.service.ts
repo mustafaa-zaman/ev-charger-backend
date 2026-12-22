@@ -85,14 +85,14 @@ export class AuthService {
       const where = input.channel === 'EMAIL' ? { email: destination } : { phone_e164: destination };
       let created = false;
       let user = await tx.user.findFirst({ where,
-        select: { id: true, status: true, phone_verified_at: true } });
+        select: { id: true, status: true, phone_verified_at: true, email_verified_at: true } });
       if (!user) {
         user = await tx.user.create({ data: {
           id: randomUUID(), first_name: suppliedName ?? 'Customer', status: 'ACTIVE',
           ...(input.channel === 'EMAIL'
             ? { email: destination, email_verified_at: new Date() }
             : { phone_e164: destination, phone_verified_at: new Date() }),
-        }, select: { id: true, status: true, phone_verified_at: true } });
+        }, select: { id: true, status: true, phone_verified_at: true, email_verified_at: true } });
         created = true;
       }
       if (user.status !== 'ACTIVE') throw new ApiException('USER_NOT_ACTIVE', 'User is not active', 403);
@@ -109,6 +109,8 @@ export class AuthService {
       }, data: { verified_at: new Date() } });
       else await tx.authIdentity.create({ data: { id: randomUUID(), user_id: user.id,
         provider, provider_subject: destination, verified_at: new Date() } });
+      if (input.channel === 'EMAIL' && !user.email_verified_at)
+        await tx.user.update({ where: { id: user.id }, data: { email_verified_at: new Date() } });
       return user.id;
     });
     if (!userId) throw new ApiException('INVALID_OTP', 'Invalid or expired OTP', 401);

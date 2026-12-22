@@ -2,7 +2,7 @@
 import 'dotenv/config';
 import 'reflect-metadata';
 import assert from 'node:assert/strict';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT } from 'jose';
 import pg from 'pg';
 import { Test } from '@nestjs/testing';
@@ -144,6 +144,24 @@ try {
   });
   assert.equal(verified.statusCode, 200, verified.body);
   const { accessToken, refreshToken, userId } = verified.json().data;
+  const existingUserId = randomUUID();
+  await owner.query(`INSERT INTO users(id,first_name,email,status,email_verified_at)
+    VALUES($1,'Existing','existing-email-otp@example.com','ACTIVE',NULL)`, [existingUserId]);
+  const existingRequest = await call('POST', '/auth/otp/request', {
+    channel: 'EMAIL', destination: 'existing-email-otp@example.com',
+  });
+  assert.equal(existingRequest.statusCode, 202, existingRequest.body);
+  const existingVerified = await call('POST', '/auth/otp/verify', {
+    channel: 'EMAIL', destination: 'existing-email-otp@example.com',
+    challengeId: existingRequest.json().data.challengeId, code: deliveredCode,
+  });
+  assert.equal(existingVerified.statusCode, 200, existingVerified.body);
+  assert.equal(existingVerified.json().data.userId, existingUserId);
+  const existingVerification = (await owner.query(`SELECT u.email_verified_at, a.verified_at AS identity_verified_at
+    FROM users u JOIN auth_identities a ON a.user_id=u.id AND a.provider='EMAIL_OTP'
+    WHERE u.id=$1`, [existingUserId])).rows[0];
+  assert.ok(existingVerification.email_verified_at);
+  assert.ok(existingVerification.identity_verified_at);
   const beforeOtpReplay=await databaseDigest();
   assert.equal((await call('POST', '/auth/otp/verify', {
     channel: 'EMAIL', destination: 'http-test@example.com', challengeId,
