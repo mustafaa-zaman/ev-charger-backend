@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { spawnSync } from 'node:child_process';
 import { ResendInvoiceDelivery } from '../src/integrations/email/resend-invoice.delivery.js';
 import { invoiceEmailContent } from '../src/modules/invoices/invoice-email.template.js';
 import { invoicePdfData } from '../src/modules/invoices/invoice-document.js';
@@ -66,7 +67,24 @@ test('Resend reuses byte-identical body and key, classifies ambiguous outcomes s
   assert.equal(new Set(sent.map(item => item.key)).size, 1);
 });
 
-test('invoice email worker stays disabled before the approved rollout timestamp is set', async () => {
+test('invoice email worker defaults to disabled and rejects invalid boolean settings', () => {
+  for (const [setting, expected] of [[undefined, 'false'], ['false', 'false'],
+    ['true', 'true']] as const) {
+    const result = spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module',
+      '-e', "import { env } from './src/config/env.ts'; process.stdout.write(env.INVOICE_EMAIL_WORKER_ENABLED)"],
+    { cwd: process.cwd(), encoding: 'utf8', env: { NODE_ENV: 'test',
+      ...(setting === undefined ? {} : { INVOICE_EMAIL_WORKER_ENABLED: setting }) } });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, expected);
+  }
+  const invalid = spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module',
+    '-e', "import './src/config/env.ts'"], { cwd: process.cwd(), encoding: 'utf8',
+    env: { NODE_ENV: 'test', INVOICE_EMAIL_WORKER_ENABLED: 'yes' } });
+  assert.notEqual(invalid.status, 0);
+  assert.match(invalid.stderr, /INVOICE_EMAIL_WORKER_ENABLED/);
+});
+
+test('invoice email worker stays disabled by default', async () => {
   const worker = new InvoiceEmailOutboxService({} as PrismaService);
   (worker as unknown as { delivery: ResendInvoiceDelivery }).delivery =
     new ResendInvoiceDelivery('test-only', async () => { throw new Error('unexpected send'); });
