@@ -8,6 +8,7 @@ import { Prisma } from '../src/generated/prisma/client.js';
 import { PrismaService } from '../src/database/prisma.service.js';
 import { ApiException } from '../src/common/api-exception.js';
 import { PaymentCheckoutService } from '../src/modules/payments/payment-checkout.service.js';
+import { PaymentsService } from '../src/modules/payments/payments.service.js';
 import { ProviderOrderError, type PaymentProvider, type ProviderOrder, type ProviderPayment,
   type ProviderRefund } from '../src/modules/payments/payment-provider.js';
 import { RazorpayAdapter } from '../src/modules/payments/razorpay.adapter.js';
@@ -22,6 +23,7 @@ test('isolated Postgres payment, wallet, invoice, webhook and isolation flow', a
   await owner.connect();
   const prisma = new PrismaService();
   const service = new PaymentCheckoutService(prisma);
+  const histories = new PaymentsService(prisma);
   const orders = new Map<string, ProviderOrder>();
   const providerPayments = new Map<string, ProviderPayment>();
   const providerRefunds = new Map<string, ProviderRefund>();
@@ -862,6 +864,38 @@ test('isolated Postgres payment, wallet, invoice, webhook and isolation flow', a
       FROM payments p WHERE p.id=$1`, [sparePaymentId]);
     assert.equal(refunded.rows[0]?.status, 'REFUNDED');
     assert.equal(refunded.rows[0]?.refunds, 1);
+    const expectedHistory = await owner.query<{ id: string }>(`SELECT p.id FROM payments p
+      JOIN payment_intents pi ON pi.id=p.payment_intent_id
+      WHERE p.user_id=$1 AND NOT (p.provider_payment_id IS NULL
+        AND p.status='REQUIRES_ACTION' AND pi.status='CAPTURED')
+      ORDER BY p.created_at DESC,p.id ASC`, [userId]);
+    const visiblePayments: Awaited<ReturnType<typeof histories.history>>['data'] = [];
+    for (let page = 1; page <= Math.ceil(expectedHistory.rows.length / 2); page++) {
+      const result = await histories.history(userId, { page, limit: 2, sortOrder: 'desc' });
+      assert.equal(result.meta.total, expectedHistory.rows.length);
+      assert.equal(result.meta.totalPages, Math.ceil(expectedHistory.rows.length / 2));
+      visiblePayments.push(...result.data);
+    }
+    assert.deepEqual(visiblePayments.map(row => row.id), expectedHistory.rows.map(row => row.id));
+    assert.ok(!visiblePayments.some(row => row.id === topup.paymentId));
+    assert.ok(visiblePayments.some(row => row.paymentIntentId === topup.paymentIntentId &&
+      row.status === 'FAILED'));
+    assert.ok(visiblePayments.some(row => row.id === raceIntent.rows[0]?.marker_id &&
+      row.status === 'REQUIRES_ACTION'));
+    assert.ok(visiblePayments.some(row => row.id === sparePaymentId && row.status === 'REFUNDED'));
+    const failedMarker = await owner.query<{ id: string }>(`SELECT p.id FROM payments p
+      JOIN payment_intents pi ON pi.id=p.payment_intent_id
+      WHERE pi.user_id=$1 AND pi.idempotency_key=$2 AND pi.status='FAILED'`,
+    [userId, lostRequest.idempotencyKey]);
+    assert.ok(visiblePayments.some(row => row.id === failedMarker.rows[0]?.id));
+    const markerDetail = await histories.get(userId, topup.paymentId);
+    assert.equal(markerDetail.status, 'REQUIRES_ACTION');
+    assert.equal(markerDetail.paymentIntentStatus, 'CAPTURED');
+    assert.deepEqual(markerDetail.attempts.map(row => row.status), ['FAILED', 'CAPTURED']);
+    assert.equal((await histories.history(otherUserId, { page: 1, limit: 2,
+      sortOrder: 'desc' })).meta.total, 0);
+    await assert.rejects(histories.get(otherUserId, topup.paymentId),
+      (error: { code?: string }) => error.code === 'PAYMENT_NOT_FOUND');
     for (const [paymentId, eventName] of [[captured.id, 'funded'], [failed.id, 'automatic']]) {
       const blockedRefundId = `rfnd_${eventName}${runId}`;
       const blockedEventId = `event_${eventName}${runId}`;
