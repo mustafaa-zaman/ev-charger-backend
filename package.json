@@ -61,6 +61,8 @@
     "typescript-eslint": "^8.73.0"
   },
   "overrides": {
-    "effect": "3.22.1"
+    "effect": "3.22.1",
+    "minimatch": "11.0.21",
+    "mysql2": "3.27.0"
   }
 }
