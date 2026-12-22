@@ -2,6 +2,7 @@ import { Inject, Injectable } from '@nestjs/common';
 import { ApiException } from '../../common/api-exception.js';
 import { paginated } from '../../common/api-response.js';
 import { PrismaService } from '../../database/prisma.service.js';
+import type { Prisma } from '../../generated/prisma/client.js';
 import type { PaymentHistoryQueryDto } from './payments.dto.js';
 
 const paymentSelect = { id: true, payment_intent_id: true, provider: true, currency: true,
@@ -29,8 +30,12 @@ export class PaymentsService {
   }
   async history(userId: string, query: PaymentHistoryQueryDto) {
     return this.prisma.withRlsContext({ userId }, async (tx) => {
-      const total = await tx.payment.count({ where: { user_id: userId } });
-      const rows = await tx.payment.findMany({ where: { user_id: userId }, select: paymentSelect,
+      const where: Prisma.PaymentWhereInput = { user_id: userId, OR: [
+        { provider_payment_id: { not: null } },
+        { payment_intent: { status: { not: 'CAPTURED' } } },
+      ] };
+      const total = await tx.payment.count({ where });
+      const rows = await tx.payment.findMany({ where, select: paymentSelect,
         orderBy: [{ created_at: query.sortOrder }, { id: 'asc' }],
         skip: (query.page-1)*query.limit, take: query.limit });
       return paginated(rows.map(payment), query.page, query.limit, total);
