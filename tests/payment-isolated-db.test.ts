@@ -866,7 +866,8 @@ test('isolated Postgres payment, wallet, invoice, webhook and isolation flow', a
     assert.equal(refunded.rows[0]?.refunds, 1);
     const expectedHistory = await owner.query<{ id: string }>(`SELECT p.id FROM payments p
       JOIN payment_intents pi ON pi.id=p.payment_intent_id
-      WHERE p.user_id=$1 AND (p.provider_payment_id IS NOT NULL OR pi.status<>'CAPTURED')
+      WHERE p.user_id=$1 AND NOT (p.provider_payment_id IS NULL
+        AND p.status='REQUIRES_ACTION' AND pi.status='CAPTURED')
       ORDER BY p.created_at DESC,p.id ASC`, [userId]);
     const visiblePayments: Awaited<ReturnType<typeof histories.history>>['data'] = [];
     for (let page = 1; page <= Math.ceil(expectedHistory.rows.length / 2); page++) {

@@ -30,10 +30,11 @@ export class PaymentsService {
   }
   async history(userId: string, query: PaymentHistoryQueryDto) {
     return this.prisma.withRlsContext({ userId }, async (tx) => {
-      const where: Prisma.PaymentWhereInput = { user_id: userId, OR: [
-        { provider_payment_id: { not: null } },
-        { payment_intent: { status: { not: 'CAPTURED' } } },
-      ] };
+      const where: Prisma.PaymentWhereInput = { user_id: userId, NOT: {
+        provider_payment_id: null,
+        status: 'REQUIRES_ACTION',
+        payment_intent: { status: 'CAPTURED' },
+      } };
       const total = await tx.payment.count({ where });
       const rows = await tx.payment.findMany({ where, select: paymentSelect,
         orderBy: [{ created_at: query.sortOrder }, { id: 'asc' }],
