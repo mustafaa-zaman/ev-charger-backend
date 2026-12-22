@@ -10,7 +10,7 @@ import { OcppCommandOutbox } from '../src/modules/ocpp/ocpp-command-outbox.servi
 import { DatabaseAdmission, DatabaseCapacityError, withDatabaseWorkload } from
   '../src/database/database-admission.js';
 import { HealthController } from '../src/modules/health/health.controller.js';
-import { diagnosticAction, diagnosticCode, diagnosticId, diagnosticPort,
+import { diagnosticAction, diagnosticCode, diagnosticFrameEnvelope, diagnosticId, diagnosticPort,
   diagnosticUntrustedIdentity } from
   '../src/modules/ocpp/ocpp-diagnostics.js';
 
@@ -481,6 +481,7 @@ for(const changed of ['credential','controller fault','lease'] as const){
 test('diagnostic fields keep safe identifiers but never echo token-like protocol input',()=>{
   const uuid='123e4567-e89b-42d3-a456-426614174000';
   assert.equal(diagnosticId(uuid),uuid);
+  assert.equal(diagnosticId('364'),'364');
   const secret='Bearer-sensitive-charger-token';
   assert.match(diagnosticId(secret)??'',/^sha256:[0-9a-f]{16}$/);
   assert.equal((diagnosticId(secret)??'').includes(secret),false);
@@ -492,6 +493,21 @@ test('diagnostic fields keep safe identifiers but never echo token-like protocol
   assert.deepEqual(diagnosticPort({evseId:2,connectorId:1,idToken:'private'}),
     {evseNumericId:2,connectorNumber:1});
   assert.deepEqual(diagnosticPort({evseId:'private',connectorId:-1}),{});
+});
+
+test('global OCPP receipt metadata covers every frame type without leaking payloads',()=>{
+  const secret='private-id-tag';
+  const call=diagnosticFrameEnvelope(JSON.stringify([2,'364','StartTransaction',
+    {idTag:secret,meterStart:458}]));
+  assert.deepEqual(call,{frameType:'CALL',ocppMessageId:'364',action:'StartTransaction',
+    evidence:{meterStart:458}});
+  assert.equal(JSON.stringify(call).includes(secret),false);
+  const result=diagnosticFrameEnvelope(JSON.stringify([3,'365',{password:secret}]));
+  assert.deepEqual(result,{frameType:'CALLRESULT',ocppMessageId:'365'});
+  const error=diagnosticFrameEnvelope(JSON.stringify([4,'366','InternalError',secret,{}]));
+  assert.deepEqual(error,{frameType:'CALLERROR',ocppMessageId:'366'});
+  assert.deepEqual(diagnosticFrameEnvelope('{invalid'),{frameType:'INVALID_JSON'});
+  assert.deepEqual(diagnosticFrameEnvelope('{}'),{frameType:'INVALID'});
 });
 
 test('outgoing command logs correlate safe command, session and OCPP message IDs',async()=>{

@@ -169,7 +169,7 @@ test('namespaces test and live records by credential mode', () => {
     'RAZORPAY_LIVE');
 });
 
-test('production configuration rejects test credentials before payments can run', () => {
+test('production runtime accepts explicitly configured Razorpay test credentials', () => {
   const result = spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module',
     '-e', "import('./src/config/env.ts')"], { cwd: process.cwd(), encoding: 'utf8',
     env: { ...process.env, NODE_ENV: 'production',
@@ -177,6 +177,5 @@ test('production configuration rejects test credentials before payments can run'
       OCPP_PUBLIC_WSS_BASE_URL: 'wss://ocpp.example.test',
       RAZORPAY_KEY_ID: 'rzp_test_public', RAZORPAY_KEY_SECRET: 'test-only',
       RAZORPAY_WEBHOOK_SECRET: 'test-only' } });
-  assert.notEqual(result.status, 0);
-  assert.match(result.stderr, /Razorpay test credentials cannot fund production wallets/);
+  assert.equal(result.status, 0, result.stderr);
 });

@@ -57,9 +57,6 @@ const schema = z
     if (value.RAZORPAY_KEY_ID && !/^rzp_(?:test|live)_[A-Za-z0-9]+$/.test(value.RAZORPAY_KEY_ID))
       context.addIssue({ code: 'custom', path: ['RAZORPAY_KEY_ID'],
         message: 'Razorpay key must identify test or live mode' });
-    if (value.NODE_ENV === 'production' && value.RAZORPAY_KEY_ID?.startsWith('rzp_test_'))
-      context.addIssue({ code: 'custom', path: ['RAZORPAY_KEY_ID'],
-        message: 'Razorpay test credentials cannot fund production wallets' });
   });
 
 const result = schema.safeParse(process.env);
