@@ -74,10 +74,15 @@ test('CPO management uses non-owner RLS, scoped roles, audit and existing workfl
       const tokens={owner:(await sessions.issue(ownerId)).accessToken,
         second:(await sessions.issue(secondOwner)).accessToken,
         manager:(await sessions.issue(manager)).accessToken,
-        operator:(await sessions.issue(operator)).accessToken};
+        operator:(await sessions.issue(operator)).accessToken,
+        customer:(await sessions.issue(customer)).accessToken,
+        admin:(await sessions.issue(adminId)).accessToken};
       const call=(method:'GET'|'POST'|'PATCH'|'PUT'|'DELETE',path:string,
         token:string,body?:object)=>app.inject({method,
           url:`/api/v1/organizations/${org}${path}`,
+          headers:{authorization:`Bearer ${token}`},payload:body});
+      const adminCall=(method:'GET'|'POST'|'PATCH'|'DELETE',path:string,
+        token:string,body?:object)=>app.inject({method,url:`/api/v1/admin${path}`,
           headers:{authorization:`Bearer ${token}`},payload:body});
       const stationBody={name:'CPO station',slug:`phase2-station-${tag}`,addressLine1:'Road',
         city:'Lahore',latitude:31.5,longitude:74.3,timezone:'Asia/Karachi',
@@ -210,6 +215,234 @@ test('CPO management uses non-owner RLS, scoped roles, audit and existing workfl
         closureBody);
       assert.equal(duplicateClosure.statusCode,201,duplicateClosure.body);
       assert.equal(duplicateClosure.json().data.id,firstClosure.json().data.id);
+      const closureList=await call('GET',`/stations/${stationId}/closures`,tokens.manager);
+      assert.equal(closureList.statusCode,200,closureList.body);
+      assert.equal(closureList.json().data[0].id,firstClosure.json().data.id);
+      assert.equal((await call('GET',`/stations/${stationId}/closures`,
+        tokens.owner)).statusCode,200);
+      assert.equal((await call('GET',`/stations/${stationId}/closures`,
+        tokens.customer)).statusCode,403);
+      assert.equal((await call('GET',`/stations/${foreignStation}/closures`,
+        tokens.manager)).statusCode,404);
+      assert.equal((await call('GET',`/stations/${stationId}/closures`,
+        tokens.operator)).statusCode,403);
+      const stationDetail=await call('GET',`/stations/${stationId}`,tokens.manager);
+      assert.equal(stationDetail.statusCode,200,stationDetail.body);
+      assert.equal(stationDetail.json().data.organizationId,org);
+      assert.equal(stationDetail.json().data.latitude,31.5);
+      assert.equal(stationDetail.json().data.closures[0].id,firstClosure.json().data.id);
+      const closureId=firstClosure.json().data.id as string;
+      assert.equal((await call('PATCH',`/stations/${stationId}/closures/${closureId}`,
+        tokens.operator,{reason:'Denied'})).statusCode,403);
+      assert.equal((await call('DELETE',`/stations/${stationId}/closures/${closureId}`,
+        tokens.operator)).statusCode,403);
+      assert.equal((await call('PATCH',`/stations/${stationId}/closures/${closureId}`,
+        tokens.customer,{reason:'Denied'})).statusCode,403);
+      assert.equal((await call('PATCH',`/stations/${foreignStation}/closures/${closureId}`,
+        tokens.manager,{reason:'Denied'})).statusCode,404);
+      assert.equal((await call('PATCH',`/stations/${stationId}/closures/${closureId}`,
+        tokens.manager,{endsAt:'2026-01-01T00:00:00Z'})).statusCode,400);
+      assert.equal((await call('PATCH',`/stations/${stationId}/closures/${closureId}`,
+        tokens.manager,{startsAt:'2027-01-10'})).statusCode,400);
+      await owner.query('BEGIN');
+      await owner.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))',
+        [`station-closure:${stationId}`]);
+      let closureFinished=false;
+      const closurePending=call('PATCH',
+        `/stations/${stationId}/closures/${closureId}`,tokens.manager,
+        {reason:'Maintenance'}).then(value=>{closureFinished=true;return value;});
+      await new Promise(resolve=>setTimeout(resolve,100));
+      assert.equal(closureFinished,false,
+        'Closure edit must wait for the same station transaction lock as booking');
+      await owner.query('COMMIT');
+      const closureChanged=await closurePending;
+      assert.equal(closureChanged.statusCode,200,closureChanged.body);
+      assert.equal(closureChanged.json().data.reason,'Maintenance');
+      const deniedRls=await prisma.withRlsContext({userId:customer,
+        organizationId:foreignOrg},tx=>tx.stationClosure.updateMany({
+        where:{id:closureId},data:{reason:'RLS bypass'}}));
+      assert.equal(deniedRls.count,0);
+      assert.equal((await owner.query('SELECT reason FROM station_closures WHERE id=$1',
+        [closureId])).rows[0].reason,'Maintenance');
+      const removable=await call('POST',`/stations/${stationId}/closures`,
+        tokens.manager,{startsAt:'2027-02-01T00:00:00Z',
+          endsAt:'2027-02-02T00:00:00Z'});
+      assert.equal(removable.statusCode,201,removable.body);
+      const removeId=removable.json().data.id as string;
+      assert.equal((await call('DELETE',`/stations/${stationId}/closures/${removeId}`,
+        tokens.manager)).statusCode,200);
+      assert.equal((await call('GET',`/stations/${stationId}/closures`,tokens.manager))
+        .json().data.some((c:{id:string})=>c.id===removeId),false);
+      const adminClosure=await adminCall('POST',`/stations/${stationId}/closures`,
+        tokens.admin,{startsAt:'2027-03-01T00:00:00Z',
+          endsAt:'2027-03-02T00:00:00Z'});
+      assert.equal(adminClosure.statusCode,201,adminClosure.body);
+      const adminClosureId=adminClosure.json().data.id as string;
+      const adminChanged=await adminCall('PATCH',
+        `/stations/${stationId}/closures/${adminClosureId}`,tokens.admin,
+        {reason:'Platform maintenance'});
+      assert.equal(adminChanged.statusCode,200,adminChanged.body);
+      assert.equal(adminChanged.json().data.reason,'Platform maintenance');
+      assert.equal((await adminCall('DELETE',
+        `/stations/${stationId}/closures/${adminClosureId}`,tokens.admin)).statusCode,200);
+      const historicalClosure=id();
+      await owner.query(`INSERT INTO station_closures(id,station_id,starts_at,ends_at)
+        VALUES($1,$2,now()-interval '2 days',now()-interval '1 day')`,
+      [historicalClosure,stationId]);
+      assert.equal((await call('PATCH',
+        `/stations/${stationId}/closures/${historicalClosure}`,tokens.manager,
+        {reason:'Rewrite history'})).statusCode,409);
+      assert.equal((await adminCall('DELETE',
+        `/stations/${stationId}/closures/${historicalClosure}`,tokens.admin)).statusCode,409);
+      const charger=await adminCall('POST','/chargers',tokens.admin,{
+        stationId,identity:`manage-${tag}`,protocolVersion:'1.6J'});
+      assert.equal(charger.statusCode,201,charger.body);
+      const chargerId=charger.json().data.id as string;
+      assert.equal((await adminCall('PATCH',`/chargers/${chargerId}`,tokens.manager,
+        {model:'Denied'})).statusCode,403);
+      assert.equal((await adminCall('PATCH',`/chargers/${chargerId}`,tokens.admin,
+        {protocolVersion:'2.0.1'})).statusCode,400);
+      const metadata=await adminCall('PATCH',`/chargers/${chargerId}`,tokens.admin,
+        {manufacturer:'ABB',model:'Terra 54'});
+      assert.equal(metadata.statusCode,200,metadata.body);
+      assert.equal(metadata.json().data.model,'Terra 54');
+      const capability=await adminCall('POST',`/chargers/${chargerId}/capabilities`,
+        tokens.admin,{capabilityKey:'remoteStart',isSupported:false});
+      assert.equal(capability.statusCode,201,capability.body);
+      const capabilities=await adminCall('GET',`/chargers/${chargerId}/capabilities`,
+        tokens.admin);
+      assert.equal(capabilities.statusCode,200,capabilities.body);
+      assert.equal((await adminCall('GET',`/chargers/${id()}/capabilities`,
+        tokens.admin)).statusCode,404);
+      assert.deepEqual(capabilities.json().data.capabilities.map((c:{isSupported:boolean})=>
+        c.isSupported),[false]);
+      await owner.query(`INSERT INTO charger_capabilities(id,charging_device_id,
+        capability_key,is_supported) VALUES($1,$2,'reserveNow',false)`,
+      [id(),chargerId]);
+      const capabilityRows=(await adminCall('GET',
+        `/chargers/${chargerId}/capabilities`,tokens.admin)).json().data.capabilities as
+        Array<{capabilityKey:string;verifiedAt:string|null}>;
+      assert.equal(capabilityRows.find(c=>c.capabilityKey==='reserveNow')?.verifiedAt,null);
+      assert.equal(capabilityRows.some(c=>c.capabilityKey==='remoteStop'),false);
+      const evse=await adminCall('POST',`/chargers/${chargerId}/evses`,tokens.admin,
+        {evseUid:`evse-${tag}`,numericId:1});
+      assert.equal(evse.statusCode,201,evse.body);
+      const evseId=evse.json().data.id as string;
+      const connector=await adminCall('POST',`/chargers/${chargerId}/connectors`,
+        tokens.admin,{evseId,connectorNumber:1,standard:'CCS2',powerType:'DC',
+          maxPowerKw:120});
+      assert.equal(connector.statusCode,201,connector.body);
+      const connectorId=connector.json().data.id as string;
+      assert.equal(connector.json().data.maxPowerKw,'120.0000');
+      const changed=await adminCall('PATCH',
+        `/chargers/${chargerId}/connectors/${connectorId}`,tokens.admin,
+        {maxPowerKw:'125.5000'});
+      assert.equal(changed.statusCode,200,changed.body);
+      assert.equal(changed.json().data.maxPowerKw,'125.5000');
+      const pendingCommand=id();
+      await owner.query(`INSERT INTO charger_commands(id,organization_id,
+        charging_device_id,command_type,protocol_version,command_payload,
+        status,idempotency_key,requested_at)
+        VALUES($1,$2,$3,'RemoteStartTransaction','1.6J','{}','PENDING',
+          $4,now())`,[pendingCommand,org,chargerId,`manage-${tag}`]);
+      const blockedSpec=await adminCall('PATCH',
+        `/chargers/${chargerId}/connectors/${connectorId}`,tokens.admin,
+        {maxPowerKw:'130'});
+      assert.equal(blockedSpec.statusCode,409,blockedSpec.body);
+      assert.equal((await owner.query('SELECT max_power_kw FROM connectors WHERE id=$1',
+        [connectorId])).rows[0].max_power_kw,'125.5000');
+      await owner.query('DELETE FROM charger_commands WHERE id=$1',[pendingCommand]);
+      const activeSession=id();
+      await owner.query(`INSERT INTO charging_sessions(id,organization_id,user_id,
+        station_id,charging_device_id,evse_id,connector_id,status,start_source)
+        VALUES($1,$2,$3,$4,$5,$6,$7,'PENDING','APP')`,
+      [activeSession,org,customer,stationId,chargerId,evseId,connectorId]);
+      assert.equal((await adminCall('PATCH',
+        `/chargers/${chargerId}/connectors/${connectorId}`,tokens.admin,
+        {maxPowerKw:'130'})).statusCode,409);
+      await owner.query('DELETE FROM charging_sessions WHERE id=$1',[activeSession]);
+      const activeReservation=id();
+      await owner.query(`INSERT INTO reservations(id,organization_id,user_id,
+        station_id,charging_device_id,evse_id,connector_id,reservation_code,
+        status,starts_at,ends_at,policy_snapshot,currency)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8,'PENDING',
+          now()+interval '7 days',now()+interval '7 days 1 hour','{}','PKR')`,
+      [activeReservation,org,customer,stationId,chargerId,evseId,connectorId,
+        `MANAGE-${tag}`]);
+      assert.equal((await adminCall('PATCH',
+        `/chargers/${chargerId}/connectors/${connectorId}`,tokens.admin,
+        {maxPowerKw:'130'})).statusCode,409);
+      await owner.query('DELETE FROM reservations WHERE id=$1',[activeReservation]);
+      assert.equal((await adminCall('PATCH',
+        `/chargers/${chargerId}/connectors/${connectorId}`,tokens.admin,
+        {connectorNumber:2})).statusCode,400);
+      assert.equal((await adminCall('PATCH',
+        `/chargers/${chargerId}/connectors/${connectorId}`,tokens.admin,
+        {maxPowerKw:'0'})).statusCode,400);
+      assert.equal((await adminCall('PATCH',
+        `/chargers/${id()}/connectors/${connectorId}`,tokens.admin,
+        {maxPowerKw:'130'})).statusCode,404);
+      const qr=await adminCall('POST','/qr',tokens.admin,{stationId,evseId,connectorId});
+      assert.equal(qr.statusCode,201,qr.body);
+      const qrId=qr.json().data.id as string;
+      const qrList=await adminCall('GET',`/qr?stationId=${stationId}`,tokens.admin);
+      assert.equal(qrList.statusCode,200,qrList.body);
+      assert.equal(qrList.json().data[0].id,qrId);
+      assert.equal((await adminCall('GET',`/qr?connectorId=${connectorId}&status=ACTIVE`,
+        tokens.admin)).json().meta.total,1);
+      assert.equal((await adminCall('GET','/qr?status=INVALID',tokens.admin)).statusCode,
+        400);
+      const qrDetail=await adminCall('GET',`/qr/${qrId}`,tokens.admin);
+      assert.equal(qrDetail.statusCode,200,qrDetail.body);
+      assert.equal((await adminCall('GET','/qr/not-a-uuid',tokens.admin)).statusCode,400);
+      assert.equal((await adminCall('GET',`/qr/${id()}`,tokens.admin)).statusCode,404);
+      assert.ok(!qrDetail.body.includes(qr.json().data.code));
+      assert.ok(!qrDetail.body.includes('public_code_hash'));
+      assert.equal((await adminCall('GET','/qr',tokens.manager)).statusCode,403);
+      for(const path of [`/qr/${qrId}`,`/chargers/${chargerId}/capabilities`,
+        `/stations/${stationId}/closures`])
+        assert.equal((await adminCall('GET',path,tokens.manager)).statusCode,403,path);
+      assert.equal((await adminCall('PATCH',
+        `/chargers/${chargerId}/connectors/${connectorId}`,tokens.manager,
+        {maxPowerKw:'130'})).statusCode,403);
+      assert.equal((await adminCall('PATCH',
+        `/stations/${stationId}/closures/${closureId}`,tokens.manager,
+        {reason:'Denied'})).statusCode,403);
+      assert.equal((await adminCall('DELETE',
+        `/stations/${stationId}/closures/${closureId}`,tokens.manager)).statusCode,403);
+      const rotated=await adminCall('POST',`/qr/${qrId}/rotate`,tokens.admin);
+      assert.equal(rotated.statusCode,201,rotated.body);
+      assert.notEqual(rotated.json().data.code,qr.json().data.code);
+      assert.equal((await adminCall('GET',`/qr/${qrId}`,tokens.admin)).json().data.status,
+        'REVOKED');
+      const revoked=await adminCall('POST',
+        `/qr/${rotated.json().data.id}/revoke`,tokens.admin);
+      assert.equal(revoked.statusCode,201,revoked.body);
+      assert.equal((await adminCall('GET',`/qr/${rotated.json().data.id}`,
+        tokens.admin)).json().data.status,'REVOKED');
+      assert.equal((await adminCall('GET',`/stations/${stationId}`,tokens.admin))
+        .json().data.chargers[0].evses[0].connectors[0].maxPowerKw,'125.5000');
+      assert.equal((await adminCall('PATCH',`/organizations/${org}/settings`,
+        tokens.admin,{publicStationListing:true,reservationEnabled:true,
+          walletEnabled:false})).statusCode,200);
+      assert.equal((await adminCall('PATCH',`/stations/${stationId}/status`,
+        tokens.admin,{status:'ACTIVE'})).statusCode,200);
+      const search=async (power:number)=>app.inject({method:'GET',
+        url:`/api/v1/stations?minPowerKw=${power}`});
+      const matching=await search(120);
+      assert.equal(matching.statusCode,200,matching.body);
+      assert.ok(matching.json().data.some((s:{id:string})=>s.id===stationId));
+      const tooHigh=await search(126);
+      assert.equal(tooHigh.statusCode,200,tooHigh.body);
+      assert.ok(!tooHigh.json().data.some((s:{id:string})=>s.id===stationId));
+      const auditActions=(await owner.query(`SELECT DISTINCT action FROM audit_logs
+        WHERE resource_id IN ($1,$2,$3,$4)`,
+      [chargerId,connectorId,closureId,adminClosureId])).rows.map(
+        (r:{action:string})=>r.action);
+      for(const action of ['ADMIN_CHARGER_METADATA_UPDATED',
+        'ADMIN_CONNECTOR_SPEC_UPDATED','ORG_STATION_CLOSURE_UPDATED',
+        'ADMIN_STATION_CLOSURE_UPDATED','ADMIN_STATION_CLOSURE_DELETED'])
+        assert.ok(auditActions.includes(action),action);
       assert.equal((await call('PATCH','/billing-settings',tokens.manager,
         {chargingRatePerKwh:'20'})).statusCode,403);
       const billingBefore=await prisma.withRlsContext({userId:ownerId,organizationId:org},

@@ -1,4 +1,5 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import { Transform } from 'class-transformer';
 import { IsBoolean, IsIn, IsInt, IsNumber, IsISO8601, ValidateIf,
   IsString, IsUUID, Length, Matches, Max, Min } from 'class-validator';
 
@@ -52,9 +53,19 @@ export class AdminStationHourDto {
   @ApiProperty() @IsBoolean() isClosed!:boolean;
 }
 export class AdminStationClosureDto {
-  @ApiProperty() @IsString() startsAt!:string;
-  @ApiProperty() @IsString() endsAt!:string;
+  @ApiProperty({format:'date-time'}) @IsISO8601({strict:true})
+  @Matches(/T.+(?:Z|[+-]\d{2}:\d{2})$/) startsAt!:string;
+  @ApiProperty({format:'date-time'}) @IsISO8601({strict:true})
+  @Matches(/T.+(?:Z|[+-]\d{2}:\d{2})$/) endsAt!:string;
   @ApiPropertyOptional() @ValidateIf((_, value) => value !== undefined) @IsString() @Length(1,255) reason?:string;
+}
+export class AdminStationClosureUpdateDto {
+  @ApiPropertyOptional({format:'date-time'}) @ValidateIf((_, value) => value !== undefined)
+  @IsISO8601({strict:true}) @Matches(/T.+(?:Z|[+-]\d{2}:\d{2})$/) startsAt?:string;
+  @ApiPropertyOptional({format:'date-time'}) @ValidateIf((_, value) => value !== undefined)
+  @IsISO8601({strict:true}) @Matches(/T.+(?:Z|[+-]\d{2}:\d{2})$/) endsAt?:string;
+  @ApiPropertyOptional() @ValidateIf((_, value) => value !== undefined)
+  @IsString() @Length(1,255) reason?:string;
 }
 export class AdminChargerCreateDto {
   @ApiProperty() @IsUUID() stationId!:string;
@@ -64,6 +75,12 @@ export class AdminChargerCreateDto {
   @ValidateIf((_, value) => value !== undefined) @Matches(/^[\x21-\x7e]{16,128}$/) password?:string;
   @ApiPropertyOptional() @ValidateIf((_, value) => value !== undefined) @IsString() @Length(1,120) manufacturer?:string;
   @ApiPropertyOptional() @ValidateIf((_, value) => value !== undefined) @IsString() @Length(1,120) model?:string;
+}
+export class AdminChargerMetadataDto {
+  @ApiPropertyOptional() @ValidateIf((_, value) => value !== undefined)
+  @IsString() @Length(1,120) manufacturer?:string;
+  @ApiPropertyOptional() @ValidateIf((_, value) => value !== undefined)
+  @IsString() @Length(1,120) model?:string;
 }
 export class AdminChargerCredentialDto {
   @ApiPropertyOptional({writeOnly:true,description:'Optional device password; generated when omitted'})
@@ -84,6 +101,22 @@ export class AdminConnectorCreateDto {
   @ApiProperty() @IsInt() @Min(1) @Max(100) connectorNumber!:number;
   @ApiProperty() @IsString() @Length(3,40) standard!:string;
   @ApiProperty() @IsIn(['AC_1_PHASE','AC_3_PHASE','DC']) powerType!:string;
+  @ApiPropertyOptional({description:'Positive kW, up to four decimal places; decimal(12,4)'})
+  @Transform(({value}) => typeof value === 'number' ? String(value) : value)
+  @ValidateIf((_, value) => value !== undefined)
+  @Matches(/^(?:0\.(?=\d*[1-9])\d{1,4}|[1-9]\d{0,7}(?:\.\d{1,4})?)$/)
+  maxPowerKw?:string;
+}
+export class AdminConnectorUpdateDto {
+  @ApiPropertyOptional() @ValidateIf((_, value) => value !== undefined)
+  @IsString() @Length(3,40) standard?:string;
+  @ApiPropertyOptional() @ValidateIf((_, value) => value !== undefined)
+  @IsIn(['AC_1_PHASE','AC_3_PHASE','DC']) powerType?:string;
+  @ApiPropertyOptional({description:'Positive kW, up to four decimal places; decimal(12,4)'})
+  @Transform(({value}) => typeof value === 'number' ? String(value) : value)
+  @ValidateIf((_, value) => value !== undefined)
+  @Matches(/^(?:0\.(?=\d*[1-9])\d{1,4}|[1-9]\d{0,7}(?:\.\d{1,4})?)$/)
+  maxPowerKw?:string;
 }
 export class AdminQrIssueDto {
   @ApiProperty() @IsUUID() stationId!:string;

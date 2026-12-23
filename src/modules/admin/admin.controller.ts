@@ -1,8 +1,13 @@
 import { Body, Controller, Delete, Get, Header, Param, ParseUUIDPipe, Patch, Post, Query, Req, UseGuards } from '@nestjs/common';
-import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
-import { ApiStandardResponse, ResponseMessage } from '../../common/api-response.js';
+import { ApiBearerAuth, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
+import { ApiDataResponse, ApiErrorResponseDto, ApiStandardResponse, ResponseMessage } from '../../common/api-response.js';
 import type { AuthenticatedRequest } from '../auth/access.guard.js';
-import { AdminListQueryDto, AdminOrganizationStatusDto, AdminReviewStatusDto,
+import { AdminListQueryDto, AdminQrListQueryDto, AdminConnectorSpecResponseDto,
+  AdminConnectorCreateResponseDto,ManagementStationDetailResponseDto,
+  AdminChargerMetadataResponseDto,AdminCapabilitiesResponseDto,AdminQrMetadataResponseDto,
+  AdminClosureResponseDto,AdminClosureDeleteResponseDto,
+  AdminPaymentDetailResponseDto,AdminInvoiceDetailResponseDto,
+  AdminOrganizationStatusDto, AdminReviewStatusDto,
   AdminStationStatusDto, AdminReservationPolicyDto, AdminSupportMessageDto, AdminTicketStatusDto,
   AdminUserStatusDto } from './admin.dto.js';
 import { AdminPendingStartResolutionDto } from './admin.dto.js';
@@ -14,8 +19,9 @@ import { AdminConfigurationService } from './admin-configuration.service.js';
 import { AdminOrganizationCreateDto, AdminFirstOrganizationOwnerDto, AdminOrganizationSettingsDto,
   AdminOrganizationVerificationDto,
   AdminStationCreateDto, AdminStationUpdateDto, AdminStationHourDto,
-  AdminStationClosureDto, AdminChargerCreateDto, AdminChargerCredentialDto, AdminHardwareCapabilityDto,
-  AdminEvseCreateDto, AdminConnectorCreateDto, AdminQrIssueDto,
+  AdminStationClosureDto, AdminStationClosureUpdateDto, AdminChargerCreateDto, AdminChargerMetadataDto,
+  AdminChargerCredentialDto, AdminHardwareCapabilityDto,
+  AdminEvseCreateDto, AdminConnectorCreateDto, AdminConnectorUpdateDto, AdminQrIssueDto,
   AdminTariffCreateDto, AdminTariffAssignmentDto, AdminTariffUpdateDto,
   AdminTariffStatusDto, AdminTariffAssignmentUpdateDto, AdminBillingSettingsDto,
   AdminPlatformSettingsCreateDto, AdminPlatformSettingsDto } from './admin-config.dto.js';
@@ -23,6 +29,9 @@ import { AdminOrganizationCreateDto, AdminFirstOrganizationOwnerDto, AdminOrgani
 @ApiTags('platform-admin')
 @ApiBearerAuth()
 @ApiStandardResponse()
+@ApiResponse({status:403,description:'Super Admin access required',type:ApiErrorResponseDto})
+@ApiResponse({status:404,description:'Resource not found',type:ApiErrorResponseDto})
+@ApiResponse({status:409,description:'Resource or state conflict',type:ApiErrorResponseDto})
 @UseGuards(AdminAccessGuard)
 @Controller({ path: 'admin', version: '1' })
 export class AdminController {
@@ -95,11 +104,40 @@ export class AdminController {
     @Body() b:AdminStationClosureDto){
     return this.configuration.addClosure(this.actor(r),id,b);
   }
+  @Get('stations/:id/closures')
+  @ApiOperation({summary:'List persisted station closures'})
+  @ApiDataResponse(AdminClosureResponseDto,{array:true})
+  stationClosures(@Req() r:AuthenticatedRequest,
+    @Param('id',ParseUUIDPipe) id:string){
+    return this.configuration.closures(this.actor(r),id);
+  }
+  @Patch('stations/:id/closures/:closureId')
+  @ApiOperation({summary:'Edit a future station closure after reservation conflict check'})
+  @ApiDataResponse(AdminClosureResponseDto)
+  updateClosure(@Req() r:AuthenticatedRequest,@Param('id',ParseUUIDPipe) id:string,
+    @Param('closureId',ParseUUIDPipe) closureId:string,
+    @Body() b:AdminStationClosureUpdateDto){
+    return this.configuration.updateClosure(this.actor(r),id,closureId,b);
+  }
+  @Delete('stations/:id/closures/:closureId')
+  @ApiOperation({summary:'Delete a future station closure'})
+  @ApiDataResponse(AdminClosureDeleteResponseDto)
+  deleteClosure(@Req() r:AuthenticatedRequest,@Param('id',ParseUUIDPipe) id:string,
+    @Param('closureId',ParseUUIDPipe) closureId:string){
+    return this.configuration.deleteClosure(this.actor(r),id,closureId);
+  }
   @Post('chargers')
   @Header('Cache-Control','no-store')
   provisionCharger(@Req() r:AuthenticatedRequest,
     @Body() b:AdminChargerCreateDto){
     return this.configuration.provisionCharger(this.actor(r),b);
+  }
+  @Patch('chargers/:id')
+  @ApiOperation({summary:'Update safe charger manufacturer and model metadata'})
+  @ApiDataResponse(AdminChargerMetadataResponseDto)
+  updateChargerMetadata(@Req() r:AuthenticatedRequest,
+    @Param('id',ParseUUIDPipe) id:string,@Body() b:AdminChargerMetadataDto){
+    return this.configuration.updateChargerMetadata(this.actor(r),id,b);
   }
   @Post('chargers/:id/credentials')
   @Header('Cache-Control','no-store')
@@ -139,6 +177,12 @@ export class AdminController {
     @Body() b:AdminHardwareCapabilityDto){
     return this.configuration.capability(this.actor(r),id,b);
   }
+  @Get('chargers/:id/capabilities')
+  @ApiOperation({summary:'Read persisted verified and unverified charger capabilities'})
+  @ApiDataResponse(AdminCapabilitiesResponseDto)
+  chargerCapabilities(@Req() r:AuthenticatedRequest,@Param('id',ParseUUIDPipe) id:string){
+    return this.reads.chargerCapabilities(this.actor(r),id);
+  }
   @Post('chargers/:id/evses')
   provisionEvse(@Req() r:AuthenticatedRequest,
     @Param('id',ParseUUIDPipe) id:string,
@@ -146,10 +190,33 @@ export class AdminController {
     return this.configuration.addEvse(this.actor(r),id,b);
   }
   @Post('chargers/:id/connectors')
+  @ApiOperation({summary:'Provision physical connector with optional saved power rating'})
+  @ApiDataResponse(AdminConnectorCreateResponseDto,{status:201})
   provisionConnector(@Req() r:AuthenticatedRequest,
     @Param('id',ParseUUIDPipe) id:string,
     @Body() b:AdminConnectorCreateDto){
     return this.configuration.addConnector(this.actor(r),id,b);
+  }
+  @Patch('chargers/:id/connectors/:connectorId')
+  @ApiOperation({summary:'Edit connector specification when no physical work is active'})
+  @ApiDataResponse(AdminConnectorSpecResponseDto)
+  updateConnector(@Req() r:AuthenticatedRequest,
+    @Param('id',ParseUUIDPipe) id:string,
+    @Param('connectorId',ParseUUIDPipe) connectorId:string,
+    @Body() b:AdminConnectorUpdateDto){
+    return this.configuration.updateConnector(this.actor(r),id,connectorId,b);
+  }
+  @Get('qr')
+  @ApiOperation({summary:'List QR metadata without stored hashes or one-time tokens'})
+  @ApiDataResponse(AdminQrMetadataResponseDto,{array:true,paginated:true})
+  qrCodes(@Req() r:AuthenticatedRequest,@Query() q:AdminQrListQueryDto){
+    return this.reads.qrCodes(this.actor(r),q);
+  }
+  @Get('qr/:id')
+  @ApiOperation({summary:'Read QR metadata without stored hashes or one-time tokens'})
+  @ApiDataResponse(AdminQrMetadataResponseDto)
+  qrCode(@Req() r:AuthenticatedRequest,@Param('id',ParseUUIDPipe) id:string){
+    return this.reads.qrCode(this.actor(r),id);
   }
   @Post('qr')
   issueQr(@Req() r:AuthenticatedRequest,@Body() b:AdminQrIssueDto){
@@ -231,7 +298,8 @@ export class AdminController {
 
   @Get('stations') @ResponseMessage('Records fetched successfully')
   stations(@Req() r: AuthenticatedRequest, @Query() q: AdminListQueryDto) { return this.reads.stations(this.actor(r), q); }
-  @Get('stations/:id') station(@Req() r: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) { return this.reads.station(this.actor(r), id); }
+  @Get('stations/:id') @ApiDataResponse(ManagementStationDetailResponseDto)
+  station(@Req() r: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) { return this.reads.station(this.actor(r), id); }
   @Patch('stations/:id/status') stationStatus(@Req() r: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string,
     @Body() body: AdminStationStatusDto) { return this.actions.stationStatus(this.actor(r), id, body.status); }
   @Get('stations/:id/reservation-policy')
@@ -278,10 +346,22 @@ export class AdminController {
 
   @Get('payments') @ResponseMessage('Records fetched successfully')
   payments(@Req() r: AuthenticatedRequest, @Query() q: AdminListQueryDto) { return this.reads.payments(this.actor(r), q); }
+  @Get('payments/:id')
+  @ApiOperation({summary:'Read payment and refund metadata without provider secrets'})
+  @ApiDataResponse(AdminPaymentDetailResponseDto)
+  payment(@Req() r:AuthenticatedRequest,@Param('id',ParseUUIDPipe) id:string){
+    return this.reads.payment(this.actor(r),id);
+  }
   @Get('wallet/transactions') @ResponseMessage('Records fetched successfully')
   walletTransactions(@Req() r: AuthenticatedRequest, @Query() q: AdminListQueryDto) { return this.reads.walletTransactions(this.actor(r), q); }
   @Get('invoices') @ResponseMessage('Records fetched successfully')
   invoices(@Req() r: AuthenticatedRequest, @Query() q: AdminListQueryDto) { return this.reads.invoices(this.actor(r), q); }
+  @Get('invoices/:id')
+  @ApiOperation({summary:'Read invoice items, settlements, credits and outstanding amount'})
+  @ApiDataResponse(AdminInvoiceDetailResponseDto)
+  invoice(@Req() r:AuthenticatedRequest,@Param('id',ParseUUIDPipe) id:string){
+    return this.reads.invoice(this.actor(r),id);
+  }
 
   @Get('reviews') @ResponseMessage('Records fetched successfully')
   reviews(@Req() r: AuthenticatedRequest, @Query() q: AdminListQueryDto) { return this.reads.reviews(this.actor(r), q); }

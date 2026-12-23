@@ -301,7 +301,17 @@ try{
       [recoverySession]);
     await prisma.withPlatformTransaction(tx=>admission.assertActiveForNewWork(tx,devices[0]!));
     await prisma.withPlatformTransaction(tx=>admission.assertActiveForNewWork(tx,devices[1]!));
-    const free=await create(0,user,'free-booking-fixture-123');
+    await owner.query('BEGIN');
+    await owner.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))',
+      [`station-closure:${stations[0]}`]);
+    let bookingFinished=false;
+    const freePending=create(0,user,'free-booking-fixture-123')
+      .then(value=>{bookingFinished=true;return value;});
+    await new Promise(resolve=>setTimeout(resolve,100));
+    assert.equal(bookingFinished,false,
+      'Reservation creation must wait for a concurrent closure transaction');
+    await owner.query('COMMIT');
+    const free=await freePending;
     const paid=await create(1,user,'paid-booking-fixture-123');
     assert.equal(free.status,'PENDING');
     assert.equal(paid.status,'PENDING');

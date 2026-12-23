@@ -77,7 +77,10 @@ OPERATOR retains assigned-station reads only. Invoices and finance remain OWNER-
 | `POST /stations` | Admin station-create fields except organization and country | Own-organization DRAFT station |
 | `PATCH /stations/:stationId` | Admin station-update fields | Updated own station |
 | `POST /stations/:stationId/hours` | `dayOfWeek`, `opensAt`, `closesAt`, `isClosed` | Weekly hours row |
-| `POST /stations/:stationId/closures` | `startsAt`, `endsAt`, optional `reason` | Closure row; confirmed booking overlap is rejected |
+| `POST /stations/:stationId/closures` | `startsAt`, `endsAt`, optional `reason` | Future closure row; PENDING, CONFIRMED or ACTIVE booking overlap is rejected |
+| `GET /stations/:stationId/closures` | None | Closure metadata with IDs and timestamps |
+| `PATCH /stations/:stationId/closures/:closureId` | Optional `startsAt`, `endsAt`, `reason`; at least one required | Updated future closure |
+| `DELETE /stations/:stationId/closures/:closureId` | None | `{id,stationId,deleted:true}` |
 | `POST /tariffs` | `name`, `pricePerKwh` | ENERGY tariff in organization currency |
 | `PATCH /tariffs/:tariffId` | Optional `name`, `pricePerKwh` | New successor tariff for rate changes; old tariff remains historical |
 | `PATCH /tariffs/:tariffId/status` | `status`: ACTIVE or INACTIVE | Tariff status |
@@ -165,3 +168,7 @@ charger provisioning and credentials, commissioning, capabilities, QR credential
 operations and platform settings remain Super Admin-only. The CPO station-create
 route creates DRAFT stations; Super Admin activation remains required. Customer
 charging, reservation execution and invoice generation contracts are unchanged.
+
+## Station management detail
+
+`GET /api/v1/organizations/:organizationId/stations/:stationId` retains its existing fields and adds `organizationId`, `latitude`, `longitude`, IDs for operating hours, closure timestamps, and nested charger/EVSE/connector summaries. Charger and connector availability is adjusted for stale heartbeat/status evidence. The closure list and mutation routes above require `org.stations.manage` (OWNER or MANAGER, own organization). OPERATOR remains read-only and cannot use these routes. Foreign station and closure IDs return 404; invalid UUID/ISO timestamps or empty PATCH bodies return 400. Closure conflicts or attempts to alter/delete a historical closure return 409. New and updated closure intervals must begin in the future and must not overlap PENDING, CONFIRMED or ACTIVE reservations. Closure writes and booking creation serialize on a station transaction lock; no reservation is cancelled automatically. List and detail responses never expose QR secrets.

@@ -66,6 +66,28 @@ test('Swagger serves executable numeric query parameters across the API', async 
     }
     assert.ok(operationCount >= 120, 'Expected all implemented API operations');
     assert.ok(numericParameters >= 40, 'Expected pagination and radius parameters');
+    for(const [method,path] of [
+      ['patch','/api/v1/admin/chargers/{id}'],
+      ['patch','/api/v1/admin/chargers/{id}/connectors/{connectorId}'],
+      ['get','/api/v1/admin/chargers/{id}/capabilities'],
+      ['get','/api/v1/admin/qr'],['get','/api/v1/admin/qr/{id}'],
+      ['get','/api/v1/admin/stations/{id}/closures'],
+      ['patch','/api/v1/admin/stations/{id}/closures/{closureId}'],
+      ['delete','/api/v1/admin/stations/{id}/closures/{closureId}'],
+      ['get','/api/v1/admin/invoices/{id}'],['get','/api/v1/admin/payments/{id}'],
+      ['get','/api/v1/organizations/{organizationId}/stations/{stationId}/closures'],
+      ['patch','/api/v1/organizations/{organizationId}/stations/{stationId}/closures/{closureId}'],
+      ['delete','/api/v1/organizations/{organizationId}/stations/{stationId}/closures/{closureId}'],
+    ]){
+      const operation=served.paths[path]?.[method];
+      assert.ok(operation,`${method.toUpperCase()} ${path} missing from Swagger`);
+      assert.ok(operation.responses['200']?.content?.['application/json']?.schema,
+        `${method.toUpperCase()} ${path} missing success response schema`);
+      assert.ok(operation.responses['403'] && operation.responses['404'] &&
+        operation.responses['409'],`${method.toUpperCase()} ${path} missing error statuses`);
+    }
+    assert.equal(served.paths['/api/v1/admin/qr'].get.parameters.find(
+      p=>p.name==='connectorId').schema.format,'uuid');
     const nearby = served.paths['/api/v1/stations/nearby'].get.parameters;
     assert.equal(nearby.find((p) => p.name === 'latitude').schema.type, 'number');
     assert.equal(nearby.find((p) => p.name === 'longitude').schema.type, 'number');

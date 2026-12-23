@@ -120,6 +120,9 @@ test('organization roles, RLS, station scope, finance and concurrent revocation'
       invoice_number,currency,subtotal,tax_total,grand_total,status,issued_at,billing_snapshot)
       VALUES($1,$2,$3,$4,'ORG-PHASE1-INV','PKR',100,15,115,'ISSUED',now(),'{}')`,
     [invoiceA,orgA,customer,sessionA]);
+    await owner.query(`INSERT INTO invoice_items(id,invoice_id,description,item_type,
+      quantity,unit_price,tax_rate,tax_amount,line_total)
+      VALUES($1,$2,'Energy','ENERGY',1,100,0.1500,15,115)`,[id(),invoiceA]);
     const intent = id(), payment = id();
     await owner.query(`INSERT INTO payment_intents(id,user_id,organization_id,purpose,
       charging_session_id,amount,currency,status,idempotency_key)
@@ -277,6 +280,52 @@ test('organization roles, RLS, station scope, finance and concurrent revocation'
           `Cross-organization ${route}`);
       }
       const adminToken = (await sessions.issue(admin)).accessToken;
+      const reservationWindow=(await owner.query(`SELECT starts_at,ends_at
+        FROM reservations WHERE id=$1`,[reservationA])).rows[0] as
+        {starts_at:Date;ends_at:Date};
+      for(const status of ['PENDING','CONFIRMED','ACTIVE']){
+        await owner.query('UPDATE reservations SET status=$2 WHERE id=$1',
+          [reservationA,status]);
+        const conflict=await app.inject({method:'POST',
+          url:`/api/v1/organizations/${orgA}/stations/${stationA}/closures`,
+          headers:{authorization:`Bearer ${ownerToken}`},payload:{
+            startsAt:reservationWindow.starts_at.toISOString(),
+            endsAt:reservationWindow.ends_at.toISOString()}});
+        assert.equal(conflict.statusCode,409,`${status}: ${conflict.body}`);
+      }
+      await owner.query('UPDATE reservations SET status=$2 WHERE id=$1',
+        [reservationA,'CONFIRMED']);
+      const financeBefore=(await owner.query(`SELECT
+        (SELECT count(*)::int FROM invoice_settlements WHERE invoice_id=$1) AS settlements,
+        (SELECT count(*)::int FROM wallet_transactions WHERE user_id=$2) AS wallet_tx,
+        (SELECT count(*)::int FROM refunds WHERE payment_id=$3) AS refunds`,
+      [invoiceA,customer,payment])).rows[0];
+      const adminGet=(path:string,token:string)=>app.inject({method:'GET',
+        url:`/api/v1/admin${path}`,headers:{authorization:`Bearer ${token}`}});
+      const invoiceDetail=await adminGet(`/invoices/${invoiceA}`,adminToken);
+      assert.equal(invoiceDetail.statusCode,200,invoiceDetail.body);
+      assert.equal(invoiceDetail.json().data.organizationId,orgA);
+      assert.equal(invoiceDetail.json().data.subtotal,'100');
+      assert.equal(invoiceDetail.json().data.taxTotal,'15');
+      assert.equal(invoiceDetail.json().data.outstandingAmount,'85');
+      assert.equal(invoiceDetail.json().data.items.length,1);
+      assert.equal(invoiceDetail.json().data.settlements[0].paymentId,payment);
+      assert.equal(invoiceDetail.json().data.creditNotes.length,1);
+      const paymentDetail=await adminGet(`/payments/${payment}`,adminToken);
+      assert.equal(paymentDetail.statusCode,200,paymentDetail.body);
+      assert.equal(paymentDetail.json().data.paymentIntentId,intent);
+      assert.equal(paymentDetail.json().data.amountCaptured,'20.000000');
+      assert.deepEqual(paymentDetail.json().data.invoiceIds,[invoiceA]);
+      assert.ok(!paymentDetail.body.includes('signature'));
+      assert.equal((await adminGet(`/invoices/${invoiceA}`,managerToken)).statusCode,403);
+      assert.equal((await adminGet(`/payments/${payment}`,operatorToken)).statusCode,403);
+      assert.equal((await adminGet(`/invoices/${id()}`,adminToken)).statusCode,404);
+      const financeAfter=(await owner.query(`SELECT
+        (SELECT count(*)::int FROM invoice_settlements WHERE invoice_id=$1) AS settlements,
+        (SELECT count(*)::int FROM wallet_transactions WHERE user_id=$2) AS wallet_tx,
+        (SELECT count(*)::int FROM refunds WHERE payment_id=$3) AS refunds`,
+      [invoiceA,customer,payment])).rows[0];
+      assert.deepEqual(financeAfter,financeBefore);
       const firstOwner = await app.inject({ method: 'POST',
         url: `/api/v1/admin/organizations/${orgC}/owner`,
         headers: { authorization: `Bearer ${adminToken}` },

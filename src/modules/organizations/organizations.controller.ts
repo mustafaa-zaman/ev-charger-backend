@@ -1,17 +1,19 @@
 import { Body, Controller, Delete, Get, Inject, Param, ParseUUIDPipe, Patch,
   Post, Put, Query, Req } from '@nestjs/common';
-import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
-import { ApiStandardResponse } from '../../common/api-response.js';
+import { ApiBearerAuth, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
+import { ApiDataResponse, ApiErrorResponseDto, ApiStandardResponse } from '../../common/api-response.js';
 import type { AuthenticatedRequest } from '../auth/access.guard.js';
 import { OrganizationsReadService } from './organizations-read.service.js';
 import { OrganizationsManageService } from './organizations-manage.service.js';
 import { AdminConfigurationService } from '../admin/admin-configuration.service.js';
 import { AdminActionsService } from '../admin/admin-actions.service.js';
-import { AdminStationClosureDto, AdminStationHourDto,
+import { AdminStationClosureDto, AdminStationClosureUpdateDto, AdminStationHourDto,
   AdminStationUpdateDto, AdminTariffAssignmentDto, AdminTariffAssignmentUpdateDto,
   AdminTariffStatusDto, AdminTariffUpdateDto } from '../admin/admin-config.dto.js';
 import { AdminReservationPolicyDto, AdminSupportMessageDto,
   AdminTicketStatusDto } from '../admin/admin.dto.js';
+import { AdminClosureResponseDto, AdminClosureDeleteResponseDto,
+  ManagementStationDetailResponseDto } from '../admin/admin.dto.js';
 import { OrganizationBillingSettingsDto, OrganizationMemberCreateDto,
   OrganizationMemberUpdateDto, OrganizationProfileUpdateDto,
   OrganizationStationAssignmentsDto, OrganizationStationCreateDto,
@@ -21,6 +23,9 @@ import { OrganizationListQueryDto, OrganizationReportQueryDto } from './organiza
 @ApiTags('organizations')
 @ApiBearerAuth()
 @ApiStandardResponse()
+@ApiResponse({status:403,description:'Organization permission required',type:ApiErrorResponseDto})
+@ApiResponse({status:404,description:'Organization resource not found',type:ApiErrorResponseDto})
+@ApiResponse({status:409,description:'Resource or state conflict',type:ApiErrorResponseDto})
 @Controller({ path: 'organizations/:organizationId', version: '1' })
 export class OrganizationsController {
   constructor(@Inject(OrganizationsReadService) private readonly reads: OrganizationsReadService,
@@ -80,7 +85,8 @@ export class OrganizationsController {
     return this.config.createStation(actor,{...body,organizationId:org,
       countryCode:profile.countryCode},org);
   }
-  @Get('stations/:stationId') station(@Req() r: AuthenticatedRequest,
+  @Get('stations/:stationId') @ApiDataResponse(ManagementStationDetailResponseDto)
+  station(@Req() r: AuthenticatedRequest,
     @Param('organizationId', ParseUUIDPipe) org: string,
     @Param('stationId', ParseUUIDPipe) id: string) {
     return this.reads.station(this.actor(r), org, id);
@@ -99,6 +105,30 @@ export class OrganizationsController {
     @Param('organizationId',ParseUUIDPipe) org:string,
     @Param('stationId',ParseUUIDPipe) id:string,@Body() body:AdminStationClosureDto){
     return this.config.addClosure(this.actor(r),id,body,org);
+  }
+  @ApiDataResponse(AdminClosureResponseDto,{array:true})
+  @ApiOperation({summary:'List closures on a managed organization station'})
+  @Get('stations/:stationId/closures') stationClosures(@Req() r:AuthenticatedRequest,
+    @Param('organizationId',ParseUUIDPipe) org:string,
+    @Param('stationId',ParseUUIDPipe) id:string){
+    return this.config.closures(this.actor(r),id,org);
+  }
+  @ApiDataResponse(AdminClosureResponseDto)
+  @ApiOperation({summary:'Edit a future closure on a managed organization station'})
+  @Patch('stations/:stationId/closures/:closureId') updateClosure(
+    @Req() r:AuthenticatedRequest,@Param('organizationId',ParseUUIDPipe) org:string,
+    @Param('stationId',ParseUUIDPipe) id:string,
+    @Param('closureId',ParseUUIDPipe) closureId:string,
+    @Body() body:AdminStationClosureUpdateDto){
+    return this.config.updateClosure(this.actor(r),id,closureId,body,org);
+  }
+  @ApiDataResponse(AdminClosureDeleteResponseDto)
+  @ApiOperation({summary:'Delete a future closure on a managed organization station'})
+  @Delete('stations/:stationId/closures/:closureId') deleteClosure(
+    @Req() r:AuthenticatedRequest,@Param('organizationId',ParseUUIDPipe) org:string,
+    @Param('stationId',ParseUUIDPipe) id:string,
+    @Param('closureId',ParseUUIDPipe) closureId:string){
+    return this.config.deleteClosure(this.actor(r),id,closureId,org);
   }
   @Get('stations/:stationId/reservation-policy') stationPolicy(@Req() r:AuthenticatedRequest,
     @Param('organizationId',ParseUUIDPipe) org:string,
