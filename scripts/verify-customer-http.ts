@@ -1579,6 +1579,7 @@ try {
   console.log('PASS Swagger numeric queries and Bearer requests execute against disposable PostGIS');
   const adminResourceIds:Record<string,string>={users:u1,organizations:org,
     stations:near,chargers:d1,reservations:reservation,
+    qr:qrId,payments:payment,invoices:invoice,
     tariffs:configuredTariffId,'platform-settings':platformId};
   for(const [path,methods] of Object.entries(openApi.paths)) {
     if(!path.startsWith('/api/v1/admin/')||!methods?.get)continue;
@@ -1698,6 +1699,7 @@ try {
     '/api/v1/organizations/{organizationId}/roles',
     '/api/v1/organizations/{organizationId}/stations',
     '/api/v1/organizations/{organizationId}/stations/{stationId}',
+    '/api/v1/organizations/{organizationId}/stations/{stationId}/closures',
     '/api/v1/organizations/{organizationId}/chargers',
     '/api/v1/organizations/{organizationId}/chargers/{chargerId}/status',
     '/api/v1/organizations/{organizationId}/tariffs',
@@ -1721,6 +1723,8 @@ try {
     ['PUT','/members/{memberId}/stations'], ['POST','/stations'],
     ['PATCH','/stations/{stationId}'], ['POST','/stations/{stationId}/hours'],
     ['POST','/stations/{stationId}/closures'],
+    ['PATCH','/stations/{stationId}/closures/{closureId}'],
+    ['DELETE','/stations/{stationId}/closures/{closureId}'],
     ['GET','/stations/{stationId}/reservation-policy'],
     ['PATCH','/stations/{stationId}/reservation-policy'],
     ['GET','/reservation-policy'], ['PATCH','/reservation-policy'],
@@ -1736,14 +1740,26 @@ try {
     `${method} /api/v1/organizations/{organizationId}${suffix}`,
     'organization management HTTP and non-owner PostgreSQL integration test',
   ]));
+  const managementAdminHttpProof=new Map([
+    ['PATCH /api/v1/admin/stations/{id}/closures/{closureId}',
+      'Super Admin edits a future closure; invalid and customer requests fail without writes; audit persists'],
+    ['DELETE /api/v1/admin/stations/{id}/closures/{closureId}',
+      'Super Admin deletes a future closure; historical and customer requests fail; audit persists'],
+    ['PATCH /api/v1/admin/chargers/{id}',
+      'Super Admin edits safe metadata; forbidden fields and customer requests fail; audit persists'],
+    ['PATCH /api/v1/admin/chargers/{id}/connectors/{connectorId}',
+      'Super Admin edits connector power; active work, invalid input and customer requests fail; audit persists'],
+  ]);
   for(const [key,value] of managementHttpProof) organizationHttpProof.set(key,value);
   const firstOwnerKey='POST /api/v1/admin/organizations/{id}/owner';
   const firstOwnerProof='Verified Super Admin assigns first owner once; customer denied; duplicate 409; one audit row';
   const organizationRouteEvidence = new Map([...organizationHttpProof,
     [firstOwnerKey,firstOwnerProof]]);
   const integrationProof = new Map([...reservationHttpProof,...chargingHttpProof,
-    ...authHttpProof,...paymentHttpProof,...organizationRouteEvidence]);
-  const integrationScript = (key:string) => managementHttpProof.has(key) ?
+    ...authHttpProof,...paymentHttpProof,...organizationRouteEvidence,
+    ...managementAdminHttpProof]);
+  const integrationScript = (key:string) => managementAdminHttpProof.has(key) ||
+    key.includes('/stations/{stationId}/closures') || managementHttpProof.has(key) ?
     'tests/organization-management-isolated-db.test.ts' : organizationRouteEvidence.has(key) ?
     'tests/organization-isolated-db.test.ts' : chargingHttpProof.has(key) ?
     'scripts/verify-charging-evidence.ts' : reservationHttpProof.has(key) ?
@@ -1781,7 +1797,7 @@ try {
   ] as const) negativeProof.set(key,evidence);
   const adminListRoutes = new Set([
     '/api/v1/admin/users', '/api/v1/admin/organizations', '/api/v1/admin/stations',
-    '/api/v1/admin/chargers', '/api/v1/admin/reservations',
+    '/api/v1/admin/chargers', '/api/v1/admin/reservations','/api/v1/admin/qr',
     '/api/v1/admin/platform-settings','/api/v1/admin/tariffs',
     '/api/v1/admin/tariffs/assignments',
     '/api/v1/admin/charging/sessions',
@@ -1808,6 +1824,8 @@ try {
   };
   const gateStatus = (key:string,method:string,path:string,proof?:string,
     negative?:string) => {
+    if(managementAdminHttpProof.has(key)&&!!negative)
+      return 'PASS: Admin management mutation, role denial, invalid input and audit integrity';
     if(managementHttpProof.has(key))
       return 'PASS: organization management role, tenant, invalid input and mutation integrity';
     if(organizationHttpProof.has(key)&&!!negative)
@@ -1989,13 +2007,13 @@ try {
         : 'CI: owner, operator and cross-organization roles tested';
       const proof = routeProof.get(key);
       const negative = negativeProof.get(key);
-      routeRows.push(`| ${method.toUpperCase()} | \`${path}\` | JWT | ${path.startsWith('/api/v1/admin/') ? 'SUPER_ADMIN' : organizationHttpProof.has(key) ? 'ORGANIZATION' : 'Authenticated'} | ${isMutation ? 'PASS: 401; no DB change' : 'PASS: 401'} | ${roleResult} | ${authorizedProof.has(key) ? `PASS: ${authorizedProof.get(key)}` : integrationProof.has(key) ? `CI: ${integrationProof.get(key)}` : proof ? 'PASS: owner 200' : '—'} | ${proof ? `PASS: ${proof}` : managementHttpProof.has(key) ? 'CI: all 23 routes deny OPERATOR and foreign organization; denied writes leave audits and messages unchanged' : organizationHttpProof.has(key) ? 'CI: owner/operator scope and cross-organization 403; inaccessible station 404' : key===firstOwnerKey ? 'CI: verified existing user assigned by Super Admin; duplicate blocked' : externalOwnership.has(key) ? `CI: ${externalOwnership.get(key)}` : integrationProof.has(key) && (chargingHttpProof.has(key) || reservationHttpProof.has(key) || paymentHttpProof.has(key) && key!=='GET /api/v1/payments/providers') ? `CI: ${integrationProof.get(key)}` : 'Not assessed here'} | ${negative ? `PASS: ${negative}` : '—'} | scripts/verify-customer-http.ts${integrationProof.has(key) ? `; ${integrationScript(key)}` : externalOwnership.has(key) ? '; scripts/verify-auth-http.ts' : ''} | ${gateStatus(key,method,path,proof,negative)} |`);
+      routeRows.push(`| ${method.toUpperCase()} | \`${path}\` | JWT | ${path.startsWith('/api/v1/admin/') ? 'SUPER_ADMIN' : organizationHttpProof.has(key) ? 'ORGANIZATION' : 'Authenticated'} | ${isMutation ? 'PASS: 401; no DB change' : 'PASS: 401'} | ${roleResult} | ${authorizedProof.has(key) ? `PASS: ${authorizedProof.get(key)}` : integrationProof.has(key) ? `CI: ${integrationProof.get(key)}` : proof ? 'PASS: owner 200' : '—'} | ${proof ? `PASS: ${proof}` : managementAdminHttpProof.has(key) ? `CI: ${managementAdminHttpProof.get(key)}` : managementHttpProof.has(key) ? key.includes('/closures/{closureId}') ? 'CI: targeted management routes deny OPERATOR and foreign organization; denied writes leave audits and messages unchanged' : 'CI: all 23 routes deny OPERATOR and foreign organization; denied writes leave audits and messages unchanged' : organizationHttpProof.has(key) ? 'CI: owner/operator scope and cross-organization 403; inaccessible station 404' : key===firstOwnerKey ? 'CI: verified existing user assigned by Super Admin; duplicate blocked' : externalOwnership.has(key) ? `CI: ${externalOwnership.get(key)}` : integrationProof.has(key) && (chargingHttpProof.has(key) || reservationHttpProof.has(key) || paymentHttpProof.has(key) && key!=='GET /api/v1/payments/providers') ? `CI: ${integrationProof.get(key)}` : 'Not assessed here'} | ${negative ? `PASS: ${negative}` : '—'} | scripts/verify-customer-http.ts${integrationProof.has(key) ? `; ${integrationScript(key)}` : externalOwnership.has(key) ? '; scripts/verify-auth-http.ts' : ''} | ${gateStatus(key,method,path,proof,negative)} |`);
     }
   }
   assert.deepEqual(foundOrganizationRoutes,new Set(organizationHttpProof.keys()),
     'Organization route inventory differs from the verified list');
   assert.deepEqual(foundPublic, publicRoutes, 'Public route inventory differs from the approved list');
-  const fullGatePassCount=routeRows.filter(row=>/\| PASS: (authenticated discovery|signed raw event|owner action|unavailable provider|reservation owner|charging ownership|auth journey|owner session revoke|authenticated read|owner mutation|Admin mutation|public liveness|readiness success|public visibility|Super Admin control|owner control|organization scope|organization owner assignment|organization management)/.test(row)).length;
+  const fullGatePassCount=routeRows.filter(row=>/\| PASS: (authenticated discovery|signed raw event|owner action|unavailable provider|reservation owner|charging ownership|auth journey|owner session revoke|authenticated read|owner mutation|Admin mutation|Admin management mutation|public liveness|readiness success|public visibility|Super Admin control|owner control|organization scope|organization owner assignment|organization management)/.test(row)).length;
   if (process.env.SECURITY_MATRIX_OUTPUT) {
     writeFileSync(process.env.SECURITY_MATRIX_OUTPUT, [
       '# Route Security Test Matrix', '',
