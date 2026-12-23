@@ -25,6 +25,7 @@ try{
   process.env.OCPP_COMMAND_KEY_BASE64=randomBytes(32).toString('base64');
   const [{PrismaService},{ReservationsService},{OcppCommandOutbox},
     {WalletService},{ChargingService},{OcppAdmissionState},
+    {AdminConfigurationService},
     {hashChargerPassword}]=await Promise.all([
       import('../dist/database/prisma.service.js'),
       import('../dist/modules/reservations/reservations.service.js'),
@@ -32,6 +33,7 @@ try{
       import('../dist/modules/wallet/wallet.service.js'),
       import('../dist/modules/charging/charging.service.js'),
       import('../dist/modules/ocpp/ocpp-admission-state.js'),
+      import('../dist/modules/admin/admin-configuration.service.js'),
       import('../dist/modules/ocpp/charger-password.js'),
     ]);
   const prisma=new PrismaService();
@@ -301,17 +303,44 @@ try{
       [recoverySession]);
     await prisma.withPlatformTransaction(tx=>admission.assertActiveForNewWork(tx,devices[0]!));
     await prisma.withPlatformTransaction(tx=>admission.assertActiveForNewWork(tx,devices[1]!));
+    const closureId=randomUUID();
+    await owner.query(`INSERT INTO station_closures(id,station_id,starts_at,ends_at)
+      VALUES($1,$2,$3,$4)`,[closureId,stations[0],
+      new Date(start.getTime()+600000),new Date(end.getTime()+600000)]);
+    const config=new AdminConfigurationService(prisma);
+    const waiting=async(expected:number)=>{
+      const deadline=Date.now()+3000;
+      while(Date.now()<deadline){
+        const result=await owner.query(`SELECT count(*)::int AS n FROM pg_locks
+          WHERE locktype='advisory' AND NOT granted AND
+          database=(SELECT oid FROM pg_database WHERE datname=current_database())`);
+        if(result.rows[0].n>=expected)return;
+        await new Promise(resolve=>setTimeout(resolve,20));
+      }
+      throw new Error(`Expected ${expected} station-lock waiters`);
+    };
     await owner.query('BEGIN');
-    await owner.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))',
-      [`station-closure:${stations[0]}`]);
-    let bookingFinished=false;
-    const freePending=create(0,user,'free-booking-fixture-123')
-      .then(value=>{bookingFinished=true;return value;});
-    await new Promise(resolve=>setTimeout(resolve,100));
-    assert.equal(bookingFinished,false,
-      'Reservation creation must wait for a concurrent closure transaction');
-    await owner.query('COMMIT');
-    const free=await freePending;
+    let stationLockHeld=true;
+    try{
+      await owner.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))',
+        [`station-closure:${stations[0]}`]);
+      const edit=config.updateClosure(user,stations[0]!,closureId,{
+        startsAt:start.toISOString(),endsAt:end.toISOString()},org)
+        .then(value=>({value,error:null}),error=>({value:null,error}));
+      await waiting(1);
+      const booking=create(0,user,'closure-race-booking-123')
+        .then(value=>({value,error:null}),error=>({value:null,error}));
+      await waiting(2);
+      await owner.query('COMMIT');
+      stationLockHeld=false;
+      const [edited,booked]=await Promise.all([edit,booking]);
+      assert.equal(edited.error,null);
+      assert.equal(booked.value,null);
+      assert.equal(booked.error?.code,'RESERVATION_SLOT_UNAVAILABLE');
+    }finally{if(stationLockHeld)await owner.query('ROLLBACK');}
+    await owner.query('DELETE FROM station_closures WHERE id=$1',[closureId]);
+    console.log('PASS actual booking waits for closure edit and rejects the closed slot');
+    const free=await create(0,user,'free-booking-fixture-123');
     const paid=await create(1,user,'paid-booking-fixture-123');
     assert.equal(free.status,'PENDING');
     assert.equal(paid.status,'PENDING');

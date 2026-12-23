@@ -244,18 +244,9 @@ test('CPO management uses non-owner RLS, scoped roles, audit and existing workfl
         tokens.manager,{endsAt:'2026-01-01T00:00:00Z'})).statusCode,400);
       assert.equal((await call('PATCH',`/stations/${stationId}/closures/${closureId}`,
         tokens.manager,{startsAt:'2027-01-10'})).statusCode,400);
-      await owner.query('BEGIN');
-      await owner.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))',
-        [`station-closure:${stationId}`]);
-      let closureFinished=false;
-      const closurePending=call('PATCH',
+      const closureChanged=await call('PATCH',
         `/stations/${stationId}/closures/${closureId}`,tokens.manager,
-        {reason:'Maintenance'}).then(value=>{closureFinished=true;return value;});
-      await new Promise(resolve=>setTimeout(resolve,100));
-      assert.equal(closureFinished,false,
-        'Closure edit must wait for the same station transaction lock as booking');
-      await owner.query('COMMIT');
-      const closureChanged=await closurePending;
+        {reason:'Maintenance'});
       assert.equal(closureChanged.statusCode,200,closureChanged.body);
       assert.equal(closureChanged.json().data.reason,'Maintenance');
       const deniedRls=await prisma.withRlsContext({userId:customer,
@@ -285,6 +276,11 @@ test('CPO management uses non-owner RLS, scoped roles, audit and existing workfl
       assert.equal(adminChanged.json().data.reason,'Platform maintenance');
       assert.equal((await adminCall('DELETE',
         `/stations/${stationId}/closures/${adminClosureId}`,tokens.admin)).statusCode,200);
+      const pastCreated=await adminCall('POST',`/stations/${stationId}/closures`,
+        tokens.admin,{startsAt:'2025-01-01T00:00:00Z',
+          endsAt:'2025-01-02T00:00:00Z'});
+      assert.equal(pastCreated.statusCode,201,
+        'Existing closure creation permits historical ranges');
       const historicalClosure=id();
       await owner.query(`INSERT INTO station_closures(id,station_id,starts_at,ends_at)
         VALUES($1,$2,now()-interval '2 days',now()-interval '1 day')`,
@@ -347,10 +343,14 @@ test('CPO management uses non-owner RLS, scoped roles, audit and existing workfl
           $4,now())`,[pendingCommand,org,chargerId,`manage-${tag}`]);
       const blockedSpec=await adminCall('PATCH',
         `/chargers/${chargerId}/connectors/${connectorId}`,tokens.admin,
-        {maxPowerKw:'130'});
+        {standard:'NACS'});
       assert.equal(blockedSpec.statusCode,409,blockedSpec.body);
       assert.equal((await owner.query('SELECT max_power_kw FROM connectors WHERE id=$1',
         [connectorId])).rows[0].max_power_kw,'125.5000');
+      assert.equal((await adminCall('PATCH',
+        `/chargers/${chargerId}/connectors/${connectorId}`,tokens.admin,
+        {maxPowerKw:'130'})).statusCode,200,
+      'Power metadata edit must not be blocked by an unrelated pending command');
       await owner.query('DELETE FROM charger_commands WHERE id=$1',[pendingCommand]);
       const activeSession=id();
       await owner.query(`INSERT INTO charging_sessions(id,organization_id,user_id,
@@ -359,20 +359,37 @@ test('CPO management uses non-owner RLS, scoped roles, audit and existing workfl
       [activeSession,org,customer,stationId,chargerId,evseId,connectorId]);
       assert.equal((await adminCall('PATCH',
         `/chargers/${chargerId}/connectors/${connectorId}`,tokens.admin,
-        {maxPowerKw:'130'})).statusCode,409);
+        {standard:'NACS'})).statusCode,409);
+      assert.equal((await adminCall('PATCH',
+        `/chargers/${chargerId}/connectors/${connectorId}`,tokens.admin,
+        {maxPowerKw:'131'})).statusCode,200,
+      'Power metadata edit must remain available during a session');
       await owner.query('DELETE FROM charging_sessions WHERE id=$1',[activeSession]);
       const activeReservation=id();
       await owner.query(`INSERT INTO reservations(id,organization_id,user_id,
         station_id,charging_device_id,evse_id,connector_id,reservation_code,
         status,starts_at,ends_at,policy_snapshot,currency)
         VALUES($1,$2,$3,$4,$5,$6,$7,$8,'PENDING',
-          now()+interval '7 days',now()+interval '7 days 1 hour','{}','PKR')`,
+          '2027-01-01T01:00:00Z','2027-01-01T02:00:00Z','{}','PKR')`,
       [activeReservation,org,customer,stationId,chargerId,evseId,connectorId,
         `MANAGE-${tag}`]);
+      assert.equal((await call('PATCH',
+        `/stations/${stationId}/closures/${closureId}`,tokens.manager,
+        {reason:'Updated without changing the interval'})).statusCode,200);
+      assert.equal((await call('PATCH',
+        `/stations/${stationId}/closures/${closureId}`,tokens.manager,
+        {endsAt:'2027-01-03T00:00:00Z'})).statusCode,409);
       assert.equal((await adminCall('PATCH',
         `/chargers/${chargerId}/connectors/${connectorId}`,tokens.admin,
-        {maxPowerKw:'130'})).statusCode,409);
+        {standard:'NACS'})).statusCode,409);
+      assert.equal((await adminCall('PATCH',
+        `/chargers/${chargerId}/connectors/${connectorId}`,tokens.admin,
+        {maxPowerKw:'132'})).statusCode,200,
+      'Power metadata edit must remain available during a reservation');
       await owner.query('DELETE FROM reservations WHERE id=$1',[activeReservation]);
+      assert.equal((await adminCall('PATCH',
+        `/chargers/${chargerId}/connectors/${connectorId}`,tokens.admin,
+        {maxPowerKw:'125.5000'})).statusCode,200);
       assert.equal((await adminCall('PATCH',
         `/chargers/${chargerId}/connectors/${connectorId}`,tokens.admin,
         {connectorNumber:2})).statusCode,400);

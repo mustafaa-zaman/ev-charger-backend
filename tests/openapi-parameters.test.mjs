@@ -86,6 +86,26 @@ test('Swagger serves executable numeric query parameters across the API', async 
       assert.ok(operation.responses['403'] && operation.responses['404'] &&
         operation.responses['409'],`${method.toUpperCase()} ${path} missing error statuses`);
     }
+    for(const [method,path] of [
+      ['post','/api/v1/admin/chargers/{id}/connectors'],
+      ['patch','/api/v1/admin/chargers/{id}'],
+      ['patch','/api/v1/admin/chargers/{id}/connectors/{connectorId}'],
+      ['patch','/api/v1/admin/stations/{id}/closures/{closureId}'],
+      ['patch','/api/v1/organizations/{organizationId}/stations/{stationId}/closures/{closureId}'],
+    ])assert.ok(served.paths[path]?.[method]?.requestBody?.content?.['application/json']?.schema,
+      `${method.toUpperCase()} ${path} missing request schema`);
+    for(const [model,field] of [
+      ['AdminInvoiceDetailResponseDto','items'],
+      ['AdminInvoiceDetailResponseDto','settlements'],
+      ['AdminInvoiceDetailResponseDto','creditNotes'],
+      ['AdminPaymentDetailResponseDto','refunds'],
+      ['ManagementStationDetailResponseDto','hours'],
+      ['ManagementStationDetailResponseDto','closures'],
+      ['ManagementStationDetailResponseDto','chargers'],
+      ['ManagementChargerResponseDto','evses'],
+      ['ManagementEvseResponseDto','connectors'],
+    ])assert.ok(served.components.schemas[model]?.properties?.[field]?.items?.$ref,
+      `${model}.${field} missing nested response schema`);
     assert.equal(served.paths['/api/v1/admin/qr'].get.parameters.find(
       p=>p.name==='connectorId').schema.format,'uuid');
     const nearby = served.paths['/api/v1/stations/nearby'].get.parameters;

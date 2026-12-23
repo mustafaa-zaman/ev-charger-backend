@@ -206,7 +206,7 @@ export class AdminConfigurationService {
     if(!b.isClosed&&b.opensAt>=b.closesAt)throw new ApiException(
       'INVALID_STATION_HOURS','Time window must be increasing',400);
     return this.runConfig(actor,scope,'org.stations.manage',async tx=>{
-      const station=await tx.station.findUnique({where:{id},select:{id:true,organization_id:true}});
+      const station=await tx.station.findUnique({where:{id},select:{organization_id:true}});
       if(!station)throw new ApiException('STATION_NOT_FOUND','Station missing',404);
       this.assertScope(scope,station.organization_id);
       const current=await tx.stationOperatingHour.findMany({where:{
@@ -229,8 +229,7 @@ export class AdminConfigurationService {
   }
   async addClosure(actor:string,id:string,b:AdminStationClosureDto,scope?:string){
     const start=new Date(b.startsAt),end=new Date(b.endsAt);
-    if(!Number.isFinite(start.getTime())||!Number.isFinite(end.getTime())||
-      end<=start||start<=new Date())
+    if(!Number.isFinite(start.getTime())||!Number.isFinite(end.getTime())||end<=start)
       throw new ApiException('INVALID_CLOSURE','Invalid closure range',400);
     return this.runConfig(actor,scope,'org.stations.manage',async tx=>{
       const station=await tx.station.findUnique({where:{id},select:{id:true,organization_id:true}});
@@ -238,16 +237,16 @@ export class AdminConfigurationService {
       this.assertScope(scope,station.organization_id);
       await this.lockClosureStation(tx,station.id);
       if(scope){
-        const duplicate=await tx.stationClosure.findFirst({where:{station_id:station.id,
+        const duplicate=await tx.stationClosure.findFirst({where:{station_id:id,
           starts_at:start,ends_at:end,reason:b.reason??null},select:{id:true}});
         if(duplicate)return {id:duplicate.id,stationId:id};
       }
-      if(await tx.reservation.findFirst({where:{station_id:station.id,
-        status:{in:['PENDING','CONFIRMED','ACTIVE']},starts_at:{lt:end},ends_at:{gt:start}},
+      if(await tx.reservation.findFirst({where:{station_id:id,
+        status:{in:['CONFIRMED','ACTIVE']},starts_at:{lt:end},ends_at:{gt:start}},
         select:{id:true}}))
         throw new ApiException('CLOSURE_BOOKING_CONFLICT',
           'Resolve existing confirmed reservations before closing',409);
-      const row=await tx.stationClosure.create({data:{station_id:station.id,starts_at:start,
+      const row=await tx.stationClosure.create({data:{station_id:id,starts_at:start,
         ends_at:end,reason:b.reason,created_by_user_id:actor}});
       await this.audit(tx,actor,station.organization_id,this.action(scope,'ADMIN_STATION_CLOSURE'),
         'STATION',id,{closureId:row.id});
@@ -278,7 +277,9 @@ export class AdminConfigurationService {
       if(!Number.isFinite(start.getTime())||!Number.isFinite(end.getTime())||
         start<=new Date()||end<=start)
         throw new ApiException('INVALID_CLOSURE','Invalid closure range',400);
-      if(await tx.reservation.findFirst({where:{station_id:station.id,
+      if((start.getTime()!==old.starts_at.getTime()||
+        end.getTime()!==old.ends_at.getTime())&&
+        await tx.reservation.findFirst({where:{station_id:station.id,
         status:{in:['PENDING','CONFIRMED','ACTIVE']},starts_at:{lt:end},ends_at:{gt:start}},
         select:{id:true}}))
         throw new ApiException('CLOSURE_BOOKING_CONFLICT',
@@ -589,16 +590,28 @@ export class AdminConfigurationService {
     if(b.standard===undefined && b.powerType===undefined && b.maxPowerKw===undefined)
       throw new ApiException('CONNECTOR_SPEC_EMPTY','No editable field supplied',400);
     return this.prisma.withVerifiedPlatformTransaction(actor,async tx=>{
-      await lockDeviceLifecycle(tx,deviceId);
+      if(b.standard!==undefined||b.powerType!==undefined)
+        await lockDeviceLifecycle(tx,deviceId);
       const current=await tx.connector.findFirst({where:{id,charging_device_id:deviceId},
         select:{organization_id:true,evse_id:true,connector_standard:true,
           power_type:true,max_power_kw:true}});
       if(!current)throw new ApiException('CONNECTOR_NOT_FOUND','Connector missing',404);
-      await this.assertNoPhysicalWork(tx,deviceId);
-      if(await tx.chargerCommand.count({where:{charging_device_id:deviceId,
-        status:{in:['PENDING','SENDING','ACKNOWLEDGED','UNKNOWN']}}}))
-        throw new ApiException('CHARGER_PENDING_COMMANDS',
-          'Reconcile pending charger commands before changing connector specification',409);
+      const changesCompatibility=
+        (b.standard!==undefined&&b.standard!==current.connector_standard)||
+        (b.powerType!==undefined&&b.powerType!==current.power_type);
+      if(changesCompatibility){
+        if(await tx.chargingSession.count({where:{connector_id:id,
+          status:{in:['PENDING','START_REQUESTED','CHARGING','STOP_REQUESTED']}}})||
+          await tx.reservation.count({where:{connector_id:id,
+            status:{in:['PENDING','CONFIRMED','ACTIVE']}}}))
+          throw new ApiException('CONNECTOR_IN_USE',
+            'Finish or reconcile work on this connector before changing compatibility',409);
+        if(await tx.chargerCommand.count({where:{charging_device_id:deviceId,
+          status:{in:['PENDING','SENDING','ACKNOWLEDGED','UNKNOWN']},
+          OR:[{charging_session:{connector_id:id}},{charging_session_id:null}]}}))
+          throw new ApiException('CHARGER_PENDING_COMMANDS',
+            'Reconcile pending commands before changing connector compatibility',409);
+      }
       const row=await tx.connector.update({where:{id},data:{
         ...(b.standard!==undefined?{connector_standard:b.standard}:{}),
         ...(b.powerType!==undefined?{power_type:b.powerType}:{}),

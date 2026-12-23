@@ -291,7 +291,10 @@ test('organization roles, RLS, station scope, finance and concurrent revocation'
           headers:{authorization:`Bearer ${ownerToken}`},payload:{
             startsAt:reservationWindow.starts_at.toISOString(),
             endsAt:reservationWindow.ends_at.toISOString()}});
-        assert.equal(conflict.statusCode,409,`${status}: ${conflict.body}`);
+        assert.equal(conflict.statusCode,status==='PENDING'?201:409,
+          `${status}: ${conflict.body}`);
+        if(status==='PENDING')await owner.query(
+          'DELETE FROM station_closures WHERE id=$1',[conflict.json().data.id]);
       }
       await owner.query('UPDATE reservations SET status=$2 WHERE id=$1',
         [reservationA,'CONFIRMED']);

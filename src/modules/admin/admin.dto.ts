@@ -85,6 +85,40 @@ export class AdminClosureDeleteResponseDto {
   @ApiProperty({format:'uuid'}) stationId!:string;
   @ApiProperty({example:true}) deleted!:true;
 }
+export class AdminRefundResponseDto {
+  @ApiProperty({format:'uuid'}) id!:string;
+  @ApiPropertyOptional({nullable:true}) providerRefundId!:string|null;
+  @ApiProperty() amount!:string;
+  @ApiProperty() currency!:string;
+  @ApiProperty() status!:string;
+  @ApiProperty({format:'date-time'}) createdAt!:Date;
+  @ApiPropertyOptional({format:'date-time',nullable:true}) processedAt!:Date|null;
+}
+export class AdminInvoiceItemResponseDto {
+  @ApiProperty({format:'uuid'}) id!:string;
+  @ApiProperty() description!:string;
+  @ApiProperty() itemType!:string;
+  @ApiProperty() quantity!:string;
+  @ApiProperty() unitPrice!:string;
+  @ApiProperty() taxRate!:string;
+  @ApiProperty() taxAmount!:string;
+  @ApiProperty() lineTotal!:string;
+}
+export class AdminInvoiceSettlementResponseDto {
+  @ApiProperty({format:'uuid'}) id!:string;
+  @ApiProperty() amountApplied!:string;
+  @ApiProperty({format:'date-time'}) appliedAt!:Date;
+  @ApiPropertyOptional({format:'uuid',nullable:true}) paymentId!:string|null;
+  @ApiPropertyOptional({format:'uuid',nullable:true}) walletTransactionId!:string|null;
+}
+export class AdminCreditNoteResponseDto {
+  @ApiProperty({format:'uuid'}) id!:string;
+  @ApiProperty() number!:string;
+  @ApiProperty() amount!:string;
+  @ApiProperty() currency!:string;
+  @ApiPropertyOptional({nullable:true}) reason!:string|null;
+  @ApiProperty({format:'date-time'}) issuedAt!:Date;
+}
 export class AdminPaymentDetailResponseDto {
   @ApiProperty({format:'uuid'}) id!:string;
   @ApiProperty({format:'uuid'}) paymentIntentId!:string;
@@ -108,7 +142,7 @@ export class AdminPaymentDetailResponseDto {
   @ApiPropertyOptional({format:'date-time',nullable:true}) capturedAt!:Date|null;
   @ApiProperty({format:'date-time'}) createdAt!:Date;
   @ApiProperty({format:'date-time'}) updatedAt!:Date;
-  @ApiProperty({type:'array',items:{type:'object'}}) refunds!:object[];
+  @ApiProperty({type:AdminRefundResponseDto,isArray:true}) refunds!:AdminRefundResponseDto[];
 }
 export class AdminInvoiceDetailResponseDto {
   @ApiProperty({format:'uuid'}) id!:string;
@@ -124,21 +158,71 @@ export class AdminInvoiceDetailResponseDto {
   @ApiProperty() settledAmount!:string;
   @ApiProperty() creditAmount!:string;
   @ApiProperty() outstandingAmount!:string;
+  @ApiProperty() invoiceType!:string;
   @ApiPropertyOptional({format:'uuid',nullable:true}) chargingSessionId!:string|null;
   @ApiPropertyOptional({format:'uuid',nullable:true}) reservationId!:string|null;
   @ApiPropertyOptional({format:'date-time',nullable:true}) issuedAt!:Date|null;
   @ApiPropertyOptional({format:'date-time',nullable:true}) dueAt!:Date|null;
   @ApiProperty({format:'date-time'}) createdAt!:Date;
   @ApiProperty({format:'date-time'}) updatedAt!:Date;
-  @ApiProperty({type:'array',items:{type:'object'}}) items!:object[];
-  @ApiProperty({type:'array',items:{type:'object'}}) settlements!:object[];
-  @ApiProperty({type:'array',items:{type:'object'}}) creditNotes!:object[];
+  @ApiProperty({type:AdminInvoiceItemResponseDto,isArray:true}) items!:AdminInvoiceItemResponseDto[];
+  @ApiProperty({type:AdminInvoiceSettlementResponseDto,isArray:true})
+  settlements!:AdminInvoiceSettlementResponseDto[];
+  @ApiProperty({type:AdminCreditNoteResponseDto,isArray:true}) creditNotes!:AdminCreditNoteResponseDto[];
+}
+export class ManagementStationHourResponseDto {
+  @ApiProperty({format:'uuid'}) id!:string;
+  @ApiProperty() day_of_week!:number;
+  @ApiProperty() opens_at!:string;
+  @ApiProperty() closes_at!:string;
+  @ApiProperty() is_closed!:boolean;
+  @ApiPropertyOptional({format:'date-time',nullable:true}) valid_from!:Date|null;
+  @ApiPropertyOptional({format:'date-time',nullable:true}) valid_until!:Date|null;
+}
+export class ManagementStationClosureResponseDto {
+  @ApiProperty({format:'uuid'}) id!:string;
+  @ApiProperty({format:'date-time'}) starts_at!:Date;
+  @ApiProperty({format:'date-time'}) ends_at!:Date;
+  @ApiPropertyOptional({nullable:true}) reason!:string|null;
+  @ApiProperty({format:'date-time'}) created_at!:Date;
+  @ApiProperty({format:'date-time'}) updated_at!:Date;
+}
+export class ManagementConnectorResponseDto {
+  @ApiProperty({format:'uuid'}) id!:string;
+  @ApiProperty() connectorNumber!:number;
+  @ApiProperty() standard!:string;
+  @ApiProperty() powerType!:string;
+  @ApiPropertyOptional({nullable:true}) maxPowerKw!:string|null;
+  @ApiProperty() status!:string;
+}
+export class ManagementEvseResponseDto {
+  @ApiProperty({format:'uuid'}) id!:string;
+  @ApiPropertyOptional({nullable:true}) evseNumericId!:number|null;
+  @ApiProperty() status!:string;
+  @ApiProperty({type:ManagementConnectorResponseDto,isArray:true})
+  connectors!:ManagementConnectorResponseDto[];
+}
+export class ManagementChargerResponseDto {
+  @ApiProperty({format:'uuid'}) id!:string;
+  @ApiPropertyOptional({nullable:true}) manufacturer!:string|null;
+  @ApiPropertyOptional({nullable:true}) model!:string|null;
+  @ApiProperty() connectionStatus!:string;
+  @ApiProperty({type:ManagementEvseResponseDto,isArray:true}) evses!:ManagementEvseResponseDto[];
+}
+export class ManagementReservationPolicyResponseDto {
+  @ApiProperty() enabled!:boolean;
+  @ApiProperty() reservationRequired!:boolean;
+  @ApiProperty() slotMinutes!:number;
+  @ApiProperty() currency!:string;
+  @ApiProperty() reservationFee!:string;
 }
 export class ManagementStationDetailResponseDto {
   @ApiProperty({format:'uuid'}) id!:string;
   @ApiProperty({format:'uuid'}) organizationId!:string;
   @ApiProperty() name!:string;
+  @ApiPropertyOptional({nullable:true}) description?:string|null;
   @ApiProperty() addressLine1!:string;
+  @ApiProperty() city!:string;
   @ApiProperty() latitude!:number;
   @ApiProperty() longitude!:number;
   @ApiProperty() countryCode!:string;
@@ -146,9 +230,15 @@ export class ManagementStationDetailResponseDto {
   @ApiProperty() status!:string;
   @ApiProperty() isPublic!:boolean;
   @ApiProperty() openingType!:string;
-  @ApiProperty({type:'array',items:{type:'object'}}) hours!:object[];
-  @ApiProperty({type:'array',items:{type:'object'}}) closures!:object[];
-  @ApiProperty({type:'array',items:{type:'object'}}) chargers!:object[];
+  @ApiProperty({type:ManagementStationHourResponseDto,isArray:true})
+  hours!:ManagementStationHourResponseDto[];
+  @ApiProperty({type:ManagementStationClosureResponseDto,isArray:true})
+  closures!:ManagementStationClosureResponseDto[];
+  @ApiProperty({type:ManagementChargerResponseDto,isArray:true})
+  chargers!:ManagementChargerResponseDto[];
+  @ApiPropertyOptional({type:ManagementReservationPolicyResponseDto,nullable:true})
+  reservationPolicy?:ManagementReservationPolicyResponseDto|null;
+  @ApiPropertyOptional({format:'date-time'}) createdAt?:Date;
 }
 
 export class AdminUserStatusDto {
