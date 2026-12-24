@@ -535,7 +535,15 @@ try {
     'Invalid payment amount property tests changed database state');
   negativeProof.set('POST /api/v1/payments/intents','30 seeded invalid amount strings leave finance unchanged');
   assert.equal((await call('GET','/invoices',undefined,t1)).json().meta.total,1);
-  assert.equal((await call('GET',`/invoices/${invoice}`,undefined,t1)).json().data.outstandingAmount,'7.123456');
+  const customerInvoice=(await call('GET',`/invoices/${invoice}`,undefined,t1)).json().data;
+  assert.equal(customerInvoice.outstandingAmount,'7.123456');
+  const adminInvoice=await call('GET',`/admin/invoices/${invoice}`,undefined,adminToken);
+  assert.equal(adminInvoice.statusCode,200,adminInvoice.body);
+  for(const field of ['subtotal','taxTotal','discountTotal','grandTotal',
+    'settledAmount','creditAmount','outstandingAmount'])
+    assert.match(adminInvoice.json().data[field],/^-?\d+\.\d{6}$/,
+      `Super Admin invoice ${field} must use six decimal places`);
+  assert.equal(adminInvoice.json().data.outstandingAmount,customerInvoice.outstandingAmount);
   assert.equal((await call('GET',`/invoices/${invoice}`,undefined,t2)).statusCode,404);
   await ownedRead(`/invoices/${invoice}`, '/invoices/{id}',
     'Customer B cannot read Customer A invoice');

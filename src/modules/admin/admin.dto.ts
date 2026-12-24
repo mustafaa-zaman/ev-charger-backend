@@ -1,4 +1,5 @@
-import { ApiProperty, ApiPropertyOptional, OmitType } from '@nestjs/swagger';
+import { ApiExtraModels, ApiProperty, ApiPropertyOptional, OmitType,
+  getSchemaPath } from '@nestjs/swagger';
 import { IsBoolean, IsDateString, IsIn, IsInt, IsOptional, IsString, IsUUID, Length, Matches, Max, Min, ValidateIf } from 'class-validator';
 import { ManagementPaginationDto } from '../../common/pagination.js';
 
@@ -37,35 +38,35 @@ export class AdminConnectorSpecResponseDto {
   @ApiProperty({format:'uuid'}) evseId!:string;
   @ApiProperty() standard!:string;
   @ApiProperty() powerType!:string;
-  @ApiPropertyOptional({nullable:true}) maxPowerKw!:string|null;
+  @ApiProperty({type:String,nullable:true}) maxPowerKw!:string|null;
 }
 export class AdminConnectorCreateResponseDto {
   @ApiProperty({format:'uuid'}) id!:string;
   @ApiProperty({format:'uuid'}) deviceId!:string;
   @ApiProperty({format:'uuid'}) evseId!:string;
   @ApiProperty() status!:string;
-  @ApiPropertyOptional({nullable:true}) maxPowerKw!:string|null;
+  @ApiProperty({type:String,nullable:true}) maxPowerKw!:string|null;
 }
 export class AdminChargerMetadataResponseDto {
   @ApiProperty({format:'uuid'}) id!:string;
-  @ApiPropertyOptional({nullable:true}) manufacturer!:string|null;
-  @ApiPropertyOptional({nullable:true}) model!:string|null;
+  @ApiProperty({type:String,nullable:true}) manufacturer!:string|null;
+  @ApiProperty({type:String,nullable:true}) model!:string|null;
 }
 export class AdminQrMetadataResponseDto {
   @ApiProperty({format:'uuid'}) id!:string;
   @ApiProperty({format:'uuid'}) organizationId!:string;
   @ApiProperty({format:'uuid'}) stationId!:string;
-  @ApiPropertyOptional({format:'uuid',nullable:true}) evseId!:string|null;
-  @ApiPropertyOptional({format:'uuid',nullable:true}) connectorId!:string|null;
+  @ApiProperty({type:String,format:'uuid',nullable:true}) evseId!:string|null;
+  @ApiProperty({type:String,format:'uuid',nullable:true}) connectorId!:string|null;
   @ApiProperty({enum:['ACTIVE','REVOKED']}) status!:string;
   @ApiProperty({format:'date-time'}) issuedAt!:Date;
   @ApiProperty({format:'date-time'}) updatedAt!:Date;
-  @ApiPropertyOptional({format:'date-time',nullable:true}) revokedAt!:Date|null;
+  @ApiProperty({type:Date,format:'date-time',nullable:true}) revokedAt!:Date|null;
 }
 export class AdminCapabilityResponseDto {
   @ApiProperty() capabilityKey!:string;
   @ApiProperty() isSupported!:boolean;
-  @ApiPropertyOptional({format:'date-time',nullable:true}) verifiedAt!:Date|null;
+  @ApiProperty({type:Date,format:'date-time',nullable:true}) verifiedAt!:Date|null;
 }
 export class AdminCapabilitiesResponseDto {
   @ApiProperty({format:'uuid'}) chargerId!:string;
@@ -77,10 +78,10 @@ export class AdminClosureResponseDto {
   @ApiProperty({format:'uuid'}) stationId!:string;
   @ApiProperty({format:'date-time'}) startsAt!:Date;
   @ApiProperty({format:'date-time'}) endsAt!:Date;
-  @ApiPropertyOptional({nullable:true}) reason!:string|null;
+  @ApiProperty({type:String,nullable:true}) reason!:string|null;
   @ApiPropertyOptional({format:'date-time'}) createdAt?:Date;
   @ApiPropertyOptional({format:'date-time'}) updatedAt?:Date;
-  @ApiPropertyOptional({format:'uuid',nullable:true}) createdByUserId?:string|null;
+  @ApiPropertyOptional({type:String,format:'uuid',nullable:true}) createdByUserId?:string|null;
   @ApiPropertyOptional() deleted?:boolean;
 }
 export class AdminClosureDeleteResponseDto {
@@ -90,12 +91,12 @@ export class AdminClosureDeleteResponseDto {
 }
 export class AdminRefundResponseDto {
   @ApiProperty({format:'uuid'}) id!:string;
-  @ApiPropertyOptional({nullable:true}) providerRefundId!:string|null;
+  @ApiProperty({type:String,nullable:true}) providerRefundId!:string|null;
   @ApiProperty() amount!:string;
   @ApiProperty() currency!:string;
   @ApiProperty() status!:string;
   @ApiProperty({format:'date-time'}) createdAt!:Date;
-  @ApiPropertyOptional({format:'date-time',nullable:true}) processedAt!:Date|null;
+  @ApiProperty({type:Date,format:'date-time',nullable:true}) processedAt!:Date|null;
 }
 export class AdminInvoiceItemResponseDto {
   @ApiProperty({format:'uuid'}) id!:string;
@@ -111,38 +112,38 @@ export class AdminInvoiceSettlementResponseDto {
   @ApiProperty({format:'uuid'}) id!:string;
   @ApiProperty() amountApplied!:string;
   @ApiProperty({format:'date-time'}) appliedAt!:Date;
-  @ApiPropertyOptional({format:'uuid',nullable:true}) paymentId!:string|null;
-  @ApiPropertyOptional({format:'uuid',nullable:true}) walletTransactionId!:string|null;
+  @ApiProperty({type:String,format:'uuid',nullable:true}) paymentId!:string|null;
+  @ApiProperty({type:String,format:'uuid',nullable:true}) walletTransactionId!:string|null;
 }
 export class AdminCreditNoteResponseDto {
   @ApiProperty({format:'uuid'}) id!:string;
   @ApiProperty() number!:string;
   @ApiProperty() amount!:string;
   @ApiProperty() currency!:string;
-  @ApiPropertyOptional({nullable:true}) reason!:string|null;
+  @ApiProperty({type:String,nullable:true}) reason!:string|null;
   @ApiProperty({format:'date-time'}) issuedAt!:Date;
 }
 export class AdminPaymentDetailResponseDto {
   @ApiProperty({format:'uuid'}) id!:string;
   @ApiProperty({format:'uuid'}) paymentIntentId!:string;
   @ApiProperty({format:'uuid'}) userId!:string;
-  @ApiPropertyOptional({format:'uuid',nullable:true}) organizationId!:string|null;
+  @ApiProperty({type:String,format:'uuid',nullable:true}) organizationId!:string|null;
   @ApiProperty() provider!:string;
-  @ApiPropertyOptional({nullable:true}) providerOrderId!:string|null;
-  @ApiPropertyOptional({nullable:true}) providerPaymentId!:string|null;
+  @ApiProperty({type:String,nullable:true}) providerOrderId!:string|null;
+  @ApiProperty({type:String,nullable:true}) providerPaymentId!:string|null;
   @ApiProperty() purpose!:string;
   @ApiProperty() status!:string;
   @ApiProperty() paymentIntentStatus!:string;
   @ApiProperty() amount!:string;
   @ApiProperty() amountCaptured!:string;
-  @ApiPropertyOptional({nullable:true}) amountAuthorized!:string|null;
+  @ApiProperty({type:String,nullable:true}) amountAuthorized!:string|null;
   @ApiProperty() currency!:string;
-  @ApiPropertyOptional({format:'uuid',nullable:true}) chargingSessionId!:string|null;
-  @ApiPropertyOptional({format:'uuid',nullable:true}) reservationId!:string|null;
-  @ApiPropertyOptional({format:'uuid',nullable:true}) walletId!:string|null;
+  @ApiProperty({type:String,format:'uuid',nullable:true}) chargingSessionId!:string|null;
+  @ApiProperty({type:String,format:'uuid',nullable:true}) reservationId!:string|null;
+  @ApiProperty({type:String,format:'uuid',nullable:true}) walletId!:string|null;
   @ApiProperty({type:[String],format:'uuid'}) invoiceIds!:string[];
-  @ApiPropertyOptional({format:'date-time',nullable:true}) authorizedAt!:Date|null;
-  @ApiPropertyOptional({format:'date-time',nullable:true}) capturedAt!:Date|null;
+  @ApiProperty({type:Date,format:'date-time',nullable:true}) authorizedAt!:Date|null;
+  @ApiProperty({type:Date,format:'date-time',nullable:true}) capturedAt!:Date|null;
   @ApiProperty({format:'date-time'}) createdAt!:Date;
   @ApiProperty({format:'date-time'}) updatedAt!:Date;
   @ApiProperty({type:AdminRefundResponseDto,isArray:true}) refunds!:AdminRefundResponseDto[];
@@ -162,10 +163,10 @@ export class AdminInvoiceDetailResponseDto {
   @ApiProperty() creditAmount!:string;
   @ApiProperty() outstandingAmount!:string;
   @ApiProperty() invoiceType!:string;
-  @ApiPropertyOptional({format:'uuid',nullable:true}) chargingSessionId!:string|null;
-  @ApiPropertyOptional({format:'uuid',nullable:true}) reservationId!:string|null;
-  @ApiPropertyOptional({format:'date-time',nullable:true}) issuedAt!:Date|null;
-  @ApiPropertyOptional({format:'date-time',nullable:true}) dueAt!:Date|null;
+  @ApiProperty({type:String,format:'uuid',nullable:true}) chargingSessionId!:string|null;
+  @ApiProperty({type:String,format:'uuid',nullable:true}) reservationId!:string|null;
+  @ApiProperty({type:Date,format:'date-time',nullable:true}) issuedAt!:Date|null;
+  @ApiProperty({type:Date,format:'date-time',nullable:true}) dueAt!:Date|null;
   @ApiProperty({format:'date-time'}) createdAt!:Date;
   @ApiProperty({format:'date-time'}) updatedAt!:Date;
   @ApiProperty({type:AdminInvoiceItemResponseDto,isArray:true}) items!:AdminInvoiceItemResponseDto[];
@@ -186,17 +187,17 @@ export class ManagementStationClosureResponseDto {
   @ApiProperty({format:'uuid'}) id!:string;
   @ApiProperty({format:'date-time'}) startsAt!:Date;
   @ApiProperty({format:'date-time'}) endsAt!:Date;
-  @ApiPropertyOptional({nullable:true}) reason!:string|null;
+  @ApiProperty({type:String,nullable:true}) reason!:string|null;
   @ApiProperty({format:'date-time'}) createdAt!:Date;
   @ApiProperty({format:'date-time'}) updatedAt!:Date;
 }
 export class OrganizationStationHourResponseDto extends ManagementStationHourResponseDto {
   @ApiProperty({deprecated:true}) day_of_week!:number;
-  @ApiProperty({deprecated:true,nullable:true}) opens_at!:string|null;
-  @ApiProperty({deprecated:true,nullable:true}) closes_at!:string|null;
+  @ApiProperty({type:String,deprecated:true,nullable:true}) opens_at!:string|null;
+  @ApiProperty({type:String,deprecated:true,nullable:true}) closes_at!:string|null;
   @ApiProperty({deprecated:true}) is_closed!:boolean;
-  @ApiPropertyOptional({format:'date-time',nullable:true,deprecated:true}) valid_from!:Date|null;
-  @ApiPropertyOptional({format:'date-time',nullable:true,deprecated:true}) valid_until!:Date|null;
+  @ApiProperty({type:Date,format:'date-time',nullable:true,deprecated:true}) valid_from!:Date|null;
+  @ApiProperty({type:Date,format:'date-time',nullable:true,deprecated:true}) valid_until!:Date|null;
 }
 export class OrganizationStationClosureResponseDto extends ManagementStationClosureResponseDto {
   @ApiProperty({format:'date-time',deprecated:true}) starts_at!:Date;
@@ -209,20 +210,20 @@ export class ManagementConnectorResponseDto {
   @ApiProperty() connectorNumber!:number;
   @ApiProperty() standard!:string;
   @ApiProperty() powerType!:string;
-  @ApiPropertyOptional({nullable:true}) maxPowerKw!:string|null;
+  @ApiProperty({type:String,nullable:true}) maxPowerKw!:string|null;
   @ApiProperty() status!:string;
 }
 export class ManagementEvseResponseDto {
   @ApiProperty({format:'uuid'}) id!:string;
-  @ApiPropertyOptional({nullable:true}) evseNumericId!:number|null;
+  @ApiProperty({type:Number,nullable:true}) evseNumericId!:number|null;
   @ApiProperty() status!:string;
   @ApiProperty({type:ManagementConnectorResponseDto,isArray:true})
   connectors!:ManagementConnectorResponseDto[];
 }
 export class ManagementChargerResponseDto {
   @ApiProperty({format:'uuid'}) id!:string;
-  @ApiPropertyOptional({nullable:true}) manufacturer!:string|null;
-  @ApiPropertyOptional({nullable:true}) model!:string|null;
+  @ApiProperty({type:String,nullable:true}) manufacturer!:string|null;
+  @ApiProperty({type:String,nullable:true}) model!:string|null;
   @ApiProperty() connectionStatus!:string;
   @ApiProperty({type:ManagementEvseResponseDto,isArray:true}) evses!:ManagementEvseResponseDto[];
 }
@@ -233,11 +234,12 @@ export class ManagementReservationPolicyResponseDto {
   @ApiProperty() currency!:string;
   @ApiProperty() reservationFee!:string;
 }
+@ApiExtraModels(ManagementReservationPolicyResponseDto)
 export class ManagementStationDetailResponseDto {
   @ApiProperty({format:'uuid'}) id!:string;
   @ApiProperty({format:'uuid'}) organizationId!:string;
   @ApiProperty() name!:string;
-  @ApiPropertyOptional({nullable:true}) description?:string|null;
+  @ApiPropertyOptional({type:String,nullable:true}) description?:string|null;
   @ApiProperty() addressLine1!:string;
   @ApiProperty() city!:string;
   @ApiProperty() latitude!:number;
@@ -253,11 +255,15 @@ export class ManagementStationDetailResponseDto {
   closures!:ManagementStationClosureResponseDto[];
   @ApiProperty({type:ManagementChargerResponseDto,isArray:true})
   chargers!:ManagementChargerResponseDto[];
-  @ApiPropertyOptional({type:ManagementReservationPolicyResponseDto,nullable:true})
+  @ApiPropertyOptional({oneOf:[{$ref:getSchemaPath(ManagementReservationPolicyResponseDto)},
+    {type:'object',nullable:true,enum:[null]}]})
   reservationPolicy?:ManagementReservationPolicyResponseDto|null;
   @ApiPropertyOptional({format:'date-time'}) createdAt?:Date;
 }
 export class OrganizationStationDetailResponseDto extends ManagementStationDetailResponseDto {
+  @ApiProperty({oneOf:[{$ref:getSchemaPath(ManagementReservationPolicyResponseDto)},
+    {type:'object',nullable:true,enum:[null]}]})
+  declare reservationPolicy:ManagementReservationPolicyResponseDto|null;
   @ApiProperty({type:OrganizationStationHourResponseDto,isArray:true})
   declare hours:OrganizationStationHourResponseDto[];
   @ApiProperty({type:OrganizationStationClosureResponseDto,isArray:true})

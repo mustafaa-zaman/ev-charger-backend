@@ -23,6 +23,23 @@ import type { AdminOrganizationCreateDto,AdminOrganizationSettingsDto,
   AdminPlatformSettingsDto,AdminPlatformSettingsCreateDto } from './admin-config.dto.js';
 import type { AdminClosureListQueryDto } from './admin.dto.js';
 
+function platformSettingAuditValues(setting:Prisma.PlatformSettingGetPayload<object>){
+  return {chargingRatePerKwh:setting.charging_rate_per_kwh?.toString()??null,
+    deferredBillingEnabled:setting.deferred_billing_enabled,
+    reservationEnabled:setting.reservation_enabled,
+    reservationRequired:setting.reservation_required,
+    slotMinutes:setting.slot_minutes,maxDurationMinutes:setting.max_duration_minutes,
+    maxAdvanceDays:setting.max_advance_days,
+    gracePeriodMinutes:setting.grace_period_minutes,
+    cancellationCutoffMinutes:setting.cancellation_cutoff_minutes,
+    noShowBehavior:setting.no_show_behavior,
+    noShowFee:setting.no_show_fee?.toString()??null,
+    reservationFee:setting.reservation_fee?.toString()??null,
+    cancellationFee:setting.cancellation_fee?.toString()??null,
+    taxRate:setting.tax_rate?.toString()??null,
+    taxInclusive:setting.tax_inclusive};
+}
+
 function dateWindow(from?:string|null,to?:string|null) {
   const start=from?new Date(from):null,end=to?new Date(to):null;
   if((start && !Number.isFinite(start.getTime())) ||
@@ -171,7 +188,11 @@ export class AdminConfigurationService extends AdminConfigAccess {
         is_public:b.isPublic,opening_type:b.openingType,status:'DRAFT',
       }});
       await this.audit(tx,actor,b.organizationId,this.action(scope,'ADMIN_STATION_CREATED'),
-        'STATION',station.id,{slug:station.slug,status:station.status});
+        'STATION',station.id,{name:station.name,slug:station.slug,
+          addressLine1:station.address_line_1,city:station.city,
+          latitude:station.latitude,longitude:station.longitude,
+          isPublic:station.is_public,openingType:station.opening_type,
+          status:station.status});
       return {id:station.id,organizationId:station.organization_id,status:station.status};
     });
   }
@@ -192,7 +213,10 @@ export class AdminConfigurationService extends AdminConfigAccess {
         ...(b.openingType!==undefined?{opening_type:b.openingType}:{}),
       }});
       await this.audit(tx,actor,station.organization_id,this.action(scope,'ADMIN_STATION_UPDATED'),
-        'STATION',id,{name:updated.name,isPublic:updated.is_public},
+        'STATION',id,{name:updated.name,addressLine1:updated.address_line_1,
+          city:updated.city,latitude:updated.latitude,
+          longitude:updated.longitude,
+          isPublic:updated.is_public,openingType:updated.opening_type},
         {name:station.name,addressLine1:station.address_line_1,city:station.city,
           latitude:station.latitude,longitude:station.longitude,
           isPublic:station.is_public,openingType:station.opening_type});
@@ -221,7 +245,9 @@ export class AdminConfigurationService extends AdminConfigAccess {
           station_id:id,day_of_week:b.dayOfWeek,...data,
         }});
       await this.audit(tx,actor,station.organization_id,this.action(scope,'ADMIN_STATION_HOURS'),
-        'STATION',id,{dayOfWeek:hour.day_of_week,isClosed:hour.is_closed},
+        'STATION',id,{dayOfWeek:hour.day_of_week,isClosed:hour.is_closed,
+          opensAt:hour.opens_at?.toISOString().slice(11,19)??null,
+          closesAt:hour.closes_at?.toISOString().slice(11,19)??null},
         current[0]?{dayOfWeek:b.dayOfWeek,isClosed:current[0].is_closed,
           opensAt:current[0].opens_at?.toISOString().slice(11,19)??null,
           closesAt:current[0].closes_at?.toISOString().slice(11,19)??null}:{});
@@ -560,7 +586,8 @@ export class AdminConfigurationService extends AdminConfigAccess {
           }]}}]},
       }});
       await this.audit(tx,actor,b.organizationId,this.action(scope,'ADMIN_TARIFF_CREATED'),
-        'TARIFF',tariff.id,{rate:b.pricePerKwh,currency:tariff.currency,taxPercent:0});
+        'TARIFF',tariff.id,{name:tariff.name,pricePerKwh:b.pricePerKwh,
+          currency:tariff.currency,status:tariff.status,taxPercent:0});
       return {id:tariff.id,rate:b.pricePerKwh,currency:tariff.currency};
     });
   }
@@ -591,7 +618,9 @@ export class AdminConfigurationService extends AdminConfigAccess {
         priority:b.priority??100,valid_from:start,valid_to:end,
       }});
       await this.audit(tx,actor,station.organization_id,this.action(scope,'ADMIN_TARIFF_ASSIGNED'),
-        'TARIFF_ASSIGNMENT',row.id,{tariffId:b.tariffId,stationId:b.stationId});
+        'TARIFF_ASSIGNMENT',row.id,{tariffId:row.tariff_id,stationId:b.stationId,
+          evseId:row.evse_id,connectorId:row.connector_id,priority:row.priority,
+          validFrom:row.valid_from,validTo:row.valid_to});
       return {id:row.id,tariffId:b.tariffId,stationId:b.stationId,
         scope:b.connectorId?'CONNECTOR':b.evseId?'EVSE':'STATION',
         priority:row.priority};
@@ -632,7 +661,9 @@ export class AdminConfigurationService extends AdminConfigAccess {
         });
         await tx.tariff.update({where:{id},data:{status:'INACTIVE'}});
         await this.audit(tx,actor,row.organization_id,this.action(scope,'ADMIN_TARIFF_UPDATED'),
-          'TARIFF',successor.id,{previousTariffId:id,rateChanged:true},
+          'TARIFF',successor.id,{previousTariffId:id,rateChanged:true,
+            name:successor.name,status:successor.status,
+            pricePerKwh:b.pricePerKwh},
           {name:row.name,status:row.status,
             pricePerKwh:components[0]!.price_per_unit.toFixed(6)});
         return {id:successor.id,previousTariffId:id,name:successor.name,
@@ -651,7 +682,7 @@ export class AdminConfigurationService extends AdminConfigAccess {
       this.assertScope(scope,row.organization_id);
       const updated=await tx.tariff.update({where:{id},data:{status}});
       await this.audit(tx,actor,row.organization_id,this.action(scope,'ADMIN_TARIFF_STATUS_CHANGED'),
-        'TARIFF',id,{from:row.status,to:status},{status:row.status});
+        'TARIFF',id,{status:updated.status},{status:row.status});
       return {id,status:updated.status};
     });
   }
@@ -715,7 +746,8 @@ export class AdminConfigurationService extends AdminConfigAccess {
         }
       }
       await this.audit(tx,actor,id,this.action(scope,'ADMIN_ORG_BILLING_SETTINGS_UPDATED'),
-        'ORGANIZATION',id,{changedFields:Object.keys(data)},
+        'ORGANIZATION',id,{changedFields:Object.keys(data),
+          ...billingSettingsResponse(next)},
         billingSettingsResponse(previous));
       return {organizationId:id,...billingSettingsResponse(next)};
     });
@@ -754,7 +786,8 @@ export class AdminConfigurationService extends AdminConfigAccess {
       const row=await tx.platformSetting.create({data:{country_code:b.countryCode,
         currency:b.currency,...data}});
       await this.audit(tx,actor,null,'ADMIN_PLATFORM_SETTINGS_CREATED',
-        'PLATFORM_SETTING',row.id,{countryCode:b.countryCode,currency:b.currency});
+        'PLATFORM_SETTING',row.id,{countryCode:row.country_code,
+          currency:row.currency,...platformSettingAuditValues(row)});
       return {id:row.id,countryCode:row.country_code,currency:row.currency};
     });
   }
@@ -765,20 +798,8 @@ export class AdminConfigurationService extends AdminConfigAccess {
       if(!prior)throw new ApiException('PLATFORM_SETTINGS_NOT_FOUND','Settings missing',404);
       const row=await tx.platformSetting.update({where:{id},data});
       await this.audit(tx,actor,null,'ADMIN_PLATFORM_SETTINGS_UPDATED',
-        'PLATFORM_SETTING',id,{changedFields:Object.keys(data)},
-        {chargingRatePerKwh:prior.charging_rate_per_kwh?.toString()??null,
-          deferredBillingEnabled:prior.deferred_billing_enabled,
-          reservationEnabled:prior.reservation_enabled,
-          reservationRequired:prior.reservation_required,
-          slotMinutes:prior.slot_minutes,maxDurationMinutes:prior.max_duration_minutes,
-          maxAdvanceDays:prior.max_advance_days,
-          gracePeriodMinutes:prior.grace_period_minutes,
-          cancellationCutoffMinutes:prior.cancellation_cutoff_minutes,
-          noShowBehavior:prior.no_show_behavior,
-          noShowFee:prior.no_show_fee?.toString()??null,
-          reservationFee:prior.reservation_fee?.toString()??null,
-          cancellationFee:prior.cancellation_fee?.toString()??null,
-          taxRate:prior.tax_rate?.toString()??null,taxInclusive:prior.tax_inclusive});
+        'PLATFORM_SETTING',id,{changedFields:Object.keys(data),
+          ...platformSettingAuditValues(row)},platformSettingAuditValues(prior));
       return {id,countryCode:row.country_code,currency:row.currency};
     });
   }

@@ -537,15 +537,14 @@ export class AdminReadService {
         invoice_settlements:{select:{id:true,amount_applied:true,applied_at:true,
           payment_id:true,wallet_transaction_id:true}}}}),'INVOICE_NOT_FOUND');
       const detail=invoiceResponse(r,true);
-      return {...detail,subtotal:r.subtotal.toFixed(6),
-        taxTotal:r.tax_total.toFixed(6),
-        discountTotal:r.discount_total.toFixed(6),
-        grandTotal:r.grand_total.toFixed(6),
-        settledAmount:r.invoice_settlements.reduce((sum,s)=>
-          sum.plus(s.amount_applied),new Prisma.Decimal(0)).toFixed(6),
-        creditAmount:r.credit_notes.reduce((sum,c)=>
-          sum.plus(c.amount),new Prisma.Decimal(0)).toFixed(6),
-        outstandingAmount:new Prisma.Decimal(detail.outstandingAmount).toFixed(6),
+      const sixPlaces=(value:string)=>new Prisma.Decimal(value).toFixed(6);
+      return {...detail,subtotal:sixPlaces(detail.subtotal),
+        taxTotal:sixPlaces(detail.taxTotal),
+        discountTotal:sixPlaces(detail.discountTotal),
+        grandTotal:sixPlaces(detail.grandTotal),
+        settledAmount:sixPlaces(detail.settledAmount),
+        creditAmount:sixPlaces(detail.creditAmount),
+        outstandingAmount:sixPlaces(detail.outstandingAmount),
         items:r.invoice_items.map(i=>({id:i.id,description:i.description,
           itemType:i.item_type,quantity:i.quantity.toString(),
           unitPrice:i.unit_price.toFixed(6),taxRate:i.tax_rate.toString(),

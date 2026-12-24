@@ -164,6 +164,24 @@ test('Swagger serves executable numeric query parameters across the API', async 
       'cancellationFee','taxRate']){
       assert.ok(billingSchema.required.includes(key));
       assert.equal(billingSchema.properties[key].nullable,true);
+      assert.equal(billingSchema.properties[key].type,'string');
+    }
+    const envelopeData=served.components.schemas.ApiSuccessResponseDto.properties.data;
+    assert.equal(envelopeData.type,undefined);
+    assert.ok(envelopeData.anyOf.some(schema=>schema.type==='array'));
+    for(const [model,fields] of [
+      ['ManagementStationHourResponseDto',{opensAt:'string',closesAt:'string',
+        validFrom:'string',validUntil:'string'}],
+      ['ManagementStationClosureResponseDto',{reason:'string'}],
+      ['ManagementEvseResponseDto',{evseNumericId:'number'}],
+      ['AdminInvoiceDetailResponseDto',{issuedAt:'string',dueAt:'string'}],
+    ]){
+      const component=served.components.schemas[model];
+      for(const [field,type] of Object.entries(fields)){
+        assert.equal(component.properties[field].type,type,`${model}.${field}`);
+        assert.equal(component.properties[field].nullable,true,`${model}.${field}`);
+        assert.ok(component.required.includes(field),`${model}.${field} is nullable, not optional`);
+      }
     }
     for(const [method,path] of [
       ['get','/api/v1/admin/organizations/{id}/billing-settings'],
@@ -172,6 +190,12 @@ test('Swagger serves executable numeric query parameters across the API', async 
       ['patch','/api/v1/organizations/{organizationId}/billing-settings'],
     ])assert.ok(served.paths[path]?.[method]?.responses['200']?.content?.['application/json']
       ?.schema,`${method.toUpperCase()} ${path} missing billing response schema`);
+    for(const path of ['/api/v1/admin/stations',
+      '/api/v1/admin/stations/{id}/closures',
+      '/api/v1/organizations/{organizationId}/stations',
+      '/api/v1/organizations/{organizationId}/stations/{stationId}/closures'])
+      assert.ok(served.paths[path]?.post?.responses['201'],
+        `POST ${path} must document its actual HTTP 201 status`);
     assert.equal(served.paths['/api/v1/admin/qr'].get.parameters.find(
       p=>p.name==='connectorId').schema.format,'uuid');
     const nearby = served.paths['/api/v1/stations/nearby'].get.parameters;

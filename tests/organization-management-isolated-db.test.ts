@@ -3,6 +3,9 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
 import pg from 'pg';
+import Ajv from 'ajv';
+import addFormats from 'ajv-formats';
+import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import { Test } from '@nestjs/testing';
 import { ValidationPipe, VersioningType } from '@nestjs/common';
 import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
@@ -72,6 +75,20 @@ test('CPO management uses non-owner RLS, scoped roles, audit and existing workfl
     await app.init();
     await app.getHttpAdapter().getInstance().ready();
     try{
+      const document=SwaggerModule.createDocument(app,new DocumentBuilder()
+        .setTitle('Management contract').setVersion('1').addBearerAuth().build());
+      const validator=new Ajv({strict:false,allErrors:true});
+      addFormats(validator);
+      for(const [name,schema] of Object.entries(document.components?.schemas??{}))
+        validator.addSchema(schema,`#/components/schemas/${name}`);
+      const assertGetContract=(path:string,response:{statusCode:number;json():unknown})=>{
+        const described=document.paths[path]?.get?.responses?.[String(response.statusCode)];
+        const schema=described&&'content' in described ?
+          described.content?.['application/json']?.schema:undefined;
+        assert.ok(schema,`GET ${path} must document HTTP ${response.statusCode}`);
+        assert.equal(validator.validate(schema,response.json()),true,
+          `GET ${path}: ${JSON.stringify(validator.errors)}`);
+      };
       const sessions=new SessionTokenService(prisma,
         Buffer.from(process.env.AUTH_SIGNING_KEY_BASE64!,'base64'));
       const tokens={owner:(await sessions.issue(ownerId)).accessToken,
@@ -187,10 +204,21 @@ test('CPO management uses non-owner RLS, scoped roles, audit and existing workfl
         {name:'Wrong'})).statusCode,404);
       assert.equal((await call('PATCH',`/stations/${stationId}`,tokens.manager,
         {name:'Renamed'})).statusCode,200);
+      const stationAudit=(await owner.query(`SELECT before_data,after_data
+        FROM audit_logs WHERE action='ORG_STATION_UPDATED' AND resource_id=$1
+        ORDER BY occurred_at DESC LIMIT 1`,[stationId])).rows[0];
+      assert.equal(stationAudit.before_data.name,'CPO station');
+      assert.equal(stationAudit.after_data.name,'Renamed');
+      assert.equal(stationAudit.after_data.city,'Lahore');
       assert.equal((await call('POST',`/stations/${stationId}/hours`,tokens.manager,
         {dayOfWeek:1,opensAt:'09:00',closesAt:'18:00',isClosed:false})).statusCode,201);
       assert.equal((await call('POST',`/stations/${stationId}/hours`,tokens.manager,
         {dayOfWeek:1,opensAt:'10:00',closesAt:'18:00',isClosed:false})).statusCode,201);
+      const updatedHourAudit=(await owner.query(`SELECT before_data,after_data
+        FROM audit_logs WHERE action='ORG_STATION_HOURS' AND resource_id=$1
+        ORDER BY occurred_at DESC LIMIT 1`,[stationId])).rows[0];
+      assert.equal(updatedHourAudit.before_data.opensAt,'09:00:00');
+      assert.equal(updatedHourAudit.after_data.opensAt,'10:00:00');
       const hour=(opensAt:string)=>({dayOfWeek:2,opensAt,closesAt:'18:00',isClosed:false});
       const concurrentHours=await Promise.all([
         call('POST',`/stations/${stationId}/hours`,tokens.manager,hour('09:00')),
@@ -230,6 +258,9 @@ test('CPO management uses non-owner RLS, scoped roles, audit and existing workfl
       assert.equal(duplicateClosure.json().data.id,firstClosure.json().data.id);
       const closureList=await call('GET',`/stations/${stationId}/closures`,tokens.manager);
       assert.equal(closureList.statusCode,200,closureList.body);
+      assertGetContract(
+        '/api/v1/organizations/{organizationId}/stations/{stationId}/closures',
+        closureList);
       assert.equal(closureList.json().data[0].id,firstClosure.json().data.id);
       assert.deepEqual(closureList.json().meta,{page:1,limit:20,total:1,totalPages:1});
       assert.equal((await call('GET',`/stations/${stationId}/closures`,
@@ -242,6 +273,10 @@ test('CPO management uses non-owner RLS, scoped roles, audit and existing workfl
         tokens.operator)).statusCode,403);
       const stationDetail=await call('GET',`/stations/${stationId}`,tokens.manager);
       assert.equal(stationDetail.statusCode,200,stationDetail.body);
+      const customerInvoices=await app.inject({method:'GET',url:'/api/v1/invoices',
+        headers:{authorization:`Bearer ${tokens.customer}`}});
+      assert.equal(customerInvoices.statusCode,200,customerInvoices.body);
+      assertGetContract('/api/v1/invoices',customerInvoices);
       assert.equal(stationDetail.json().data.organizationId,org);
       assert.equal(stationDetail.json().data.latitude,31.5);
       assert.equal(stationDetail.json().data.closures[0].id,firstClosure.json().data.id);
@@ -288,6 +323,7 @@ test('CPO management uses non-owner RLS, scoped roles, audit and existing workfl
         ['updated_at','updatedAt']])
         assert.deepEqual(orgClosure[legacy],orgClosure[current]);
       const adminStationDetail=await adminCall('GET',`/stations/${stationId}`,tokens.admin);
+      assertGetContract('/api/v1/admin/stations/{id}',adminStationDetail);
       assert.equal(adminStationDetail.statusCode,200,adminStationDetail.body);
       const adminHour=adminStationDetail.json().data.hours[0];
       const adminDetailClosure=adminStationDetail.json().data.closures[0];
@@ -571,6 +607,25 @@ test('CPO management uses non-owner RLS, scoped roles, audit and existing workfl
         ORDER BY occurred_at DESC LIMIT 1`,[chargerId]);
       assert.equal(metadataAudit.rows[0].before_data.manufacturer,null);
       assert.equal(metadataAudit.rows[0].after_data.manufacturer,'ABB');
+      const specAudit=(await owner.query(`SELECT before_data,after_data FROM audit_logs
+        WHERE action='ADMIN_CONNECTOR_SPEC_UPDATED' AND resource_id=$1
+        AND before_data->>'maxPowerKw'='120.0000'
+        ORDER BY occurred_at ASC LIMIT 1`,[connectorId])).rows[0];
+      assert.equal(specAudit.before_data.maxPowerKw,'120.0000');
+      assert.equal(specAudit.after_data.maxPowerKw,'125.5000');
+      const hourAudit=(await owner.query(`SELECT before_data,after_data FROM audit_logs
+        WHERE action='ORG_STATION_HOURS' AND resource_id=$1
+        AND before_data <> '{}'::jsonb ORDER BY occurred_at DESC LIMIT 1`,
+      [stationId])).rows[0];
+      assert.ok(hourAudit.before_data.opensAt);
+      assert.ok(hourAudit.after_data.opensAt===null ||
+        typeof hourAudit.after_data.opensAt==='string');
+      const closureAudit=(await owner.query(`SELECT before_data,after_data FROM audit_logs
+        WHERE action='ORG_STATION_CLOSURE_UPDATED' AND resource_id=$1
+        AND after_data->>'reason'='Maintenance'
+        ORDER BY occurred_at ASC LIMIT 1`,[closureId])).rows[0];
+      assert.equal(closureAudit.before_data.reason,null);
+      assert.equal(closureAudit.after_data.reason,'Maintenance');
       assert.equal((await call('PATCH','/billing-settings',tokens.manager,
         {chargingRatePerKwh:'20'})).statusCode,403);
       const billingBefore=await prisma.withRlsContext({userId:ownerId,organizationId:org},
@@ -603,6 +658,7 @@ test('CPO management uses non-owner RLS, scoped roles, audit and existing workfl
       assert.equal(billingAudit.rows.length,1);
       assert.ok(billingAudit.rows[0].before_data.billingSource);
       assert.ok(billingAudit.rows[0].after_data.changedFields.length>0);
+      assert.equal(billingAudit.rows[0].after_data.chargingRatePerKwh,'26.123456');
       const tariff=await call('POST','/tariffs',tokens.manager,
         {name:'Energy',pricePerKwh:'28.123456'});
       assert.equal(tariff.statusCode,201,tariff.body);
@@ -617,6 +673,11 @@ test('CPO management uses non-owner RLS, scoped roles, audit and existing workfl
         {pricePerKwh:'29.123456'});
       assert.equal(successor.statusCode,200,successor.body);
       assert.notEqual(successor.json().data.id,tariffId);
+      const successorAudit=(await owner.query(`SELECT before_data,after_data FROM audit_logs
+        WHERE action='ORG_TARIFF_UPDATED' AND resource_id=$1`,
+      [successor.json().data.id])).rows[0];
+      assert.equal(successorAudit.before_data.pricePerKwh,'28.123456');
+      assert.equal(successorAudit.after_data.pricePerKwh,'29.123456');
       assert.equal((await call('PATCH',`/tariffs/${tariffId}/status`,tokens.manager,
         {status:'INACTIVE'})).statusCode,200);
       assert.equal((await call('PATCH',`/tariff-assignments/${assignmentId}`,tokens.manager,
@@ -861,6 +922,20 @@ test('CPO management uses non-owner RLS, scoped roles, audit and existing workfl
       assert.equal(tariffAudit.length,1);
       assert.equal(tariffAudit[0].actor_user_id,manager);
       assert.equal(tariffAudit[0].organization_id,org);
+      const platformSettingsId:unknown=(await owner.query(`SELECT id FROM platform_settings
+        WHERE country_code='PK' AND currency='PKR'`)).rows[0]?.id;
+      if(typeof platformSettingsId!=='string')
+        throw new Error('Platform settings fixture missing');
+      const platformChanged=await adminCall('PATCH',
+        `/platform-settings/${platformSettingsId}`,tokens.admin,
+        {chargingRatePerKwh:'27.000000'});
+      assert.equal(platformChanged.statusCode,200,platformChanged.body);
+      const platformAudit=(await owner.query(`SELECT before_data,after_data
+        FROM audit_logs WHERE action='ADMIN_PLATFORM_SETTINGS_UPDATED'
+        AND resource_id=$1 ORDER BY occurred_at DESC LIMIT 1`,
+      [platformSettingsId])).rows[0];
+      assert.equal(platformAudit.before_data.chargingRatePerKwh,'25');
+      assert.equal(platformAudit.after_data.chargingRatePerKwh,'27');
       await owner.query(`DELETE FROM role_permissions rp USING roles r,permissions p
         WHERE rp.role_id=r.id AND rp.permission_id=p.id AND r.organization_id=$1
           AND r.key='MANAGER' AND p.key='org.stations.manage'`,[org]);

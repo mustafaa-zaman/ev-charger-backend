@@ -90,10 +90,11 @@ export class ChargerHardwareService extends AdminConfigAccess {
         ...(b.maxPowerKw!==undefined?{max_power_kw:b.maxPowerKw}:{})}});
       await this.audit(tx,actor,current.organization_id,'ADMIN_CONNECTOR_SPEC_UPDATED',
         'CONNECTOR',id,{deviceId,evseId:current.evse_id,
-          before:{standard:current.connector_standard,powerType:current.power_type,
-            maxPowerKw:current.max_power_kw?.toFixed(4)??null},
-          after:{standard:row.connector_standard,powerType:row.power_type,
-            maxPowerKw:row.max_power_kw?.toFixed(4)??null}});
+          standard:row.connector_standard,powerType:row.power_type,
+          maxPowerKw:row.max_power_kw?.toFixed(4)??null},
+        {deviceId,evseId:current.evse_id,standard:current.connector_standard,
+          powerType:current.power_type,
+          maxPowerKw:current.max_power_kw?.toFixed(4)??null});
       return {id,deviceId,evseId:current.evse_id,standard:row.connector_standard,
         powerType:row.power_type,maxPowerKw:row.max_power_kw?.toFixed(4)??null};
     });

@@ -60,6 +60,8 @@ jobs:
       - run: npm run typecheck
       - run: npm run lint
       - run: npm run build
+      - run: node scripts/verify-test-registration.mjs
+      - run: node --import tsx --test tests/absolute-time-dto.test.ts tests/station-hour-response.test.ts tests/worker-env.test.ts
       - run: node --import tsx --test tests/razorpay-payment-adapter.test.ts tests/payment-checkout-core.test.ts
       - run: node --test tests/openapi-parameters.test.mjs
       - run: node scripts/verify-dev-startup.mjs

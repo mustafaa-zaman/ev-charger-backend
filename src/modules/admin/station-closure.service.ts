@@ -34,7 +34,8 @@ export class StationClosureService extends AdminConfigAccess {
       const row=await tx.stationClosure.create({data:{station_id:id,starts_at:start,
         ends_at:end,reason:b.reason,created_by_user_id:actor}});
       await this.audit(tx,actor,station.organization_id,this.action(scope,'ADMIN_STATION_CLOSURE'),
-        'STATION',id,{closureId:row.id});
+        'STATION',id,{closureId:row.id,startsAt:row.starts_at,
+          endsAt:row.ends_at,reason:row.reason});
       return {id:row.id,stationId:id};
     });
   }
@@ -70,7 +71,7 @@ export class StationClosureService extends AdminConfigAccess {
         ...(b.reason!==undefined?{reason:b.reason}:{})}});
       await this.audit(tx,actor,station.organization_id,
         this.action(scope,'ADMIN_STATION_CLOSURE_UPDATED'),'STATION_CLOSURE',id,
-        {stationId,startsAt:row.starts_at,endsAt:row.ends_at},
+        {stationId,startsAt:row.starts_at,endsAt:row.ends_at,reason:row.reason},
         {stationId,startsAt:old.starts_at,endsAt:old.ends_at,reason:old.reason});
       return {id,stationId,startsAt:row.starts_at,endsAt:row.ends_at,
         reason:row.reason,updatedAt:row.updated_at};
