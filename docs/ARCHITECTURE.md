@@ -1,11 +1,11 @@
 # EV Charging Platform — Backend Architecture
 
-**Status:** Backend foundation, Auth/User, customer Vehicle, Station, financial read, support, review, promotion, history/SSE and platform Super Admin oversight HTTP APIs are implemented. Authenticated OCPP 1.6J/2.0.1 WebSocket transport, charger provisioning, status/transaction evidence, customer start/stop, durable command outbox and deferred billing are implemented; physical charger interoperability still requires supervised validation. Google is the only enabled social provider; Apple/Facebook, operator dashboards and OCPI remain future work. Customer Razorpay payment collection is implemented on the payment branch and requires credentialed provider validation before release.
+**Status:** Customer, Super Admin and organization/CPO APIs, OCPP 1.6J/2.0.1 transport and command/evidence processing, reservation booking, deferred billing, invoices, wallet settlement and Razorpay checkout are implemented and simulator/database tested. Physical charger interoperability, live provider validation and deployment activation require separate evidence. Google is the enabled social provider; Apple/Facebook and OCPI remain future work.
 **Related:** [Project requirements](PROJECT-DETAILS.md), [database](DATABASE.md), [rules](RULES.md), [safety](SAFETY.md).
 
 ## Product and ownership model
 
-The platform serves EV drivers globally through one React Native/Expo customer app, one Super Admin dashboard and organization dashboards. Direct charging companies, franchises and direct partners all use the same organizations model, dashboard, backend, OCPP integration and tenant boundaries. An employee can belong to several organizations, with separate access in each; station-limited employees can operate assigned stations only. Customers are global users and can charge across eligible public organizations.
+The platform serves EV drivers through a Next.js PWA customer app, a Super Admin dashboard and organization dashboards. Direct charging companies, franchises and direct partners use the same organizations model, backend, OCPP integration and tenant boundaries. An employee can belong to several organizations, with separate access in each; station-limited employees can operate assigned stations only. Customers are global users and can charge across eligible public organizations.
 
 Independent external networks run their own backend. Their future OCPI or agreed integration is distinct from a direct organization and is not part of the initial database schema. UPI is available only in markets/providers that support it; cards and other payment methods are provider-dependent. Currency, tax, timezone and connector standards vary by location.
 
@@ -39,11 +39,11 @@ src/
     stations/           public discovery, availability, tariffs and favorites
     wallet/             owned balance and transaction reads
     payments/           provider checkout, verification, webhook reconciliation and history
-    invoices/           owned invoice reads; PDF storage unavailable
+    invoices/           owned invoice reads, PDF rendering and email outbox
     reviews/            moderated station reviews
     support/            customer tickets and messages
     promotions/         published offers and coupon checks
-    reservations/       owned history; booking unavailable
+    reservations/       booking, cancellation, slots and owned history
     admin/              explicit platform-role oversight, moderation and reports
     health/             liveness and readiness HTTP API
     charging/           protocol-neutral contract, simulator and owned history reads
@@ -94,7 +94,7 @@ The protocol-neutral command/evidence boundary and state transitions are defined
 
 The isolated OCPP 1.6J multi-EVSE simulator topology models separate Admin API EVSE/connector rows on one charger. OCPP 1.6J StatusNotification itself carries only a charger-wide connectorId, so real hardware must use unambiguous connector numbers; the simulator's EVSE labels do not imply that a physical 1.6J charger transmits EVSE IDs.
 
-Scan QR or select resource -> validate user, station, connector, capability, tariff, reservation and funding rule -> create authorization, pending session and durable outbox event in one DB transaction -> route version-specific command to the authenticated charger -> record command acknowledgement -> wait for charger transaction evidence -> enter CHARGING -> ingest timestamped meter values -> receive final transaction/meter evidence -> enter COMPLETED -> calculate from immutable tariff snapshot -> capture/debit once -> allocate settled funds to invoice -> notify customer.
+Scan QR or select resource -> validate user, station, connector, capability, tariff, reservation and billing configuration -> create authorization, pending session and durable outbox event in one DB transaction -> route version-specific command to the authenticated charger -> record command acknowledgement -> wait for charger transaction evidence -> enter CHARGING -> ingest timestamped meter values -> receive final transaction/meter evidence -> enter COMPLETED -> calculate from immutable tariff snapshot -> issue a deferred invoice -> let the customer settle it from the wallet or a supported gateway amount. Payment status never changes a physically completed charging session.
 
 Command acceptance never proves physical start or stop. Reconnects, timeouts, duplicate and delayed messages need idempotent processing and an explicit unresolved/reconciliation path. A completed physical session stays completed even when payment fails.
 

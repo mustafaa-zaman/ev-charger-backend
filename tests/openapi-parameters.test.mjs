@@ -118,6 +118,18 @@ test('Swagger serves executable numeric query parameters across the API', async 
       assert.ok(operation.responses['200'].content['application/json'].schema
         .allOf[1].properties.meta.$ref);
     }
+    for(const [path,expected] of [
+      ['/api/v1/admin/platform-settings',['page','limit','sortOrder']],
+      ['/api/v1/admin/tariffs/assignments',['page','limit','sortOrder','organizationId']],
+      ['/api/v1/admin/chargers',['page','limit','sortOrder','organizationId']],
+      ['/api/v1/admin/organizations',['page','limit','sortOrder','status']],
+      ['/api/v1/admin/payments',['page','limit','sortOrder','status']],
+      ['/api/v1/admin/audit-logs',['page','limit','sortOrder','organizationId']],
+    ]){
+      const actual=served.paths[path].get.parameters.filter(p=>p.in==='query')
+        .map(p=>p.name).sort();
+      assert.deepEqual(actual,expected.sort(),path);
+    }
     for(const [model,legacy,current] of [
       ['ManagementStationHourResponseDto','day_of_week','dayOfWeek'],
       ['ManagementStationClosureResponseDto','starts_at','startsAt'],
@@ -130,6 +142,36 @@ test('Swagger serves executable numeric query parameters across the API', async 
       ['OrganizationStationHourResponseDto','day_of_week'],
       ['OrganizationStationClosureResponseDto','starts_at'],
     ])assert.equal(served.components.schemas[model].properties[legacy].deprecated,true);
+    for(const model of ['ManagementStationHourResponseDto',
+      'ManagementStationClosureResponseDto','ManagementChargerResponseDto',
+      'ManagementEvseResponseDto','ManagementConnectorResponseDto',
+      'BillingSettingsResponseDto']){
+      for(const key of Object.keys(served.components.schemas[model].properties))
+        assert.match(key,/^[a-z][A-Za-z0-9]*$/,`${model}.${key} must be camelCase`);
+    }
+    const hourSchema=served.components.schemas.ManagementStationHourResponseDto;
+    for(const key of ['opensAt','closesAt']){
+      assert.equal(hourSchema.properties[key].nullable,true);
+      assert.ok(hourSchema.required.includes(key));
+    }
+    for(const key of ['validFrom','validUntil']){
+      assert.equal(hourSchema.properties[key].format,'date');
+      assert.equal(hourSchema.properties[key].nullable,true);
+    }
+    const billingSchema=served.components.schemas.BillingSettingsResponseDto;
+    assert.ok(billingSchema.required.includes('reservationRequiredSource'));
+    for(const key of ['defaultTariffId','chargingRatePerKwh','reservationFee',
+      'cancellationFee','taxRate']){
+      assert.ok(billingSchema.required.includes(key));
+      assert.equal(billingSchema.properties[key].nullable,true);
+    }
+    for(const [method,path] of [
+      ['get','/api/v1/admin/organizations/{id}/billing-settings'],
+      ['patch','/api/v1/admin/organizations/{id}/billing-settings'],
+      ['get','/api/v1/organizations/{organizationId}/billing-settings'],
+      ['patch','/api/v1/organizations/{organizationId}/billing-settings'],
+    ])assert.ok(served.paths[path]?.[method]?.responses['200']?.content?.['application/json']
+      ?.schema,`${method.toUpperCase()} ${path} missing billing response schema`);
     assert.equal(served.paths['/api/v1/admin/qr'].get.parameters.find(
       p=>p.name==='connectorId').schema.format,'uuid');
     const nearby = served.paths['/api/v1/stations/nearby'].get.parameters;

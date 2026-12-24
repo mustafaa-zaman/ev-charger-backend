@@ -1,5 +1,7 @@
 # Testing strategy and current gate
 
+Follow the canonical [backend instructions](../AGENTS.md) and [engineering standards](ENGINEERING-STANDARDS.md). Run database integration tests only on disposable databases after checking both runtime and migration URLs. The CI workflow uses isolated databases and a non-owner runtime role; local unit, typecheck, lint and OpenAPI checks do not establish database behavior or physical hardware compatibility.
+
 Tests use freshly migrated disposable PostgreSQL/PostGIS databases. The CI workflow creates separate databases for auth HTTP, OTP, session tokens, customer/admin HTTP, OCPP WebSocket, and database/RLS checks. Test fixtures and in-process OTP delivery doubles are confined to verification scripts.
 
 Run `npm ci`, `npx prisma validate`, `npm run typecheck`, `npm run lint`, `npm run build`, the package test scripts, and the disposable database verification scripts listed in `.github/workflows/ci.yml`. The route inventory is generated from Nest's actual OpenAPI document by `scripts/verify-customer-http.ts`. Its checked-in output is [SECURITY-TEST-MATRIX.md](SECURITY-TEST-MATRIX.md); CI checks that it stays in sync. The suite tests anonymous denial for every registered protected REST route and customer denial for every platform admin route. A new public route must be explicitly added to the public inventory.

@@ -3,17 +3,19 @@ import { Prisma } from '../../generated/prisma/client.js';
 import type { Prisma as PrismaType } from '../../generated/prisma/client.js';
 import { ApiException } from '../../common/api-exception.js';
 import { paginated } from '../../common/api-response.js';
+import { paginationOffset } from '../../common/pagination.js';
 import { PrismaService } from '../../database/prisma.service.js';
 import type { OrganizationAccess, OrganizationPermission } from '../../database/organization-permissions.js';
-import { organizationBillingSettings } from '../charging/billing-settings.js';
+import { billingSettingsResponse, organizationBillingSettings } from '../charging/billing-settings.js';
 import { effectiveReservationPolicy } from '../reservations/reservations.service.js';
 import { connectorStatus, deviceStatus, stationChargerSelect,
   stationChargerSummaries } from '../stations/station-charger-summary.js';
+import { calendarDate, operatingTime } from '../stations/station-hour-response.js';
 import type { OrganizationListQueryDto, OrganizationReportQueryDto } from './organizations.dto.js';
 
 type Tx = PrismaType.TransactionClient;
 const missing = () => new ApiException('ORGANIZATION_RESOURCE_NOT_FOUND', 'Record not found', 404);
-const page = (q: OrganizationListQueryDto) => ({ skip: (q.page - 1) * q.limit, take: q.limit });
+const page = paginationOffset;
 const order = [{ created_at: 'desc' as const }, { id: 'asc' as const }];
 const stationFilter = (access: OrganizationAccess) => access.stationIds
   ? { station_id: { in: access.stationIds } } : {};
@@ -62,24 +64,7 @@ export class OrganizationsReadService {
   billing(actor: string, org: string) {
     return this.run(actor, org, 'org.billing.read', async tx => {
       const value = await organizationBillingSettings(tx, org);
-      return { organizationId: org, countryCode: value.countryCode, currency: value.currency,
-        defaultTariffId: value.defaultTariffId,
-        chargingRatePerKwh: value.chargingRatePerKwh?.toFixed(6) ?? null,
-        chargingRateSource: value.chargingRateSource,
-        deferredBillingEnabled: value.deferredBillingEnabled,
-        billingSource: value.billingSource,
-        reservationEnabled: value.reservationEnabled,
-        reservationEnabledSource: value.reservationEnabledSource,
-        reservationRequired: value.reservationRequired,
-        reservationRequiredSource: value.reservationRequiredSource,
-        reservationFee: value.reservationFee?.toFixed(6) ?? null,
-        reservationFeeSource: value.reservationFeeSource,
-        cancellationFee: value.cancellationFee?.toFixed(6) ?? null,
-        cancellationFeeSource: value.cancellationFeeSource,
-        taxRate: value.taxRate?.toFixed(4) ?? null,
-        taxRateSource: value.taxRateSource,
-        taxInclusive: value.taxInclusive,
-        taxInclusiveSource: value.taxInclusiveSource };
+      return { organizationId: org, ...billingSettingsResponse(value) };
     });
   }
   dashboard(actor: string, org: string) {
@@ -170,8 +155,9 @@ export class OrganizationsReadService {
         timezone: row.timezone, status: row.status, openingType: row.opening_type,
         isPublic: row.is_public,
         hours:row.station_operating_hours.map(h=>({...h,
-          dayOfWeek:h.day_of_week,opensAt:h.opens_at,closesAt:h.closes_at,
-          isClosed:h.is_closed,validFrom:h.valid_from,validUntil:h.valid_until})),
+          dayOfWeek:h.day_of_week,opensAt:operatingTime(h.opens_at),
+          closesAt:operatingTime(h.closes_at),isClosed:h.is_closed,
+          validFrom:calendarDate(h.valid_from),validUntil:calendarDate(h.valid_until)})),
         closures:row.station_closures.map(c=>({...c,startsAt:c.starts_at,
           endsAt:c.ends_at,createdAt:c.created_at,updatedAt:c.updated_at})),
         chargers:stationChargerSummaries(row.charging_devices),

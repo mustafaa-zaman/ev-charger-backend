@@ -53,8 +53,10 @@ export class AdminStationHourDto {
   @ApiProperty() @IsBoolean() isClosed!:boolean;
 }
 export class AdminStationClosureDto {
-  @ApiProperty() @IsString() startsAt!:string;
-  @ApiProperty() @IsString() endsAt!:string;
+  @ApiProperty({format:'date-time'}) @IsISO8601({strict:true})
+  @Matches(/T.+(?:Z|[+-]\d{2}:\d{2})$/) startsAt!:string;
+  @ApiProperty({format:'date-time'}) @IsISO8601({strict:true})
+  @Matches(/T.+(?:Z|[+-]\d{2}:\d{2})$/) endsAt!:string;
   @ApiPropertyOptional() @ValidateIf((_, value) => value !== undefined) @IsString() @Length(1,255) reason?:string;
 }
 export class AdminStationClosureUpdateDto {

@@ -2,7 +2,8 @@ import { Body, Controller, Delete, Get, Header, Param, ParseUUIDPipe, Patch, Pos
 import { ApiBearerAuth, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { ApiDataResponse, ApiErrorResponseDto, ApiStandardResponse, ResponseMessage } from '../../common/api-response.js';
 import type { AuthenticatedRequest } from '../auth/access.guard.js';
-import { AdminListQueryDto, AdminQrListQueryDto, AdminClosureListQueryDto, AdminConnectorSpecResponseDto,
+import { AdminListQueryDto, AdminPagedQueryDto, AdminStatusQueryDto,
+  AdminOrganizationQueryDto, AdminQrListQueryDto, AdminClosureListQueryDto, AdminConnectorSpecResponseDto,
   AdminConnectorCreateResponseDto,ManagementStationDetailResponseDto,
   AdminChargerMetadataResponseDto,AdminCapabilitiesResponseDto,AdminQrMetadataResponseDto,
   AdminClosureResponseDto,AdminClosureDeleteResponseDto,
@@ -16,6 +17,7 @@ import { AdminReadService } from './admin-read.service.js';
 import { AdminActionsService } from './admin-actions.service.js';
 import { AdminAccessGuard } from './admin-access.guard.js';
 import { AdminConfigurationService } from './admin-configuration.service.js';
+import { BillingSettingsResponseDto } from '../charging/billing-settings-response.dto.js';
 import { AdminOrganizationCreateDto, AdminFirstOrganizationOwnerDto, AdminOrganizationSettingsDto,
   AdminOrganizationVerificationDto,
   AdminStationCreateDto, AdminStationUpdateDto, AdminStationHourDto,
@@ -52,7 +54,7 @@ export class AdminController {
   @Get('reports/revenue') reportRevenue(@Req() r: AuthenticatedRequest) { return this.reads.reportRevenue(this.actor(r)); }
 
   @Get('users') @ResponseMessage('Records fetched successfully')
-  users(@Req() r: AuthenticatedRequest, @Query() q: AdminListQueryDto) { return this.reads.users(this.actor(r), q); }
+  users(@Req() r: AuthenticatedRequest, @Query() q: AdminStatusQueryDto) { return this.reads.users(this.actor(r), q); }
   @Get('users/:id') user(@Req() r: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) { return this.reads.user(this.actor(r), id); }
   @Patch('users/:id/status') userStatus(@Req() r: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string,
     @Body() body: AdminUserStatusDto) { return this.actions.userStatus(this.actor(r), id, body.status); }
@@ -247,7 +249,7 @@ export class AdminController {
     return this.reads.tariffs(this.actor(r),q);
   }
   @Get('tariffs/assignments') @ResponseMessage('Records fetched successfully')
-  tariffAssignments(@Req() r:AuthenticatedRequest,@Query() q:AdminListQueryDto){
+  tariffAssignments(@Req() r:AuthenticatedRequest,@Query() q:AdminOrganizationQueryDto){
     return this.reads.tariffAssignments(this.actor(r),q);
   }
   @Patch('tariffs/assignments/:id')
@@ -269,14 +271,16 @@ export class AdminController {
     @Param('id',ParseUUIDPipe) id:string,@Body() b:AdminTariffStatusDto){
     return this.configuration.tariffStatus(this.actor(r),id,b.status);
   }
-  @Get('organizations/:id/billing-settings') organizationBilling(@Req() r:AuthenticatedRequest,
+  @Get('organizations/:id/billing-settings') @ApiDataResponse(BillingSettingsResponseDto)
+  organizationBilling(@Req() r:AuthenticatedRequest,
     @Param('id',ParseUUIDPipe) id:string){return this.reads.organizationBilling(this.actor(r),id);}
-  @Patch('organizations/:id/billing-settings') updateOrganizationBilling(@Req() r:AuthenticatedRequest,
+  @Patch('organizations/:id/billing-settings') @ApiDataResponse(BillingSettingsResponseDto)
+  updateOrganizationBilling(@Req() r:AuthenticatedRequest,
     @Param('id',ParseUUIDPipe) id:string,@Body() b:AdminBillingSettingsDto){
     return this.configuration.billing(this.actor(r),id,b);
   }
   @Get('platform-settings') @ResponseMessage('Records fetched successfully')
-  platformSettings(@Req() r:AuthenticatedRequest,@Query() q:AdminListQueryDto){
+  platformSettings(@Req() r:AuthenticatedRequest,@Query() q:AdminPagedQueryDto){
     return this.reads.platformSettings(this.actor(r),q);
   }
   @Post('platform-settings') createPlatformSettings(@Req() r:AuthenticatedRequest,
@@ -291,7 +295,7 @@ export class AdminController {
   }
 
   @Get('organizations') @ResponseMessage('Records fetched successfully')
-  organizations(@Req() r: AuthenticatedRequest, @Query() q: AdminListQueryDto) { return this.reads.organizations(this.actor(r), q); }
+  organizations(@Req() r: AuthenticatedRequest, @Query() q: AdminStatusQueryDto) { return this.reads.organizations(this.actor(r), q); }
   @Get('organizations/:id') organization(@Req() r: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) { return this.reads.organization(this.actor(r), id); }
   @Patch('organizations/:id/status') organizationStatus(@Req() r: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string,
     @Body() body: AdminOrganizationStatusDto) { return this.actions.organizationStatus(this.actor(r), id, body.status); }
@@ -329,7 +333,7 @@ export class AdminController {
   }
 
   @Get('chargers') @ResponseMessage('Records fetched successfully')
-  chargers(@Req() r: AuthenticatedRequest, @Query() q: AdminListQueryDto) { return this.reads.chargers(this.actor(r), q); }
+  chargers(@Req() r: AuthenticatedRequest, @Query() q: AdminOrganizationQueryDto) { return this.reads.chargers(this.actor(r), q); }
   @Get('chargers/:id') charger(@Req() r: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) { return this.reads.charger(this.actor(r), id); }
   @Get('chargers/:id/status') chargerStatus(@Req() r: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) { return this.reads.chargerStatus(this.actor(r), id); }
   @Get('charging/sessions') @ResponseMessage('Records fetched successfully')
@@ -345,7 +349,7 @@ export class AdminController {
   }
 
   @Get('payments') @ResponseMessage('Records fetched successfully')
-  payments(@Req() r: AuthenticatedRequest, @Query() q: AdminListQueryDto) { return this.reads.payments(this.actor(r), q); }
+  payments(@Req() r: AuthenticatedRequest, @Query() q: AdminStatusQueryDto) { return this.reads.payments(this.actor(r), q); }
   @Get('payments/:id')
   @ApiOperation({summary:'Read payment and refund metadata without provider secrets'})
   @ApiDataResponse(AdminPaymentDetailResponseDto)
@@ -353,7 +357,7 @@ export class AdminController {
     return this.reads.payment(this.actor(r),id);
   }
   @Get('wallet/transactions') @ResponseMessage('Records fetched successfully')
-  walletTransactions(@Req() r: AuthenticatedRequest, @Query() q: AdminListQueryDto) { return this.reads.walletTransactions(this.actor(r), q); }
+  walletTransactions(@Req() r: AuthenticatedRequest, @Query() q: AdminStatusQueryDto) { return this.reads.walletTransactions(this.actor(r), q); }
   @Get('invoices') @ResponseMessage('Records fetched successfully')
   invoices(@Req() r: AuthenticatedRequest, @Query() q: AdminListQueryDto) { return this.reads.invoices(this.actor(r), q); }
   @Get('invoices/:id')
@@ -364,7 +368,7 @@ export class AdminController {
   }
 
   @Get('reviews') @ResponseMessage('Records fetched successfully')
-  reviews(@Req() r: AuthenticatedRequest, @Query() q: AdminListQueryDto) { return this.reads.reviews(this.actor(r), q); }
+  reviews(@Req() r: AuthenticatedRequest, @Query() q: AdminStatusQueryDto) { return this.reads.reviews(this.actor(r), q); }
   @Patch('reviews/:id/status') reviewStatus(@Req() r: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string,
     @Body() body: AdminReviewStatusDto) { return this.actions.reviewStatus(this.actor(r), id, body.status); }
   @Get('support/tickets') @ResponseMessage('Records fetched successfully')
@@ -375,5 +379,5 @@ export class AdminController {
   @Post('support/tickets/:id/messages') ticketMessage(@Req() r: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string,
     @Body() body: AdminSupportMessageDto) { return this.actions.ticketMessage(this.actor(r), id, body.message); }
   @Get('audit-logs') @ResponseMessage('Records fetched successfully')
-  auditLogs(@Req() r: AuthenticatedRequest, @Query() q: AdminListQueryDto) { return this.reads.auditLogs(this.actor(r), q); }
+  auditLogs(@Req() r: AuthenticatedRequest, @Query() q: AdminOrganizationQueryDto) { return this.reads.auditLogs(this.actor(r), q); }
 }

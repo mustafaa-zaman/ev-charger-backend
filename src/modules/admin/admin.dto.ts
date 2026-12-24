@@ -1,6 +1,6 @@
-import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { Type } from 'class-transformer';
+import { ApiProperty, ApiPropertyOptional, OmitType } from '@nestjs/swagger';
 import { IsBoolean, IsDateString, IsIn, IsInt, IsOptional, IsString, IsUUID, Length, Matches, Max, Min, ValidateIf } from 'class-validator';
+import { ManagementPaginationDto } from '../../common/pagination.js';
 
 export class AdminPendingStartResolutionDto {
   @ApiProperty({description:'Nonsecret reference to charger-side proof of no active transaction'})
@@ -9,11 +9,7 @@ export class AdminPendingStartResolutionDto {
   @IsDateString() observedAt!:string;
 }
 
-export class AdminListQueryDto {
-  @ApiPropertyOptional({ type: 'integer', default: 1, minimum: 1 }) @Type(() => Number) @IsInt() @Min(1) @Max(1_000_000)
-  page = 1;
-  @ApiPropertyOptional({ type: 'integer', default: 20, minimum: 1, maximum: 100 }) @Type(() => Number) @IsInt() @Min(1) @Max(100)
-  limit = 20;
+export class AdminListQueryDto extends ManagementPaginationDto {
   @ApiPropertyOptional({ enum: ['asc', 'desc'], default: 'desc' }) @IsOptional() @IsIn(['asc','desc'])
   sortOrder: 'asc' | 'desc' = 'desc';
   @ApiPropertyOptional({ maxLength: 30 }) @IsOptional() @IsString() @Length(1,30)
@@ -21,6 +17,12 @@ export class AdminListQueryDto {
   @ApiPropertyOptional({ format: 'uuid' }) @IsOptional() @IsUUID()
   organizationId?: string;
 }
+export class AdminPagedQueryDto extends OmitType(AdminListQueryDto,
+  ['status','organizationId'] as const) {}
+export class AdminStatusQueryDto extends OmitType(AdminListQueryDto,
+  ['organizationId'] as const) {}
+export class AdminOrganizationQueryDto extends OmitType(AdminListQueryDto,
+  ['status'] as const) {}
 export class AdminQrListQueryDto extends AdminListQueryDto {
   @ApiPropertyOptional({enum:['ACTIVE','REVOKED']}) @IsOptional()
   @IsIn(['ACTIVE','REVOKED']) declare status?:string;
@@ -28,12 +30,7 @@ export class AdminQrListQueryDto extends AdminListQueryDto {
   @ApiPropertyOptional({format:'uuid'}) @IsOptional() @IsUUID() evseId?:string;
   @ApiPropertyOptional({format:'uuid'}) @IsOptional() @IsUUID() connectorId?:string;
 }
-export class AdminClosureListQueryDto {
-  @ApiPropertyOptional({type:'integer',default:1,minimum:1})
-  @Type(() => Number) @IsInt() @Min(1) @Max(1_000_000) page=1;
-  @ApiPropertyOptional({type:'integer',default:20,minimum:1,maximum:100})
-  @Type(() => Number) @IsInt() @Min(1) @Max(100) limit=20;
-}
+export class AdminClosureListQueryDto extends ManagementPaginationDto {}
 export class AdminConnectorSpecResponseDto {
   @ApiProperty({format:'uuid'}) id!:string;
   @ApiProperty({format:'uuid'}) deviceId!:string;
@@ -179,11 +176,11 @@ export class AdminInvoiceDetailResponseDto {
 export class ManagementStationHourResponseDto {
   @ApiProperty({format:'uuid'}) id!:string;
   @ApiProperty() dayOfWeek!:number;
-  @ApiProperty() opensAt!:string;
-  @ApiProperty() closesAt!:string;
+  @ApiProperty({type:String,nullable:true,example:'09:00:00'}) opensAt!:string|null;
+  @ApiProperty({type:String,nullable:true,example:'18:00:00'}) closesAt!:string|null;
   @ApiProperty() isClosed!:boolean;
-  @ApiPropertyOptional({format:'date-time',nullable:true}) validFrom!:Date|null;
-  @ApiPropertyOptional({format:'date-time',nullable:true}) validUntil!:Date|null;
+  @ApiProperty({type:String,format:'date',nullable:true}) validFrom!:string|null;
+  @ApiProperty({type:String,format:'date',nullable:true}) validUntil!:string|null;
 }
 export class ManagementStationClosureResponseDto {
   @ApiProperty({format:'uuid'}) id!:string;
@@ -195,8 +192,8 @@ export class ManagementStationClosureResponseDto {
 }
 export class OrganizationStationHourResponseDto extends ManagementStationHourResponseDto {
   @ApiProperty({deprecated:true}) day_of_week!:number;
-  @ApiProperty({deprecated:true}) opens_at!:string;
-  @ApiProperty({deprecated:true}) closes_at!:string;
+  @ApiProperty({deprecated:true,nullable:true}) opens_at!:string|null;
+  @ApiProperty({deprecated:true,nullable:true}) closes_at!:string|null;
   @ApiProperty({deprecated:true}) is_closed!:boolean;
   @ApiPropertyOptional({format:'date-time',nullable:true,deprecated:true}) valid_from!:Date|null;
   @ApiPropertyOptional({format:'date-time',nullable:true,deprecated:true}) valid_until!:Date|null;

@@ -363,9 +363,9 @@ test('organization roles, RLS, station scope, finance and concurrent revocation'
       const invoiceDetail=await adminGet(`/invoices/${invoiceA}`,adminToken);
       assert.equal(invoiceDetail.statusCode,200,invoiceDetail.body);
       assert.equal(invoiceDetail.json().data.organizationId,orgA);
-      assert.equal(invoiceDetail.json().data.subtotal,'100');
-      assert.equal(invoiceDetail.json().data.taxTotal,'15');
-      assert.equal(invoiceDetail.json().data.outstandingAmount,'85');
+      assert.equal(invoiceDetail.json().data.subtotal,'100.000000');
+      assert.equal(invoiceDetail.json().data.taxTotal,'15.000000');
+      assert.equal(invoiceDetail.json().data.outstandingAmount,'85.000000');
       assert.equal(invoiceDetail.json().data.items.length,1);
       assert.equal(invoiceDetail.json().data.settlements[0].paymentId,payment);
       assert.equal(invoiceDetail.json().data.creditNotes.length,1);

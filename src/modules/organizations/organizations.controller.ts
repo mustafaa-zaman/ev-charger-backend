@@ -19,6 +19,7 @@ import { OrganizationBillingSettingsDto, OrganizationMemberCreateDto,
   OrganizationStationAssignmentsDto, OrganizationStationCreateDto,
   OrganizationTariffCreateDto } from './organizations-manage.dto.js';
 import { OrganizationListQueryDto, OrganizationReportQueryDto } from './organizations.dto.js';
+import { BillingSettingsResponseDto } from '../charging/billing-settings-response.dto.js';
 
 @ApiTags('organizations')
 @ApiBearerAuth()
@@ -41,11 +42,13 @@ export class OrganizationsController {
     @Param('organizationId',ParseUUIDPipe) org:string,@Body() body:OrganizationProfileUpdateDto){
     return this.manage.profile(this.actor(r),org,body);
   }
-  @Get('billing-settings') billing(@Req() r: AuthenticatedRequest,
+  @Get('billing-settings') @ApiDataResponse(BillingSettingsResponseDto)
+  billing(@Req() r: AuthenticatedRequest,
     @Param('organizationId', ParseUUIDPipe) org: string) {
     return this.reads.billing(this.actor(r), org);
   }
-  @Patch('billing-settings') updateBilling(@Req() r:AuthenticatedRequest,
+  @Patch('billing-settings') @ApiDataResponse(BillingSettingsResponseDto)
+  updateBilling(@Req() r:AuthenticatedRequest,
     @Param('organizationId',ParseUUIDPipe) org:string,@Body() body:OrganizationBillingSettingsDto){
     return this.config.billing(this.actor(r),org,body,org);
   }

@@ -65,7 +65,7 @@ All paths below also use `/api/v1`. Bearer JWT is required except public station
 | GET | `/charging/sessions/:id/live` | Bearer-authenticated SSE snapshots from persisted session and latest meter evidence; polls every two seconds and closes at a terminal state or after one minute. The existing `session` and `latestMeter` objects remain. A new `metrics` object reports `consumedEnergyKwh`, `elapsedDurationSeconds`, `estimatedCost`, immutable `tariff` (ID, source and unit components), `currency`, `meterTimestamp` (the timestamp of the latest cumulative energy register used for energy and cost), verified `powerKw`, `voltageV`, `currentA`, `electricalTelemetryTimestamp`, and `supportedTelemetry`. Unknown values are `null`; the telemetry list contains only persisted evidence types. The cost is an estimate from the captured tariff, never a payment or final invoice. |
 | GET | `/charging/sessions/:id/summary` | Physical summary and separate payment status; settlement is `null` until proven |
 | GET | `/stations/:id/reservation-slots` | `?date=YYYY-MM-DD` returns `reservable`, `reasonCode` and eligible slots with fee/currency and provisional physical-end flags; disabled policy returns `RESERVATIONS_DISABLED`, insufficient hardware evidence returns `HARDWARE_RESERVATION_UNAVAILABLE` |
-| POST | `/reservations` | `{ "evseId": "uuid", "startsAt": "ISO datetime", "endsAt": "ISO datetime", "vehicleId"?: "uuid", "idempotencyKey": "..." }` creates a `PENDING` booking; charger ReserveNow acceptance is required for confirmation |
+| POST | `/reservations` | `{ "evseId": "uuid", "startsAt": "ISO datetime with Z or UTC offset", "endsAt": "ISO datetime with Z or UTC offset", "vehicleId"?: "uuid", "idempotencyKey": "..." }` creates a `PENDING` booking; charger ReserveNow acceptance is required for confirmation |
 | GET | `/reservations`, `/reservations/:id` | Paginated owned reservations and detail |
 | GET | `/reservations/notifications`, `/reservations/:id/events` | Owned booking notices and status history |
 | POST | `/reservations/:id/cancel` | Cancels an unsent pending booking or returns `CANCEL_REQUESTED` for a confirmed booking; hardware cancellation and fee effects follow the existing policy |
@@ -77,7 +77,7 @@ All paths below also use `/api/v1`. Bearer JWT is required except public station
 | POST | `/payments/webhooks/razorpay` | Provider-only signed raw-body webhook; durably stores verified events before acknowledgement |
 | POST | `/invoices/:id/settle` | Settle an owned payable invoice from available wallet balance |
 | GET | `/invoices`, `/invoices/:id` | Owned recorded invoices, line items, applied settlements and outstanding amount |
-| GET | `/invoices/:id/download` | 404 if no PDF; 503 if storage is unavailable; no fabricated file |
+| GET | `/invoices/:id/download` | Render an owned issued invoice as a PDF; 404 for an unowned or missing invoice; archival storage remains deferred |
 | GET | `/stations/:id/reviews` | Published reviews for an eligible public station |
 | POST | `/stations/:id/reviews` | Owned completed-session review, initially `PENDING` moderation |
 | PATCH, DELETE | `/reviews/:id` | Edit/resubmit or remove own review; PATCH preserves omitted fields, accepts `reviewText: null` to clear text, and rejects `rating: null` |
@@ -105,6 +105,6 @@ Charging start/stop and reservation creation require the persistent OCPP command
 
 ## Verification
 
-Run `npx prisma validate`, `npm run typecheck`, `npm run lint`, `npm run build`, `npm run test:auth`, `npm run test:charging`, `npm run test:ocpp-schema`, `npm run test:ocpp-adapters` and `npm run test:coverage`. The CI workflow migrates disposable PostGIS databases and runs customer/Admin HTTP, RLS, financial and OCPP WebSocket fixtures. Each script must only target its isolated disposable database. Platform Super Admin oversight is documented in [Admin API](ADMIN-API.md); Organization/CPO dashboard management, payment collection, additional OCPP handlers and OCPI remain future work.
+Run `npx prisma validate`, `npm run typecheck`, `npm run lint`, `npm run build`, `npm run test:auth`, `npm run test:charging`, `npm run test:ocpp-schema`, `npm run test:ocpp-adapters` and `npm run test:coverage`. The CI workflow migrates disposable PostGIS databases and runs customer/Admin HTTP, RLS, financial and OCPP WebSocket fixtures. Each script must only target its isolated disposable database. Platform Super Admin oversight is documented in [Admin API](ADMIN-API.md); Organization/CPO APIs are documented in [Organization API](ORGANIZATION-API.md). OCPI remains future work.
 
 Customer mobile authentication uses `POST /api/v1/auth/otp/request` and `/verify` with `channel: "SMS"` when TextBee is configured. A verified SMS or Email OTP can register a customer without `firstName`; profile completion is optional through `PATCH /api/v1/users/me`. Existing email/Google customers can add a verified mobile number using protected `/api/v1/auth/phone/link/request` and `/verify`; see [Auth contract](AUTH-CONTRACT.md).

@@ -1,18 +1,20 @@
 import { Injectable } from '@nestjs/common';
 import { ApiException } from '../../common/api-exception.js';
 import { paginated } from '../../common/api-response.js';
-import type { Prisma } from '../../generated/prisma/client.js';
+import { paginationOffset } from '../../common/pagination.js';
+import { Prisma } from '../../generated/prisma/client.js';
 import { PrismaService } from '../../database/prisma.service.js';
 import type { AdminListQueryDto, AdminQrListQueryDto } from './admin.dto.js';
 import { invoiceDetailSelect, invoiceResponse } from '../invoices/invoices.service.js';
-import { organizationBillingSettings } from '../charging/billing-settings.js';
+import { billingSettingsResponse, organizationBillingSettings } from '../charging/billing-settings.js';
 import { effectiveReservationPolicy } from '../reservations/reservations.service.js';
 import { countOpenOcppCommands } from '../ocpp/ocpp-operations.service.js';
 import { connectorStatus, deviceStatus, stationChargerSelect,
   stationChargerSummaries } from '../stations/station-charger-summary.js';
+import { calendarDate, operatingTime } from '../stations/station-hour-response.js';
 
 type Tx = Prisma.TransactionClient;
-const page = (q: AdminListQueryDto) => ({ skip: (q.page - 1) * q.limit, take: q.limit });
+const page = paginationOffset;
 const order = (q: AdminListQueryDto): [{ created_at: 'asc' | 'desc' }, { id: 'asc' }] =>
   [{ created_at: q.sortOrder }, { id: 'asc' }];
 function validateFilters(q: AdminListQueryDto, statuses: readonly string[] = [], allowOrganization = false) {
@@ -77,23 +79,7 @@ export class AdminReadService {
       const org=await tx.organization.findUnique({where:{id},select:{id:true}});
       if(!org)throw new ApiException('ORGANIZATION_NOT_FOUND','Organization missing',404);
       const settings=await organizationBillingSettings(tx,id);
-      return {organizationId:id,countryCode:settings.countryCode,currency:settings.currency,
-        defaultTariffId:settings.defaultTariffId,
-        chargingRatePerKwh:settings.chargingRatePerKwh?.toFixed(6)??null,
-        chargingRateSource:settings.chargingRateSource,
-        deferredBillingEnabled:settings.deferredBillingEnabled,
-        billingSource:settings.billingSource,
-        reservationEnabled:settings.reservationEnabled,
-        reservationEnabledSource:settings.reservationEnabledSource,
-        reservationRequired:settings.reservationRequired,
-        reservationFee:settings.reservationFee?.toFixed(6)??null,
-        reservationFeeSource:settings.reservationFeeSource,
-        cancellationFee:settings.cancellationFee?.toFixed(6)??null,
-        cancellationFeeSource:settings.cancellationFeeSource,
-        taxRate:settings.taxRate?.toFixed(4)??null,
-        taxRateSource:settings.taxRateSource,
-        taxInclusive:settings.taxInclusive,
-        taxInclusiveSource:settings.taxInclusiveSource};
+      return {organizationId:id,...billingSettingsResponse(settings)};
     });
   }
   platformSettings(actor:string,q:AdminListQueryDto){
@@ -335,8 +321,9 @@ export class AdminReadService {
         latitude: r.latitude, longitude: r.longitude, timezone: r.timezone,
         status: r.status, isPublic: r.is_public, openingType:r.opening_type,
         hours:r.station_operating_hours.map(h=>({id:h.id,dayOfWeek:h.day_of_week,
-          opensAt:h.opens_at,closesAt:h.closes_at,isClosed:h.is_closed,
-          validFrom:h.valid_from,validUntil:h.valid_until})),
+          opensAt:operatingTime(h.opens_at),closesAt:operatingTime(h.closes_at),
+          isClosed:h.is_closed,validFrom:calendarDate(h.valid_from),
+          validUntil:calendarDate(h.valid_until)})),
         closures:r.station_closures.map(c=>({id:c.id,startsAt:c.starts_at,
           endsAt:c.ends_at,reason:c.reason,createdAt:c.created_at,
           updatedAt:c.updated_at})),
@@ -549,7 +536,21 @@ export class AdminReadService {
           credit_note_number:true,issued_at:true,reason:true}},
         invoice_settlements:{select:{id:true,amount_applied:true,applied_at:true,
           payment_id:true,wallet_transaction_id:true}}}}),'INVOICE_NOT_FOUND');
-      return {...invoiceResponse(r,true),organizationId:r.organization_id,
+      const detail=invoiceResponse(r,true);
+      return {...detail,subtotal:r.subtotal.toFixed(6),
+        taxTotal:r.tax_total.toFixed(6),
+        discountTotal:r.discount_total.toFixed(6),
+        grandTotal:r.grand_total.toFixed(6),
+        settledAmount:r.invoice_settlements.reduce((sum,s)=>
+          sum.plus(s.amount_applied),new Prisma.Decimal(0)).toFixed(6),
+        creditAmount:r.credit_notes.reduce((sum,c)=>
+          sum.plus(c.amount),new Prisma.Decimal(0)).toFixed(6),
+        outstandingAmount:new Prisma.Decimal(detail.outstandingAmount).toFixed(6),
+        items:r.invoice_items.map(i=>({id:i.id,description:i.description,
+          itemType:i.item_type,quantity:i.quantity.toString(),
+          unitPrice:i.unit_price.toFixed(6),taxRate:i.tax_rate.toString(),
+          taxAmount:i.tax_amount.toFixed(6),lineTotal:i.line_total.toFixed(6)})),
+        organizationId:r.organization_id,
         userId:r.user_id,dueAt:r.due_at,createdAt:r.created_at,
         updatedAt:r.updated_at,
         settlements:r.invoice_settlements.map(s=>({id:s.id,

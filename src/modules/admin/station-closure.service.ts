@@ -3,6 +3,7 @@ import { Prisma } from '../../generated/prisma/client.js';
 import { ApiException } from '../../common/api-exception.js';
 import { PrismaService } from '../../database/prisma.service.js';
 import { paginated } from '../../common/api-response.js';
+import { paginationOffset } from '../../common/pagination.js';
 import { lockStationClosure } from '../stations/station-closure-lock.js';
 import type { AdminClosureListQueryDto } from './admin.dto.js';
 import type { AdminStationClosureDto,AdminStationClosureUpdateDto } from './admin-config.dto.js';
@@ -69,7 +70,8 @@ export class StationClosureService extends AdminConfigAccess {
         ...(b.reason!==undefined?{reason:b.reason}:{})}});
       await this.audit(tx,actor,station.organization_id,
         this.action(scope,'ADMIN_STATION_CLOSURE_UPDATED'),'STATION_CLOSURE',id,
-        {stationId,startsAt:row.starts_at,endsAt:row.ends_at});
+        {stationId,startsAt:row.starts_at,endsAt:row.ends_at},
+        {stationId,startsAt:old.starts_at,endsAt:old.ends_at,reason:old.reason});
       return {id,stationId,startsAt:row.starts_at,endsAt:row.ends_at,
         reason:row.reason,updatedAt:row.updated_at};
     });
@@ -82,14 +84,15 @@ export class StationClosureService extends AdminConfigAccess {
       this.assertScope(scope,station.organization_id);
       await lockStationClosure(tx,station.id);
       const row=await tx.stationClosure.findFirst({where:{id,station_id:station.id},
-        select:{starts_at:true}});
+        select:{starts_at:true,ends_at:true,reason:true}});
       if(!row)throw new ApiException('CLOSURE_NOT_FOUND','Closure missing',404);
       if(row.starts_at<=new Date())
         throw new ApiException('CLOSURE_HISTORICAL','Historical closure cannot be deleted',409);
       await tx.stationClosure.delete({where:{id}});
       await this.audit(tx,actor,station.organization_id,
         this.action(scope,'ADMIN_STATION_CLOSURE_DELETED'),'STATION_CLOSURE',id,
-        {stationId,deleted:true});
+        {stationId,deleted:true},
+        {stationId,startsAt:row.starts_at,endsAt:row.ends_at,reason:row.reason});
       return {id,stationId,deleted:true};
     });
   }
@@ -105,7 +108,7 @@ export class StationClosureService extends AdminConfigAccess {
         select:{id:true,starts_at:true,ends_at:true,reason:true,
           created_at:true,updated_at:true,created_by_user_id:true},
         orderBy:[{starts_at:'desc'},{id:'asc'}],
-        skip:(q.page-1)*q.limit,take:q.limit})]);
+        ...paginationOffset(q)})]);
       return paginated(rows.map(r=>({id:r.id,stationId:id,startsAt:r.starts_at,
         endsAt:r.ends_at,reason:r.reason,createdAt:r.created_at,
         updatedAt:r.updated_at,createdByUserId:r.created_by_user_id})),

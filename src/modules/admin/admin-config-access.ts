@@ -20,10 +20,11 @@ export class AdminConfigAccess {
   }
   protected async audit(tx:Prisma.TransactionClient,actor:string,
     organizationId:string|null,action:string,resourceType:string,
-    resourceId:string,after:object){
+    resourceId:string,after:object,before:object={}){
     await tx.auditLog.create({data:{actor_user_id:actor,
       organization_id:organizationId,action,resource_type:resourceType,
-      resource_id:resourceId,before_data:{},after_data:after as Prisma.InputJsonValue,
+      resource_id:resourceId,before_data:before as Prisma.InputJsonValue,
+      after_data:after as Prisma.InputJsonValue,
       occurred_at:new Date()}});
   }
 }

@@ -1,6 +1,6 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
-import { IsDateString, IsInt, IsString, IsUUID, Length, Max, Min, ValidateIf } from 'class-validator';
+import { IsDateString, IsISO8601, IsInt, IsString, IsUUID, Length, Matches, Max, Min, ValidateIf } from 'class-validator';
 
 export class ReservationSlotsQueryDto {
   @ApiProperty() @IsDateString() date!: string;
@@ -8,8 +8,10 @@ export class ReservationSlotsQueryDto {
 export class CreateReservationDto {
   @ApiProperty({minLength:8,maxLength:120}) @IsString() @Length(8,120) idempotencyKey!:string;
   @ApiProperty({ format: 'uuid' }) @IsUUID() evseId!: string;
-  @ApiProperty() @IsDateString() startsAt!: string;
-  @ApiProperty() @IsDateString() endsAt!: string;
+  @ApiProperty({format:'date-time'}) @IsISO8601({strict:true})
+  @Matches(/T.+(?:Z|[+-]\d{2}:\d{2})$/) startsAt!: string;
+  @ApiProperty({format:'date-time'}) @IsISO8601({strict:true})
+  @Matches(/T.+(?:Z|[+-]\d{2}:\d{2})$/) endsAt!: string;
   @ApiPropertyOptional({ format: 'uuid' }) @ValidateIf((_object, value) => value !== undefined) @IsUUID() vehicleId?: string;
 }
 export class ReservationListQueryDto {

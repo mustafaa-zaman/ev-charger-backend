@@ -219,6 +219,8 @@ test('CPO management uses non-owner RLS, scoped roles, audit and existing workfl
           {page:1,limit:20,total:0,totalPages:0});
       }
       const closureBody={startsAt:'2027-01-01T00:00:00Z',endsAt:'2027-01-02T00:00:00Z'};
+      assert.equal((await call('POST',`/stations/${stationId}/closures`,tokens.manager,
+        {...closureBody,startsAt:'2027-01-01T00:00:00'})).statusCode,400);
       const firstClosure=await call('POST',`/stations/${stationId}/closures`,tokens.manager,
         closureBody);
       assert.equal(firstClosure.statusCode,201,firstClosure.body);
@@ -245,9 +247,41 @@ test('CPO management uses non-owner RLS, scoped roles, audit and existing workfl
       assert.equal(stationDetail.json().data.closures[0].id,firstClosure.json().data.id);
       const orgHour=stationDetail.json().data.hours[0];
       for(const [legacy,current] of [['day_of_week','dayOfWeek'],
-        ['opens_at','opensAt'],['closes_at','closesAt'],['is_closed','isClosed'],
-        ['valid_from','validFrom'],['valid_until','validUntil']])
+        ['is_closed','isClosed']])
         assert.deepEqual(orgHour[legacy],orgHour[current]);
+      assert.match(orgHour.opensAt,/^\d{2}:\d{2}:\d{2}$/);
+      assert.match(orgHour.closesAt,/^\d{2}:\d{2}:\d{2}$/);
+      assert.equal(orgHour.validFrom,null);
+      assert.equal(orgHour.validUntil,null);
+      const closedHour=await call('POST',`/stations/${stationId}/hours`,tokens.manager,
+        {dayOfWeek:4,opensAt:'00:00',closesAt:'00:00',isClosed:true});
+      assert.equal(closedHour.statusCode,201,closedHour.body);
+      const closedDetail=await call('GET',`/stations/${stationId}`,tokens.manager);
+      const closedDay=closedDetail.json().data.hours.find(
+        (h:{dayOfWeek:number})=>h.dayOfWeek===4);
+      assert.equal(closedDay.opensAt,null);
+      assert.equal(closedDay.closesAt,null);
+      const closedAdmin=await adminCall('GET',`/stations/${stationId}`,tokens.admin);
+      const adminClosedDay=closedAdmin.json().data.hours.find(
+        (h:{dayOfWeek:number})=>h.dayOfWeek===4);
+      assert.equal(adminClosedDay.opensAt,null);
+      assert.equal(adminClosedDay.closesAt,null);
+      await owner.query(`INSERT INTO station_operating_hours
+        (id,station_id,day_of_week,opens_at,closes_at,is_closed,valid_from,valid_until)
+        VALUES (gen_random_uuid(),$1,5,time '08:00:00',time '17:00:00',false,
+          date '2027-01-01',date '2027-12-31')`,[stationId]);
+      const dated=await call('GET',`/stations/${stationId}`,tokens.manager);
+      const datedHour=dated.json().data.hours.find(
+        (h:{dayOfWeek:number})=>h.dayOfWeek===5);
+      assert.equal(datedHour.validFrom,'2027-01-01');
+      assert.equal(datedHour.validUntil,'2027-12-31');
+      assert.equal(datedHour.opensAt,'08:00:00');
+      assert.equal(datedHour.closesAt,'17:00:00');
+      const datedAdmin=await adminCall('GET',`/stations/${stationId}`,tokens.admin);
+      const adminDated=datedAdmin.json().data.hours.find(
+        (h:{dayOfWeek:number})=>h.dayOfWeek===5);
+      assert.equal(adminDated.validFrom,'2027-01-01');
+      assert.equal(adminDated.validUntil,'2027-12-31');
       const orgClosure=stationDetail.json().data.closures[0];
       for(const [legacy,current] of [['starts_at','startsAt'],
         ['ends_at','endsAt'],['created_at','createdAt'],
@@ -532,14 +566,29 @@ test('CPO management uses non-owner RLS, scoped roles, audit and existing workfl
         'ADMIN_CONNECTOR_SPEC_UPDATED','ORG_STATION_CLOSURE_UPDATED',
         'ADMIN_STATION_CLOSURE_UPDATED','ADMIN_STATION_CLOSURE_DELETED'])
         assert.ok(auditActions.includes(action),action);
+      const metadataAudit=await owner.query(`SELECT before_data,after_data FROM audit_logs
+        WHERE action='ADMIN_CHARGER_METADATA_UPDATED' AND resource_id=$1
+        ORDER BY occurred_at DESC LIMIT 1`,[chargerId]);
+      assert.equal(metadataAudit.rows[0].before_data.manufacturer,null);
+      assert.equal(metadataAudit.rows[0].after_data.manufacturer,'ABB');
       assert.equal((await call('PATCH','/billing-settings',tokens.manager,
         {chargingRatePerKwh:'20'})).statusCode,403);
       const billingBefore=await prisma.withRlsContext({userId:ownerId,organizationId:org},
         tx=>organizationBillingSettings(tx,org));
       assert.equal((await call('PATCH','/billing-settings',tokens.owner,
         {deferredBillingEnabled:false})).statusCode,400);
-      assert.equal((await call('PATCH','/billing-settings',tokens.owner,
-        {chargingRatePerKwh:'26.123456'})).statusCode,200);
+      const changedBilling=await call('PATCH','/billing-settings',tokens.owner,
+        {chargingRatePerKwh:'26.123456'});
+      assert.equal(changedBilling.statusCode,200);
+      assert.ok(changedBilling.json().data.reservationRequiredSource);
+      const adminBilling=await adminCall('GET',`/organizations/${org}/billing-settings`,tokens.admin);
+      assert.equal(adminBilling.statusCode,200);
+      assert.equal(adminBilling.json().data.reservationRequiredSource,
+        changedBilling.json().data.reservationRequiredSource);
+      assert.equal((await adminCall('GET','/platform-settings?status=ACTIVE',
+        tokens.admin)).statusCode,400);
+      assert.equal((await adminCall('GET','/chargers?status=ACTIVE',
+        tokens.admin)).statusCode,400);
       assert.equal((await call('PATCH','/billing-settings',tokens.owner,
         {reservationRequired:true,reservationEnabled:false})).statusCode,400);
       const billing=await prisma.withRlsContext({userId:ownerId,organizationId:org},
@@ -548,6 +597,12 @@ test('CPO management uses non-owner RLS, scoped roles, audit and existing workfl
       assert.equal(billing.chargingRateSource,'ORGANIZATION');
       assert.equal(billing.deferredBillingEnabled,billingBefore.deferredBillingEnabled);
       assert.equal(billing.billingSource,billingBefore.billingSource);
+      const billingAudit=await owner.query(`SELECT before_data,after_data FROM audit_logs
+        WHERE action='ORG_BILLING_SETTINGS_UPDATED' AND organization_id=$1
+        ORDER BY occurred_at DESC LIMIT 1`,[org]);
+      assert.equal(billingAudit.rows.length,1);
+      assert.ok(billingAudit.rows[0].before_data.billingSource);
+      assert.ok(billingAudit.rows[0].after_data.changedFields.length>0);
       const tariff=await call('POST','/tariffs',tokens.manager,
         {name:'Energy',pricePerKwh:'28.123456'});
       assert.equal(tariff.statusCode,201,tariff.body);

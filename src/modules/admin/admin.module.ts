@@ -9,5 +9,6 @@ import { ChargerHardwareService } from './charger-hardware.service.js';
 import { AdminAccessGuard } from './admin-access.guard.js';
 import { OcppPendingStartService } from '../ocpp/ocpp-pending-start.service.js';
 
-@Module({ imports: [PrismaModule], controllers: [AdminController], providers: [AdminReadService, AdminActionsService, StationClosureService, ChargerHardwareService, AdminConfigurationService, AdminAccessGuard, OcppPendingStartService] })
+@Module({ imports: [PrismaModule], controllers: [AdminController], providers: [AdminReadService, AdminActionsService, StationClosureService, ChargerHardwareService, AdminConfigurationService, AdminAccessGuard, OcppPendingStartService],
+  exports: [AdminActionsService, StationClosureService, ChargerHardwareService, AdminConfigurationService] })
 export class AdminModule {}
