@@ -21,7 +21,7 @@ full OCPP command coverage or hardware field certification.
   customer charging start fail with `RESERVATION_POLICY_INCOMPLETE`. No charging
   session or charger command is created.
 - Customer start is orchestrated by the authenticated OCPP start controller
-  and outbox, not the older placeholder `ChargingService.start()` method.
+  and outbox.
   Customer stop is handled by the separate OCPP stop controller. Both retain
   the durable `OCPP_COMMAND_WORKER_ENABLED` deployment gate and effective
   organization billing policy. When unavailable, the request fails safely.

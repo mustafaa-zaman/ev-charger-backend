@@ -43,8 +43,7 @@ export class ChargingTariffSnapshotService {
     const selected=assignments.find(a=>a.connector_id===input.connectorId) ??
       assignments.find(a=>!a.connector_id && a.evse_id===input.evseId) ??
       assignments.find(a=>!a.connector_id && !a.evse_id &&
-        a.station_id===input.stationId) ??
-      assignments.find(a=>!a.connector_id&&!a.evse_id&&!a.station_id);
+        a.station_id===input.stationId);
     const defaultTariff=!selected && settings.defaultTariffId ? await tx.tariff.findFirst({
       where:{id:settings.defaultTariffId,organization_id:input.organizationId,
         status:'ACTIVE',is_public:true,

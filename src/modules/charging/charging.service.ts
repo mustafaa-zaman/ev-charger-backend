@@ -206,15 +206,6 @@ export class ChargingService {
       return { ...base, canStart: false, reasonCode };
     });
   }
-  start(): never {
-    throw new ApiException('CHARGING_INTEGRATION_UNAVAILABLE',
-      'Charging start is disabled until a charger target is approved', 503);
-  }
-  async stop(userId: string, id: string): Promise<never> {
-    await this.get(userId, id);
-    throw new ApiException('CHARGING_INTEGRATION_UNAVAILABLE',
-      'Charging stop is disabled until a charger target is approved', 503);
-  }
   async list(userId: string, query: ChargingListQueryDto) {
     const {rows,total}=await this.prisma.withRlsContext({ userId }, async (tx) => {
       const where = { user_id: userId };
