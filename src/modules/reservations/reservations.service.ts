@@ -14,6 +14,7 @@ import { vehicleConnectorMatches } from '../vehicles/vehicle-compatibility.js';
 import { organizationBillingSettings } from '../charging/billing-settings.js';
 import { lockStationClosure } from '../stations/station-closure-lock.js';
 import { quoteChargingSession } from '../charging/charging-billing.js';
+import { reservationReceivableAdjustment } from './reservation-receivable-adjustment.js';
 
 // Physical charge duration has no guaranteed end. Future requests can
 // remain PENDING until a near-arrival ReserveNow is accepted by hardware;
@@ -587,13 +588,7 @@ export class ReservationsService {
           status==='NO_SHOW'&&p.noShowBehavior!=='RETAIN_FEE'){
           const keep=p.noShowBehavior==='CREDIT'?new Prisma.Decimal(0):
             Prisma.Decimal.min(invoice.grand_total,new Prisma.Decimal(p.noShowFee??'0'));
-          const credited=invoice.credit_notes.reduce((total,note)=>total.plus(note.amount),
-            new Prisma.Decimal(0));
-          const collected=invoice.invoice_settlements.reduce((total,settlement)=>
-            total.plus(settlement.amount_applied),new Prisma.Decimal(0));
-          const outstanding=invoice.grand_total.minus(credited).minus(collected);
-          const credit=Prisma.Decimal.max(0,Prisma.Decimal.min(outstanding,
-            invoice.grand_total.minus(keep).minus(credited)));
+          const {credit,outstanding}=reservationReceivableAdjustment(invoice,keep);
           if(credit.gt(0)&&!invoice.credit_notes.some(note=>
             note.credit_note_number==='RES-NOSHOW-'+id)){
             await tx.creditNote.create({data:{

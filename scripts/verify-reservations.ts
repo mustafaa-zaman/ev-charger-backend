@@ -473,6 +473,36 @@ try{
     assert.ok(retained && retained.ends_at<=new Date());
     const free=await create(0,user,'free-booking-fixture-123');
     const paid=await create(1,user,'paid-booking-fixture-123');
+    const seedCollectedReservationFee=async(reservationId:string)=>{
+      const invoice=(await owner.query<{id:string;grand_total:string;currency:string;
+        user_id:string;organization_id:string}>(`SELECT id,grand_total::text,currency,user_id,
+        organization_id FROM invoices WHERE reservation_id=$1`,[reservationId])).rows[0];
+      assert.ok(invoice);
+      const intentId=randomUUID(),paymentId=randomUUID();
+      await owner.query(`INSERT INTO payment_intents(id,user_id,organization_id,purpose,
+        reservation_id,amount,currency,status,idempotency_key)
+        VALUES($1,$2,$3,'RESERVATION',$4,10,$5,'CAPTURED',$6)`,
+        [intentId,invoice.user_id,invoice.organization_id,reservationId,invoice.currency,randomUUID()]);
+      await owner.query(`INSERT INTO payments(id,payment_intent_id,user_id,provider,
+        provider_payment_id,amount_captured,currency,status,captured_at)
+        VALUES($1,$2,$3,'TEST',$4,10,$5,'CAPTURED',now())`,
+        [paymentId,intentId,invoice.user_id,
+          'pay_'+randomUUID().replaceAll('-',''),invoice.currency]);
+      await owner.query(`INSERT INTO invoice_settlements(id,invoice_id,user_id,payment_id,
+        amount_applied,currency,applied_at,idempotency_key)
+        VALUES($1,$2,$3,$4,10,$5,now(),$6)`,
+        [randomUUID(),invoice.id,invoice.user_id,paymentId,invoice.currency,randomUUID()]);
+      const ledgerGroup=randomUUID();
+      await owner.query(`INSERT INTO financial_ledger_entries(id,transaction_group_id,
+        account_code,user_id,organization_id,payment_id,debit_amount,credit_amount,
+        currency,posted_at) VALUES
+        ($1,$3,'PAYMENT_CLEARING',$4,$5,$6,10,0,$7,now()),
+        ($2,$3,'INVOICE_RECEIVABLE',$4,$5,$6,0,10,$7,now())`,
+        [randomUUID(),randomUUID(),ledgerGroup,invoice.user_id,
+          invoice.organization_id,paymentId,invoice.currency]);
+      await owner.query(`UPDATE invoices SET status='PARTIALLY_PAID' WHERE id=$1`,[invoice.id]);
+      return invoice;
+    };
     assert.equal(free.status,'PENDING');
     assert.equal(paid.status,'PENDING');
     assert.equal(paid.taxRate,'0.1800');
@@ -629,6 +659,44 @@ try{
     await assert.rejects(owner.query(`UPDATE credit_notes SET amount=1 WHERE invoice_id=$1`,
       [bill[0].id]), /credit_notes records are immutable/);
     assert.equal((await wallet.balances(user,{currency:'INR'})).outstandingBills.length,0);
+    const partialCancellation=await create(1,user,'partial-cancellation-fixture-123');
+    assert.equal(partialCancellation.status,'PENDING');
+    assert.equal(await commands.drainLocalPending(16),1);
+    const partialInvoice=await seedCollectedReservationFee(partialCancellation.id);
+    await owner.query(`INSERT INTO credit_notes(id,invoice_id,credit_note_number,
+      amount,currency,reason,issued_at) VALUES($1,$2,$3,5,$4,'Earlier adjustment',now())`,
+      [randomUUID(),partialInvoice.id,`RES-PRIOR-${partialCancellation.id}`,
+        partialInvoice.currency]);
+    assert.equal((await reservations.cancel(user,partialCancellation.id)).status,
+      'CANCEL_REQUESTED');
+    await owner.query(`INSERT INTO reservation_events(id,reservation_id,event_type,
+      previous_status,new_status,event_data,occurred_at)
+      VALUES($1,$2,'CANCELLATION_REQUESTED','CONFIRMED','CONFIRMED','{}',$3)`,
+      [randomUUID(),partialCancellation.id,originalRequestAt]);
+    assert.equal(await commands.drainLocalPending(16),1);
+    assert.equal((await reservations.get(user,partialCancellation.id)).status,'CANCELLED');
+    const cancellationBalance=(await owner.query(`SELECT i.status,i.grand_total::text AS total,
+      i.tax_total::text AS tax_total,
+      (SELECT coalesce(sum(amount),0)::text FROM credit_notes WHERE invoice_id=i.id) AS credited,
+      (SELECT coalesce(sum(amount_applied),0)::text FROM invoice_settlements
+        WHERE invoice_id=i.id) AS collected,
+      (SELECT count(*)::int FROM credit_notes WHERE invoice_id=i.id) AS notes
+      FROM invoices i WHERE i.id=$1`,[partialInvoice.id])).rows[0];
+    assert.equal(cancellationBalance.status,'CREDITED');
+    assert.equal(cancellationBalance.total,partialInvoice.grand_total);
+    assert.equal(cancellationBalance.tax_total,bill[0].tax_total);
+    assert.equal(cancellationBalance.credited,'32.000000');
+    assert.equal(cancellationBalance.collected,'10.000000');
+    assert.equal(cancellationBalance.notes,2);
+    assert.equal(new Prisma.Decimal(cancellationBalance.total)
+      .minus(cancellationBalance.credited).minus(cancellationBalance.collected).toFixed(6),
+      '0.000000');
+    assert.equal(await commands.drainLocalPending(16),0);
+    assert.equal((await owner.query(`SELECT count(*)::int AS notes FROM credit_notes
+      WHERE invoice_id=$1`,[partialInvoice.id])).rows[0].notes,2);
+    assert.equal((await owner.query(`SELECT count(*)::int AS movements FROM wallet_transactions
+      WHERE reservation_id=$1`,[partialCancellation.id])).rows[0].movements,0);
+    console.log('PASS cancellation caps credit at outstanding receivable after prior credits and collection');
     const race=await Promise.allSettled([
       create(1,user,'race-reservation-A-123'),
       create(1,other,'race-reservation-B-123'),
@@ -652,34 +720,7 @@ try{
       SET starts_at=now()-interval '30 minutes',
           ends_at=now()+interval '10 minutes'
       WHERE id=$1`,[winner.value.id]);
-    const noShowInvoice=(await owner.query(`SELECT id,grand_total,currency,user_id,
-      organization_id FROM invoices WHERE reservation_id=$1`,[winner.value.id])).rows[0];
-    const noShowIntent=randomUUID(),noShowPayment=randomUUID();
-    await owner.query(`INSERT INTO payment_intents(id,user_id,organization_id,purpose,
-      reservation_id,amount,currency,status,idempotency_key)
-      VALUES($1,$2,$3,'RESERVATION',$4,10,$5,'CAPTURED',$6)`,
-      [noShowIntent,noShowInvoice.user_id,noShowInvoice.organization_id,
-        winner.value.id,noShowInvoice.currency,randomUUID()]);
-    await owner.query(`INSERT INTO payments(id,payment_intent_id,user_id,provider,
-      provider_payment_id,amount_captured,currency,status,captured_at)
-      VALUES($1,$2,$3,'TEST',$4,10,$5,'CAPTURED',now())`,
-      [noShowPayment,noShowIntent,noShowInvoice.user_id,
-        'pay_'+randomUUID().replaceAll('-',''),noShowInvoice.currency]);
-    await owner.query(`INSERT INTO invoice_settlements(id,invoice_id,user_id,payment_id,
-      amount_applied,currency,applied_at,idempotency_key)
-      VALUES($1,$2,$3,$4,10,$5,now(),$6)`,
-      [randomUUID(),noShowInvoice.id,noShowInvoice.user_id,noShowPayment,
-        noShowInvoice.currency,randomUUID()]);
-    const noShowLedgerGroup=randomUUID();
-    await owner.query(`INSERT INTO financial_ledger_entries(id,transaction_group_id,
-      account_code,user_id,organization_id,payment_id,debit_amount,credit_amount,
-      currency,posted_at) VALUES
-      ($1,$3,'PAYMENT_CLEARING',$4,$5,$6,10,0,$7,now()),
-      ($2,$3,'INVOICE_RECEIVABLE',$4,$5,$6,0,10,$7,now())`,
-      [randomUUID(),randomUUID(),noShowLedgerGroup,noShowInvoice.user_id,
-        noShowInvoice.organization_id,noShowPayment,noShowInvoice.currency]);
-    await owner.query(`UPDATE invoices SET status='PARTIALLY_PAID' WHERE id=$1`,
-      [noShowInvoice.id]);
+    const noShowInvoice=await seedCollectedReservationFee(winner.value.id);
     assert.equal(await reservations.reconcile(),1);
     assert.equal(await reservations.reconcile(),0);
     assert.equal((await owner.query('SELECT status FROM reservations WHERE id=$1',
@@ -901,8 +942,8 @@ try{
       (SELECT count(*)::int FROM payments) AS payments,
       (SELECT count(*)::int FROM wallet_transactions) AS wallets,
       (SELECT count(*)::int FROM invoice_settlements) AS settlements`);
-    assert.deepEqual(totals.rows[0],{payments:1,wallets:0,settlements:1},
-      'Only the seeded partial reservation payment may exist');
+    assert.deepEqual(totals.rows[0],{payments:2,wallets:0,settlements:2},
+      'Only the two seeded partial reservation payments may exist');
     const [{AppModule},{OcppCommandWorker},{SessionTokenService},
       {HttpExceptionFilter},{RejectNulPipe},{OTP_DELIVERY}]=await Promise.all([
       import('../dist/app.module.js'),

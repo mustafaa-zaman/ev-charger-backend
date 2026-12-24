@@ -250,11 +250,14 @@ test('isolated Postgres payment, wallet, invoice, webhook and isolation flow', a
     const firstFetchReady = new Promise<void>(resolve => { firstFetchStarted = resolve; });
     const firstFetchGate = new Promise<void>(resolve => { releaseFirstFetch = resolve; });
     let heldFirstFetch = false;
+    let expiredFetchFailed = false;
     adapter.fetchPayment = async id => {
       if (!heldFirstFetch && id === captured.id) {
         heldFirstFetch = true;
         firstFetchStarted();
         await firstFetchGate;
+        expiredFetchFailed = true;
+        throw new Error('Expired worker failed after its claim was replaced');
       }
       return fetchBeforeSuperseded(id);
     };
@@ -266,8 +269,13 @@ test('isolated Postgres payment, wallet, invoice, webhook and isolation flow', a
     const newerWorker = new PaymentCheckoutService(prisma);
     (newerWorker as unknown as { active: PaymentProvider }).active = adapter;
     await newerWorker.processPendingEvents();
+    const newerResult = await owner.query(`SELECT processing_status FROM payment_webhook_events
+      WHERE provider_event_id=$1`, [supersededEventId]);
+    assert.equal(newerResult.rows[0]?.processing_status, 'PROCESSED',
+      'The newer worker must persist success before the old worker fails');
     releaseFirstFetch();
     await oldDrain;
+    assert.equal(expiredFetchFailed, true);
     adapter.fetchPayment = fetchBeforeSuperseded;
     const superseded = await owner.query(`SELECT processing_status FROM payment_webhook_events
       WHERE provider_event_id=$1`, [supersededEventId]);

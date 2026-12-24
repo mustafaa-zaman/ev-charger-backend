@@ -11,6 +11,7 @@ import { quoteChargingSession } from '../charging/charging-billing.js';
 import { connectorStartEligible } from './connector-start-eligibility.js';
 import { env } from '../../config/env.js';
 import { withDatabaseWorkload } from '../../database/database-admission.js';
+import { reservationReceivableAdjustment } from '../reservations/reservation-receivable-adjustment.js';
 
 export class UnsafeOcppCommandError extends Error {}
 
@@ -747,10 +748,16 @@ export class OcppCommandOutbox {
         if(!booking && accepted && reservation.status==='CONFIRMED'){
           const policy=reservation.policy_snapshot as {lateCancellationFee?:string;
             cancellationCutoffMinutes?:number;startsAt?:string};
-          const invoice=await tx.invoice.findFirst({
+          const invoiceRef=await tx.invoice.findFirst({
             where:{reservation_id:reservation.id,status:{in:['ISSUED','PARTIALLY_PAID']}},
-            select:{id:true,grand_total:true,currency:true}});
-          if(invoice){
+            select:{id:true}});
+          if(invoiceRef)await tx.$queryRaw`SELECT id FROM invoices
+            WHERE id=${invoiceRef.id}::uuid FOR UPDATE`;
+          const invoice=invoiceRef?await tx.invoice.findUnique({where:{id:invoiceRef.id},
+            select:{id:true,status:true,grand_total:true,currency:true,
+              invoice_settlements:{select:{amount_applied:true}},
+              credit_notes:{select:{credit_note_number:true,amount:true}}}}):null;
+          if(invoice&&['ISSUED','PARTIALLY_PAID'].includes(invoice.status)){
             const now=new Date(),cutoff=Number(policy.cancellationCutoffMinutes??0);
             // The policy depends on the customer's FIRST durable cancellation
             // request, not the charger's eventual response (or a later retry).
@@ -763,15 +770,18 @@ export class OcppCommandOutbox {
             const retained=onTime?new Prisma.Decimal(0):
               Prisma.Decimal.min(invoice.grand_total,
                 new Prisma.Decimal(policy.lateCancellationFee??'0'));
-            const credit=invoice.grand_total.minus(retained);
-            if(credit.gt(0)&&!(await tx.creditNote.findFirst({
-              where:{invoice_id:invoice.id},select:{id:true}}))){
+            const {credit,outstanding}=reservationReceivableAdjustment(invoice,retained);
+            if(credit.gt(0)&&!invoice.credit_notes.some(note=>
+              note.credit_note_number===`RES-CN-${reservation.id}`)){
               await tx.creditNote.create({data:{
                 invoice_id:invoice.id,credit_note_number:`RES-CN-${reservation.id}`,
                 amount:credit,currency:invoice.currency,
                 reason:onTime?'Timely reservation cancellation':'Late cancellation adjustment',
                 issued_at:now,
               }});
+              if(credit.equals(outstanding))await tx.invoice.update({
+                where:{id:invoice.id},data:{status:'CREDITED'},
+              });
             }
           }
         }
