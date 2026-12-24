@@ -246,9 +246,17 @@ test('CPO management uses non-owner RLS, scoped roles, audit and existing workfl
         assert.deepEqual(response.json().meta,
           {page:1,limit:20,total:0,totalPages:0});
       }
-      const closureBody={startsAt:'2027-01-01T00:00:00Z',endsAt:'2027-01-02T00:00:00Z'};
+      const today=new Date();
+      const futureUtcDay=(offset:number)=>new Date(Date.UTC(today.getUTCFullYear(),
+        today.getUTCMonth(),today.getUTCDate()+offset));
+      const closureStart=futureUtcDay(30),closureEnd=futureUtcDay(31);
+      const removableStart=futureUtcDay(37),removableEnd=futureUtcDay(38);
+      const adminStart=futureUtcDay(44),adminEnd=futureUtcDay(45);
+      const paginationStart=futureUtcDay(60);
+      const closureBody={startsAt:closureStart.toISOString(),
+        endsAt:closureEnd.toISOString()};
       assert.equal((await call('POST',`/stations/${stationId}/closures`,tokens.manager,
-        {...closureBody,startsAt:'2027-01-01T00:00:00'})).statusCode,400);
+        {...closureBody,startsAt:closureBody.startsAt.slice(0,-1)})).statusCode,400);
       const firstClosure=await call('POST',`/stations/${stationId}/closures`,tokens.manager,
         closureBody);
       assert.equal(firstClosure.statusCode,201,firstClosure.body);
@@ -336,10 +344,9 @@ test('CPO management uses non-owner RLS, scoped roles, audit and existing workfl
       for(const key of ['startsAt','endsAt','createdAt','updatedAt'])
         assert.deepEqual(adminDetailClosure[key],orgClosure[key]);
       await owner.query(`INSERT INTO station_closures(id,station_id,starts_at,ends_at)
-        SELECT gen_random_uuid(),$1,
-          timestamptz '2028-01-01T00:00:00Z'+(g/2)*interval '1 hour',
-          timestamptz '2028-01-01T01:00:00Z'+(g/2)*interval '1 hour'
-        FROM generate_series(0,104) g`,[stationId]);
+        SELECT gen_random_uuid(),$1,$2::timestamptz+(g/2)*interval '1 hour',
+          $2::timestamptz+interval '1 hour'+(g/2)*interval '1 hour'
+        FROM generate_series(0,104) g`,[stationId,paginationStart]);
       const ordered=(await owner.query(`SELECT id FROM station_closures
         WHERE station_id=$1 ORDER BY starts_at DESC,id ASC`,[stationId]))
         .rows.map((r:{id:string})=>r.id);
@@ -364,7 +371,7 @@ test('CPO management uses non-owner RLS, scoped roles, audit and existing workfl
           assert.equal((await request(path+'?'+query)).statusCode,400,query);
       }
       await owner.query(`DELETE FROM station_closures WHERE station_id=$1
-        AND starts_at>=timestamptz '2028-01-01T00:00:00Z'`,[stationId]);
+        AND starts_at>=$2::timestamptz`,[stationId,paginationStart]);
       const closureId=firstClosure.json().data.id as string;
       assert.equal((await call('PATCH',`/stations/${stationId}/closures/${closureId}`,
         tokens.operator,{reason:'Denied'})).statusCode,403);
@@ -377,7 +384,7 @@ test('CPO management uses non-owner RLS, scoped roles, audit and existing workfl
       assert.equal((await call('PATCH',`/stations/${stationId}/closures/${closureId}`,
         tokens.manager,{endsAt:'2026-01-01T00:00:00Z'})).statusCode,400);
       assert.equal((await call('PATCH',`/stations/${stationId}/closures/${closureId}`,
-        tokens.manager,{startsAt:'2027-01-10'})).statusCode,400);
+        tokens.manager,{startsAt:closureBody.startsAt.slice(0,10)})).statusCode,400);
       const closureChanged=await call('PATCH',
         `/stations/${stationId}/closures/${closureId}`,tokens.manager,
         {reason:'Maintenance'});
@@ -390,8 +397,8 @@ test('CPO management uses non-owner RLS, scoped roles, audit and existing workfl
       assert.equal((await owner.query('SELECT reason FROM station_closures WHERE id=$1',
         [closureId])).rows[0].reason,'Maintenance');
       const removable=await call('POST',`/stations/${stationId}/closures`,
-        tokens.manager,{startsAt:'2027-02-01T00:00:00Z',
-          endsAt:'2027-02-02T00:00:00Z'});
+        tokens.manager,{startsAt:removableStart.toISOString(),
+          endsAt:removableEnd.toISOString()});
       assert.equal(removable.statusCode,201,removable.body);
       const removeId=removable.json().data.id as string;
       assert.equal((await call('DELETE',`/stations/${stationId}/closures/${removeId}`,
@@ -399,8 +406,8 @@ test('CPO management uses non-owner RLS, scoped roles, audit and existing workfl
       assert.equal((await call('GET',`/stations/${stationId}/closures`,tokens.manager))
         .json().data.some((c:{id:string})=>c.id===removeId),false);
       const adminClosure=await adminCall('POST',`/stations/${stationId}/closures`,
-        tokens.admin,{startsAt:'2027-03-01T00:00:00Z',
-          endsAt:'2027-03-02T00:00:00Z'});
+        tokens.admin,{startsAt:adminStart.toISOString(),
+          endsAt:adminEnd.toISOString()});
       assert.equal(adminClosure.statusCode,201,adminClosure.body);
       const adminClosureId=adminClosure.json().data.id as string;
       const adminChanged=await adminCall('PATCH',
@@ -504,15 +511,17 @@ test('CPO management uses non-owner RLS, scoped roles, audit and existing workfl
         station_id,charging_device_id,evse_id,connector_id,reservation_code,
         status,starts_at,ends_at,policy_snapshot,currency)
         VALUES($1,$2,$3,$4,$5,$6,$7,$8,'PENDING',
-          '2027-01-01T01:00:00Z','2027-01-01T02:00:00Z','{}','PKR')`,
+          $9,$10,'{}','PKR')`,
       [activeReservation,org,customer,stationId,chargerId,evseId,connectorId,
-        `MANAGE-${tag}`]);
+        `MANAGE-${tag}`,new Date(closureStart.getTime()+3_600_000),
+        new Date(closureStart.getTime()+7_200_000)]);
       assert.equal((await call('PATCH',
         `/stations/${stationId}/closures/${closureId}`,tokens.manager,
         {reason:'Updated without changing the interval'})).statusCode,200);
       assert.equal((await call('PATCH',
         `/stations/${stationId}/closures/${closureId}`,tokens.manager,
-        {endsAt:'2027-01-03T00:00:00Z'})).statusCode,409);
+        {endsAt:new Date(closureEnd.getTime()+86_400_000).toISOString()}))
+        .statusCode,409);
       assert.equal((await adminCall('PATCH',
         `/chargers/${chargerId}/connectors/${connectorId}`,tokens.admin,
         {standard:'NACS'})).statusCode,409);
@@ -852,7 +861,8 @@ test('CPO management uses non-owner RLS, scoped roles, audit and existing workfl
       await assert.rejects(prisma.withRlsContext({userId:operator,organizationId:org},
         tx=>tx.$executeRaw`INSERT INTO station_closures
           (id,station_id,starts_at,ends_at) VALUES(${id()}::uuid,${stationId}::uuid,
-            '2027-02-01T00:00:00Z'::timestamptz,'2027-02-02T00:00:00Z'::timestamptz)`));
+            ${removableStart.toISOString()}::timestamptz,
+            ${removableEnd.toISOString()}::timestamptz)`));
       await assert.rejects(prisma.withRlsContext({userId:operator,organizationId:org},
         tx=>tx.$executeRaw`INSERT INTO tariff_elements (id,tariff_id,sequence)
           VALUES(${id()}::uuid,${tariffId}::uuid,2)`));
