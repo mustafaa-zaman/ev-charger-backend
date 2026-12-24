@@ -35,3 +35,9 @@ export class ReservationResponseDto {
   @ApiProperty() currency!: string;
   @ApiProperty() createdAt!: Date;
 }
+export class ReservationCancelResponseDto {
+  @ApiProperty({ format: 'uuid' }) reservationId!: string;
+  @ApiProperty({ enum: ['CANCELLED', 'CANCEL_REQUESTED'] })
+  status!: 'CANCELLED' | 'CANCEL_REQUESTED';
+  @ApiPropertyOptional({ format: 'uuid' }) commandId?: string;
+}

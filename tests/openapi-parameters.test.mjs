@@ -81,6 +81,27 @@ test('Swagger serves executable numeric query parameters across the API', async 
       assert.equal(response?.['200'],undefined,
         `POST ${path} must not document an unobserved 200 response`);
     }
+    for(const [path,status,model,fields] of [
+      ['/api/v1/reservations','201','ReservationResponseDto',
+        ['id','stationId','evseId','status','startsAt','endsAt','reservationFee','currency','createdAt']],
+      ['/api/v1/reservations/{id}/cancel','200','ReservationCancelResponseDto',
+        ['reservationId','status','commandId']],
+      ['/api/v1/charging/sessions/start','201','ChargingStartResponseDto',
+        ['sessionId','commandId','status']],
+      ['/api/v1/charging/sessions/{id}/stop','201','ChargingStopResponseDto',
+        ['sessionId','commandId','status']],
+    ]){
+      const response=served.paths[path]?.post?.responses?.[status];
+      assert.equal(response?.content?.['application/json']?.schema?.allOf?.[1]
+        ?.properties?.data?.$ref,`#/components/schemas/${model}`,
+      `POST ${path} must document its ${status} data envelope`);
+      const properties=served.components.schemas[model]?.properties;
+      for(const field of fields)assert.ok(properties?.[field],
+        `${model}.${field} missing from Swagger`);
+    }
+    assert.equal(served.components.schemas.ReservationCancelResponseDto.required
+      ?.includes('commandId')??false,false,
+    'Cancellation commandId is absent when an unsent booking is cancelled');
     assert.ok(numericParameters >= 40, 'Expected pagination and radius parameters');
     for(const [method,path] of [
       ['patch','/api/v1/admin/chargers/{id}'],
