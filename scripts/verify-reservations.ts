@@ -6,6 +6,7 @@ import pg from 'pg';
 import {Test} from '@nestjs/testing';
 import {ValidationPipe,VersioningType} from '@nestjs/common';
 import {FastifyAdapter,type NestFastifyApplication} from '@nestjs/platform-fastify';
+import {Prisma} from '../src/generated/prisma/client.js';
 
 if(!/^ev_charger_reservations_verify(?:_[a-z0-9]+)?$/.test(process.env.DB_VERIFY_DATABASE??''))
   throw new Error('Use disposable reservation verification database');
@@ -651,14 +652,52 @@ try{
       SET starts_at=now()-interval '30 minutes',
           ends_at=now()+interval '10 minutes'
       WHERE id=$1`,[winner.value.id]);
+    const noShowInvoice=(await owner.query(`SELECT id,grand_total,currency,user_id,
+      organization_id FROM invoices WHERE reservation_id=$1`,[winner.value.id])).rows[0];
+    const noShowIntent=randomUUID(),noShowPayment=randomUUID();
+    await owner.query(`INSERT INTO payment_intents(id,user_id,organization_id,purpose,
+      reservation_id,amount,currency,status,idempotency_key)
+      VALUES($1,$2,$3,'RESERVATION',$4,10,$5,'CAPTURED',$6)`,
+      [noShowIntent,noShowInvoice.user_id,noShowInvoice.organization_id,
+        winner.value.id,noShowInvoice.currency,randomUUID()]);
+    await owner.query(`INSERT INTO payments(id,payment_intent_id,user_id,provider,
+      provider_payment_id,amount_captured,currency,status,captured_at)
+      VALUES($1,$2,$3,'TEST',$4,10,$5,'CAPTURED',now())`,
+      [noShowPayment,noShowIntent,noShowInvoice.user_id,
+        'pay_'+randomUUID().replaceAll('-',''),noShowInvoice.currency]);
+    await owner.query(`INSERT INTO invoice_settlements(id,invoice_id,user_id,payment_id,
+      amount_applied,currency,applied_at,idempotency_key)
+      VALUES($1,$2,$3,$4,10,$5,now(),$6)`,
+      [randomUUID(),noShowInvoice.id,noShowInvoice.user_id,noShowPayment,
+        noShowInvoice.currency,randomUUID()]);
+    const noShowLedgerGroup=randomUUID();
+    await owner.query(`INSERT INTO financial_ledger_entries(id,transaction_group_id,
+      account_code,user_id,organization_id,payment_id,debit_amount,credit_amount,
+      currency,posted_at) VALUES
+      ($1,$3,'PAYMENT_CLEARING',$4,$5,$6,10,0,$7,now()),
+      ($2,$3,'INVOICE_RECEIVABLE',$4,$5,$6,0,10,$7,now())`,
+      [randomUUID(),randomUUID(),noShowLedgerGroup,noShowInvoice.user_id,
+        noShowInvoice.organization_id,noShowPayment,noShowInvoice.currency]);
+    await owner.query(`UPDATE invoices SET status='PARTIALLY_PAID' WHERE id=$1`,
+      [noShowInvoice.id]);
     assert.equal(await reservations.reconcile(),1);
     assert.equal(await reservations.reconcile(),0);
     assert.equal((await owner.query('SELECT status FROM reservations WHERE id=$1',
       [winner.value.id])).rows[0].status,'NO_SHOW');
-    assert.equal((await owner.query(`SELECT count(*)::int AS count FROM credit_notes cn
-      JOIN invoices i ON i.id=cn.invoice_id WHERE i.reservation_id=$1`,
-      [winner.value.id])).rows[0].count,1);
-    console.log('PASS no-show and idempotent fee credit-note reconciliation');
+    const noShowBalance=(await owner.query(`SELECT i.status,i.grand_total::text AS total,
+      (SELECT coalesce(sum(amount),0)::text FROM credit_notes WHERE invoice_id=i.id) AS credited,
+      (SELECT coalesce(sum(amount_applied),0)::text FROM invoice_settlements
+        WHERE invoice_id=i.id) AS collected
+      FROM invoices i WHERE i.id=$1`,[noShowInvoice.id])).rows[0];
+    assert.equal(noShowBalance.status,'CREDITED');
+    assert.equal(new Prisma.Decimal(noShowBalance.credited).toFixed(6),
+      new Prisma.Decimal(noShowBalance.total).minus(10).toFixed(6));
+    assert.equal(new Prisma.Decimal(noShowBalance.total).minus(noShowBalance.credited)
+      .minus(noShowBalance.collected).toFixed(6),'0.000000');
+    assert.equal(await reservations.reconcile(),0);
+    assert.equal((await owner.query(`SELECT count(*)::int AS count FROM credit_notes
+      WHERE invoice_id=$1`,[noShowInvoice.id])).rows[0].count,1);
+    console.log('PASS partially collected no-show credits only outstanding receivable once');
     // Confirm reservation/charging share the existing reservation_id and
     // the exact preauthorized OCPP idTag rather than creating a disconnected
     // direct-charging session. Charging generates its OWN separate invoice.
@@ -862,7 +901,8 @@ try{
       (SELECT count(*)::int FROM payments) AS payments,
       (SELECT count(*)::int FROM wallet_transactions) AS wallets,
       (SELECT count(*)::int FROM invoice_settlements) AS settlements`);
-    assert.deepEqual(totals.rows[0],{payments:0,wallets:0,settlements:0});
+    assert.deepEqual(totals.rows[0],{payments:1,wallets:0,settlements:1},
+      'Only the seeded partial reservation payment may exist');
     const [{AppModule},{OcppCommandWorker},{SessionTokenService},
       {HttpExceptionFilter},{RejectNulPipe},{OTP_DELIVERY}]=await Promise.all([
       import('../dist/app.module.js'),

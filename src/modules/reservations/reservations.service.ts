@@ -84,21 +84,41 @@ function response(r: { id: string; station_id: string; evse_id: string; status: 
     currency: r.currency, createdAt: r.created_at };
 }
 
-export function slotClock(at:Date,timeZone:string){
-  const fields=Object.fromEntries(new Intl.DateTimeFormat('en-US',{
+function slotFormatter(timeZone:string){
+  return new Intl.DateTimeFormat('en-US',{
     timeZone,year:'numeric',month:'2-digit',day:'2-digit',
     weekday:'short',hour:'2-digit',minute:'2-digit',hourCycle:'h23',
-  }).formatToParts(at).map(p=>[p.type,p.value]));
+  });
+}
+export function slotClock(at:Date,timeZone:string,formatter=slotFormatter(timeZone)){
+  const fields=Object.fromEntries(formatter.formatToParts(at).map(p=>[p.type,p.value]));
   return {day:fields.year+'-'+fields.month+'-'+fields.day,
     weekday:['Mon','Tue','Wed','Thu','Fri','Sat','Sun'].indexOf(fields.weekday)+1,
     minute:Number(fields.hour)*60+Number(fields.minute)};
 }
+export function* slotCandidates(lower:number,upper:number,slotMinutes:number,timeZone:string){
+  if(!Number.isInteger(slotMinutes)||slotMinutes<=0)return;
+  const formatter=slotFormatter(timeZone);
+  for(let ms=lower;ms<upper;){
+    const local=slotClock(new Date(ms),timeZone,formatter);
+    if(local.minute%slotMinutes!==0){ms+=60_000;continue;}
+    yield {ms,local};
+    const next=ms+slotMinutes*60_000;
+    if(next>=upper){ms=next;continue;}
+    const nextLocal=slotClock(new Date(next),timeZone,formatter);
+    const wall=(value:typeof local)=>Date.parse(value.day+'T00:00:00Z')+value.minute*60_000;
+    // A UTC jump can cross a DST change. Scan its minutes instead of
+    // skipping a newly aligned station-local slot.
+    ms=nextLocal.day===local.day &&
+      wall(nextLocal)-wall(local)===slotMinutes*60_000?next:ms+60_000;
+  }
+}
 function operating(openingType:string,hours:Array<{
   day_of_week:number;is_closed:boolean;opens_at:Date|null;
   closes_at:Date|null;valid_from:Date|null;valid_until:Date|null;
-}>,at:Date,end:Date,timeZone:string){
+}>,at:Date,end:Date,timeZone:string,formatter=slotFormatter(timeZone)){
   if(openingType==='24_HOURS')return true;
-  const a=slotClock(at,timeZone),b=slotClock(end,timeZone);
+  const a=slotClock(at,timeZone,formatter),b=slotClock(end,timeZone,formatter);
   if(a.day!==b.day)return false;
   const dayDate=new Date(a.day+'T00:00:00.000Z');
   return hours.some(x=>!x.is_closed&&x.day_of_week===a.weekday&&
@@ -117,7 +137,7 @@ export class ReservationsService {
     if(!calendarDate||!/^\d{4}-\d{2}-\d{2}$/.test(calendarDate)||
       Number.isNaN(Date.parse(calendarDate+'T00:00:00Z')))
       throw new ApiException('INVALID_DATE','Use YYYY-MM-DD for station local date',400);
-    return this.prisma.withPlatformTransaction(async tx=>{
+    const snapshot=await this.prisma.withPlatformTransaction(async tx=>{
       const station=await tx.station.findFirst({
         where:{id:stationId,status:'ACTIVE',is_public:true},
         select:{id:true,organization_id:true,timezone:true,opening_type:true,
@@ -138,7 +158,7 @@ export class ReservationsService {
       const policy=await effectiveReservationPolicy(tx,station.organization_id,stationId,business);
       if(settings?.public_station_listing===false||!business.reservationEnabled||
         !policy?.enabled||policy.status!=='ACTIVE')
-        return {stationId,reservable:false,reasonCode:'RESERVATIONS_DISABLED',slots:[]};
+        return {response:{stationId,reservable:false,reasonCode:'RESERVATIONS_DISABLED',slots:[]}};
       const ports=await tx.evse.findMany({where:{station_id:stationId,
         status:{in:['AVAILABLE',...PHYSICALLY_BUSY]}},
         include:{charging_device:{select:{protocol_version:true,commissioned_at:true,
@@ -159,8 +179,8 @@ export class ReservationsService {
         ['reserveNow','cancelReservation'].every(k=>
           p.charging_device.charger_capabilities.some(x=>x.capability_key===k))&&
         p.connectors.length);
-      if(!valid.length)return {stationId,reservable:false,
-        reasonCode:'HARDWARE_RESERVATION_UNAVAILABLE',slots:[]};
+      if(!valid.length)return {response:{stationId,reservable:false,
+        reasonCode:'HARDWARE_RESERVATION_UNAVAILABLE',slots:[]}};
       const controllerCache=new Map<string,Promise<boolean>>();
       const safePorts=await Promise.all(valid.map(async port=>({
         ...port,connectors:(await Promise.all(port.connectors.map(async connector=>
@@ -171,8 +191,8 @@ export class ReservationsService {
           port.charging_device.last_connected_at,controllerCache)?connector:null)))
           .filter((connector):connector is typeof port.connectors[number]=>connector!==null),
       })));
-      if(!safePorts.some(port=>port.connectors.length))return {stationId,reservable:false,
-        reasonCode:'HARDWARE_RESERVATION_UNAVAILABLE',slots:[]};
+      if(!safePorts.some(port=>port.connectors.length))return {response:{stationId,reservable:false,
+        reasonCode:'HARDWARE_RESERVATION_UNAVAILABLE',slots:[]}};
       const anchor=Date.parse(calendarDate+'T00:00:00Z');
       const lower=new Date(anchor-36*3600000),upper=new Date(anchor+60*3600000);
       const [hours,closures,bookings,charging]=await Promise.all([
@@ -187,50 +207,52 @@ export class ReservationsService {
           status:{in:[...ACTIVE_SESSION_STATES]}},
           select:{evse_id:true,status:true,started_at:true,stopped_at:true}}),
       ]);
-      const slots:Array<{evseId:string;connectorId:string;startsAt:string;
-        endsAt:string;reservationFee:string;taxRate:string;taxInclusive:boolean;
-        totalPayable:string;currency:string;provisional:boolean;
-        physicalEndUnverified:boolean;reasonCode:string|null}>=[];
-      const fee=policy.reservation_fee.toFixed(6);
-      const taxRate=business.taxRate?.toFixed(4)??'0.0000';
-      const totalPayable=reservationPrice(fee,policy.currency,taxRate,business.taxInclusive);
-      const now=Date.now(),latest=now+policy.max_advance_days*86400000;
-      // Iterate UTC instants and compare IANA local time: DST invalid/repeated
-      // wall-clock slots are handled without fabricating unavailable times.
-      for(let ms=lower.getTime();ms<upper.getTime();ms+=60000){
-        const at=new Date(ms),end=new Date(ms+policy.slot_minutes*60000);
-        const local=slotClock(at,station.timezone);
-        if(ms<=now||ms>latest||local.day!==calendarDate||
-          local.minute%policy.slot_minutes!==0||
-          !operating(station.opening_type,hours,at,end,station.timezone)||
-          closures.some(c=>c.starts_at<end&&c.ends_at>at))continue;
-        for(const port of safePorts){
-          if(bookings.some(b=>b.evse_id===port.id&&b.starts_at<end&&b.ends_at>at))continue;
-          const ongoing=charging.filter(c=>c.evse_id===port.id);
-          const uncertainEnd=ongoing.length>0;
-          const sufficientlyFuture=ms-now>ARRIVAL_RESERVATION_HORIZON_MS;
-          // A still-energized EVSE has no provable physical end time.
-          // Only offer distant future time as PROVISIONAL, never guarantee it.
-          if(uncertainEnd&&!sufficientlyFuture)continue;
-          const connector=port.connectors.find(c=>c.current_status==='AVAILABLE'&&
-            port.status==='AVAILABLE') ??
-            (uncertainEnd&&sufficientlyFuture?
-              port.connectors.find(c=>c.current_status==='AVAILABLE'||
-                PHYSICALLY_BUSY.some(state=>state===c.current_status)):undefined);
-          if(!connector)continue;
-          if(!uncertainEnd&&(port.status!=='AVAILABLE'||
-            connector.current_status!=='AVAILABLE'))continue;
-          slots.push({evseId:port.id,connectorId:connector.id,
-            startsAt:at.toISOString(),endsAt:end.toISOString(),
-            reservationFee:fee,taxRate,taxInclusive:business.taxInclusive,
-            totalPayable,currency:policy.currency,
-            provisional:true,physicalEndUnverified:uncertainEnd,
-            reasonCode:uncertainEnd?'ACTIVE_SESSION_END_UNKNOWN':null});
-          if(slots.length>=500)return {stationId,reservable:true,reasonCode:null,slots};
-        }
-      }
-      return {stationId,reservable:true,reasonCode:null,slots};
+      return {station,policy,business,safePorts,hours,closures,bookings,charging,lower,upper};
     });
+    if('response' in snapshot)return snapshot.response;
+    const {station,policy,business,safePorts,hours,closures,bookings,charging,lower,upper}=snapshot;
+    const slots:Array<{evseId:string;connectorId:string;startsAt:string;
+      endsAt:string;reservationFee:string;taxRate:string;taxInclusive:boolean;
+      totalPayable:string;currency:string;provisional:boolean;
+      physicalEndUnverified:boolean;reasonCode:string|null}>=[];
+    const fee=policy.reservation_fee.toFixed(6);
+    const taxRate=business.taxRate?.toFixed(4)??'0.0000';
+    const totalPayable=reservationPrice(fee,policy.currency,taxRate,business.taxInclusive);
+    const now=Date.now(),latest=now+policy.max_advance_days*86400000;
+    const formatter=slotFormatter(station.timezone);
+    // Candidate UTC instants retain repeated and missing station-local DST times.
+    for(const {ms,local} of slotCandidates(lower.getTime(),upper.getTime(),
+      policy.slot_minutes,station.timezone)){
+      const at=new Date(ms),end=new Date(ms+policy.slot_minutes*60000);
+      if(ms<=now||ms>latest||local.day!==calendarDate||
+        !operating(station.opening_type,hours,at,end,station.timezone,formatter)||
+        closures.some(c=>c.starts_at<end&&c.ends_at>at))continue;
+      for(const port of safePorts){
+        if(bookings.some(b=>b.evse_id===port.id&&b.starts_at<end&&b.ends_at>at))continue;
+        const ongoing=charging.filter(c=>c.evse_id===port.id);
+        const uncertainEnd=ongoing.length>0;
+        const sufficientlyFuture=ms-now>ARRIVAL_RESERVATION_HORIZON_MS;
+        // A still-energized EVSE has no provable physical end time.
+        // Only offer distant future time as PROVISIONAL, never guarantee it.
+        if(uncertainEnd&&!sufficientlyFuture)continue;
+        const connector=port.connectors.find(c=>c.current_status==='AVAILABLE'&&
+          port.status==='AVAILABLE') ??
+          (uncertainEnd&&sufficientlyFuture?
+            port.connectors.find(c=>c.current_status==='AVAILABLE'||
+              PHYSICALLY_BUSY.some(state=>state===c.current_status)):undefined);
+        if(!connector)continue;
+        if(!uncertainEnd&&(port.status!=='AVAILABLE'||
+          connector.current_status!=='AVAILABLE'))continue;
+        slots.push({evseId:port.id,connectorId:connector.id,
+          startsAt:at.toISOString(),endsAt:end.toISOString(),
+          reservationFee:fee,taxRate,taxInclusive:business.taxInclusive,
+          totalPayable,currency:policy.currency,
+          provisional:true,physicalEndUnverified:uncertainEnd,
+          reasonCode:uncertainEnd?'ACTIVE_SESSION_END_UNKNOWN':null});
+        if(slots.length>=500)return {stationId,reservable:true,reasonCode:null,slots};
+      }
+    }
+    return {stationId,reservable:true,reasonCode:null,slots};
   }
   async create(userId:string,input:CreateReservationDto){
     const start=new Date(input.startsAt),end=new Date(input.endsAt),now=new Date();
@@ -552,20 +574,36 @@ export class ReservationsService {
           new_status:status,occurred_at:now,
           event_data:{reason:status==='NO_SHOW'?'NO_CHARGING_DURING_GRACE':'BOOKING_WINDOW_PASSED'},
         }});
-        const invoice=await tx.invoice.findFirst({where:{
+        const invoiceRef=await tx.invoice.findFirst({where:{
           reservation_id:id,status:{in:['ISSUED','PARTIALLY_PAID']}},
-          select:{id:true,grand_total:true,currency:true}});
-        if(invoice&&status==='NO_SHOW'&&p.noShowBehavior!=='RETAIN_FEE'){
+          select:{id:true}});
+        if(invoiceRef)await tx.$queryRaw`SELECT id FROM invoices
+          WHERE id=${invoiceRef.id}::uuid FOR UPDATE`;
+        const invoice=invoiceRef?await tx.invoice.findUnique({where:{id:invoiceRef.id},
+          select:{id:true,status:true,grand_total:true,currency:true,
+            invoice_settlements:{select:{amount_applied:true}},
+            credit_notes:{select:{credit_note_number:true,amount:true}}}}):null;
+        if(invoice&&['ISSUED','PARTIALLY_PAID'].includes(invoice.status)&&
+          status==='NO_SHOW'&&p.noShowBehavior!=='RETAIN_FEE'){
           const keep=p.noShowBehavior==='CREDIT'?new Prisma.Decimal(0):
             Prisma.Decimal.min(invoice.grand_total,new Prisma.Decimal(p.noShowFee??'0'));
-          const credit=invoice.grand_total.minus(keep);
-          if(credit.gt(0)&&!(await tx.creditNote.findFirst({
-            where:{invoice_id:invoice.id},select:{id:true}}))){
+          const credited=invoice.credit_notes.reduce((total,note)=>total.plus(note.amount),
+            new Prisma.Decimal(0));
+          const collected=invoice.invoice_settlements.reduce((total,settlement)=>
+            total.plus(settlement.amount_applied),new Prisma.Decimal(0));
+          const outstanding=invoice.grand_total.minus(credited).minus(collected);
+          const credit=Prisma.Decimal.max(0,Prisma.Decimal.min(outstanding,
+            invoice.grand_total.minus(keep).minus(credited)));
+          if(credit.gt(0)&&!invoice.credit_notes.some(note=>
+            note.credit_note_number==='RES-NOSHOW-'+id)){
             await tx.creditNote.create({data:{
               invoice_id:invoice.id,credit_note_number:'RES-NOSHOW-'+id,
               amount:credit,currency:invoice.currency,
               reason:'Reservation no-show policy adjustment',issued_at:now,
             }});
+            if(credit.equals(outstanding))await tx.invoice.update({
+              where:{id:invoice.id},data:{status:'CREDITED'},
+            });
           }
         }
         if(status==='NO_SHOW'&&p.ocppReservationId&&

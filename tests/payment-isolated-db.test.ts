@@ -9,7 +9,7 @@ import { PrismaService } from '../src/database/prisma.service.js';
 import { ApiException } from '../src/common/api-exception.js';
 import { PaymentCheckoutService } from '../src/modules/payments/payment-checkout.service.js';
 import { PaymentsService } from '../src/modules/payments/payments.service.js';
-import { ProviderOrderError, type PaymentProvider, type ProviderOrder, type ProviderPayment,
+import { ProviderOrderError, ProviderTemporaryError, type PaymentProvider, type ProviderOrder, type ProviderPayment,
   type ProviderRefund } from '../src/modules/payments/payment-provider.js';
 import { RazorpayAdapter } from '../src/modules/payments/razorpay.adapter.js';
 import { InvoicesService } from '../src/modules/invoices/invoices.service.js';
@@ -139,6 +139,21 @@ test('isolated Postgres payment, wallet, invoice, webhook and isolation flow', a
     await assert.rejects(service.confirm(userId, { paymentId: topup.paymentId,
       orderId: topup.checkout.order_id, providerPaymentId: captured.id, signature: 'bad' }),
     (error: { code?: string }) => error.code === 'PAYMENT_SIGNATURE_INVALID');
+    const validSignature = createHmac('sha256','checkout')
+      .update(`${topup.checkout.order_id}|${captured.id}`).digest('hex');
+    const providerFetchBeforeOutage = adapter.fetchPayment;
+    adapter.fetchPayment = async () => { throw new ProviderTemporaryError(); };
+    await assert.rejects(service.confirm(userId, { paymentId: topup.paymentId,
+      orderId: topup.checkout.order_id, providerPaymentId: captured.id, signature: validSignature }),
+    (error: { code?: string; getStatus?: () => number }) =>
+      error.code === 'PAYMENT_PROVIDER_UNAVAILABLE' && error.getStatus?.() === 503);
+    adapter.fetchPayment = providerFetchBeforeOutage;
+    const providerStateBeforeOutage = adapter.fetchOrderState;
+    adapter.fetchOrderState = async () => { throw new ProviderTemporaryError(); };
+    await assert.rejects(service.confirm(userId, { paymentId: topup.paymentId }),
+      (error: { code?: string; getStatus?: () => number }) =>
+        error.code === 'PAYMENT_PROVIDER_UNAVAILABLE' && error.getStatus?.() === 503);
+    adapter.fetchOrderState = providerStateBeforeOutage;
     const webhook = Buffer.from(JSON.stringify({ event: 'payment.captured',
       payload: { payment: { entity: { id: captured.id } } } }));
     await assert.rejects(service.webhook(webhook, 'invalid', 'event_bad'),
@@ -228,6 +243,36 @@ test('isolated Postgres payment, wallet, invoice, webhook and isolation flow', a
     const resumedLease = await owner.query(`SELECT processing_status FROM payment_webhook_events
       WHERE provider_event_id=$1`, [resumableLeaseId]);
     assert.equal(resumedLease.rows[0]?.processing_status, 'PROCESSED');
+    const supersededEventId = `event_superseded${runId}`;
+    await service.webhook(webhook, 'valid', supersededEventId);
+    const fetchBeforeSuperseded = adapter.fetchPayment;
+    let firstFetchStarted!: () => void, releaseFirstFetch!: () => void;
+    const firstFetchReady = new Promise<void>(resolve => { firstFetchStarted = resolve; });
+    const firstFetchGate = new Promise<void>(resolve => { releaseFirstFetch = resolve; });
+    let heldFirstFetch = false;
+    adapter.fetchPayment = async id => {
+      if (!heldFirstFetch && id === captured.id) {
+        heldFirstFetch = true;
+        firstFetchStarted();
+        await firstFetchGate;
+      }
+      return fetchBeforeSuperseded(id);
+    };
+    const oldDrain = service.processPendingEvents();
+    await firstFetchReady;
+    await owner.query(`UPDATE payment_webhook_events
+      SET processing_status='RETRY_1',updated_at=now()-interval '31 seconds'
+      WHERE provider_event_id=$1`, [supersededEventId]);
+    const newerWorker = new PaymentCheckoutService(prisma);
+    (newerWorker as unknown as { active: PaymentProvider }).active = adapter;
+    await newerWorker.processPendingEvents();
+    releaseFirstFetch();
+    await oldDrain;
+    adapter.fetchPayment = fetchBeforeSuperseded;
+    const superseded = await owner.query(`SELECT processing_status FROM payment_webhook_events
+      WHERE provider_event_id=$1`, [supersededEventId]);
+    assert.equal(superseded.rows[0]?.processing_status, 'PROCESSED',
+      'An expired worker must not replace the newer successful result');
     const databaseRetryId = `event_db_retry${runId}`;
     await service.webhook(webhook, 'valid', databaseRetryId);
     const originalPaymentTransaction = prisma.withPaymentTransaction.bind(prisma);
@@ -285,6 +330,24 @@ test('isolated Postgres payment, wallet, invoice, webhook and isolation flow', a
       service.initiate(userId, concurrentRequest)]);
     assert.equal(concurrent[0]!.checkout.order_id, concurrent[1]!.checkout.order_id);
     assert.equal(created, 3);
+    const uncertainCheckout = await service.initiate(userId, { purpose: 'WALLET_TOPUP',
+      amount: '1.00', currency: 'INR', idempotencyKey: randomUUID() });
+    const uncertainPayment = { id: `pay_uncertain${runId}`,
+      orderId: uncertainCheckout.checkout.order_id, amountMinor: 100,
+      currency: 'INR', status: 'AUTHORIZED' as const };
+    const captureBeforeOutage = adapter.capturePayment;
+    let captureAttempts = 0;
+    adapter.capturePayment = async () => { captureAttempts++; throw new Error('Capture response lost'); };
+    adapter.fetchPayment = async () => { throw new ProviderTemporaryError(); };
+    await assert.rejects(service.applyPayment(uncertainPayment),
+      (error: { code?: string; getStatus?: () => number }) =>
+        error.code === 'PAYMENT_PROVIDER_UNAVAILABLE' && error.getStatus?.() === 503);
+    assert.equal(captureAttempts, 1, 'Ambiguous capture must not be retried blindly');
+    adapter.capturePayment = captureBeforeOutage;
+    adapter.fetchPayment = providerFetchBeforeOutage;
+    const uncertainState = await owner.query(`SELECT status FROM payment_intents WHERE id=$1`,
+      [uncertainCheckout.paymentIntentId]);
+    assert.equal(uncertainState.rows[0]?.status, 'AUTHORIZED');
     definitive = true;
     await assert.rejects(service.initiate(userId, { ...request, amount: '30.00',
       idempotencyKey: randomUUID() }), (error: { code?: string }) => error.code === 'PAYMENT_ORDER_REJECTED');
@@ -370,6 +433,10 @@ test('isolated Postgres payment, wallet, invoice, webhook and isolation flow', a
     const smallSessionId = randomUUID(), smallInvoiceId = randomUUID();
     const receiptSessionId = randomUUID(), receiptInvoiceId = randomUUID();
     const publishSessionId = randomUUID(), publishInvoiceId = randomUUID();
+    const creditedSessionId = randomUUID(), creditedInvoiceId = randomUUID();
+    const currencySessionId = randomUUID(), currencyInvoiceId = randomUUID();
+    const competingSessions = [randomUUID(), randomUUID()];
+    const competingInvoices = [randomUUID(), randomUUID()];
     await owner.query(`INSERT INTO organizations(id,name,slug,country_code,default_currency,
       default_timezone,status) VALUES($1,'Payment fixture',$2,'IN','INR',
       'Asia/Kolkata','ACTIVE')`, [orgId, `payment-fixture-${orgId.slice(0,8)}`]);
@@ -407,6 +474,10 @@ test('isolated Postgres payment, wallet, invoice, webhook and isolation flow', a
       [smallSessionId, smallInvoiceId, 'PAY-14', '0.50'],
       [receiptSessionId, receiptInvoiceId, 'PAY-15', '2.00'],
       [publishSessionId, publishInvoiceId, 'PAY-16', '2.00'],
+      [creditedSessionId, creditedInvoiceId, 'PAY-20', '2.00'],
+      [currencySessionId, currencyInvoiceId, 'PAY-23', '2.00'],
+      [competingSessions[0], competingInvoices[0], 'PAY-21', '300.00'],
+      [competingSessions[1], competingInvoices[1], 'PAY-22', '300.00'],
     ]) {
       await owner.query(`INSERT INTO charging_sessions(id,organization_id,user_id,station_id,
         charging_device_id,evse_id,connector_id,status,start_source)
@@ -444,8 +515,9 @@ test('isolated Postgres payment, wallet, invoice, webhook and isolation flow', a
     await owner.query(`UPDATE payments SET updated_at=now()-interval '3 minutes' WHERE id=$1`,
       [inFlightMarkerId]);
     assert.equal((await service.settleInvoice(userId, inFlightInvoiceId, 'aged-order-wallet')).status, 'PAID');
+    const paidInvoiceKey = randomUUID();
     const invoiceCheckout = await service.initiate(userId, { purpose: 'INVOICE',
-      invoiceId, idempotencyKey: randomUUID() });
+      invoiceId, idempotencyKey: paidInvoiceKey });
     assert.equal(invoiceCheckout.checkout.amount, 700);
     const resumed = await service.initiate(userId, { purpose: 'INVOICE',
       invoiceId, idempotencyKey: randomUUID() });
@@ -457,6 +529,10 @@ test('isolated Postgres payment, wallet, invoice, webhook and isolation flow', a
       FROM invoices WHERE id=$1`, [invoiceId]);
     assert.equal(invoiceState.rows[0]?.status, 'PAID');
     assert.equal(invoiceState.rows[0]?.settlements, 1);
+    const paidReplay = await service.initiate(userId, { purpose: 'INVOICE',
+      invoiceId, idempotencyKey: paidInvoiceKey });
+    assert.equal(paidReplay.checkout.order_id, invoiceCheckout.checkout.order_id);
+    assert.equal(paidReplay.status, 'CAPTURED');
     await assert.rejects(service.settleInvoice(otherUserId, secondInvoiceId, 'wrong-owner'),
       (error: { code?: string }) => error.code === 'INVOICE_NOT_FOUND');
     const lateCheckout = await service.initiate(userId, { purpose: 'INVOICE',
@@ -480,7 +556,7 @@ test('isolated Postgres payment, wallet, invoice, webhook and isolation flow', a
         authorizedTransactions++;
         return originalTransaction(work);
       }) as typeof prisma.withPaymentTransaction;
-    assert.equal((await service.applyPayment(lateAuthorized)).status, 'AUTHORIZED');
+    assert.equal((await service.applyPayment(lateAuthorized)).status, 'RECONCILIATION_REQUIRED');
     (prisma as unknown as { withPaymentTransaction: unknown }).withPaymentTransaction =
       originalTransaction;
     assert.equal(authorizedTransactions, 2, 'Authorized payment uses a gate and application transaction');
@@ -517,6 +593,24 @@ test('isolated Postgres payment, wallet, invoice, webhook and isolation flow', a
       settled.settlementId);
     const afterSettle = await owner.query(`SELECT balance_cached::text AS balance FROM wallets WHERE user_id=$1`, [userId]);
     assert.equal(afterSettle.rows[0]?.balance, '486.000000');
+    await owner.query(`INSERT INTO credit_notes(id,invoice_id,credit_note_number,amount,
+      currency,reason,issued_at) VALUES(gen_random_uuid(),$1,$2,2,'INR','Full invoice adjustment',now())`,
+    [creditedInvoiceId,`PAY-CREDIT-${runId}`]);
+    await assert.rejects(service.settleInvoice(userId, creditedInvoiceId, 'credited-wallet'),
+      (error: { code?: string; getStatus?: () => number }) =>
+        error.code === 'INVOICE_PAID' && error.getStatus?.() === 409);
+    const creditedState = await owner.query(`SELECT status,
+      (SELECT count(*)::int FROM invoice_settlements WHERE invoice_id=$1) AS settlements,
+      (SELECT count(*)::int FROM wallet_transactions WHERE charging_session_id=$2) AS movements
+      FROM invoices WHERE id=$1`,[creditedInvoiceId,creditedSessionId]);
+    assert.deepEqual(creditedState.rows[0],{status:'CREDITED',settlements:0,movements:0});
+    const currencyKey = randomUUID();
+    await service.initiate(userId, { purpose: 'INVOICE', invoiceId: currencyInvoiceId,
+      idempotencyKey: currencyKey });
+    await owner.query(`UPDATE invoices SET currency='PKR' WHERE id=$1`, [currencyInvoiceId]);
+    await assert.rejects(service.initiate(userId, { purpose: 'INVOICE',
+      invoiceId: currencyInvoiceId, idempotencyKey: currencyKey }),
+      (error: { code?: string }) => error.code === 'INVOICE_NOT_PAYABLE');
     await assert.rejects(service.initiate(userId, { purpose: 'INVOICE',
       invoiceId: fractionalInvoiceId, idempotencyKey: randomUUID() }),
     (error: { code?: string }) => error.code === 'PAYMENT_AMOUNT_UNSUPPORTED');
@@ -655,9 +749,28 @@ test('isolated Postgres payment, wallet, invoice, webhook and isolation flow', a
         [fallbackRefundInvoiceId]);
       assert.equal(invoiceState.rows[0]?.status, 'ISSUED');
     } finally { adapter.capturePayment = captureBeforeRefundEdge; }
+    const changedKey = randomUUID();
     const changedCheckout = await service.initiate(userId, { purpose: 'INVOICE',
-      invoiceId: changedInvoiceId, idempotencyKey: randomUUID() });
-    await owner.query(`UPDATE invoices SET grand_total=3 WHERE id=$1`, [changedInvoiceId]);
+      invoiceId: changedInvoiceId, idempotencyKey: changedKey });
+    await owner.query(`INSERT INTO credit_notes(id,invoice_id,credit_note_number,amount,
+      currency,reason,issued_at) VALUES(gen_random_uuid(),$1,$2,1,'INR','Reduced amount due',now())`,
+    [changedInvoiceId,`PAY-CHANGED-${runId}`]);
+    await assert.rejects(service.initiate(userId, { purpose: 'INVOICE',
+      invoiceId: changedInvoiceId, idempotencyKey: changedKey }),
+    (error: { code?: string }) => error.code === 'INVOICE_NOT_PAYABLE');
+    const changedAuthorized = { id: `pay_changed${runId}`,
+      orderId: changedCheckout.checkout.order_id, amountMinor: 400,
+      currency: 'INR', status: 'AUTHORIZED' as const };
+    const captureBeforeChanged = adapter.capturePayment;
+    let staleCaptureCalls = 0;
+    adapter.capturePayment = async (id, amountMinor, currency) => {
+      staleCaptureCalls++;
+      return captureBeforeChanged(id, amountMinor, currency);
+    };
+    assert.equal((await service.applyPayment(changedAuthorized)).status,
+      'RECONCILIATION_REQUIRED');
+    assert.equal(staleCaptureCalls,0,'Stale invoice must not trigger manual capture');
+    adapter.capturePayment = captureBeforeChanged;
     const changedCapture = await service.applyPayment({ id: `pay_changed${runId}`,
       orderId: changedCheckout.checkout.order_id, amountMinor: 400,
       currency: 'INR', status: 'CAPTURED' });
@@ -673,9 +786,13 @@ test('isolated Postgres payment, wallet, invoice, webhook and isolation flow', a
     assert.equal((await service.applyPayment({ id: `pay_changed${runId}`,
       orderId: changedCheckout.checkout.order_id, amountMinor: 400,
       currency: 'INR', status: 'CAPTURED' })).status, 'RECONCILIATION_REQUIRED');
+    const voidKey = randomUUID();
     const voidCheckout = await service.initiate(userId, { purpose: 'INVOICE',
-      invoiceId: voidInvoiceId, idempotencyKey: randomUUID() });
+      invoiceId: voidInvoiceId, idempotencyKey: voidKey });
     await owner.query(`UPDATE invoices SET status='VOID' WHERE id=$1`, [voidInvoiceId]);
+    await assert.rejects(service.initiate(userId, { purpose: 'INVOICE',
+      invoiceId: voidInvoiceId, idempotencyKey: voidKey }),
+    (error: { code?: string }) => error.code === 'INVOICE_NOT_PAYABLE');
     const voidCapture = await service.applyPayment({ id: `pay_void${runId}`,
       orderId: voidCheckout.checkout.order_id, amountMinor: 300,
       currency: 'INR', status: 'CAPTURED' });
@@ -749,20 +866,24 @@ test('isolated Postgres payment, wallet, invoice, webhook and isolation flow', a
         } })))) as unknown as typeof prisma.withPaymentTransaction;
     const atomicWallet = service.settleInvoice(userId, atomicInvoiceId, 'atomic-wallet');
     await pendingRead;
-    adapter.capturePayment = async id => id === atomicPayment.id ? atomicPayment :
-      originalCapture(id, 0, 'INR');
-    assert.equal((await service.applyPayment(atomicPayment)).status, 'AUTHORIZED');
+    let atomicCaptureCalls = 0;
+    adapter.capturePayment = async id => {
+      atomicCaptureCalls++;
+      return id === atomicPayment.id ? atomicPayment : originalCapture(id, 0, 'INR');
+    };
+    const atomicCapture = service.applyPayment(atomicPayment);
     releaseRead();
-    await assert.rejects(atomicWallet,
-      (error: { code?: string }) => error.code === 'INVOICE_PAYMENT_PENDING');
+    assert.equal((await atomicWallet).status, 'PAID');
+    assert.equal((await atomicCapture).status, 'RECONCILIATION_REQUIRED');
+    assert.equal(atomicCaptureCalls,0,'Retired order cannot be captured after wallet settlement');
     (prisma as unknown as { withPaymentTransaction: unknown }).withPaymentTransaction =
       transactionBeforeRace;
     adapter.capturePayment = originalCapture;
     const atomicState = await owner.query(`SELECT i.status,
       (SELECT count(*)::int FROM invoice_settlements WHERE invoice_id=$1) AS settlements
       FROM invoices i WHERE i.id=$1`, [atomicInvoiceId]);
-    assert.equal(atomicState.rows[0]?.status, 'ISSUED');
-    assert.equal(atomicState.rows[0]?.settlements, 0);
+    assert.equal(atomicState.rows[0]?.status, 'PAID');
+    assert.equal(atomicState.rows[0]?.settlements, 1);
     await assert.rejects(service.initiate(userId, { purpose: 'INVOICE',
       invoiceId: smallInvoiceId, idempotencyKey: randomUUID() }),
     (error: { code?: string }) => error.code === 'PAYMENT_AMOUNT_UNSUPPORTED');
@@ -1112,6 +1233,20 @@ test('isolated Postgres payment, wallet, invoice, webhook and isolation flow', a
     assert.match((await renderInvoicePdf(pdfData)).toString('latin1'), /^%PDF-/);
     const taxedDetail = await new InvoicesService(prisma).get(userId, taxedInvoice);
     assert.equal(new Prisma.Decimal(taxedDetail.outstandingAmount).toFixed(6), '0.000000');
+    const beforeCompeting = await owner.query(`SELECT balance_cached::numeric AS balance
+      FROM wallets WHERE user_id=$1 AND currency='INR'`,[userId]);
+    const competing = await Promise.allSettled(competingInvoices.map((invoice,index) =>
+      service.settleInvoice(userId,invoice,`competing-wallet-${index}`)));
+    assert.equal(competing.filter(row => row.status === 'fulfilled').length,1);
+    assert.equal(competing.filter(row => row.status === 'rejected' &&
+      (row.reason as { code?: string }).code === 'WALLET_INSUFFICIENT').length,1);
+    const competingState = await owner.query(`SELECT balance_cached::numeric AS balance FROM wallets
+      WHERE user_id=$1 AND currency='INR'`,[userId]);
+    assert.equal(new Prisma.Decimal(competingState.rows[0]?.balance).toFixed(6),
+      new Prisma.Decimal(beforeCompeting.rows[0]?.balance).minus(300).toFixed(6));
+    const competingSettlements = await owner.query(`SELECT count(*)::int AS count FROM invoice_settlements
+      WHERE invoice_id=ANY($1::uuid[])`,[competingInvoices]);
+    assert.equal(competingSettlements.rows[0]?.count,1);
   } finally {
     await prisma.onApplicationShutdown();
     await owner.end();

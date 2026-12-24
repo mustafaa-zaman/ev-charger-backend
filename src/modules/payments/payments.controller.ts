@@ -33,6 +33,7 @@ export class PaymentsController {
   }
   @Post('confirm') @ApiOperation({ summary: 'Verify checkout signature and reconcile provider payment' })
   @ApiDataResponse(ConfirmPaymentResponseDto, { status: 201 })
+  @ApiResponse({ status: 503, description: 'Verified payment provider temporarily unavailable', type: ApiErrorResponseDto })
   confirm(@Req() request: AuthenticatedRequest, @Body() body: ConfirmPaymentDto) {
     return this.checkout.confirm(request.auth!.userId, body);
   }

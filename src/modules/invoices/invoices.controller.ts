@@ -19,6 +19,8 @@ export class InvoicesController {
   }
   @Post(':id/settle') @ApiOperation({ summary: 'Settle my issued invoice from available wallet balance' })
   @ApiDataResponse(SettleInvoiceResponseDto, { status: 201 })
+  @ApiResponse({ status: 409, description: 'Invoice already paid or not payable', type: ApiErrorResponseDto })
+  @ApiResponse({ status: 503, description: 'Provider order status temporarily unavailable', type: ApiErrorResponseDto })
   settle(@Req() request: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string,
     @Body() body: SettleInvoiceDto) {
     return this.checkout.settleInvoice(request.auth!.userId, id, body.idempotencyKey);
