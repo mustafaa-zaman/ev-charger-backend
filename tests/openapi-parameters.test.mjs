@@ -102,6 +102,8 @@ test('Swagger serves executable numeric query parameters across the API', async 
       ['ManagementStationDetailResponseDto','hours'],
       ['ManagementStationDetailResponseDto','closures'],
       ['ManagementStationDetailResponseDto','chargers'],
+      ['OrganizationStationDetailResponseDto','hours'],
+      ['OrganizationStationDetailResponseDto','closures'],
       ['ManagementChargerResponseDto','evses'],
       ['ManagementEvseResponseDto','connectors'],
     ])assert.ok(served.components.schemas[model]?.properties?.[field]?.items?.$ref,
@@ -116,6 +118,18 @@ test('Swagger serves executable numeric query parameters across the API', async 
       assert.ok(operation.responses['200'].content['application/json'].schema
         .allOf[1].properties.meta.$ref);
     }
+    for(const [model,legacy,current] of [
+      ['ManagementStationHourResponseDto','day_of_week','dayOfWeek'],
+      ['ManagementStationClosureResponseDto','starts_at','startsAt'],
+    ]){
+      const properties=served.components.schemas[model].properties;
+      assert.equal(legacy in properties,false);
+      assert.ok(current in properties);
+    }
+    for(const [model,legacy] of [
+      ['OrganizationStationHourResponseDto','day_of_week'],
+      ['OrganizationStationClosureResponseDto','starts_at'],
+    ])assert.equal(served.components.schemas[model].properties[legacy].deprecated,true);
     assert.equal(served.paths['/api/v1/admin/qr'].get.parameters.find(
       p=>p.name==='connectorId').schema.format,'uuid');
     const nearby = served.paths['/api/v1/stations/nearby'].get.parameters;

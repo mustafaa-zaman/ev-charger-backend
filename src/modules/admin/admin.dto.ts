@@ -178,20 +178,34 @@ export class AdminInvoiceDetailResponseDto {
 }
 export class ManagementStationHourResponseDto {
   @ApiProperty({format:'uuid'}) id!:string;
-  @ApiProperty() day_of_week!:number;
-  @ApiProperty() opens_at!:string;
-  @ApiProperty() closes_at!:string;
-  @ApiProperty() is_closed!:boolean;
-  @ApiPropertyOptional({format:'date-time',nullable:true}) valid_from!:Date|null;
-  @ApiPropertyOptional({format:'date-time',nullable:true}) valid_until!:Date|null;
+  @ApiProperty() dayOfWeek!:number;
+  @ApiProperty() opensAt!:string;
+  @ApiProperty() closesAt!:string;
+  @ApiProperty() isClosed!:boolean;
+  @ApiPropertyOptional({format:'date-time',nullable:true}) validFrom!:Date|null;
+  @ApiPropertyOptional({format:'date-time',nullable:true}) validUntil!:Date|null;
 }
 export class ManagementStationClosureResponseDto {
   @ApiProperty({format:'uuid'}) id!:string;
-  @ApiProperty({format:'date-time'}) starts_at!:Date;
-  @ApiProperty({format:'date-time'}) ends_at!:Date;
+  @ApiProperty({format:'date-time'}) startsAt!:Date;
+  @ApiProperty({format:'date-time'}) endsAt!:Date;
   @ApiPropertyOptional({nullable:true}) reason!:string|null;
-  @ApiProperty({format:'date-time'}) created_at!:Date;
-  @ApiProperty({format:'date-time'}) updated_at!:Date;
+  @ApiProperty({format:'date-time'}) createdAt!:Date;
+  @ApiProperty({format:'date-time'}) updatedAt!:Date;
+}
+export class OrganizationStationHourResponseDto extends ManagementStationHourResponseDto {
+  @ApiProperty({deprecated:true}) day_of_week!:number;
+  @ApiProperty({deprecated:true}) opens_at!:string;
+  @ApiProperty({deprecated:true}) closes_at!:string;
+  @ApiProperty({deprecated:true}) is_closed!:boolean;
+  @ApiPropertyOptional({format:'date-time',nullable:true,deprecated:true}) valid_from!:Date|null;
+  @ApiPropertyOptional({format:'date-time',nullable:true,deprecated:true}) valid_until!:Date|null;
+}
+export class OrganizationStationClosureResponseDto extends ManagementStationClosureResponseDto {
+  @ApiProperty({format:'date-time',deprecated:true}) starts_at!:Date;
+  @ApiProperty({format:'date-time',deprecated:true}) ends_at!:Date;
+  @ApiProperty({format:'date-time',deprecated:true}) created_at!:Date;
+  @ApiProperty({format:'date-time',deprecated:true}) updated_at!:Date;
 }
 export class ManagementConnectorResponseDto {
   @ApiProperty({format:'uuid'}) id!:string;
@@ -245,6 +259,13 @@ export class ManagementStationDetailResponseDto {
   @ApiPropertyOptional({type:ManagementReservationPolicyResponseDto,nullable:true})
   reservationPolicy?:ManagementReservationPolicyResponseDto|null;
   @ApiPropertyOptional({format:'date-time'}) createdAt?:Date;
+}
+
+export class OrganizationStationDetailResponseDto extends ManagementStationDetailResponseDto {
+  @ApiProperty({type:OrganizationStationHourResponseDto,isArray:true})
+  declare hours:OrganizationStationHourResponseDto[];
+  @ApiProperty({type:OrganizationStationClosureResponseDto,isArray:true})
+  declare closures:OrganizationStationClosureResponseDto[];
 }
 
 export class AdminUserStatusDto {

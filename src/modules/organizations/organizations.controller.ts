@@ -13,7 +13,7 @@ import { AdminStationClosureDto, AdminStationClosureUpdateDto, AdminStationHourD
 import { AdminReservationPolicyDto, AdminSupportMessageDto,
   AdminTicketStatusDto } from '../admin/admin.dto.js';
 import { AdminClosureResponseDto, AdminClosureDeleteResponseDto, AdminClosureListQueryDto,
-  ManagementStationDetailResponseDto } from '../admin/admin.dto.js';
+  OrganizationStationDetailResponseDto } from '../admin/admin.dto.js';
 import { OrganizationBillingSettingsDto, OrganizationMemberCreateDto,
   OrganizationMemberUpdateDto, OrganizationProfileUpdateDto,
   OrganizationStationAssignmentsDto, OrganizationStationCreateDto,
@@ -85,7 +85,7 @@ export class OrganizationsController {
     return this.config.createStation(actor,{...body,organizationId:org,
       countryCode:profile.countryCode},org);
   }
-  @Get('stations/:stationId') @ApiDataResponse(ManagementStationDetailResponseDto)
+  @Get('stations/:stationId') @ApiDataResponse(OrganizationStationDetailResponseDto)
   station(@Req() r: AuthenticatedRequest,
     @Param('organizationId', ParseUUIDPipe) org: string,
     @Param('stationId', ParseUUIDPipe) id: string) {

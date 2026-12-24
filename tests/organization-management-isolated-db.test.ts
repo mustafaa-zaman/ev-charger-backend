@@ -240,6 +240,28 @@ test('CPO management uses non-owner RLS, scoped roles, audit and existing workfl
       assert.equal(stationDetail.json().data.organizationId,org);
       assert.equal(stationDetail.json().data.latitude,31.5);
       assert.equal(stationDetail.json().data.closures[0].id,firstClosure.json().data.id);
+      const orgHour=stationDetail.json().data.hours[0];
+      for(const [legacy,current] of [['day_of_week','dayOfWeek'],
+        ['opens_at','opensAt'],['closes_at','closesAt'],['is_closed','isClosed'],
+        ['valid_from','validFrom'],['valid_until','validUntil']])
+        assert.deepEqual(orgHour[legacy],orgHour[current]);
+      const orgClosure=stationDetail.json().data.closures[0];
+      for(const [legacy,current] of [['starts_at','startsAt'],
+        ['ends_at','endsAt'],['created_at','createdAt'],
+        ['updated_at','updatedAt']])
+        assert.deepEqual(orgClosure[legacy],orgClosure[current]);
+      const adminStationDetail=await adminCall('GET',`/stations/${stationId}`,tokens.admin);
+      assert.equal(adminStationDetail.statusCode,200,adminStationDetail.body);
+      const adminHour=adminStationDetail.json().data.hours[0];
+      const adminDetailClosure=adminStationDetail.json().data.closures[0];
+      for(const key of ['day_of_week','opens_at','closes_at','is_closed',
+        'valid_from','valid_until'])assert.equal(key in adminHour,false,key);
+      for(const key of ['starts_at','ends_at','created_at','updated_at'])
+        assert.equal(key in adminDetailClosure,false,key);
+      for(const key of ['dayOfWeek','opensAt','closesAt','isClosed',
+        'validFrom','validUntil'])assert.deepEqual(adminHour[key],orgHour[key]);
+      for(const key of ['startsAt','endsAt','createdAt','updatedAt'])
+        assert.deepEqual(adminDetailClosure[key],orgClosure[key]);
       await owner.query(`INSERT INTO station_closures(id,station_id,starts_at,ends_at)
         SELECT gen_random_uuid(),$1,
           timestamptz '2028-01-01T00:00:00Z'+(g/2)*interval '1 hour',
