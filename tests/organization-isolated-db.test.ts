@@ -10,6 +10,8 @@ import { SessionTokenService } from '../src/modules/auth/session-tokens.js';
 import { RejectNulPipe } from '../src/common/reject-nul.pipe.js';
 import { PrismaService } from '../src/database/prisma.service.js';
 import { AdminConfigurationService } from '../src/modules/admin/admin-configuration.service.js';
+import { StationClosureService } from '../src/modules/admin/station-closure.service.js';
+import { ChargerHardwareService } from '../src/modules/admin/charger-hardware.service.js';
 import { OrganizationsReadService } from '../src/modules/organizations/organizations-read.service.js';
 
 const ownerUrl = process.env.MIGRATION_DATABASE_URL;
@@ -25,7 +27,8 @@ test('organization roles, RLS, station scope, finance and concurrent revocation'
   const owner = new pg.Client({ connectionString: ownerUrl });
   await owner.connect();
   const prisma = new PrismaService();
-  const adminService = new AdminConfigurationService(prisma);
+  const adminService = new AdminConfigurationService(prisma,
+    new StationClosureService(prisma),new ChargerHardwareService(prisma));
   const reads = new OrganizationsReadService(prisma);
   const admin = id(), userA = id(), userB = id(), manager = id(), operator = id(), customer = id();
   const platformRole = id(), orgA = id(), orgB = id(), orgC = id(), stationA = id(), stationA2 = id();

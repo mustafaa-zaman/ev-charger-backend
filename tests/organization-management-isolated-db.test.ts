@@ -11,6 +11,8 @@ import { HttpExceptionFilter } from '../src/common/http-exception.filter.js';
 import { RejectNulPipe } from '../src/common/reject-nul.pipe.js';
 import { PrismaService } from '../src/database/prisma.service.js';
 import { AdminConfigurationService } from '../src/modules/admin/admin-configuration.service.js';
+import { StationClosureService } from '../src/modules/admin/station-closure.service.js';
+import { ChargerHardwareService } from '../src/modules/admin/charger-hardware.service.js';
 import { organizationBillingSettings } from '../src/modules/charging/billing-settings.js';
 import { effectiveReservationPolicy } from '../src/modules/reservations/reservations.service.js';
 
@@ -25,7 +27,8 @@ const id=()=>randomUUID();
 test('CPO management uses non-owner RLS, scoped roles, audit and existing workflows',async()=>{
   const owner=new pg.Client({connectionString:ownerUrl});
   await owner.connect();
-  const prisma=new PrismaService(),admin=new AdminConfigurationService(prisma);
+  const prisma=new PrismaService(),admin=new AdminConfigurationService(prisma,
+    new StationClosureService(prisma),new ChargerHardwareService(prisma));
   const org=id(),foreignOrg=id(),ownerId=id(),secondOwner=id(),manager=id(),operator=id();
   const customer=id(),unverified=id(),adminId=id(),platformRole=id(),foreignStation=id();
   const tag=id().slice(0,8);

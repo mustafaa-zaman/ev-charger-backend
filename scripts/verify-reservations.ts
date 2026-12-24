@@ -25,7 +25,7 @@ try{
   process.env.OCPP_COMMAND_KEY_BASE64=randomBytes(32).toString('base64');
   const [{PrismaService},{ReservationsService},{OcppCommandOutbox},
     {WalletService},{ChargingService},{OcppAdmissionState},
-    {AdminConfigurationService},
+    {AdminConfigurationService},{StationClosureService},{ChargerHardwareService},
     {hashChargerPassword}]=await Promise.all([
       import('../dist/database/prisma.service.js'),
       import('../dist/modules/reservations/reservations.service.js'),
@@ -34,6 +34,8 @@ try{
       import('../dist/modules/charging/charging.service.js'),
       import('../dist/modules/ocpp/ocpp-admission-state.js'),
       import('../dist/modules/admin/admin-configuration.service.js'),
+      import('../dist/modules/admin/station-closure.service.js'),
+      import('../dist/modules/admin/charger-hardware.service.js'),
       import('../dist/modules/ocpp/charger-password.js'),
     ]);
   const prisma=new PrismaService();
@@ -307,7 +309,8 @@ try{
     await owner.query(`INSERT INTO station_closures(id,station_id,starts_at,ends_at)
       VALUES($1,$2,$3,$4)`,[closureId,stations[0],
       new Date(start.getTime()+600000),new Date(end.getTime()+600000)]);
-    const config=new AdminConfigurationService(prisma);
+    const config=new AdminConfigurationService(prisma,
+      new StationClosureService(prisma),new ChargerHardwareService(prisma));
     const waiting=async(expected:number)=>{
       const deadline=Date.now()+3000;
       while(Date.now()<deadline){

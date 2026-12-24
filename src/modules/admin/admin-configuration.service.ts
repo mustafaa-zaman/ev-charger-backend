@@ -1,10 +1,13 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { ORGANIZATION_PERMISSIONS, type OrganizationPermission,
+import { ORGANIZATION_PERMISSIONS,
   type OrganizationRoleKey } from '../../database/organization-permissions.js';
 import { Injectable } from '@nestjs/common';
 import { Prisma } from '../../generated/prisma/client.js';
 import { ApiException } from '../../common/api-exception.js';
 import { PrismaService } from '../../database/prisma.service.js';
+import { AdminConfigAccess } from './admin-config-access.js';
+import { StationClosureService } from './station-closure.service.js';
+import { ChargerHardwareService } from './charger-hardware.service.js';
 import { chargerWssUrl } from '../../config/ocpp-endpoint.js';
 import { generateChargerPassword, hashChargerPassword, isChargerPasswordHash,
   MAX_ACTIVE_CHARGER_CREDENTIALS } from '../ocpp/charger-password.js';
@@ -19,8 +22,6 @@ import type { AdminOrganizationCreateDto,AdminOrganizationSettingsDto,
   AdminTariffAssignmentUpdateDto,AdminBillingSettingsDto,
   AdminPlatformSettingsDto,AdminPlatformSettingsCreateDto } from './admin-config.dto.js';
 import type { AdminClosureListQueryDto } from './admin.dto.js';
-import { paginated } from '../../common/api-response.js';
-import { lockStationClosure } from '../stations/station-closure-lock.js';
 
 function dateWindow(from?:string|null,to?:string|null) {
   const start=from?new Date(from):null,end=to?new Date(to):null;
@@ -31,27 +32,10 @@ function dateWindow(from?:string|null,to?:string|null) {
 }
 
 @Injectable()
-export class AdminConfigurationService {
-  constructor(private readonly prisma:PrismaService){}
-  private runConfig<T>(actor:string,scope:string|undefined,permission:OrganizationPermission,
-    work:(tx:Prisma.TransactionClient)=>Promise<T>):Promise<T>{
-    return scope ? this.prisma.withOrganizationTransaction(actor,scope,permission,
-      tx=>work(tx),{write:true}) : this.prisma.withVerifiedPlatformTransaction(actor,work);
-  }
-  private assertScope(scope:string|undefined,organizationId:string){
-    if(scope && scope!==organizationId)
-      throw new ApiException('ORGANIZATION_RESOURCE_NOT_FOUND','Record not found',404);
-  }
-  private action(scope:string|undefined,name:string){
-    return scope ? name.replace(/^ADMIN_ORG_/,'ORG_').replace(/^ADMIN_/,'ORG_') : name;
-  }
-  private async audit(tx:Prisma.TransactionClient,actor:string,organizationId:string|null,
-    action:string,resourceType:string,resourceId:string,after:object){
-    await tx.auditLog.create({data:{actor_user_id:actor,
-      organization_id:organizationId,action,resource_type:resourceType,
-      resource_id:resourceId,before_data:{},after_data:after as Prisma.InputJsonValue,
-      occurred_at:new Date()}});
-  }
+export class AdminConfigurationService extends AdminConfigAccess {
+  constructor(prisma:PrismaService,
+    private readonly closureService:StationClosureService,
+    private readonly hardwareService:ChargerHardwareService){super(prisma);}
   async createOrganization(actor:string,b:AdminOrganizationCreateDto){
     try{new Intl.DateTimeFormat('en',{timeZone:b.timezone});}
     catch{throw new ApiException('INVALID_TIMEZONE','Invalid IANA timezone',400);}
@@ -230,109 +214,18 @@ export class AdminConfigurationService {
       return {id:hour.id,stationId:id,dayOfWeek:hour.day_of_week};
     });
   }
-  async addClosure(actor:string,id:string,b:AdminStationClosureDto,scope?:string){
-    const start=new Date(b.startsAt),end=new Date(b.endsAt);
-    if(!Number.isFinite(start.getTime())||!Number.isFinite(end.getTime())||end<=start)
-      throw new ApiException('INVALID_CLOSURE','Invalid closure range',400);
-    return this.runConfig(actor,scope,'org.stations.manage',async tx=>{
-      const station=await tx.station.findUnique({where:{id},select:{id:true,organization_id:true}});
-      if(!station)throw new ApiException('STATION_NOT_FOUND','Station missing',404);
-      this.assertScope(scope,station.organization_id);
-      await lockStationClosure(tx,station.id);
-      if(await tx.reservation.findFirst({where:{station_id:id,
-        status:{in:['PENDING','CONFIRMED','ACTIVE']},starts_at:{lt:end},ends_at:{gt:start}},
-        select:{id:true}}))
-        throw new ApiException('CLOSURE_BOOKING_CONFLICT',
-          'Resolve existing reservations before closing',409);
-      if(scope){
-        const duplicate=await tx.stationClosure.findFirst({where:{station_id:id,
-          starts_at:start,ends_at:end,reason:b.reason??null},select:{id:true}});
-        if(duplicate)return {id:duplicate.id,stationId:id};
-      }
-      const row=await tx.stationClosure.create({data:{station_id:id,starts_at:start,
-        ends_at:end,reason:b.reason,created_by_user_id:actor}});
-      await this.audit(tx,actor,station.organization_id,this.action(scope,'ADMIN_STATION_CLOSURE'),
-        'STATION',id,{closureId:row.id});
-      return {id:row.id,stationId:id};
-    });
+  addClosure(actor:string,id:string,b:AdminStationClosureDto,scope?:string){
+    return this.closureService.addClosure(actor,id,b,scope);
   }
-  async updateClosure(actor:string,stationId:string,id:string,
+  updateClosure(actor:string,stationId:string,id:string,
     b:AdminStationClosureUpdateDto,scope?:string){
-    if(b.startsAt===undefined&&b.endsAt===undefined&&b.reason===undefined)
-      throw new ApiException('INVALID_CLOSURE','No editable field supplied',400);
-    return this.runConfig(actor,scope,'org.stations.manage',async tx=>{
-      const station=await tx.station.findUnique({where:{id:stationId},
-        select:{id:true,organization_id:true}});
-      if(!station)throw new ApiException('STATION_NOT_FOUND','Station missing',404);
-      this.assertScope(scope,station.organization_id);
-      await lockStationClosure(tx,station.id);
-      const old=await tx.stationClosure.findFirst({where:{id,station_id:station.id},
-        select:{id:true,starts_at:true,ends_at:true,reason:true}});
-      if(!old)throw new ApiException('CLOSURE_NOT_FOUND','Closure missing',404);
-      if(old.starts_at<=new Date())
-        throw new ApiException('CLOSURE_HISTORICAL','Historical closure cannot be changed',409);
-      const start=b.startsAt?new Date(b.startsAt):old.starts_at;
-      const end=b.endsAt?new Date(b.endsAt):old.ends_at;
-      if(!Number.isFinite(start.getTime())||!Number.isFinite(end.getTime())||
-        start<=new Date()||end<=start)
-        throw new ApiException('INVALID_CLOSURE','Invalid closure range',400);
-      if((start.getTime()!==old.starts_at.getTime()||
-        end.getTime()!==old.ends_at.getTime())&&
-        await tx.reservation.findFirst({where:{station_id:station.id,
-        status:{in:['PENDING','CONFIRMED','ACTIVE']},starts_at:{lt:end},ends_at:{gt:start}},
-        select:{id:true}}))
-        throw new ApiException('CLOSURE_BOOKING_CONFLICT',
-          'Resolve existing reservations before changing closure',409);
-      const row=await tx.stationClosure.update({where:{id},data:{
-        starts_at:start,ends_at:end,
-        ...(b.reason!==undefined?{reason:b.reason}:{})}});
-      await this.audit(tx,actor,station.organization_id,
-        this.action(scope,'ADMIN_STATION_CLOSURE_UPDATED'),'STATION_CLOSURE',id,
-        {stationId,startsAt:row.starts_at,endsAt:row.ends_at});
-      return {id,stationId,startsAt:row.starts_at,endsAt:row.ends_at,
-        reason:row.reason,updatedAt:row.updated_at};
-    });
+    return this.closureService.updateClosure(actor,stationId,id,b,scope);
   }
-  async deleteClosure(actor:string,stationId:string,id:string,scope?:string){
-    return this.runConfig(actor,scope,'org.stations.manage',async tx=>{
-      const station=await tx.station.findUnique({where:{id:stationId},
-        select:{id:true,organization_id:true}});
-      if(!station)throw new ApiException('STATION_NOT_FOUND','Station missing',404);
-      this.assertScope(scope,station.organization_id);
-      await lockStationClosure(tx,station.id);
-      const row=await tx.stationClosure.findFirst({where:{id,station_id:station.id},
-        select:{starts_at:true}});
-      if(!row)throw new ApiException('CLOSURE_NOT_FOUND','Closure missing',404);
-      if(row.starts_at<=new Date())
-        throw new ApiException('CLOSURE_HISTORICAL','Historical closure cannot be deleted',409);
-      await tx.stationClosure.delete({where:{id}});
-      await this.audit(tx,actor,station.organization_id,
-        this.action(scope,'ADMIN_STATION_CLOSURE_DELETED'),'STATION_CLOSURE',id,
-        {stationId,deleted:true});
-      return {id,stationId,deleted:true};
-    });
+  deleteClosure(actor:string,stationId:string,id:string,scope?:string){
+    return this.closureService.deleteClosure(actor,stationId,id,scope);
   }
   closures(actor:string,id:string,q:AdminClosureListQueryDto,scope?:string){
-    const read=async(tx:Prisma.TransactionClient)=>{
-      const station=await tx.station.findUnique({where:{id},
-        select:{organization_id:true}});
-      if(!station)throw new ApiException('STATION_NOT_FOUND','Station missing',404);
-      this.assertScope(scope,station.organization_id);
-      const [total,rows]=await Promise.all([
-        tx.stationClosure.count({where:{station_id:id}}),
-        tx.stationClosure.findMany({where:{station_id:id},
-        select:{id:true,starts_at:true,ends_at:true,reason:true,
-          created_at:true,updated_at:true,created_by_user_id:true},
-        orderBy:[{starts_at:'desc'},{id:'asc'}],
-        skip:(q.page-1)*q.limit,take:q.limit})]);
-      return paginated(rows.map(r=>({id:r.id,stationId:id,startsAt:r.starts_at,
-        endsAt:r.ends_at,reason:r.reason,createdAt:r.created_at,
-        updatedAt:r.updated_at,createdByUserId:r.created_by_user_id})),
-        q.page,q.limit,total);
-    };
-    return scope ? this.prisma.withOrganizationTransaction(actor,scope,
-      'org.stations.manage',tx=>read(tx)) :
-      this.prisma.withVerifiedPlatformTransaction(actor,read);
+    return this.closureService.closures(actor,id,q,scope);
   }
   async provisionCharger(actor:string,b:AdminChargerCreateDto){
     const generated=!b.password;
@@ -540,94 +433,14 @@ export class AdminConfigurationService {
         isSupported:row.is_supported};
     });
   }
-  async addEvse(actor:string,deviceId:string,b:AdminEvseCreateDto){
-    return this.prisma.withVerifiedPlatformTransaction(actor,async tx=>{
-      await tx.$queryRaw`SELECT 1 FROM (SELECT pg_advisory_xact_lock(
-        hashtextextended(${deviceId+':mapping'},0))) AS locked`;
-      const device=await tx.chargingDevice.findUnique({where:{id:deviceId},
-        select:{organization_id:true,station_id:true,protocol_version:true}});
-      if(!device)throw new ApiException('CHARGER_NOT_FOUND','Charger missing',404);
-      if(device.protocol_version==='1.6J'&&b.numericId!==1)
-        throw new ApiException('INVALID_EVSE_MAPPING','OCPP 1.6J uses logical EVSE 1',400);
-      if(await tx.evse.findFirst({where:{charging_device_id:deviceId,
-        evse_numeric_id:b.numericId},select:{id:true}}))
-        throw new ApiException('EVSE_MAPPING_CONFLICT','Physical EVSE number already mapped',409);
-      const evse=await tx.evse.create({data:{
-        organization_id:device.organization_id,station_id:device.station_id,
-        charging_device_id:deviceId,evse_uid:b.evseUid,
-        evse_numeric_id:b.numericId,status:'UNKNOWN',
-      }});
-      await this.audit(tx,actor,device.organization_id,'ADMIN_EVSE_PROVISIONED',
-        'EVSE',evse.id,{deviceId,evseNumericId:evse.evse_numeric_id});
-      return {id:evse.id,deviceId,status:evse.status};
-    });
+  addEvse(actor:string,deviceId:string,b:AdminEvseCreateDto){
+    return this.hardwareService.addEvse(actor,deviceId,b);
   }
-  async addConnector(actor:string,deviceId:string,b:AdminConnectorCreateDto){
-    return this.prisma.withVerifiedPlatformTransaction(actor,async tx=>{
-      await tx.$queryRaw`SELECT 1 FROM (SELECT pg_advisory_xact_lock(
-        hashtextextended(${deviceId+':mapping'},0))) AS locked`;
-      const evse=await tx.evse.findUnique({where:{id:b.evseId},select:{
-        organization_id:true,station_id:true,charging_device_id:true,
-        charging_device:{select:{protocol_version:true}}}});
-      if(!evse||evse.charging_device_id!==deviceId)
-        throw new ApiException('EVSE_NOT_FOUND','EVSE not on this charger',404);
-      if(evse.charging_device.protocol_version==='1.6J'&&
-        await tx.connector.findFirst({where:{charging_device_id:deviceId,
-          connector_number:b.connectorNumber},select:{id:true}}))
-        throw new ApiException('CONNECTOR_MAPPING_CONFLICT',
-          'OCPP 1.6J connector number already mapped on this charger',409);
-      const row=await tx.connector.create({data:{
-        organization_id:evse.organization_id,station_id:evse.station_id,
-        charging_device_id:deviceId,evse_id:b.evseId,
-        connector_number:b.connectorNumber,connector_standard:b.standard,
-        power_type:b.powerType,max_power_kw:b.maxPowerKw,
-        current_status:'UNKNOWN',
-      }});
-      await this.audit(tx,actor,evse.organization_id,'ADMIN_CONNECTOR_PROVISIONED',
-        'CONNECTOR',row.id,{deviceId,evseId:b.evseId});
-      return {id:row.id,deviceId,evseId:b.evseId,status:row.current_status,
-        maxPowerKw:row.max_power_kw?.toFixed(4)??null};
-    });
+  addConnector(actor:string,deviceId:string,b:AdminConnectorCreateDto){
+    return this.hardwareService.addConnector(actor,deviceId,b);
   }
-  async updateConnector(actor:string,deviceId:string,id:string,b:AdminConnectorUpdateDto){
-    if(b.standard===undefined && b.powerType===undefined && b.maxPowerKw===undefined)
-      throw new ApiException('CONNECTOR_SPEC_EMPTY','No editable field supplied',400);
-    return this.prisma.withVerifiedPlatformTransaction(actor,async tx=>{
-      if(b.standard!==undefined||b.powerType!==undefined)
-        await lockDeviceLifecycle(tx,deviceId);
-      const current=await tx.connector.findFirst({where:{id,charging_device_id:deviceId},
-        select:{organization_id:true,evse_id:true,connector_standard:true,
-          power_type:true,max_power_kw:true}});
-      if(!current)throw new ApiException('CONNECTOR_NOT_FOUND','Connector missing',404);
-      const changesCompatibility=
-        (b.standard!==undefined&&b.standard!==current.connector_standard)||
-        (b.powerType!==undefined&&b.powerType!==current.power_type);
-      if(changesCompatibility){
-        if(await tx.chargingSession.count({where:{connector_id:id,
-          status:{in:['PENDING','START_REQUESTED','CHARGING','STOP_REQUESTED']}}})||
-          await tx.reservation.count({where:{connector_id:id,
-            status:{in:['PENDING','CONFIRMED','ACTIVE']}}}))
-          throw new ApiException('CONNECTOR_IN_USE',
-            'Finish or reconcile work on this connector before changing compatibility',409);
-        if(await tx.chargerCommand.count({where:{charging_device_id:deviceId,
-          status:{in:['PENDING','SENDING','ACKNOWLEDGED','UNKNOWN']},
-          OR:[{charging_session:{connector_id:id}},{charging_session_id:null}]}}))
-          throw new ApiException('CHARGER_PENDING_COMMANDS',
-            'Reconcile pending commands before changing connector compatibility',409);
-      }
-      const row=await tx.connector.update({where:{id},data:{
-        ...(b.standard!==undefined?{connector_standard:b.standard}:{}),
-        ...(b.powerType!==undefined?{power_type:b.powerType}:{}),
-        ...(b.maxPowerKw!==undefined?{max_power_kw:b.maxPowerKw}:{})}});
-      await this.audit(tx,actor,current.organization_id,'ADMIN_CONNECTOR_SPEC_UPDATED',
-        'CONNECTOR',id,{deviceId,evseId:current.evse_id,
-          before:{standard:current.connector_standard,powerType:current.power_type,
-            maxPowerKw:current.max_power_kw?.toFixed(4)??null},
-          after:{standard:row.connector_standard,powerType:row.power_type,
-            maxPowerKw:row.max_power_kw?.toFixed(4)??null}});
-      return {id,deviceId,evseId:current.evse_id,standard:row.connector_standard,
-        powerType:row.power_type,maxPowerKw:row.max_power_kw?.toFixed(4)??null};
-    });
+  updateConnector(actor:string,deviceId:string,id:string,b:AdminConnectorUpdateDto){
+    return this.hardwareService.updateConnector(actor,deviceId,id,b);
   }
   async issueQr(actor:string,b:AdminQrIssueDto){
     return this.prisma.withVerifiedPlatformTransaction(actor,async tx=>{

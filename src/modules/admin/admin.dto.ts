@@ -260,7 +260,6 @@ export class ManagementStationDetailResponseDto {
   reservationPolicy?:ManagementReservationPolicyResponseDto|null;
   @ApiPropertyOptional({format:'date-time'}) createdAt?:Date;
 }
-
 export class OrganizationStationDetailResponseDto extends ManagementStationDetailResponseDto {
   @ApiProperty({type:OrganizationStationHourResponseDto,isArray:true})
   declare hours:OrganizationStationHourResponseDto[];
