@@ -1,6 +1,6 @@
 import 'reflect-metadata';
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { test } from 'node:test';
 import pg from 'pg';
 import { Prisma } from '../src/generated/prisma/client.js';
@@ -11,6 +11,14 @@ import { ChargingInvoiceAccrualService } from '../src/modules/charging/charging-
 import { InvoicesService } from '../src/modules/invoices/invoices.service.js';
 import { invoiceDocumentSelect, invoicePdfData } from '../src/modules/invoices/invoice-document.js';
 import { renderInvoicePdf } from '../src/modules/invoices/invoice-pdf.js';
+import { Test } from '@nestjs/testing';
+import { AuthService } from '../src/modules/auth/auth.service.js';
+import { StationsService } from '../src/modules/stations/stations.service.js';
+import { quoteChargingSession } from '../src/modules/charging/charging-billing.js';
+import { ReservationsService, reservationPrice } from '../src/modules/reservations/reservations.service.js';
+import { OcppCommandOutbox, encryptToken } from '../src/modules/ocpp/ocpp-command-outbox.service.js';
+import { OcppAdmissionState } from '../src/modules/ocpp/ocpp-admission-state.js';
+import { organizationBillingSettings } from '../src/modules/charging/billing-settings.js';
 
 const migrationUrl = process.env.MIGRATION_DATABASE_URL;
 const runtimeUrl = process.env.DATABASE_URL;
@@ -45,12 +53,13 @@ test('effective tax is snapped for charging invoices and historical documents', 
     await owner.query(`INSERT INTO platform_settings(id,country_code,currency,
       charging_rate_per_kwh,deferred_billing_enabled,tax_rate,tax_inclusive)
       VALUES($1,'PK','PKR',25,true,0,false)`, [platform]);
-    await owner.query(`INSERT INTO organization_settings(id,organization_id)
-      VALUES($1,$2)`, [randomUUID(), org]);
+    await owner.query(`INSERT INTO organization_settings(id,organization_id,public_station_listing)
+      VALUES($1,$2,true)`, [randomUUID(), org]);
     await owner.query(`INSERT INTO stations(id,organization_id,name,slug,
       address_line_1,city,country_code,latitude,longitude,timezone,status,opening_type)
       VALUES($1,$2,'Tax station',$3,'Road','Lahore','PK',31.5,74.3,
       'Asia/Karachi','ACTIVE','24_HOURS')`, [station, org, `tax-${station}`]);
+    await owner.query(`UPDATE stations SET is_public=true WHERE id=$1`,[station]);
     await owner.query(`INSERT INTO charging_devices(id,organization_id,station_id,
       protocol_version,charge_point_identity,connection_status)
       VALUES($1,$2,$3,'1.6J',$4,'DISCONNECTED')`,
@@ -62,6 +71,26 @@ test('effective tax is snapped for charging invoices and historical documents', 
       charging_device_id,evse_id,connector_number,connector_standard,power_type,current_status)
       VALUES($1,$2,$3,$4,$5,1,'TYPE2','AC_1_PHASE','AVAILABLE')`,
     [connector, org, station, device, evse]);
+    const module=await Test.createTestingModule({providers:[StationsService,
+      {provide:PrismaService,useValue:prisma},
+      {provide:AuthService,useValue:{}},
+      {provide:ChargingTariffSnapshotService,useValue:tariffs}]}).compile();
+    const stations=module.get(StationsService);
+    const assertShownPrice=async(rate:string,inclusive:boolean,total:string)=>{
+      const listed=await stations.tariffs(station);
+      const component=listed.find(entry=>entry.tariff.id===null)?.tariff.elements[0]
+        ?.components[0];
+      assert.ok(component);
+      assert.equal(component.taxRate,rate);
+      assert.equal(component.taxInclusive,inclusive);
+      const exact=await stations.tariffs(station,connector);
+      assert.equal(exact[0]?.tariff.elements[0]?.components[0]?.taxRate,rate);
+      assert.equal(exact[0]?.tariff.elements[0]?.components[0]?.taxInclusive,inclusive);
+      assert.equal(quoteChargingSession({currency:'PKR',energyWh:1000n,
+        durationSeconds:0n,components:[{type:'ENERGY',unit:'KWH',stepSizeWh:1,
+          pricePerUnit:component.pricePerUnit,taxRateFraction:component.taxRate,
+          taxInclusive:component.taxInclusive}]}).grandTotal,total);
+    };
 
     const capture = async () => {
       const session = randomUUID();
@@ -101,20 +130,25 @@ test('effective tax is snapped for charging invoices and historical documents', 
     };
 
     const zero = await capture();
+    await assertShownPrice('0.0000',false,'25.000000');
     await assertInvoice(zero, '25.000000', '0.000000', '25.000000', '0.0000', false);
     await owner.query(`UPDATE platform_settings SET tax_rate=0.1800 WHERE id=$1`, [platform]);
     const exclusive = await capture();
+    await assertShownPrice('0.1800',false,'29.500000');
     await assertInvoice(exclusive, '25.000000', '4.500000', '29.500000', '0.1800', false);
     await owner.query(`UPDATE platform_settings SET tax_inclusive=true WHERE id=$1`, [platform]);
     const inclusive = await capture();
+    await assertShownPrice('0.1800',true,'25.000000');
     await assertInvoice(inclusive, '21.186441', '3.813559', '25.000000', '0.1800', true);
     await owner.query(`UPDATE organization_settings SET tax_rate_override=0,
       tax_inclusive_override=false WHERE organization_id=$1`, [org]);
     const overrideZero = await capture();
+    await assertShownPrice('0.0000',false,'25.000000');
     await assertInvoice(overrideZero, '25.000000', '0.000000', '25.000000', '0.0000', false);
     await owner.query(`UPDATE organization_settings SET tax_rate_override=0.1200,
       tax_inclusive_override=NULL WHERE organization_id=$1`, [org]);
     const overrideRate = await capture();
+    await assertShownPrice('0.1200',true,'25.000000');
     await assertInvoice(overrideRate, '22.321429', '2.678571', '25.000000', '0.1200', true);
 
     const historical = await capture();
@@ -123,6 +157,82 @@ test('effective tax is snapped for charging invoices and historical documents', 
     await assertInvoice(historical, '22.321429', '2.678571', '25.000000', '0.1200', true);
     assert.equal((await invoices.get(user, (await accrual.accrue(exclusive)).invoiceId))
       .grandTotal, '29.5');
+
+    const previousCommandKey=process.env.OCPP_COMMAND_KEY_BASE64;
+    process.env.OCPP_COMMAND_KEY_BASE64=randomBytes(32).toString('base64');
+    try {
+      const commands=new OcppCommandOutbox(prisma,{
+        isLocalChargerReady:()=>true,
+        isLocalLeaseValid:async()=>true,
+        sendCommand:async()=>({status:'Accepted'}),
+      } as never);
+      const reservations=new ReservationsService(prisma,new OcppAdmissionState());
+      let reservationIndex=0;
+      const assertReservationInvoice=async(rate:string,inclusive:boolean,
+        expectedSubtotal:string,expectedTax:string,expectedTotal:string)=>{
+        const billing=await prisma.withPlatformTransaction(tx=>
+          organizationBillingSettings(tx,org));
+        assert.equal(billing.taxRate?.toFixed(4),rate);
+        assert.equal(billing.taxInclusive,inclusive);
+        const reservation=randomUUID(),command=randomUUID();
+        const startsAt=new Date(Date.now()+3_600_000+reservationIndex++*7_200_000);
+        const endsAt=new Date(startsAt.getTime()+1_800_000);
+        const shownTotal=reservationPrice('25.000000','PKR',rate,inclusive);
+        assert.equal(shownTotal,expectedTotal);
+        const snapshot={taxRate:rate,taxInclusive:inclusive,totalPayable:shownTotal};
+        await owner.query(`INSERT INTO reservations(id,organization_id,user_id,
+          station_id,charging_device_id,evse_id,connector_id,reservation_code,
+          status,starts_at,ends_at,policy_snapshot,reservation_fee,currency)
+          VALUES($1,$2,$3,$4,$5,$6,$7,$8,'PENDING',$9,$10,$11,25,'PKR')`,
+        [reservation,org,user,station,device,evse,connector,
+          `TAX-${reservation.slice(0,12)}`,startsAt,endsAt,JSON.stringify(snapshot)]);
+        const displayed=await reservations.get(user,reservation);
+        assert.equal(displayed.taxRate,rate);
+        assert.equal(displayed.taxInclusive,inclusive);
+        assert.equal(displayed.totalPayable,shownTotal);
+        const payload={reservationId:reservation,ocppReservationId:1,
+          action:'ReserveNow',connectorNumber:1,evseNumericId:null,
+          encryptedToken:encryptToken('tax-reservation-token',`${command}:${reservation}`),
+          expiresAt:endsAt.toISOString()};
+        await owner.query(`INSERT INTO charger_commands(id,organization_id,
+          charging_device_id,command_type,protocol_version,command_payload,
+          status,idempotency_key,requested_at,expires_at)
+          VALUES($1,$2,$3,'RESERVE','1.6J',$4,'PENDING',$5,now(),$6)`,
+        [command,org,device,JSON.stringify(payload),`tax-${command}`,endsAt]);
+        assert.equal(await commands.dispatch(command),true);
+        const issued=await owner.query(`SELECT subtotal::text,tax_total::text,
+          grand_total::text,status,billing_snapshot FROM invoices WHERE reservation_id=$1`,
+        [reservation]);
+        assert.equal(issued.rows.length,1);
+        assert.equal(issued.rows[0].status,'ISSUED');
+        assert.equal(new Prisma.Decimal(issued.rows[0].subtotal).toFixed(6),expectedSubtotal);
+        assert.equal(new Prisma.Decimal(issued.rows[0].tax_total).toFixed(6),expectedTax);
+        assert.equal(new Prisma.Decimal(issued.rows[0].grand_total).toFixed(6),shownTotal);
+        assert.equal(issued.rows[0].billing_snapshot.taxInclusive,inclusive);
+      };
+      await owner.query(`UPDATE platform_settings SET tax_rate=0,tax_inclusive=false
+        WHERE id=$1`,[platform]);
+      await assertReservationInvoice('0.0000',false,
+        '25.000000','0.000000','25.000000');
+      await owner.query(`UPDATE organization_settings SET tax_rate_override=NULL,
+        tax_inclusive_override=NULL WHERE organization_id=$1`,[org]);
+      await owner.query(`UPDATE platform_settings SET tax_rate=0.1800,tax_inclusive=false
+        WHERE id=$1`,[platform]);
+      await assertReservationInvoice('0.1800',false,
+        '25.000000','4.500000','29.500000');
+      await owner.query(`UPDATE platform_settings SET tax_inclusive=true WHERE id=$1`,[platform]);
+      await assertReservationInvoice('0.1800',true,
+        '21.186441','3.813559','25.000000');
+      await owner.query(`UPDATE organization_settings SET tax_rate_override=0.1200
+        WHERE organization_id=$1`,[org]);
+      await assertReservationInvoice('0.1200',true,
+        '22.321429','2.678571','25.000000');
+      await owner.query(`UPDATE organization_settings SET tax_rate_override=0,
+        tax_inclusive_override=false WHERE organization_id=$1`,[org]);
+    } finally {
+      if(previousCommandKey===undefined)delete process.env.OCPP_COMMAND_KEY_BASE64;
+      else process.env.OCPP_COMMAND_KEY_BASE64=previousCommandKey;
+    }
 
     const tariff = randomUUID(), element = randomUUID();
     await owner.query(`INSERT INTO tariffs(id,organization_id,name,currency,
@@ -146,6 +256,11 @@ test('effective tax is snapped for charging invoices and historical documents', 
     const selected = await owner.query(`SELECT tariff_id FROM session_tariff_snapshots
       WHERE charging_session_id=$1`, [assigned]);
     assert.equal(selected.rows[0].tariff_id, tariff);
+    const assignedPrice=(await stations.tariffs(station))[0];
+    assert.equal(assignedPrice?.tariff.elements[0]?.components[0]?.taxRate,'0.0000');
+    assert.equal(assignedPrice?.tariff.elements[0]?.components[0]?.taxInclusive,false);
+    const detail=await stations.tariff(tariff);
+    assert.equal(detail.tariff.elements[0]?.components[0]?.taxRate,'0.0000');
   } finally {
     await prisma.onApplicationShutdown();
     await owner.query(`TRUNCATE TABLE platform_settings, organizations, users CASCADE`);

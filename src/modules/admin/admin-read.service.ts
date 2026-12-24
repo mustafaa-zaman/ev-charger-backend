@@ -7,7 +7,7 @@ import { PrismaService } from '../../database/prisma.service.js';
 import type { AdminListQueryDto, AdminQrListQueryDto } from './admin.dto.js';
 import { invoiceDetailSelect, invoiceResponse } from '../invoices/invoices.service.js';
 import { billingSettingsResponse, organizationBillingSettings } from '../charging/billing-settings.js';
-import { effectiveReservationPolicy } from '../reservations/reservations.service.js';
+import { effectiveReservationPolicy, reservationPrice } from '../reservations/reservations.service.js';
 import { countOpenOcppCommands } from '../ocpp/ocpp-operations.service.js';
 import { connectorStatus, deviceStatus, stationChargerSelect,
   stationChargerSummaries } from '../stations/station-charger-summary.js';
@@ -136,11 +136,16 @@ export class AdminReadService {
         where:{organization_id:station.organization_id,station_id:null}});
       const effective=await effectiveReservationPolicy(tx,station.organization_id,stationId);
       if(!effective)return {stationId,configured:false,policy:null};
+      const billing=await organizationBillingSettings(tx,station.organization_id);
+      const taxRate=billing.taxRate?.toFixed(4)??'0.0000';
       return {stationId,configured:true,
         source:override?'STATION':organizationDefault?'ORGANIZATION':'PLATFORM',
         policy:{id:effective.id,enabled:effective.enabled,
           feeMode:effective.reservation_fee.isZero()?'FREE':'PAID',
           reservationFee:effective.reservation_fee.toFixed(6),
+          taxRate,taxInclusive:billing.taxInclusive,
+          totalPayable:reservationPrice(effective.reservation_fee.toFixed(6),
+            effective.currency,taxRate,billing.taxInclusive),
           currency:effective.currency,
           slotMinutes:effective.slot_minutes,
           reservationRequired:effective.reservation_required,

@@ -118,7 +118,7 @@ export class OrganizationsController {
     return this.config.closures(this.actor(r),id,q,org);
   }
   @ApiDataResponse(AdminClosureResponseDto)
-  @ApiOperation({summary:'Edit a future closure on a managed organization station'})
+  @ApiOperation({summary:'Edit a future or active closure on a managed organization station'})
   @Patch('stations/:stationId/closures/:closureId') updateClosure(
     @Req() r:AuthenticatedRequest,@Param('organizationId',ParseUUIDPipe) org:string,
     @Param('stationId',ParseUUIDPipe) id:string,
@@ -127,7 +127,7 @@ export class OrganizationsController {
     return this.config.updateClosure(this.actor(r),id,closureId,body,org);
   }
   @ApiDataResponse(AdminClosureDeleteResponseDto)
-  @ApiOperation({summary:'Delete a future closure on a managed organization station'})
+  @ApiOperation({summary:'Delete a future closure or end an active closure early'})
   @Delete('stations/:stationId/closures/:closureId') deleteClosure(
     @Req() r:AuthenticatedRequest,@Param('organizationId',ParseUUIDPipe) org:string,
     @Param('stationId',ParseUUIDPipe) id:string,

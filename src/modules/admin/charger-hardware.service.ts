@@ -78,9 +78,34 @@ export class ChargerHardwareService extends AdminConfigAccess {
             status:{in:['PENDING','CONFIRMED','ACTIVE']}}}))
           throw new ApiException('CONNECTOR_IN_USE',
             'Finish or reconcile work on this connector before changing compatibility',409);
-        if(await tx.chargerCommand.count({where:{charging_device_id:deviceId,
-          status:{in:['PENDING','SENDING','ACKNOWLEDGED','UNKNOWN']},
-          OR:[{charging_session:{connector_id:id}},{charging_session_id:null}]}}))
+        const [commands]=await tx.$queryRaw<Array<{blocked:boolean}>>`
+          SELECT EXISTS (
+            SELECT 1 FROM charger_commands c
+            LEFT JOIN charging_sessions s ON s.id=c.charging_session_id
+              AND s.organization_id=c.organization_id
+            LEFT JOIN reservations r ON r.id=CASE
+              WHEN pg_input_is_valid(c.command_payload->>'reservationId','uuid')
+                THEN (c.command_payload->>'reservationId')::uuid END
+              AND r.charging_device_id=c.charging_device_id
+              AND r.organization_id=c.organization_id
+            WHERE c.charging_device_id=${deviceId}::uuid
+              AND c.status IN ('PENDING','SENDING','ACKNOWLEDGED','UNKNOWN')
+              AND (s.connector_id=${id}::uuid OR r.connector_id=${id}::uuid
+                OR (c.charging_session_id IS NULL AND r.id IS NULL))
+              AND (c.status IN ('PENDING','SENDING')
+                OR c.status='ACKNOWLEDGED' AND (
+                  s.status IN ('PENDING','START_REQUESTED','CHARGING','STOP_REQUESTED')
+                  OR r.status IN ('PENDING','CONFIRMED','ACTIVE'))
+                OR c.status='UNKNOWN' AND (
+                  s.id IS NOT NULL AND s.status<>'COMPLETED'
+                  OR r.id IS NOT NULL AND (
+                    r.status IN ('PENDING','CONFIRMED','ACTIVE')
+                    OR NOT EXISTS (SELECT 1 FROM reservation_events re
+                      WHERE re.reservation_id=r.id AND re.event_type IN
+                        ('CHARGER_REJECTED','CANCELLATION_ACCEPTED','CANCELLED_BEFORE_SEND')))
+                  OR s.id IS NULL AND r.id IS NULL))
+            LIMIT 1) AS blocked`;
+        if(commands?.blocked)
           throw new ApiException('CHARGER_PENDING_COMMANDS',
             'Reconcile pending commands before changing connector compatibility',409);
       }

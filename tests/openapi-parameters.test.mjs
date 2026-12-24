@@ -83,7 +83,8 @@ test('Swagger serves executable numeric query parameters across the API', async 
     }
     for(const [path,status,model,fields] of [
       ['/api/v1/reservations','201','ReservationResponseDto',
-        ['id','stationId','evseId','status','startsAt','endsAt','reservationFee','currency','createdAt']],
+        ['id','stationId','evseId','status','startsAt','endsAt','reservationFee',
+          'taxRate','taxInclusive','totalPayable','currency','createdAt']],
       ['/api/v1/reservations/{id}/cancel','200','ReservationCancelResponseDto',
         ['reservationId','status','commandId']],
       ['/api/v1/charging/sessions/start','201','ChargingStartResponseDto',
@@ -102,6 +103,14 @@ test('Swagger serves executable numeric query parameters across the API', async 
     assert.equal(served.components.schemas.ReservationCancelResponseDto.required
       ?.includes('commandId')??false,false,
     'Cancellation commandId is absent when an unsent booking is cancelled');
+    for(const field of ['taxRate','taxInclusive','totalPayable']){
+      assert.ok(served.components.schemas.ReservationSlotResponseDto?.properties?.[field]);
+    }
+    for(const field of ['pricePerUnit','taxRate','taxInclusive'])
+      assert.ok(served.components.schemas.PublicTariffComponentDto?.properties?.[field]);
+    assert.equal(served.components.schemas.AdminOrganizationVerificationDto.required
+      ?.includes('registrationNumber')??false,false);
+    assert.ok(served.components.schemas.AdminClosureDeleteResponseDto.properties.ended);
     assert.ok(numericParameters >= 40, 'Expected pagination and radius parameters');
     for(const [method,path] of [
       ['patch','/api/v1/admin/chargers/{id}'],

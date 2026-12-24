@@ -130,13 +130,15 @@ export class AdminConfigurationService extends AdminConfigAccess {
         throw new ApiException('ORGANIZATION_STATUS_CONFLICT',
           'Organization cannot be verified in its current state',409);
       const changed=await tx.organization.update({where:{id},data:{
-        legal_name:b.legalName,registration_number:b.registrationNumber,
+        legal_name:b.legalName,
+        ...(b.registrationNumber!==undefined?{registration_number:b.registrationNumber}:{}),
         ...(b.taxNumber?{tax_number:b.taxNumber}:{}),
       }});
       await this.audit(tx,actor,id,'ADMIN_ORGANIZATION_IDENTITY_VERIFIED',
         'ORGANIZATION',id,{verified:true,country:changed.country_code,
-          registrationNumberSet:true,taxNumberSet:!!b.taxNumber},
-        {legalName:org.legal_name,registrationNumber:org.registration_number,
+          registrationNumberSet:changed.registration_number!==null,
+          taxNumberSet:changed.tax_number!==null},
+        {legalName:org.legal_name,registrationNumberSet:org.registration_number!==null,
           taxNumberSet:org.tax_number!==null});
       return {id,verified:true,status:changed.status};
     });

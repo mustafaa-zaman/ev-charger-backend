@@ -367,10 +367,24 @@ try{
       await owner.query('DELETE FROM station_closures WHERE id=$1',[closed.value!.id]);
     }finally{if(stationLockHeld)await owner.query('ROLLBACK');}
     console.log('PASS concurrent closure creation and booking cannot both succeed');
+    const activeClosure=randomUUID();
+    await owner.query(`INSERT INTO station_closures(id,station_id,starts_at,ends_at)
+      VALUES($1,$2,$3,$4)`,[activeClosure,stations[0],
+      new Date(Date.now()-60_000),end]);
+    await assert.rejects(create(0,user,'active-closure-booking-123'),
+      (error:{code?:string})=>error.code==='RESERVATION_SLOT_UNAVAILABLE');
+    const endedClosure=await config.deleteClosure(user,stations[0]!,activeClosure,org);
+    assert.equal(endedClosure.ended,true);
+    const retained=(await owner.query(`SELECT ends_at FROM station_closures WHERE id=$1`,
+      [activeClosure])).rows[0];
+    assert.ok(retained && retained.ends_at<=new Date());
     const free=await create(0,user,'free-booking-fixture-123');
     const paid=await create(1,user,'paid-booking-fixture-123');
     assert.equal(free.status,'PENDING');
     assert.equal(paid.status,'PENDING');
+    assert.equal(paid.taxRate,'0.1800');
+    assert.equal(paid.taxInclusive,true);
+    assert.equal(paid.totalPayable,'42.000000');
     assert.equal((await wallet.balances(user,{currency:'INR'})).outstandingBills.length,0);
     const localDate=Object.fromEntries(
       new Intl.DateTimeFormat('en-US',{timeZone:'Asia/Kolkata',
@@ -379,6 +393,9 @@ try{
     const slots=await reservations.slots(stations[1]!,
       localDate.year+'-'+localDate.month+'-'+localDate.day);
     assert.equal(slots.reservable,true);
+    assert.ok(slots.slots.some(slot=>slot.reservationFee==='42.000000'&&
+      slot.taxRate==='0.1800'&&slot.taxInclusive===true&&
+      slot.totalPayable==='42.000000'));
     assert.equal(slots.slots.some(x=>x.evseId===evses[1]&&x.startsAt===start.toISOString()),false);
     // The same final target check used by the real gateway must accept a
     // valid claimed ReserveNow, then veto a controller fault before socket send.
@@ -423,7 +440,11 @@ try{
       await owner.query("UPDATE charger_commands SET status='PENDING',sent_at=NULL WHERE id=$1",
         [commandId]);
     }
+    await owner.query(`UPDATE platform_settings SET tax_rate=0,tax_inclusive=false
+      WHERE id=$1`,[platformPolicyId]);
     assert.equal((await commands.drainLocalPending(16)),2);
+    await owner.query(`UPDATE platform_settings SET tax_rate=0.1800,tax_inclusive=true
+      WHERE id=$1`,[platformPolicyId]);
     assert.equal(sent.length,2);
     assert.equal(sent.find(x=>x.version==='1.6J')?.action,'ReserveNow');
     assert.equal(sent.find(x=>x.version==='2.0.1')?.action,'ReserveNow');
@@ -459,6 +480,7 @@ try{
     assert.equal(bill.length,1);
     assert.equal(bill[0].status,'ISSUED');
     assert.equal(Number(bill[0].grand_total),42);
+    assert.equal(Number(bill[0].grand_total).toFixed(6),paid.totalPayable);
     assert.equal(Number(bill[0].tax_total),6.40678);
     assert.equal(bill[0].billing_snapshot.legal.supplierName,'Reservations Fixture');
     const {InvoicesService}=await import('../dist/modules/invoices/invoices.service.js');

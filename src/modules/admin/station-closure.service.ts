@@ -52,15 +52,17 @@ export class StationClosureService extends AdminConfigAccess {
       const old=await tx.stationClosure.findFirst({where:{id,station_id:station.id},
         select:{id:true,starts_at:true,ends_at:true,reason:true}});
       if(!old)throw new ApiException('CLOSURE_NOT_FOUND','Closure missing',404);
-      if(old.starts_at<=new Date())
+      const now=new Date();
+      if(old.ends_at<=now)
         throw new ApiException('CLOSURE_HISTORICAL','Historical closure cannot be changed',409);
+      const active=old.starts_at<=now;
       const start=b.startsAt?new Date(b.startsAt):old.starts_at;
       const end=b.endsAt?new Date(b.endsAt):old.ends_at;
       if(!Number.isFinite(start.getTime())||!Number.isFinite(end.getTime())||
-        start<=new Date()||end<=start)
+        (active ? start.getTime()!==old.starts_at.getTime()||end<=now : start<=now||end<=start))
         throw new ApiException('INVALID_CLOSURE','Invalid closure range',400);
-      if((start.getTime()!==old.starts_at.getTime()||
-        end.getTime()!==old.ends_at.getTime())&&
+      if((active ? end>old.ends_at :
+        start.getTime()!==old.starts_at.getTime()||end.getTime()!==old.ends_at.getTime())&&
         await tx.reservation.findFirst({where:{station_id:station.id,
         status:{in:['PENDING','CONFIRMED','ACTIVE']},starts_at:{lt:end},ends_at:{gt:start}},
         select:{id:true}}))
@@ -87,8 +89,17 @@ export class StationClosureService extends AdminConfigAccess {
       const row=await tx.stationClosure.findFirst({where:{id,station_id:station.id},
         select:{starts_at:true,ends_at:true,reason:true}});
       if(!row)throw new ApiException('CLOSURE_NOT_FOUND','Closure missing',404);
-      if(row.starts_at<=new Date())
+      const now=new Date();
+      if(row.ends_at<=now)
         throw new ApiException('CLOSURE_HISTORICAL','Historical closure cannot be deleted',409);
+      if(row.starts_at<=now){
+        await tx.stationClosure.update({where:{id},data:{ends_at:now}});
+        await this.audit(tx,actor,station.organization_id,
+          this.action(scope,'ADMIN_STATION_CLOSURE_DELETED'),'STATION_CLOSURE',id,
+          {stationId,ended:true,endsAt:now},
+          {stationId,startsAt:row.starts_at,endsAt:row.ends_at,reason:row.reason});
+        return {id,stationId,ended:true};
+      }
       await tx.stationClosure.delete({where:{id}});
       await this.audit(tx,actor,station.organization_id,
         this.action(scope,'ADMIN_STATION_CLOSURE_DELETED'),'STATION_CLOSURE',id,

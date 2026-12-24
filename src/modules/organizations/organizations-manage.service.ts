@@ -6,7 +6,8 @@ import { PrismaService } from '../../database/prisma.service.js';
 import type { OrganizationListQueryDto } from './organizations.dto.js';
 import type { OrganizationMemberCreateDto, OrganizationMemberUpdateDto,
   OrganizationProfileUpdateDto } from './organizations-manage.dto.js';
-import { effectiveReservationPolicy } from '../reservations/reservations.service.js';
+import { effectiveReservationPolicy, reservationPrice } from '../reservations/reservations.service.js';
+import { organizationBillingSettings } from '../charging/billing-settings.js';
 
 type Tx = PrismaType.TransactionClient;
 const missing = () => new ApiException('ORGANIZATION_RESOURCE_NOT_FOUND','Record not found',404);
@@ -146,11 +147,16 @@ export class OrganizationsManageService {
       return {memberId:id,stationIds};
     });
   }
-  private policyResponse(row:Awaited<ReturnType<typeof effectiveReservationPolicy>>){
+  private policyResponse(row:Awaited<ReturnType<typeof effectiveReservationPolicy>>,
+    billing:Awaited<ReturnType<typeof organizationBillingSettings>>){
     if(!row)return null;
+    const taxRate=billing.taxRate?.toFixed(4)??'0.0000';
     return {id:row.id,enabled:row.enabled,currency:row.currency,
       feeMode:row.reservation_fee.isZero()?'FREE':'PAID',
-      reservationFee:row.reservation_fee.toFixed(6),slotMinutes:row.slot_minutes,
+      reservationFee:row.reservation_fee.toFixed(6),taxRate,
+      taxInclusive:billing.taxInclusive,
+      totalPayable:reservationPrice(row.reservation_fee.toFixed(6),row.currency,
+        taxRate,billing.taxInclusive),slotMinutes:row.slot_minutes,
       reservationRequired:row.reservation_required,
       maxDurationMinutes:row.max_duration_minutes,maxAdvanceDays:row.max_advance_days,
       cancellationCutoffMinutes:row.cancellation_cutoff_minutes,
@@ -163,8 +169,9 @@ export class OrganizationsManageService {
       'org.reservations.policy.manage',async tx=>{
         const row=await tx.reservationPolicy.findFirst({where:{organization_id:org,
           station_id:null}});
+        const billing=await organizationBillingSettings(tx,org);
         return {organizationId:org,source:row?'ORGANIZATION':'INHERITED',
-          policy:this.policyResponse(row)};
+          policy:this.policyResponse(row,billing)};
       });
   }
   stationPolicy(actor:string,org:string,stationId:string){
@@ -176,7 +183,9 @@ export class OrganizationsManageService {
         const own=await tx.reservationPolicy.findFirst({where:{organization_id:org,
           station_id:stationId}});
         const row=own??await effectiveReservationPolicy(tx,org,stationId);
-        return {stationId,source:own?'STATION':'INHERITED',policy:this.policyResponse(row)};
+        const billing=await organizationBillingSettings(tx,org);
+        return {stationId,source:own?'STATION':'INHERITED',
+          policy:this.policyResponse(row,billing)};
       });
   }
   supportTickets(actor:string,org:string,q:OrganizationListQueryDto){

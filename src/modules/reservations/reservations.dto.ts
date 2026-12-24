@@ -18,11 +18,25 @@ export class ReservationListQueryDto {
   @ApiPropertyOptional({ type: 'integer', default: 1 }) @Type(() => Number) @IsInt() @Min(1) @Max(1000000) page = 1;
   @ApiPropertyOptional({ type: 'integer', default: 20 }) @Type(() => Number) @IsInt() @Min(1) @Max(100) limit = 20;
 }
+export class ReservationSlotResponseDto {
+  @ApiProperty({format:'uuid'}) evseId!:string;
+  @ApiProperty({format:'uuid'}) connectorId!:string;
+  @ApiProperty({format:'date-time'}) startsAt!:string;
+  @ApiProperty({format:'date-time'}) endsAt!:string;
+  @ApiProperty() reservationFee!:string;
+  @ApiProperty() taxRate!:string;
+  @ApiProperty() taxInclusive!:boolean;
+  @ApiProperty() totalPayable!:string;
+  @ApiProperty() currency!:string;
+  @ApiProperty() provisional!:boolean;
+  @ApiProperty() physicalEndUnverified!:boolean;
+  @ApiProperty({type:String,nullable:true}) reasonCode!:string|null;
+}
 export class ReservationSlotsResponseDto {
   @ApiProperty() stationId!: string;
   @ApiProperty() reservable!: boolean;
-  @ApiProperty() reasonCode!: string;
-  @ApiProperty({ type: 'array', items: { type: 'object' } }) slots!: object[];
+  @ApiProperty({type:String,nullable:true}) reasonCode!: string|null;
+  @ApiProperty({type:ReservationSlotResponseDto,isArray:true}) slots!:ReservationSlotResponseDto[];
 }
 export class ReservationResponseDto {
   @ApiProperty() id!: string;
@@ -32,6 +46,9 @@ export class ReservationResponseDto {
   @ApiProperty() startsAt!: Date;
   @ApiProperty() endsAt!: Date;
   @ApiProperty() reservationFee!: string;
+  @ApiProperty({type:String,nullable:true}) taxRate!:string|null;
+  @ApiProperty({type:Boolean,nullable:true}) taxInclusive!:boolean|null;
+  @ApiProperty({type:String,nullable:true}) totalPayable!:string|null;
   @ApiProperty() currency!: string;
   @ApiProperty() createdAt!: Date;
 }

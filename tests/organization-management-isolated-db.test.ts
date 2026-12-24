@@ -104,6 +104,50 @@ test('CPO management uses non-owner RLS, scoped roles, audit and existing workfl
       const adminCall=(method:'GET'|'POST'|'PATCH'|'DELETE',path:string,
         token:string,body?:object)=>app.inject({method,url:`/api/v1/admin${path}`,
           headers:{authorization:`Bearer ${token}`},payload:body});
+      const pendingCompanies=[] as string[];
+      for(const suffix of ['one','two']){
+        const created=await adminCall('POST','/organizations',tokens.admin,{
+          name:`Company ${suffix}`,slug:`company-${suffix}-${tag}`,
+          countryCode:'PK',currency:'PKR',timezone:'Asia/Karachi'});
+        assert.equal(created.statusCode,201,created.body);
+        pendingCompanies.push(created.json().data.id as string);
+      }
+      const company=pendingCompanies[0]!;
+      const unverifiedStatus=await adminCall('PATCH',`/organizations/${company}/status`,
+        tokens.admin,{status:'ACTIVE'});
+      assert.equal(unverifiedStatus.statusCode,409,unverifiedStatus.body);
+      assert.equal(unverifiedStatus.json().message,'Verify legal name before activation');
+      assert.equal((await adminCall('PATCH',`/organizations/${company}/verify`,
+        tokens.admin,{legalName:'Company One Ltd',registrationNumber:'  '})).statusCode,400);
+      for(const [index,companyId] of pendingCompanies.entries()){
+        const verified=await adminCall('PATCH',`/organizations/${companyId}/verify`,
+          tokens.admin,{legalName:`Company ${index+1} Ltd`});
+        assert.equal(verified.statusCode,200,verified.body);
+        const activated=await adminCall('PATCH',`/organizations/${companyId}/status`,
+          tokens.admin,{status:'ACTIVE'});
+        assert.equal(activated.statusCode,200,activated.body);
+      }
+      const identityAudit=await owner.query(`SELECT before_data,after_data FROM audit_logs
+        WHERE resource_id=$1 AND action='ADMIN_ORGANIZATION_IDENTITY_VERIFIED'`,[company]);
+      assert.equal(identityAudit.rows[0].before_data.registrationNumberSet,false);
+      assert.equal(identityAudit.rows[0].after_data.registrationNumberSet,false);
+      assert.doesNotMatch(JSON.stringify(identityAudit.rows[0]),/registrationNumber\"?:\"/);
+      assert.equal((await owner.query(`SELECT count(*)::int AS n FROM organizations
+        WHERE id=ANY($1::uuid[]) AND registration_number IS NULL AND status='ACTIVE'`,
+      [pendingCompanies])).rows[0].n,2);
+      const registrationNumber=`REG-${tag}`;
+      const registered=await adminCall('PATCH',`/organizations/${company}/verify`,
+        tokens.admin,{legalName:'Company One Ltd',registrationNumber});
+      assert.equal(registered.statusCode,200,registered.body);
+      assert.equal((await adminCall('PATCH',`/organizations/${company}/verify`,
+        tokens.admin,{legalName:'Company One Limited'})).statusCode,200);
+      assert.equal((await owner.query(`SELECT registration_number FROM organizations
+        WHERE id=$1`,[company])).rows[0].registration_number,registrationNumber);
+      const retainedAudit=await owner.query(`SELECT before_data,after_data FROM audit_logs
+        WHERE resource_id=$1 AND action='ADMIN_ORGANIZATION_IDENTITY_VERIFIED'`,[company]);
+      assert.ok(retainedAudit.rows.every(row=>
+        !JSON.stringify(row).includes(registrationNumber) &&
+        !JSON.stringify(row).includes('registrationNumber\":')));
       const stationBody={name:'CPO station',slug:`phase2-station-${tag}`,addressLine1:'Road',
         city:'Lahore',latitude:31.5,longitude:74.3,timezone:'Asia/Karachi',
         isPublic:true,openingType:'24_HOURS'};
@@ -492,6 +536,11 @@ test('CPO management uses non-owner RLS, scoped roles, audit and existing workfl
         `/chargers/${chargerId}/connectors/${connectorId}`,tokens.admin,
         {maxPowerKw:'130'})).statusCode,200,
       'Power metadata edit must not be blocked by an unrelated pending command');
+      await owner.query(`UPDATE charger_commands SET status='SENDING' WHERE id=$1`,
+        [pendingCommand]);
+      assert.equal((await adminCall('PATCH',
+        `/chargers/${chargerId}/connectors/${connectorId}`,tokens.admin,
+        {standard:'NACS'})).statusCode,409);
       await owner.query('DELETE FROM charger_commands WHERE id=$1',[pendingCommand]);
       const activeSession=id();
       await owner.query(`INSERT INTO charging_sessions(id,organization_id,user_id,
@@ -505,7 +554,46 @@ test('CPO management uses non-owner RLS, scoped roles, audit and existing workfl
         `/chargers/${chargerId}/connectors/${connectorId}`,tokens.admin,
         {maxPowerKw:'131'})).statusCode,200,
       'Power metadata edit must remain available during a session');
+      const finishedCommand=id();
+      await owner.query(`INSERT INTO charger_commands(id,organization_id,
+        charging_device_id,charging_session_id,command_type,protocol_version,
+        command_payload,status,idempotency_key,requested_at)
+        VALUES($1,$2,$3,$4,'REMOTE_START','1.6J','{}','ACKNOWLEDGED',$5,now())`,
+      [finishedCommand,org,chargerId,activeSession,`finished-${tag}`]);
+      await owner.query(`UPDATE charging_sessions SET status='COMPLETED',
+        completed_at=now() WHERE id=$1`,[activeSession]);
+      const afterFinish=await adminCall('PATCH',
+        `/chargers/${chargerId}/connectors/${connectorId}`,tokens.admin,
+        {standard:'NACS'});
+      assert.equal(afterFinish.statusCode,200,afterFinish.body);
+      await owner.query(`UPDATE charger_commands SET status='UNKNOWN' WHERE id=$1`,
+        [finishedCommand]);
+      assert.equal((await adminCall('PATCH',
+        `/chargers/${chargerId}/connectors/${connectorId}`,tokens.admin,
+        {standard:'CCS2'})).statusCode,200,
+      'Completed physical session resolves its linked UNKNOWN command');
+      await owner.query('DELETE FROM charger_commands WHERE id=$1',[finishedCommand]);
       await owner.query('DELETE FROM charging_sessions WHERE id=$1',[activeSession]);
+      const unknownCommand=id();
+      await owner.query(`INSERT INTO charger_commands(id,organization_id,
+        charging_device_id,command_type,protocol_version,command_payload,
+        status,idempotency_key,requested_at)
+        VALUES($1,$2,$3,'REMOTE_START','1.6J','{}','UNKNOWN',$4,now())`,
+      [unknownCommand,org,chargerId,`unknown-${tag}`]);
+      assert.equal((await adminCall('PATCH',
+        `/chargers/${chargerId}/connectors/${connectorId}`,tokens.admin,
+        {standard:'NACS'})).statusCode,409);
+      assert.equal((await adminCall('PATCH',
+        `/chargers/${chargerId}/connectors/${connectorId}`,tokens.admin,
+        {maxPowerKw:'131.5000'})).statusCode,200);
+      await owner.query(`UPDATE charger_commands SET status='REJECTED' WHERE id=$1`,
+        [unknownCommand]);
+      assert.equal((await adminCall('PATCH',
+        `/chargers/${chargerId}/connectors/${connectorId}`,tokens.admin,
+        {standard:'NACS'})).statusCode,200);
+      assert.equal((await adminCall('PATCH',
+        `/chargers/${chargerId}/connectors/${connectorId}`,tokens.admin,
+        {standard:'CCS2'})).statusCode,200);
       const activeReservation=id();
       await owner.query(`INSERT INTO reservations(id,organization_id,user_id,
         station_id,charging_device_id,evse_id,connector_id,reservation_code,
@@ -529,6 +617,45 @@ test('CPO management uses non-owner RLS, scoped roles, audit and existing workfl
         `/chargers/${chargerId}/connectors/${connectorId}`,tokens.admin,
         {maxPowerKw:'132'})).statusCode,200,
       'Power metadata edit must remain available during a reservation');
+      for(const [prefix,token] of [
+        [`/api/v1/organizations/${org}`,tokens.manager],
+        ['/api/v1/admin',tokens.admin],
+      ] as const){
+        const path=`${prefix}/stations/${stationId}/closures`;
+        const started=new Date(Date.now()-60_000);
+        const active=await app.inject({method:'POST',url:path,
+          headers:{authorization:`Bearer ${token}`},payload:{
+            startsAt:started.toISOString(),
+            endsAt:new Date(Date.now()+60*60_000).toISOString()}});
+        assert.equal(active.statusCode,201,active.body);
+        const activeId=active.json().data.id as string;
+        const edit=(payload:object)=>app.inject({method:'PATCH',url:`${path}/${activeId}`,
+          headers:{authorization:`Bearer ${token}`},payload});
+        assert.equal((await edit({startsAt:new Date(started.getTime()+1000).toISOString()}))
+          .statusCode,400);
+        assert.equal((await edit({endsAt:new Date(Date.now()-1000).toISOString()}))
+          .statusCode,400);
+        const reason=await edit({reason:'Ending maintenance early'});
+        assert.equal(reason.statusCode,200,reason.body);
+        const blocked=await edit({endsAt:new Date(closureStart.getTime()+5*60*60_000)
+          .toISOString()});
+        assert.equal(blocked.statusCode,409,blocked.body);
+        assert.equal(blocked.json().message,
+          'Resolve existing reservations before changing closure');
+        const shortened=await edit({endsAt:new Date(Date.now()+30*60_000).toISOString()});
+        assert.equal(shortened.statusCode,200,shortened.body);
+        const ended=await app.inject({method:'DELETE',url:`${path}/${activeId}`,
+          headers:{authorization:`Bearer ${token}`}});
+        assert.equal(ended.statusCode,200,ended.body);
+        assert.equal(ended.json().data.ended,true);
+        assert.equal(ended.json().data.deleted,undefined);
+        const retained=(await owner.query(`SELECT ends_at FROM station_closures WHERE id=$1`,
+          [activeId])).rows[0];
+        assert.ok(retained && retained.ends_at<=new Date());
+        assert.equal((await edit({reason:'Too late'})).statusCode,409);
+        assert.equal((await app.inject({method:'DELETE',url:`${path}/${activeId}`,
+          headers:{authorization:`Bearer ${token}`}})).statusCode,409);
+      }
       await owner.query('DELETE FROM reservations WHERE id=$1',[activeReservation]);
       assert.equal((await adminCall('PATCH',
         `/chargers/${chargerId}/connectors/${connectorId}`,tokens.admin,

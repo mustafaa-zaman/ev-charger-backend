@@ -15,7 +15,8 @@ export class AdminFirstOrganizationOwnerDto {
 }
 export class AdminOrganizationVerificationDto {
   @ApiProperty() @IsString() @Length(2,255) legalName!:string;
-  @ApiProperty() @IsString() @Length(2,100) registrationNumber!:string;
+  @ApiPropertyOptional() @ValidateIf((_, value) => value !== undefined)
+  @IsString() @Length(2,100) @Matches(/\S/) registrationNumber?:string;
   @ApiPropertyOptional() @ValidateIf((_, value) => value !== undefined) @IsString() @Length(2,100) taxNumber?:string;
 }
 export class AdminOrganizationSettingsDto {

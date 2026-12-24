@@ -13,6 +13,7 @@ import type { ReservationListQueryDto } from './reservations.dto.js';
 import { vehicleConnectorMatches } from '../vehicles/vehicle-compatibility.js';
 import { organizationBillingSettings } from '../charging/billing-settings.js';
 import { lockStationClosure } from '../stations/station-closure-lock.js';
+import { quoteChargingSession } from '../charging/charging-billing.js';
 
 // Physical charge duration has no guaranteed end. Future requests can
 // remain PENDING until a near-arrival ReserveNow is accepted by hardware;
@@ -62,12 +63,23 @@ export async function effectiveReservationPolicy(tx:Prisma.TransactionClient,
 }
 
 const select = { id: true, station_id: true, evse_id: true, status: true,
-  starts_at: true, ends_at: true, reservation_fee: true, currency: true, created_at: true } as const;
+  starts_at: true, ends_at: true, reservation_fee: true, currency: true,
+  policy_snapshot:true,created_at: true } as const;
+export function reservationPrice(fee:string,currency:string,taxRate:string,taxInclusive:boolean){
+  return quoteChargingSession({currency,energyWh:0n,durationSeconds:0n,
+    components:[{type:'FLAT',unit:'SESSION',pricePerUnit:fee,
+      taxRateFraction:taxRate,taxInclusive}]}).grandTotal;
+}
 function response(r: { id: string; station_id: string; evse_id: string; status: string;
   starts_at: Date; ends_at: Date; reservation_fee: { toString(): string };
-  currency: string; created_at: Date }) {
+  currency: string; policy_snapshot:Prisma.JsonValue;created_at: Date }) {
+  const snapshot=r.policy_snapshot && typeof r.policy_snapshot==='object' &&
+    !Array.isArray(r.policy_snapshot)?r.policy_snapshot:{};
   return { id: r.id, stationId: r.station_id, evseId: r.evse_id, status: r.status,
     startsAt: r.starts_at, endsAt: r.ends_at, reservationFee: r.reservation_fee.toString(),
+    taxRate:typeof snapshot.taxRate==='string'?snapshot.taxRate:null,
+    taxInclusive:typeof snapshot.taxInclusive==='boolean'?snapshot.taxInclusive:null,
+    totalPayable:typeof snapshot.totalPayable==='string'?snapshot.totalPayable:null,
     currency: r.currency, createdAt: r.created_at };
 }
 
@@ -175,8 +187,12 @@ export class ReservationsService {
           select:{evse_id:true,status:true,started_at:true,stopped_at:true}}),
       ]);
       const slots:Array<{evseId:string;connectorId:string;startsAt:string;
-        endsAt:string;reservationFee:string;currency:string;provisional:boolean;
+        endsAt:string;reservationFee:string;taxRate:string;taxInclusive:boolean;
+        totalPayable:string;currency:string;provisional:boolean;
         physicalEndUnverified:boolean;reasonCode:string|null}>=[];
+      const fee=policy.reservation_fee.toFixed(6);
+      const taxRate=business.taxRate?.toFixed(4)??'0.0000';
+      const totalPayable=reservationPrice(fee,policy.currency,taxRate,business.taxInclusive);
       const now=Date.now(),latest=now+policy.max_advance_days*86400000;
       // Iterate UTC instants and compare IANA local time: DST invalid/repeated
       // wall-clock slots are handled without fabricating unavailable times.
@@ -205,7 +221,8 @@ export class ReservationsService {
             connector.current_status!=='AVAILABLE'))continue;
           slots.push({evseId:port.id,connectorId:connector.id,
             startsAt:at.toISOString(),endsAt:end.toISOString(),
-            reservationFee:policy.reservation_fee.toFixed(6),currency:policy.currency,
+            reservationFee:fee,taxRate,taxInclusive:business.taxInclusive,
+            totalPayable,currency:policy.currency,
             provisional:true,physicalEndUnverified:uncertainEnd,
             reasonCode:uncertainEnd?'ACTIVE_SESSION_END_UNKNOWN':null});
           if(slots.length>=500)return {stationId,reservable:true,reasonCode:null,slots};
@@ -358,6 +375,10 @@ export class ReservationsService {
         lateCancellationFee:policy.late_cancellation_fee.toFixed(6),
         feeMode:policy.reservation_fee.isZero()?'FREE':'PAID',
         reservationFee:policy.reservation_fee.toFixed(6),currency:policy.currency,
+        taxRate:business.taxRate?.toFixed(4)??'0.0000',
+        taxInclusive:business.taxInclusive,
+        totalPayable:reservationPrice(policy.reservation_fee.toFixed(6),policy.currency,
+          business.taxRate?.toFixed(4)??'0.0000',business.taxInclusive),
         reservationRequired:policy.reservation_required,
         startsAt:start.toISOString(),endsAt:end.toISOString(),
         ocppReservationId:next.id,chargingTokenId:tokenId,

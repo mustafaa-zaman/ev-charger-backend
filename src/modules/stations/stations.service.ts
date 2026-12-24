@@ -215,7 +215,7 @@ export class StationsService {
             restrictions:{},components:price.components.map(c=>({
               componentType:c.type,pricePerUnit:c.pricePerUnit,
               stepSize:c.stepSizeWh??c.stepSizeSeconds??1,
-              taxRate:c.taxRateFraction,unit:c.unit}))}]}}];
+              taxRate:c.taxRateFraction,taxInclusive:c.taxInclusive,unit:c.unit}))}]}}];
     });
     const {rows,defaultTariff,settings}=await this.prisma.withPlatformTransaction(async tx=>{
       const allowed=await tx.$queryRaw<Array<{allowed:boolean}>>`
@@ -259,7 +259,8 @@ export class StationsService {
         estimate: false, elements: a.tariff.tariff_elements.map((e) => ({ sequence: e.sequence,
           restrictions: e.restrictions, components: e.tariff_price_components.map((c) => ({
             componentType: c.component_type, pricePerUnit: c.price_per_unit.toString(),
-            stepSize: c.step_size, taxRate: c.tax_rate?.toString() ?? null, unit: c.unit,
+            stepSize: c.step_size, taxRate: settings.taxRate?.toFixed(4)??'0.0000',
+            taxInclusive:settings.taxInclusive,unit: c.unit,
           })) })) } }));
     if(defaultTariff)listed.push({assignmentId:null,priority:32767,
       scope:'ORGANIZATION',scopeId:null,
@@ -269,14 +270,16 @@ export class StationsService {
         elements:defaultTariff.tariff_elements.map(e=>({sequence:e.sequence,
           restrictions:e.restrictions,components:e.tariff_price_components.map(c=>({
             componentType:c.component_type,pricePerUnit:c.price_per_unit.toString(),
-            stepSize:c.step_size,taxRate:c.tax_rate?.toString()??null,unit:c.unit}))}))}});
+            stepSize:c.step_size,taxRate:settings.taxRate?.toFixed(4)??'0.0000',
+            taxInclusive:settings.taxInclusive,unit:c.unit}))}))}});
     if(settings.chargingRatePerKwh!==null)listed.push({assignmentId:null,priority:32767,
       scope:settings.chargingRateSource,scopeId:null,
       tariff:{id:null,name:'Effective default charging rate',description:null,
         currency:settings.currency,tariffType:'ENERGY',priceKind:'UNIT_COMPONENTS',
         estimate:false,elements:[{sequence:1,restrictions:{},components:[{
           componentType:'ENERGY',pricePerUnit:settings.chargingRatePerKwh.toFixed(6),
-          stepSize:1,taxRate:'0.0000',unit:'KWH'}]}]}});
+          stepSize:1,taxRate:settings.taxRate?.toFixed(4)??'0.0000',
+          taxInclusive:settings.taxInclusive,unit:'KWH'}]}]}});
     return listed;
   }
 

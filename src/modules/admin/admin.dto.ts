@@ -87,7 +87,8 @@ export class AdminClosureResponseDto {
 export class AdminClosureDeleteResponseDto {
   @ApiProperty({format:'uuid'}) id!:string;
   @ApiProperty({format:'uuid'}) stationId!:string;
-  @ApiProperty({example:true}) deleted!:true;
+  @ApiPropertyOptional({example:true,description:'Future closure removed'}) deleted?:true;
+  @ApiPropertyOptional({example:true,description:'Active closure ended early; row retained'}) ended?:true;
 }
 export class AdminRefundResponseDto {
   @ApiProperty({format:'uuid'}) id!:string;
@@ -233,6 +234,9 @@ export class ManagementReservationPolicyResponseDto {
   @ApiProperty() slotMinutes!:number;
   @ApiProperty() currency!:string;
   @ApiProperty() reservationFee!:string;
+  @ApiProperty() taxRate!:string;
+  @ApiProperty() taxInclusive!:boolean;
+  @ApiProperty() totalPayable!:string;
 }
 @ApiExtraModels(ManagementReservationPolicyResponseDto)
 export class ManagementStationDetailResponseDto {

@@ -7,7 +7,7 @@ import { paginationOffset } from '../../common/pagination.js';
 import { PrismaService } from '../../database/prisma.service.js';
 import type { OrganizationAccess, OrganizationPermission } from '../../database/organization-permissions.js';
 import { billingSettingsResponse, organizationBillingSettings } from '../charging/billing-settings.js';
-import { effectiveReservationPolicy } from '../reservations/reservations.service.js';
+import { effectiveReservationPolicy, reservationPrice } from '../reservations/reservations.service.js';
 import { connectorStatus, deviceStatus, stationChargerSelect,
   stationChargerSummaries } from '../stations/station-charger-summary.js';
 import { calendarDate, operatingTime } from '../stations/station-hour-response.js';
@@ -149,6 +149,7 @@ export class OrganizationsReadService {
         } });
       if (!row) throw missing();
       const policy = await effectiveReservationPolicy(tx, org, id);
+      const billing=policy?await organizationBillingSettings(tx,org):null;
       return { id: row.id,organizationId:row.organization_id,name: row.name, description: row.description,
         addressLine1: row.address_line_1, city: row.city, countryCode: row.country_code,
         latitude:row.latitude,longitude:row.longitude,
@@ -161,10 +162,15 @@ export class OrganizationsReadService {
         closures:row.station_closures.map(c=>({...c,startsAt:c.starts_at,
           endsAt:c.ends_at,createdAt:c.created_at,updatedAt:c.updated_at})),
         chargers:stationChargerSummaries(row.charging_devices),
-        reservationPolicy: policy ? { enabled: policy.enabled,
+        reservationPolicy: policy && billing ? { enabled: policy.enabled,
           reservationRequired: policy.reservation_required,
           slotMinutes: policy.slot_minutes, currency: policy.currency,
-          reservationFee: policy.reservation_fee.toFixed(6) } : null };
+          reservationFee: policy.reservation_fee.toFixed(6),
+          taxRate:billing.taxRate?.toFixed(4)??'0.0000',
+          taxInclusive:billing.taxInclusive,
+          totalPayable:reservationPrice(policy.reservation_fee.toFixed(6),
+            policy.currency,billing.taxRate?.toFixed(4)??'0.0000',
+            billing.taxInclusive) } : null };
     });
   }
   chargers(actor: string, org: string, q: OrganizationListQueryDto) {

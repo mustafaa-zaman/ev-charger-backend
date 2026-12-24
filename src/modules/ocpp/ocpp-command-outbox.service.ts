@@ -697,11 +697,17 @@ export class OcppCommandOutbox {
             where:{reservation_id:reservation.id},select:{id:true}});
           if(!existing){
             const billing=await organizationBillingSettings(tx,reservation.organization_id);
-            const taxRateFraction=billing.taxRate?.toFixed(4)??'0';
+            const priceSnapshot=reservation.policy_snapshot &&
+              typeof reservation.policy_snapshot==='object' &&
+              !Array.isArray(reservation.policy_snapshot)?reservation.policy_snapshot:{};
+            const taxRateFraction=typeof priceSnapshot.taxRate==='string'?
+              priceSnapshot.taxRate:billing.taxRate?.toFixed(4)??'0';
+            const taxInclusive=typeof priceSnapshot.taxInclusive==='boolean'?
+              priceSnapshot.taxInclusive:billing.taxInclusive;
             const quote=quoteChargingSession({currency:reservation.currency,
               energyWh:0n,durationSeconds:0n,components:[{type:'FLAT',unit:'SESSION',
                 pricePerUnit:reservation.reservation_fee.toFixed(6),
-                taxRateFraction,taxInclusive:billing.taxInclusive}]});
+                taxRateFraction,taxInclusive}]});
             const line=quote.lines[0]!;
             const supplier=await tx.organization.findUnique({
               where:{id:reservation.organization_id},
@@ -718,8 +724,8 @@ export class OcppCommandOutbox {
                 source:'RESERVATION',
                 legal:{supplierName:supplier.legal_name??supplier.name},
                 policy:reservation.policy_snapshot,
-                taxRatePercent:Number(billing.taxRate?.mul(100)??0),
-                taxInclusive:billing.taxInclusive},
+                taxRatePercent:Number(new Prisma.Decimal(taxRateFraction).mul(100)),
+                taxInclusive},
             }});
             await tx.invoiceItem.create({data:{
               invoice_id:invoice.id,description:'Reservation fee',item_type:'RESERVATION',

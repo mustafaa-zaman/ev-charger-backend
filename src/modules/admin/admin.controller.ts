@@ -114,7 +114,7 @@ export class AdminController {
     return this.configuration.closures(this.actor(r),id,q);
   }
   @Patch('stations/:id/closures/:closureId')
-  @ApiOperation({summary:'Edit a future station closure after reservation conflict check'})
+  @ApiOperation({summary:'Edit a future or active station closure after reservation conflict check'})
   @ApiDataResponse(AdminClosureResponseDto)
   updateClosure(@Req() r:AuthenticatedRequest,@Param('id',ParseUUIDPipe) id:string,
     @Param('closureId',ParseUUIDPipe) closureId:string,
@@ -122,7 +122,7 @@ export class AdminController {
     return this.configuration.updateClosure(this.actor(r),id,closureId,b);
   }
   @Delete('stations/:id/closures/:closureId')
-  @ApiOperation({summary:'Delete a future station closure'})
+  @ApiOperation({summary:'Delete a future closure or end an active closure early'})
   @ApiDataResponse(AdminClosureDeleteResponseDto)
   deleteClosure(@Req() r:AuthenticatedRequest,@Param('id',ParseUUIDPipe) id:string,
     @Param('closureId',ParseUUIDPipe) closureId:string){
