@@ -106,6 +106,16 @@ test('Swagger serves executable numeric query parameters across the API', async 
       ['ManagementEvseResponseDto','connectors'],
     ])assert.ok(served.components.schemas[model]?.properties?.[field]?.items?.$ref,
       `${model}.${field} missing nested response schema`);
+    for(const path of ['/api/v1/admin/stations/{id}/closures',
+      '/api/v1/organizations/{organizationId}/stations/{stationId}/closures']){
+      const operation=served.paths[path].get;
+      const query=operation.parameters.filter(p=>p.in==='query');
+      assert.deepEqual(query.map(p=>p.name).sort(),['limit','page']);
+      assert.equal(query.find(p=>p.name==='page').schema.default,1);
+      assert.equal(query.find(p=>p.name==='limit').schema.maximum,100);
+      assert.ok(operation.responses['200'].content['application/json'].schema
+        .allOf[1].properties.meta.$ref);
+    }
     assert.equal(served.paths['/api/v1/admin/qr'].get.parameters.find(
       p=>p.name==='connectorId').schema.format,'uuid');
     const nearby = served.paths['/api/v1/stations/nearby'].get.parameters;

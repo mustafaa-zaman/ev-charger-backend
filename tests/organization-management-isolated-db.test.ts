@@ -207,6 +207,14 @@ test('CPO management uses non-owner RLS, scoped roles, audit and existing workfl
       await releaseStation;
       assert.equal(thirdHour.statusCode,201,thirdHour.body);
       assert.ok(hourMs<600,'Hours write must coexist with OCPP station FOR SHARE');
+      const emptyOrgClosures=await call('GET',`/stations/${stationId}/closures`,tokens.manager);
+      const emptyAdminClosures=await adminCall('GET',`/stations/${stationId}/closures`,tokens.admin);
+      for(const response of [emptyOrgClosures,emptyAdminClosures]){
+        assert.equal(response.statusCode,200,response.body);
+        assert.deepEqual(response.json().data,[]);
+        assert.deepEqual(response.json().meta,
+          {page:1,limit:20,total:0,totalPages:0});
+      }
       const closureBody={startsAt:'2027-01-01T00:00:00Z',endsAt:'2027-01-02T00:00:00Z'};
       const firstClosure=await call('POST',`/stations/${stationId}/closures`,tokens.manager,
         closureBody);
@@ -218,6 +226,7 @@ test('CPO management uses non-owner RLS, scoped roles, audit and existing workfl
       const closureList=await call('GET',`/stations/${stationId}/closures`,tokens.manager);
       assert.equal(closureList.statusCode,200,closureList.body);
       assert.equal(closureList.json().data[0].id,firstClosure.json().data.id);
+      assert.deepEqual(closureList.json().meta,{page:1,limit:20,total:1,totalPages:1});
       assert.equal((await call('GET',`/stations/${stationId}/closures`,
         tokens.owner)).statusCode,200);
       assert.equal((await call('GET',`/stations/${stationId}/closures`,
@@ -231,6 +240,36 @@ test('CPO management uses non-owner RLS, scoped roles, audit and existing workfl
       assert.equal(stationDetail.json().data.organizationId,org);
       assert.equal(stationDetail.json().data.latitude,31.5);
       assert.equal(stationDetail.json().data.closures[0].id,firstClosure.json().data.id);
+      await owner.query(`INSERT INTO station_closures(id,station_id,starts_at,ends_at)
+        SELECT gen_random_uuid(),$1,
+          timestamptz '2028-01-01T00:00:00Z'+(g/2)*interval '1 hour',
+          timestamptz '2028-01-01T01:00:00Z'+(g/2)*interval '1 hour'
+        FROM generate_series(0,104) g`,[stationId]);
+      const ordered=(await owner.query(`SELECT id FROM station_closures
+        WHERE station_id=$1 ORDER BY starts_at DESC,id ASC`,[stationId]))
+        .rows.map((r:{id:string})=>r.id);
+      assert.equal(ordered.length,106);
+      for(const request of [
+        (path:string)=>call('GET',path,tokens.manager),
+        (path:string)=>adminCall('GET',path,tokens.admin),
+      ]){
+        const path=`/stations/${stationId}/closures`;
+        const first=await request(path),second=await request(path+'?page=2');
+        assert.deepEqual(first.json().data.map((r:{id:string})=>r.id),ordered.slice(0,20));
+        assert.deepEqual(first.json().meta,{page:1,limit:20,total:106,totalPages:6});
+        assert.deepEqual(second.json().data.map((r:{id:string})=>r.id),ordered.slice(20,40));
+        assert.deepEqual(second.json().meta,{page:2,limit:20,total:106,totalPages:6});
+        const max=await request(path+'?limit=100');
+        assert.deepEqual(max.json().data.map((r:{id:string})=>r.id),ordered.slice(0,100));
+        assert.deepEqual(max.json().meta,{page:1,limit:100,total:106,totalPages:2});
+        const last=await request(path+'?page=2&limit=100');
+        assert.deepEqual(last.json().data.map((r:{id:string})=>r.id),ordered.slice(100));
+        for(const query of ['limit=101','limit=0','page=0','page=1.5',
+          'limit=abc','sortOrder=asc'])
+          assert.equal((await request(path+'?'+query)).statusCode,400,query);
+      }
+      await owner.query(`DELETE FROM station_closures WHERE station_id=$1
+        AND starts_at>=timestamptz '2028-01-01T00:00:00Z'`,[stationId]);
       const closureId=firstClosure.json().data.id as string;
       assert.equal((await call('PATCH',`/stations/${stationId}/closures/${closureId}`,
         tokens.operator,{reason:'Denied'})).statusCode,403);

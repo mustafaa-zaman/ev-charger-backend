@@ -28,6 +28,12 @@ export class AdminQrListQueryDto extends AdminListQueryDto {
   @ApiPropertyOptional({format:'uuid'}) @IsOptional() @IsUUID() evseId?:string;
   @ApiPropertyOptional({format:'uuid'}) @IsOptional() @IsUUID() connectorId?:string;
 }
+export class AdminClosureListQueryDto {
+  @ApiPropertyOptional({type:'integer',default:1,minimum:1})
+  @Type(() => Number) @IsInt() @Min(1) @Max(1_000_000) page=1;
+  @ApiPropertyOptional({type:'integer',default:20,minimum:1,maximum:100})
+  @Type(() => Number) @IsInt() @Min(1) @Max(100) limit=20;
+}
 export class AdminConnectorSpecResponseDto {
   @ApiProperty({format:'uuid'}) id!:string;
   @ApiProperty({format:'uuid'}) deviceId!:string;

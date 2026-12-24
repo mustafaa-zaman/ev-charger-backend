@@ -18,6 +18,8 @@ import type { AdminOrganizationCreateDto,AdminOrganizationSettingsDto,
   AdminTariffCreateDto,AdminTariffAssignmentDto,AdminTariffUpdateDto,
   AdminTariffAssignmentUpdateDto,AdminBillingSettingsDto,
   AdminPlatformSettingsDto,AdminPlatformSettingsCreateDto } from './admin-config.dto.js';
+import type { AdminClosureListQueryDto } from './admin.dto.js';
+import { paginated } from '../../common/api-response.js';
 
 function dateWindow(from?:string|null,to?:string|null) {
   const start=from?new Date(from):null,end=to?new Date(to):null;
@@ -313,19 +315,23 @@ export class AdminConfigurationService {
       return {id,stationId,deleted:true};
     });
   }
-  closures(actor:string,id:string,scope?:string){
+  closures(actor:string,id:string,q:AdminClosureListQueryDto,scope?:string){
     const read=async(tx:Prisma.TransactionClient)=>{
       const station=await tx.station.findUnique({where:{id},
         select:{organization_id:true}});
       if(!station)throw new ApiException('STATION_NOT_FOUND','Station missing',404);
       this.assertScope(scope,station.organization_id);
-      const rows=await tx.stationClosure.findMany({where:{station_id:id},
+      const [total,rows]=await Promise.all([
+        tx.stationClosure.count({where:{station_id:id}}),
+        tx.stationClosure.findMany({where:{station_id:id},
         select:{id:true,starts_at:true,ends_at:true,reason:true,
           created_at:true,updated_at:true,created_by_user_id:true},
-        orderBy:[{starts_at:'desc'},{id:'asc'}]});
-      return rows.map(r=>({id:r.id,stationId:id,startsAt:r.starts_at,
+        orderBy:[{starts_at:'desc'},{id:'asc'}],
+        skip:(q.page-1)*q.limit,take:q.limit})]);
+      return paginated(rows.map(r=>({id:r.id,stationId:id,startsAt:r.starts_at,
         endsAt:r.ends_at,reason:r.reason,createdAt:r.created_at,
-        updatedAt:r.updated_at,createdByUserId:r.created_by_user_id}));
+        updatedAt:r.updated_at,createdByUserId:r.created_by_user_id})),
+        q.page,q.limit,total);
     };
     return scope ? this.prisma.withOrganizationTransaction(actor,scope,
       'org.stations.manage',tx=>read(tx)) :

@@ -78,7 +78,7 @@ OPERATOR retains assigned-station reads only. Invoices and finance remain OWNER-
 | `PATCH /stations/:stationId` | Admin station-update fields | Updated own station |
 | `POST /stations/:stationId/hours` | `dayOfWeek`, `opensAt`, `closesAt`, `isClosed` | Weekly hours row |
 | `POST /stations/:stationId/closures` | `startsAt`, `endsAt`, optional `reason` | PENDING, CONFIRMED or ACTIVE booking overlap is rejected |
-| `GET /stations/:stationId/closures` | None | Closure metadata with IDs and timestamps |
+| `GET /stations/:stationId/closures` | `page` (default 1), `limit` (default 20, max 100) | Closure metadata in `data` and pagination `meta`, ordered by start descending then ID ascending |
 | `PATCH /stations/:stationId/closures/:closureId` | Optional `startsAt`, `endsAt`, `reason`; at least one required | Updated future closure |
 | `DELETE /stations/:stationId/closures/:closureId` | None | `{id,stationId,deleted:true}` |
 | `POST /tariffs` | `name`, `pricePerKwh` | ENERGY tariff in organization currency |

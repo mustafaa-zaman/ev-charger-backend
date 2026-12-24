@@ -12,7 +12,7 @@ import { AdminStationClosureDto, AdminStationClosureUpdateDto, AdminStationHourD
   AdminTariffStatusDto, AdminTariffUpdateDto } from '../admin/admin-config.dto.js';
 import { AdminReservationPolicyDto, AdminSupportMessageDto,
   AdminTicketStatusDto } from '../admin/admin.dto.js';
-import { AdminClosureResponseDto, AdminClosureDeleteResponseDto,
+import { AdminClosureResponseDto, AdminClosureDeleteResponseDto, AdminClosureListQueryDto,
   ManagementStationDetailResponseDto } from '../admin/admin.dto.js';
 import { OrganizationBillingSettingsDto, OrganizationMemberCreateDto,
   OrganizationMemberUpdateDto, OrganizationProfileUpdateDto,
@@ -106,12 +106,13 @@ export class OrganizationsController {
     @Param('stationId',ParseUUIDPipe) id:string,@Body() body:AdminStationClosureDto){
     return this.config.addClosure(this.actor(r),id,body,org);
   }
-  @ApiDataResponse(AdminClosureResponseDto,{array:true})
+  @ApiDataResponse(AdminClosureResponseDto,{array:true,paginated:true})
   @ApiOperation({summary:'List closures on a managed organization station'})
   @Get('stations/:stationId/closures') stationClosures(@Req() r:AuthenticatedRequest,
     @Param('organizationId',ParseUUIDPipe) org:string,
-    @Param('stationId',ParseUUIDPipe) id:string){
-    return this.config.closures(this.actor(r),id,org);
+    @Param('stationId',ParseUUIDPipe) id:string,
+    @Query() q:AdminClosureListQueryDto){
+    return this.config.closures(this.actor(r),id,q,org);
   }
   @ApiDataResponse(AdminClosureResponseDto)
   @ApiOperation({summary:'Edit a future closure on a managed organization station'})

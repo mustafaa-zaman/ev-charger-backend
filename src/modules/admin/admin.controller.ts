@@ -2,7 +2,7 @@ import { Body, Controller, Delete, Get, Header, Param, ParseUUIDPipe, Patch, Pos
 import { ApiBearerAuth, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { ApiDataResponse, ApiErrorResponseDto, ApiStandardResponse, ResponseMessage } from '../../common/api-response.js';
 import type { AuthenticatedRequest } from '../auth/access.guard.js';
-import { AdminListQueryDto, AdminQrListQueryDto, AdminConnectorSpecResponseDto,
+import { AdminListQueryDto, AdminQrListQueryDto, AdminClosureListQueryDto, AdminConnectorSpecResponseDto,
   AdminConnectorCreateResponseDto,ManagementStationDetailResponseDto,
   AdminChargerMetadataResponseDto,AdminCapabilitiesResponseDto,AdminQrMetadataResponseDto,
   AdminClosureResponseDto,AdminClosureDeleteResponseDto,
@@ -106,10 +106,10 @@ export class AdminController {
   }
   @Get('stations/:id/closures')
   @ApiOperation({summary:'List persisted station closures'})
-  @ApiDataResponse(AdminClosureResponseDto,{array:true})
+  @ApiDataResponse(AdminClosureResponseDto,{array:true,paginated:true})
   stationClosures(@Req() r:AuthenticatedRequest,
-    @Param('id',ParseUUIDPipe) id:string){
-    return this.configuration.closures(this.actor(r),id);
+    @Param('id',ParseUUIDPipe) id:string,@Query() q:AdminClosureListQueryDto){
+    return this.configuration.closures(this.actor(r),id,q);
   }
   @Patch('stations/:id/closures/:closureId')
   @ApiOperation({summary:'Edit a future station closure after reservation conflict check'})
