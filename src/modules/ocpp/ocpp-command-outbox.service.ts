@@ -696,14 +696,13 @@ export class OcppCommandOutbox {
           const existing=await tx.invoice.findFirst({
             where:{reservation_id:reservation.id},select:{id:true}});
           if(!existing){
-            const billing=await organizationBillingSettings(tx,reservation.organization_id);
             const priceSnapshot=reservation.policy_snapshot &&
               typeof reservation.policy_snapshot==='object' &&
               !Array.isArray(reservation.policy_snapshot)?reservation.policy_snapshot:{};
             const taxRateFraction=typeof priceSnapshot.taxRate==='string'?
-              priceSnapshot.taxRate:billing.taxRate?.toFixed(4)??'0';
+              priceSnapshot.taxRate:'0.0000';
             const taxInclusive=typeof priceSnapshot.taxInclusive==='boolean'?
-              priceSnapshot.taxInclusive:billing.taxInclusive;
+              priceSnapshot.taxInclusive:false;
             const quote=quoteChargingSession({currency:reservation.currency,
               energyWh:0n,durationSeconds:0n,components:[{type:'FLAT',unit:'SESSION',
                 pricePerUnit:reservation.reservation_fee.toFixed(6),

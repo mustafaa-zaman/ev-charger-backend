@@ -169,7 +169,8 @@ test('effective tax is snapped for charging invoices and historical documents', 
       const reservations=new ReservationsService(prisma,new OcppAdmissionState());
       let reservationIndex=0;
       const assertReservationInvoice=async(rate:string,inclusive:boolean,
-        expectedSubtotal:string,expectedTax:string,expectedTotal:string)=>{
+        expectedSubtotal:string,expectedTax:string,expectedTotal:string,
+        legacy=false)=>{
         const billing=await prisma.withPlatformTransaction(tx=>
           organizationBillingSettings(tx,org));
         assert.equal(billing.taxRate?.toFixed(4),rate);
@@ -177,9 +178,11 @@ test('effective tax is snapped for charging invoices and historical documents', 
         const reservation=randomUUID(),command=randomUUID();
         const startsAt=new Date(Date.now()+3_600_000+reservationIndex++*7_200_000);
         const endsAt=new Date(startsAt.getTime()+1_800_000);
-        const shownTotal=reservationPrice('25.000000','PKR',rate,inclusive);
+        const shownTotal=reservationPrice('25.000000','PKR',
+          legacy?'0.0000':rate,legacy?false:inclusive);
         assert.equal(shownTotal,expectedTotal);
-        const snapshot={taxRate:rate,taxInclusive:inclusive,totalPayable:shownTotal};
+        const snapshot=legacy?{}:{taxRate:rate,taxInclusive:inclusive,
+          totalPayable:shownTotal};
         await owner.query(`INSERT INTO reservations(id,organization_id,user_id,
           station_id,charging_device_id,evse_id,connector_id,reservation_code,
           status,starts_at,ends_at,policy_snapshot,reservation_fee,currency)
@@ -187,9 +190,9 @@ test('effective tax is snapped for charging invoices and historical documents', 
         [reservation,org,user,station,device,evse,connector,
           `TAX-${reservation.slice(0,12)}`,startsAt,endsAt,JSON.stringify(snapshot)]);
         const displayed=await reservations.get(user,reservation);
-        assert.equal(displayed.taxRate,rate);
-        assert.equal(displayed.taxInclusive,inclusive);
-        assert.equal(displayed.totalPayable,shownTotal);
+        assert.equal(displayed.taxRate,legacy?null:rate);
+        assert.equal(displayed.taxInclusive,legacy?null:inclusive);
+        assert.equal(displayed.totalPayable,legacy?null:shownTotal);
         const payload={reservationId:reservation,ocppReservationId:1,
           action:'ReserveNow',connectorNumber:1,evseNumericId:null,
           encryptedToken:encryptToken('tax-reservation-token',`${command}:${reservation}`),
@@ -208,7 +211,7 @@ test('effective tax is snapped for charging invoices and historical documents', 
         assert.equal(new Prisma.Decimal(issued.rows[0].subtotal).toFixed(6),expectedSubtotal);
         assert.equal(new Prisma.Decimal(issued.rows[0].tax_total).toFixed(6),expectedTax);
         assert.equal(new Prisma.Decimal(issued.rows[0].grand_total).toFixed(6),shownTotal);
-        assert.equal(issued.rows[0].billing_snapshot.taxInclusive,inclusive);
+        assert.equal(issued.rows[0].billing_snapshot.taxInclusive,legacy?false:inclusive);
       };
       await owner.query(`UPDATE platform_settings SET tax_rate=0,tax_inclusive=false
         WHERE id=$1`,[platform]);
@@ -220,13 +223,19 @@ test('effective tax is snapped for charging invoices and historical documents', 
         WHERE id=$1`,[platform]);
       await assertReservationInvoice('0.1800',false,
         '25.000000','4.500000','29.500000');
+      await assertReservationInvoice('0.1800',false,
+        '25.000000','0.000000','25.000000',true);
       await owner.query(`UPDATE platform_settings SET tax_inclusive=true WHERE id=$1`,[platform]);
       await assertReservationInvoice('0.1800',true,
         '21.186441','3.813559','25.000000');
+      await assertReservationInvoice('0.1800',true,
+        '25.000000','0.000000','25.000000',true);
       await owner.query(`UPDATE organization_settings SET tax_rate_override=0.1200
         WHERE organization_id=$1`,[org]);
       await assertReservationInvoice('0.1200',true,
         '22.321429','2.678571','25.000000');
+      await assertReservationInvoice('0.1200',true,
+        '25.000000','0.000000','25.000000',true);
       await owner.query(`UPDATE organization_settings SET tax_rate_override=0,
         tax_inclusive_override=false WHERE organization_id=$1`,[org]);
     } finally {

@@ -307,12 +307,104 @@ try{
       [recoverySession]);
     await prisma.withPlatformTransaction(tx=>admission.assertActiveForNewWork(tx,devices[0]!));
     await prisma.withPlatformTransaction(tx=>admission.assertActiveForNewWork(tx,devices[1]!));
+    const secondDevice=randomUUID(),secondEvse=randomUUID(),secondConnector=randomUUID();
+    devices.push(secondDevice);
+    evses.push(secondEvse);
+    connectors.push(secondConnector);
+    stations.push(stations[0]!);
+    await owner.query(`INSERT INTO charging_devices(id,organization_id,station_id,
+      protocol_version,charge_point_identity,connection_status,commissioned_at,
+      security_profile,last_heartbeat_at,last_connected_at)
+      VALUES($1,$2,$3,'1.6J',$4,'CONNECTED',now(),2,now(),now()-interval '1 second')`,
+    [secondDevice,org,stations[0],`reservation-charger-${secondDevice}`]);
+    const secondCredential=randomUUID();
+    credentialIds.push(secondCredential);
+    await owner.query(`INSERT INTO charger_credentials(id,charging_device_id,
+      credential_type,secret_reference,valid_from)
+      VALUES($1,$2,'BASIC_AUTH',$3,now()-interval '1 minute')`,
+    [secondCredential,secondDevice,await hashChargerPassword('reservation-second-charger')]);
+    admission.bind(secondDevice,secondCredential,1n);
+    await owner.query(`INSERT INTO evses(id,organization_id,station_id,
+      charging_device_id,evse_uid,evse_numeric_id,status)
+      VALUES($1,$2,$3,$4,'second-station-evse',1,'AVAILABLE')`,
+    [secondEvse,org,stations[0],secondDevice]);
+    await owner.query(`INSERT INTO connectors(id,organization_id,station_id,
+      charging_device_id,evse_id,connector_number,connector_standard,power_type,
+      current_status,last_status_at)
+      VALUES($1,$2,$3,$4,$5,1,'IEC_62196_T2','AC_3_PHASE','AVAILABLE',
+        now()-interval '5 seconds')`,
+    [secondConnector,org,stations[0],secondDevice,secondEvse]);
+    for(const key of ['reserveNow','cancelReservation']){
+      await owner.query(`INSERT INTO charger_capabilities(id,charging_device_id,
+        capability_key,is_supported,verified_at) VALUES($1,$2,$3,true,now())`,
+      [randomUUID(),secondDevice,key]);
+    }
+    const secondIdentity={id:secondDevice,organizationId:org,
+      version:'1.6J' as const,protocol:'ocpp1.6' as const};
+    await statusRepository.recordStatus(secondIdentity,'second-controller-ready',
+      {connectorId:0,status:'Available',errorCode:'NoError'},
+      {connectorNumber:0,status:'AVAILABLE',errorCode:null,info:null,
+        reportedAt:new Date()});
+    await statusRepository.recordStatus(secondIdentity,'second-connector-ready',
+      {connectorId:1,status:'Available',errorCode:'NoError'},
+      {connectorNumber:1,status:'AVAILABLE',errorCode:null,info:null,
+        reportedAt:new Date()});
     const closureId=randomUUID();
     await owner.query(`INSERT INTO station_closures(id,station_id,starts_at,ends_at)
       VALUES($1,$2,$3,$4)`,[closureId,stations[0],
       new Date(start.getTime()+600000),new Date(end.getTime()+600000)]);
     const config=new AdminConfigurationService(prisma,
       new StationClosureService(prisma),new ChargerHardwareService(prisma));
+    const cleanupBooking=async(bookingId:string)=>{
+      const token=(await owner.query(`SELECT policy_snapshot->>'chargingTokenId' AS id
+        FROM reservations WHERE id=$1`,[bookingId])).rows[0]?.id as string|undefined;
+      await owner.query(`UPDATE charger_commands SET status='REJECTED',
+        error_code='TEST_FIXTURE_CLEARED' WHERE command_payload->>'reservationId'=$1
+        AND status='PENDING'`,[bookingId]);
+      await owner.query(`UPDATE reservations SET status='EXPIRED' WHERE id=$1
+        AND status='PENDING'`,[bookingId]);
+      if(token)await owner.query(`UPDATE charging_tokens SET status='REVOKED'
+        WHERE id=$1 AND status='ACTIVE'`,[token]);
+    };
+    await owner.query('BEGIN');
+    let sharedLockHeld=true;
+    try{
+      await owner.query('SELECT pg_advisory_xact_lock_shared(hashtextextended($1,0))',
+        [`station-closure:${stations[0]}`]);
+      const simultaneous=Promise.all([
+        create(0,user,'same-station-first-charger-123'),
+        create(2,other,'same-station-second-charger-123'),
+      ]);
+      const booked=await Promise.race([simultaneous,new Promise<never>((_,reject)=>
+        setTimeout(()=>reject(new Error('Different chargers waited on the shared station lock')),
+          6000))]);
+      assert.equal(booked.length,2);
+      await owner.query('COMMIT');
+      sharedLockHeld=false;
+      for(const row of booked)await cleanupBooking(row.id);
+    }finally{if(sharedLockHeld)await owner.query('ROLLBACK');}
+    console.log('PASS bookings on different chargers at one station share the closure lock');
+    await owner.query('BEGIN');
+    let otherStationLockHeld=true;
+    try{
+      await owner.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))',
+        [`station-closure:${stations[0]}`]);
+      const differentStation=await Promise.race([
+        create(1,other,'different-station-lock-123'),
+        new Promise<never>((_,reject)=>setTimeout(()=>
+          reject(new Error('Other station waited on unrelated closure lock')),6000)),
+      ]);
+      await owner.query('COMMIT');
+      otherStationLockHeld=false;
+      await cleanupBooking(differentStation.id);
+    }finally{if(otherStationLockHeld)await owner.query('ROLLBACK');}
+    console.log('PASS booking at another station ignores the closure lock');
+    const bookingFirst=await create(0,user,'booking-first-closure-race-123');
+    await assert.rejects(config.addClosure(user,stations[0]!,{
+      startsAt:start.toISOString(),endsAt:end.toISOString()},org),
+    {code:'CLOSURE_BOOKING_CONFLICT'});
+    await cleanupBooking(bookingFirst.id);
+    console.log('PASS booking-first closure creation rejects the overlapping booking');
     const waiting=async(expected:number)=>{
       const deadline=Date.now()+3000;
       while(Date.now()<deadline){
@@ -393,7 +485,13 @@ try{
     const slots=await reservations.slots(stations[1]!,
       localDate.year+'-'+localDate.month+'-'+localDate.day);
     assert.equal(slots.reservable,true);
-    assert.ok(slots.slots.some(slot=>slot.reservationFee==='42.000000'&&
+    const nextDate=Object.fromEntries(new Intl.DateTimeFormat('en-US',{
+      timeZone:'Asia/Kolkata',year:'numeric',month:'2-digit',day:'2-digit',
+    }).formatToParts(new Date(start.getTime()+86_400_000))
+      .map(part=>[part.type,part.value]));
+    const pricedSlots=slots.slots.length?slots:await reservations.slots(stations[1]!,
+      nextDate.year+'-'+nextDate.month+'-'+nextDate.day);
+    assert.ok(pricedSlots.slots.some(slot=>slot.reservationFee==='42.000000'&&
       slot.taxRate==='0.1800'&&slot.taxInclusive===true&&
       slot.totalPayable==='42.000000'));
     assert.equal(slots.slots.some(x=>x.evseId===evses[1]&&x.startsAt===start.toISOString()),false);

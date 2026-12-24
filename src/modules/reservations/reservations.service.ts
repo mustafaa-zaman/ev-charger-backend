@@ -250,7 +250,7 @@ export class ReservationsService {
         evse_numeric_id:true,status:true,
         charging_device:{select:{protocol_version:true}}}});
       if(!evse)throw new ApiException('EVSE_NOT_FOUND','EVSE unavailable',404);
-      await lockStationClosure(tx,evse.station_id);
+      await lockStationClosure(tx,evse.station_id,'SHARED');
       await lockDeviceLifecycle(tx,evse.charging_device_id);
       await tx.$queryRaw`SELECT id FROM evses WHERE id=${input.evseId}::uuid FOR UPDATE`;
       evse=await tx.evse.findUnique({where:{id:input.evseId},select:{
