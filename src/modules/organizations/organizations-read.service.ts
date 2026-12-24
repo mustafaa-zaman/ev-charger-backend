@@ -7,7 +7,8 @@ import { PrismaService } from '../../database/prisma.service.js';
 import type { OrganizationAccess, OrganizationPermission } from '../../database/organization-permissions.js';
 import { organizationBillingSettings } from '../charging/billing-settings.js';
 import { effectiveReservationPolicy } from '../reservations/reservations.service.js';
-import { connectorStatus, deviceStatus } from '../admin/admin-read.service.js';
+import { connectorStatus, deviceStatus, stationChargerSelect,
+  stationChargerSummaries } from '../stations/station-charger-summary.js';
 import type { OrganizationListQueryDto, OrganizationReportQueryDto } from './organizations.dto.js';
 
 type Tx = PrismaType.TransactionClient;
@@ -159,11 +160,7 @@ export class OrganizationsReadService {
           station_closures: { orderBy: { starts_at: 'desc' }, take: 100,
             select: { id: true, starts_at: true, ends_at: true, reason: true,
               created_at:true,updated_at:true } },
-          charging_devices:{select:{id:true,manufacturer:true,model:true,
-            connection_status:true,last_heartbeat_at:true,
-            evses:{select:{id:true,evse_numeric_id:true,status:true,
-              connectors:{select:{id:true,connector_number:true,connector_standard:true,
-                power_type:true,max_power_kw:true,current_status:true,last_status_at:true}}}}}},
+          charging_devices:{select:stationChargerSelect},
         } });
       if (!row) throw missing();
       const policy = await effectiveReservationPolicy(tx, org, id);
@@ -177,14 +174,7 @@ export class OrganizationsReadService {
           isClosed:h.is_closed,validFrom:h.valid_from,validUntil:h.valid_until})),
         closures:row.station_closures.map(c=>({...c,startsAt:c.starts_at,
           endsAt:c.ends_at,createdAt:c.created_at,updatedAt:c.updated_at})),
-        chargers:row.charging_devices.map(d=>({id:d.id,manufacturer:d.manufacturer,
-          model:d.model,connectionStatus:deviceStatus(d),
-          evses:d.evses.map(e=>({id:e.id,evseNumericId:e.evse_numeric_id,
-            status:deviceStatus(d)==='CONNECTED'?e.status:'UNKNOWN',
-            connectors:e.connectors.map(c=>({id:c.id,connectorNumber:c.connector_number,
-              standard:c.connector_standard,powerType:c.power_type,
-              maxPowerKw:c.max_power_kw?.toFixed(4)??null,
-              status:connectorStatus(c,deviceStatus(d)==='CONNECTED')}))}))})),
+        chargers:stationChargerSummaries(row.charging_devices),
         reservationPolicy: policy ? { enabled: policy.enabled,
           reservationRequired: policy.reservation_required,
           slotMinutes: policy.slot_minutes, currency: policy.currency,

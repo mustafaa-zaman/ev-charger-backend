@@ -20,6 +20,7 @@ import type { AdminOrganizationCreateDto,AdminOrganizationSettingsDto,
   AdminPlatformSettingsDto,AdminPlatformSettingsCreateDto } from './admin-config.dto.js';
 import type { AdminClosureListQueryDto } from './admin.dto.js';
 import { paginated } from '../../common/api-response.js';
+import { lockStationClosure } from '../stations/station-closure-lock.js';
 
 function dateWindow(from?:string|null,to?:string|null) {
   const start=from?new Date(from):null,end=to?new Date(to):null;
@@ -237,7 +238,7 @@ export class AdminConfigurationService {
       const station=await tx.station.findUnique({where:{id},select:{id:true,organization_id:true}});
       if(!station)throw new ApiException('STATION_NOT_FOUND','Station missing',404);
       this.assertScope(scope,station.organization_id);
-      await this.lockClosureStation(tx,station.id);
+      await lockStationClosure(tx,station.id);
       if(await tx.reservation.findFirst({where:{station_id:id,
         status:{in:['PENDING','CONFIRMED','ACTIVE']},starts_at:{lt:end},ends_at:{gt:start}},
         select:{id:true}}))
@@ -255,10 +256,6 @@ export class AdminConfigurationService {
       return {id:row.id,stationId:id};
     });
   }
-  private async lockClosureStation(tx:Prisma.TransactionClient,id:string){
-    await tx.$queryRaw`SELECT 1 FROM (SELECT pg_advisory_xact_lock(
-      hashtextextended(${'station-closure:'+id},0))) AS locked`;
-  }
   async updateClosure(actor:string,stationId:string,id:string,
     b:AdminStationClosureUpdateDto,scope?:string){
     if(b.startsAt===undefined&&b.endsAt===undefined&&b.reason===undefined)
@@ -268,7 +265,7 @@ export class AdminConfigurationService {
         select:{id:true,organization_id:true}});
       if(!station)throw new ApiException('STATION_NOT_FOUND','Station missing',404);
       this.assertScope(scope,station.organization_id);
-      await this.lockClosureStation(tx,station.id);
+      await lockStationClosure(tx,station.id);
       const old=await tx.stationClosure.findFirst({where:{id,station_id:station.id},
         select:{id:true,starts_at:true,ends_at:true,reason:true}});
       if(!old)throw new ApiException('CLOSURE_NOT_FOUND','Closure missing',404);
@@ -302,7 +299,7 @@ export class AdminConfigurationService {
         select:{id:true,organization_id:true}});
       if(!station)throw new ApiException('STATION_NOT_FOUND','Station missing',404);
       this.assertScope(scope,station.organization_id);
-      await this.lockClosureStation(tx,station.id);
+      await lockStationClosure(tx,station.id);
       const row=await tx.stationClosure.findFirst({where:{id,station_id:station.id},
         select:{starts_at:true}});
       if(!row)throw new ApiException('CLOSURE_NOT_FOUND','Closure missing',404);

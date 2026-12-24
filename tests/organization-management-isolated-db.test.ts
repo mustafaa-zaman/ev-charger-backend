@@ -498,8 +498,16 @@ test('CPO management uses non-owner RLS, scoped roles, audit and existing workfl
       assert.equal(revoked.statusCode,201,revoked.body);
       assert.equal((await adminCall('GET',`/qr/${rotated.json().data.id}`,
         tokens.admin)).json().data.status,'REVOKED');
-      assert.equal((await adminCall('GET',`/stations/${stationId}`,tokens.admin))
-        .json().data.chargers[0].evses[0].connectors[0].maxPowerKw,'125.5000');
+      const adminChargers=(await adminCall('GET',`/stations/${stationId}`,
+        tokens.admin)).json().data.chargers;
+      const orgChargers=(await call('GET',`/stations/${stationId}`,
+        tokens.manager)).json().data.chargers;
+      assert.deepEqual(orgChargers,adminChargers);
+      assert.deepEqual(adminChargers,[{id:chargerId,manufacturer:'ABB',
+        model:'Terra 54',connectionStatus:'UNKNOWN',evses:[{id:evseId,
+          evseNumericId:1,status:'UNKNOWN',connectors:[{id:connectorId,
+            connectorNumber:1,standard:'CCS2',powerType:'DC',
+            maxPowerKw:'125.5000',status:'UNKNOWN'}]}]}]);
       assert.equal((await adminCall('PATCH',`/organizations/${org}/settings`,
         tokens.admin,{publicStationListing:true,reservationEnabled:true,
           walletEnabled:false})).statusCode,200);

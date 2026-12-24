@@ -8,6 +8,8 @@ import { invoiceDetailSelect, invoiceResponse } from '../invoices/invoices.servi
 import { organizationBillingSettings } from '../charging/billing-settings.js';
 import { effectiveReservationPolicy } from '../reservations/reservations.service.js';
 import { countOpenOcppCommands } from '../ocpp/ocpp-operations.service.js';
+import { connectorStatus, deviceStatus, stationChargerSelect,
+  stationChargerSummaries } from '../stations/station-charger-summary.js';
 
 type Tx = Prisma.TransactionClient;
 const page = (q: AdminListQueryDto) => ({ skip: (q.page - 1) * q.limit, take: q.limit });
@@ -22,13 +24,6 @@ function missing<T>(row: T | null, code: string): T {
   if (!row) throw new ApiException(code, 'Record not found', 404);
   return row;
 }
-export const deviceStatus = (row: { connection_status: string; last_heartbeat_at: Date | null }) =>
-  row.connection_status === 'CONNECTED' && row.last_heartbeat_at &&
-  Date.now() - row.last_heartbeat_at.getTime() <= 5 * 60_000 ? 'CONNECTED' : 'UNKNOWN';
-export const connectorStatus = (row: { current_status: string; last_status_at: Date | null }, fresh: boolean) =>
-  fresh && row.last_status_at && Date.now() - row.last_status_at.getTime() <= 5 * 60_000
-    ? row.current_status : 'UNKNOWN';
-
 @Injectable()
 export class AdminReadService {
   constructor(private readonly prisma: PrismaService) {}
@@ -333,11 +328,7 @@ export class AdminReadService {
           valid_from:true,valid_until:true}},
         station_closures:{orderBy:{starts_at:'desc'},take:100,select:{
           id:true,starts_at:true,ends_at:true,reason:true,created_at:true,updated_at:true}},
-        charging_devices:{select:{id:true,manufacturer:true,model:true,
-          connection_status:true,last_heartbeat_at:true,
-          evses:{select:{id:true,evse_numeric_id:true,status:true,
-            connectors:{select:{id:true,connector_number:true,connector_standard:true,
-              power_type:true,max_power_kw:true,current_status:true,last_status_at:true}}}}}},
+        charging_devices:{select:stationChargerSelect},
       } }), 'STATION_NOT_FOUND');
       return { id: r.id, organizationId: r.organization_id, name: r.name,
         addressLine1: r.address_line_1, city: r.city, countryCode: r.country_code,
@@ -349,14 +340,7 @@ export class AdminReadService {
         closures:r.station_closures.map(c=>({id:c.id,startsAt:c.starts_at,
           endsAt:c.ends_at,reason:c.reason,createdAt:c.created_at,
           updatedAt:c.updated_at})),
-        chargers:r.charging_devices.map(d=>({id:d.id,manufacturer:d.manufacturer,
-          model:d.model,connectionStatus:deviceStatus(d),
-          evses:d.evses.map(e=>({id:e.id,evseNumericId:e.evse_numeric_id,
-            status:deviceStatus(d)==='CONNECTED'?e.status:'UNKNOWN',
-            connectors:e.connectors.map(c=>({id:c.id,connectorNumber:c.connector_number,
-              standard:c.connector_standard,powerType:c.power_type,
-              maxPowerKw:c.max_power_kw?.toFixed(4)??null,
-              status:connectorStatus(c,deviceStatus(d)==='CONNECTED')}))}))})),
+        chargers:stationChargerSummaries(r.charging_devices),
         createdAt: r.created_at };
     });
   }

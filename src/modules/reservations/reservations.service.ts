@@ -12,6 +12,7 @@ import { connectorHardwareEvidenceSafe } from '../ocpp/connector-start-eligibili
 import type { ReservationListQueryDto } from './reservations.dto.js';
 import { vehicleConnectorMatches } from '../vehicles/vehicle-compatibility.js';
 import { organizationBillingSettings } from '../charging/billing-settings.js';
+import { lockStationClosure } from '../stations/station-closure-lock.js';
 
 // Physical charge duration has no guaranteed end. Future requests can
 // remain PENDING until a near-arrival ReserveNow is accepted by hardware;
@@ -232,8 +233,7 @@ export class ReservationsService {
         evse_numeric_id:true,status:true,
         charging_device:{select:{protocol_version:true}}}});
       if(!evse)throw new ApiException('EVSE_NOT_FOUND','EVSE unavailable',404);
-      await tx.$queryRaw`SELECT 1 FROM (SELECT pg_advisory_xact_lock(
-        hashtextextended(${'station-closure:'+evse.station_id},0))) AS locked`;
+      await lockStationClosure(tx,evse.station_id);
       await lockDeviceLifecycle(tx,evse.charging_device_id);
       await tx.$queryRaw`SELECT id FROM evses WHERE id=${input.evseId}::uuid FOR UPDATE`;
       evse=await tx.evse.findUnique({where:{id:input.evseId},select:{
