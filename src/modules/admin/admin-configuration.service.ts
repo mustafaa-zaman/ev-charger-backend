@@ -236,16 +236,16 @@ export class AdminConfigurationService {
       if(!station)throw new ApiException('STATION_NOT_FOUND','Station missing',404);
       this.assertScope(scope,station.organization_id);
       await this.lockClosureStation(tx,station.id);
+      if(await tx.reservation.findFirst({where:{station_id:id,
+        status:{in:['PENDING','CONFIRMED','ACTIVE']},starts_at:{lt:end},ends_at:{gt:start}},
+        select:{id:true}}))
+        throw new ApiException('CLOSURE_BOOKING_CONFLICT',
+          'Resolve existing reservations before closing',409);
       if(scope){
         const duplicate=await tx.stationClosure.findFirst({where:{station_id:id,
           starts_at:start,ends_at:end,reason:b.reason??null},select:{id:true}});
         if(duplicate)return {id:duplicate.id,stationId:id};
       }
-      if(await tx.reservation.findFirst({where:{station_id:id,
-        status:{in:['CONFIRMED','ACTIVE']},starts_at:{lt:end},ends_at:{gt:start}},
-        select:{id:true}}))
-        throw new ApiException('CLOSURE_BOOKING_CONFLICT',
-          'Resolve existing confirmed reservations before closing',409);
       const row=await tx.stationClosure.create({data:{station_id:id,starts_at:start,
         ends_at:end,reason:b.reason,created_by_user_id:actor}});
       await this.audit(tx,actor,station.organization_id,this.action(scope,'ADMIN_STATION_CLOSURE'),

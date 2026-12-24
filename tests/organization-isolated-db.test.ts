@@ -7,7 +7,6 @@ import { Test } from '@nestjs/testing';
 import { ValidationPipe, VersioningType } from '@nestjs/common';
 import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
 import { SessionTokenService } from '../src/modules/auth/session-tokens.js';
-import { HttpExceptionFilter } from '../src/common/http-exception.filter.js';
 import { RejectNulPipe } from '../src/common/reject-nul.pipe.js';
 import { PrismaService } from '../src/database/prisma.service.js';
 import { AdminConfigurationService } from '../src/modules/admin/admin-configuration.service.js';
@@ -208,6 +207,7 @@ test('organization roles, RLS, station scope, finance and concurrent revocation'
 
     // Exercise the actual HTTP authentication guard, DTO validation and route scope.
     const { AppModule } = await import('../dist/app.module.js');
+    const { HttpExceptionFilter } = await import('../dist/common/http-exception.filter.js');
     const module = await Test.createTestingModule({ imports: [AppModule] }).compile();
     const app = module.createNestApplication<NestFastifyApplication>(new FastifyAdapter());
     app.setGlobalPrefix('api');
@@ -283,18 +283,70 @@ test('organization roles, RLS, station scope, finance and concurrent revocation'
       const reservationWindow=(await owner.query(`SELECT starts_at,ends_at
         FROM reservations WHERE id=$1`,[reservationA])).rows[0] as
         {starts_at:Date;ends_at:Date};
-      for(const status of ['PENDING','CONFIRMED','ACTIVE']){
+      // Use millisecond precision so HTTP ISO timestamps touch the stored boundary exactly.
+      await owner.query('UPDATE reservations SET starts_at=$2,ends_at=$3 WHERE id=$1',
+        [reservationA,reservationWindow.starts_at,reservationWindow.ends_at]);
+      const closureRoutes=[
+        {url:`/api/v1/organizations/${orgA}/stations/${stationA}/closures`,
+          token:managerToken},
+        {url:`/api/v1/admin/stations/${stationA}/closures`,token:adminToken},
+      ];
+      const postClosure=(url:string,token:string,startsAt:Date,endsAt:Date)=>
+        app.inject({method:'POST',url,headers:{authorization:`Bearer ${token}`},
+          payload:{startsAt:startsAt.toISOString(),endsAt:endsAt.toISOString()}});
+      const closureCount=async()=>(await owner.query(`SELECT count(*)::int AS n
+        FROM station_closures WHERE station_id=$1`,[stationA])).rows[0].n as number;
+      for(const {url,token} of closureRoutes){
+        for(const status of ['PENDING','CONFIRMED','ACTIVE']){
+          await owner.query('UPDATE reservations SET status=$2 WHERE id=$1',
+            [reservationA,status]);
+          const before=await closureCount();
+          const conflict=await postClosure(url,token,reservationWindow.starts_at,
+            reservationWindow.ends_at);
+          assert.equal(conflict.statusCode,409,`${status}: ${conflict.body}`);
+          assert.equal(conflict.json().error.code,'CLOSURE_BOOKING_CONFLICT');
+          assert.equal(conflict.json().message,
+            'Resolve existing reservations before closing');
+          assert.equal(await closureCount(),before,`${status} created a closure`);
+        }
+        for(const status of ['CANCELLED','EXPIRED','NO_SHOW']){
+          await owner.query('UPDATE reservations SET status=$2 WHERE id=$1',
+            [reservationA,status]);
+          const allowed=await postClosure(url,token,reservationWindow.starts_at,
+            reservationWindow.ends_at);
+          assert.equal(allowed.statusCode,201,`${status}: ${allowed.body}`);
+          if(status==='CANCELLED'){
+            await owner.query('UPDATE reservations SET status=$2 WHERE id=$1',
+              [reservationA,'PENDING']);
+            const replay=await postClosure(url,token,reservationWindow.starts_at,
+              reservationWindow.ends_at);
+            assert.equal(replay.statusCode,409,replay.body);
+            assert.equal(replay.json().error.code,'CLOSURE_BOOKING_CONFLICT');
+            await owner.query('UPDATE reservations SET status=$2 WHERE id=$1',
+              [reservationA,status]);
+          }
+          await owner.query('DELETE FROM station_closures WHERE id=$1',
+            [allowed.json().data.id]);
+        }
         await owner.query('UPDATE reservations SET status=$2 WHERE id=$1',
-          [reservationA,status]);
-        const conflict=await app.inject({method:'POST',
-          url:`/api/v1/organizations/${orgA}/stations/${stationA}/closures`,
-          headers:{authorization:`Bearer ${ownerToken}`},payload:{
-            startsAt:reservationWindow.starts_at.toISOString(),
-            endsAt:reservationWindow.ends_at.toISOString()}});
-        assert.equal(conflict.statusCode,status==='PENDING'?201:409,
-          `${status}: ${conflict.body}`);
-        if(status==='PENDING')await owner.query(
-          'DELETE FROM station_closures WHERE id=$1',[conflict.json().data.id]);
+          [reservationA,'PENDING']);
+        for(const [start,end] of [
+          [new Date(reservationWindow.starts_at.getTime()-3600000),
+            reservationWindow.starts_at],
+          [reservationWindow.ends_at,
+            new Date(reservationWindow.ends_at.getTime()+3600000)],
+        ]){
+          const boundary=await postClosure(url,token,start,end);
+          assert.equal(boundary.statusCode,201,boundary.body);
+          await owner.query('DELETE FROM station_closures WHERE id=$1',
+            [boundary.json().data.id]);
+        }
+        const now=new Date();
+        const immediate=await postClosure(url,token,now,
+          new Date(now.getTime()+1800000));
+        assert.equal(immediate.statusCode,201,immediate.body);
+        await owner.query('DELETE FROM station_closures WHERE id=$1',
+          [immediate.json().data.id]);
       }
       await owner.query('UPDATE reservations SET status=$2 WHERE id=$1',
         [reservationA,'CONFIRMED']);

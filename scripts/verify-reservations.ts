@@ -340,6 +340,28 @@ try{
     }finally{if(stationLockHeld)await owner.query('ROLLBACK');}
     await owner.query('DELETE FROM station_closures WHERE id=$1',[closureId]);
     console.log('PASS actual booking waits for closure edit and rejects the closed slot');
+    await owner.query('BEGIN');
+    stationLockHeld=true;
+    try{
+      await owner.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))',
+        [`station-closure:${stations[0]}`]);
+      const closing=config.addClosure(user,stations[0]!,{
+        startsAt:start.toISOString(),endsAt:end.toISOString()},org)
+        .then(value=>({value,error:null}),error=>({value:null,error}));
+      await waiting(1);
+      const booking=create(0,user,'closure-create-race-booking-123')
+        .then(value=>({value,error:null}),error=>({value:null,error}));
+      await waiting(2);
+      await owner.query('COMMIT');
+      stationLockHeld=false;
+      const [closed,booked]=await Promise.all([closing,booking]);
+      assert.equal(closed.error,null);
+      assert.ok(closed.value?.id);
+      assert.equal(booked.value,null);
+      assert.equal(booked.error?.code,'RESERVATION_SLOT_UNAVAILABLE');
+      await owner.query('DELETE FROM station_closures WHERE id=$1',[closed.value!.id]);
+    }finally{if(stationLockHeld)await owner.query('ROLLBACK');}
+    console.log('PASS concurrent closure creation and booking cannot both succeed');
     const free=await create(0,user,'free-booking-fixture-123');
     const paid=await create(1,user,'paid-booking-fixture-123');
     assert.equal(free.status,'PENDING');
