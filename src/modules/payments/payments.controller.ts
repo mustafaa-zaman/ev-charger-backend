@@ -1,5 +1,5 @@
 import { Body, Controller, Get, Headers, Inject, Param, ParseUUIDPipe, Post, Query, Req } from '@nestjs/common';
-import { ApiBearerAuth, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
+import { ApiBearerAuth, ApiHeader, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { SkipThrottle } from '@nestjs/throttler';
 import { ApiDataResponse, ApiErrorResponseDto, ResponseMessage } from '../../common/api-response.js';
 import type { AuthenticatedRequest } from '../auth/access.guard.js';
@@ -26,19 +26,23 @@ export class PaymentsController {
   @ApiDataResponse(PaymentProviderResponseDto, { array: true })
   providers() { return this.checkout.providers(); }
   @Post('intents') @ApiOperation({ summary: 'Initiate wallet top-up or payment of an owned invoice' })
-  @ApiDataResponse(InitiatePaymentResponseDto)
+  @ApiDataResponse(InitiatePaymentResponseDto, { status: 201 })
   @ApiResponse({ status: 503, description: 'Verified payment provider unavailable', type: ApiErrorResponseDto })
   intent(@Req() request: AuthenticatedRequest, @Body() body: CreatePaymentIntentDto) {
     return this.checkout.initiate(request.auth!.userId, body);
   }
   @Post('confirm') @ApiOperation({ summary: 'Verify checkout signature and reconcile provider payment' })
-  @ApiDataResponse(ConfirmPaymentResponseDto)
+  @ApiDataResponse(ConfirmPaymentResponseDto, { status: 201 })
   confirm(@Req() request: AuthenticatedRequest, @Body() body: ConfirmPaymentDto) {
     return this.checkout.confirm(request.auth!.userId, body);
   }
   @Post('webhooks/razorpay') @Public() @SkipThrottle()
-  @ApiOperation({ summary: 'Razorpay signed webhook receiver' })
-  @ApiDataResponse(PaymentWebhookResponseDto)
+  @ApiOperation({ summary: 'Razorpay signed raw-body webhook receiver', security: [] })
+  @ApiHeader({ name: 'x-razorpay-signature', required: true,
+    description: 'HMAC signature of the exact raw request body' })
+  @ApiHeader({ name: 'x-razorpay-event-id', required: true,
+    description: 'Provider event ID for durable deduplication' })
+  @ApiDataResponse(PaymentWebhookResponseDto, { status: 201 })
   webhook(@Req() request: AuthenticatedRequest, @Headers('x-razorpay-signature') signature: string,
     @Headers('x-razorpay-event-id') eventId: string) {
     return this.checkout.webhook((request as AuthenticatedRequest & { rawBody?: Buffer }).rawBody ?? Buffer.alloc(0),

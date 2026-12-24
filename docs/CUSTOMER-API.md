@@ -50,7 +50,7 @@ Station detail includes `isFavorite: true|false` when a valid bearer token is su
 
 ## Other customer endpoints
 
-All paths below also use `/api/v1`. Bearer JWT is required except public station reviews, reservation capability and promotions.
+All paths below also use `/api/v1`. Bearer JWT is required except public station reviews, reservation capability, promotions and the provider webhook. `POST /payments/webhooks/razorpay` verifies `x-razorpay-signature` against the exact raw request body with the configured webhook secret; `x-razorpay-event-id` identifies the event for deduplication. It does not use Bearer authentication.
 
 | Method | Path | Current behavior |
 | --- | --- | --- |

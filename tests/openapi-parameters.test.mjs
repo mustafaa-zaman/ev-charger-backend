@@ -34,6 +34,7 @@ test('Swagger serves executable numeric query parameters across the API', async 
       'GET /api/v1/chargers/{id}/status',
       'GET /api/v1/stations/{stationId}/reviews', 'GET /api/v1/promotions',
       'GET /api/v1/stations/{stationId}/reservation-slots',
+      'POST /api/v1/payments/webhooks/razorpay',
     ]);
     let numericParameters = 0;
     let operationCount = 0;
@@ -65,6 +66,21 @@ test('Swagger serves executable numeric query parameters across the API', async 
       }
     }
     assert.ok(operationCount >= 120, 'Expected all implemented API operations');
+    const webhook=served.paths['/api/v1/payments/webhooks/razorpay']?.post;
+    assert.deepEqual(webhook?.security, [], 'Provider webhook must not require Bearer authentication');
+    for(const name of ['x-razorpay-signature','x-razorpay-event-id']){
+      assert.ok(webhook?.parameters?.some(parameter=>parameter.in==='header'&&
+        parameter.name===name&&parameter.required===true),
+      `Webhook must document required ${name} header`);
+    }
+    for(const path of ['/api/v1/payments/intents','/api/v1/payments/confirm',
+      '/api/v1/payments/webhooks/razorpay','/api/v1/invoices/{id}/settle']){
+      const response=served.paths[path]?.post?.responses;
+      assert.ok(response?.['201']?.content?.['application/json']?.schema,
+        `POST ${path} must document the observed 201 response`);
+      assert.equal(response?.['200'],undefined,
+        `POST ${path} must not document an unobserved 200 response`);
+    }
     assert.ok(numericParameters >= 40, 'Expected pagination and radius parameters');
     for(const [method,path] of [
       ['patch','/api/v1/admin/chargers/{id}'],

@@ -18,7 +18,7 @@ export class InvoicesController {
     return this.invoices.list(request.auth!.userId, query);
   }
   @Post(':id/settle') @ApiOperation({ summary: 'Settle my issued invoice from available wallet balance' })
-  @ApiDataResponse(SettleInvoiceResponseDto)
+  @ApiDataResponse(SettleInvoiceResponseDto, { status: 201 })
   settle(@Req() request: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string,
     @Body() body: SettleInvoiceDto) {
     return this.checkout.settleInvoice(request.auth!.userId, id, body.idempotencyKey);
