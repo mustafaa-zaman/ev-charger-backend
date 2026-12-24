@@ -24,6 +24,8 @@ export class ChargingInvoiceAccrualService {
       });
       if (!invoice) throw new Error('Expected session invoice not found');
       if (invoice.status === 'DRAFT') {
+        const firstItem=await tx.invoiceItem.findFirst({where:{invoice_id:invoice.id},
+          select:{tax_rate:true},orderBy:{id:'asc'}});
         await tx.invoice.update({where:{id:invoice.id},data:{
           status:'ISSUED',invoice_number:`CHG-${sessionId}`,issued_at:new Date(),
         }});
@@ -31,7 +33,8 @@ export class ChargingInvoiceAccrualService {
           aggregate_type:'INVOICE',aggregate_id:invoice.id,
           event_type:'CHARGING_INVOICE_ISSUED',
           payload:{invoiceId:invoice.id,sessionId,amount:invoice.grand_total.toFixed(6),
-            currency:invoice.currency,taxRatePercent:0},
+            currency:invoice.currency,
+            taxRatePercent:Number(firstItem?.tax_rate.mul(100)??0)},
           occurred_at:new Date(),
         }});
       }

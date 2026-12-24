@@ -109,12 +109,13 @@ Charging is **not free** and card authorization is **not fabricated**.
    START_REQUESTED session, **immutable assigned tariff snapshot**, encrypted
    OCPP remote-start command and durable outbox event. If the configured
    tariff is absent, use the organization override or applicable country/currency
-   platform default. If no valid price exists, reject the start. The tax fraction is temporarily 0, with the calculator
-   and TaxRule schema intact for subsequent admin configuration.
+   platform default. If no valid price exists, reject the start. The effective
+   organization tax override or country/currency platform tax setting, including
+   inclusive pricing, is captured in the session snapshot at this point.
 3. Hardware confirmations alone are not physical energy. Only validated
    transaction start/meter/stop evidence changes session lifecycle and kWh.
 4. Once the physical session is COMPLETED, an invoice accrual event is created.
-   The background worker idempotently prepares and issues a 0%-tax invoice
+   The background worker idempotently prepares and issues an invoice
    based on its immutable tariff and measured usage. A crashed worker can
    retry missing or draft invoices; no duplicate bill must be issued.
 5. Wallet API exposes unpaid invoice **outstandingBills** alongside the
@@ -148,7 +149,7 @@ Cancellation fee uses the first persisted customer request time, never
 the eventual delayed charger response.
 
 After OCPP physical completion, a separate charging invoice uses trusted meter
-registers and an immutable tariff, temporarily 0% tax. Paid reservations get
+registers and an immutable tariff with its snapped tax settings. Paid reservations get
 their own `invoices.reservation_id` invoice upon charger confirmation, while
 free reservations never create a positive reservation fee invoice.
 `charging_sessions.reservation_id` keeps the relationship visible.

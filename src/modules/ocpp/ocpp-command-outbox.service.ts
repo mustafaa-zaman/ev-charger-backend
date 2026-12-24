@@ -7,6 +7,7 @@ import { OcppCommandNotSentError, OcppCommandPreconditionError } from './ocpp-co
 import type { OcppVersion } from './schema-validator.js';
 import { validOcpp16TransactionId } from './ocpp16-transaction-id.js';
 import { organizationBillingSettings } from '../charging/billing-settings.js';
+import { quoteChargingSession } from '../charging/charging-billing.js';
 import { connectorStartEligible } from './connector-start-eligibility.js';
 import { env } from '../../config/env.js';
 import { withDatabaseWorkload } from '../../database/database-admission.js';
@@ -695,6 +696,13 @@ export class OcppCommandOutbox {
           const existing=await tx.invoice.findFirst({
             where:{reservation_id:reservation.id},select:{id:true}});
           if(!existing){
+            const billing=await organizationBillingSettings(tx,reservation.organization_id);
+            const taxRateFraction=billing.taxRate?.toFixed(4)??'0';
+            const quote=quoteChargingSession({currency:reservation.currency,
+              energyWh:0n,durationSeconds:0n,components:[{type:'FLAT',unit:'SESSION',
+                pricePerUnit:reservation.reservation_fee.toFixed(6),
+                taxRateFraction,taxInclusive:billing.taxInclusive}]});
+            const line=quote.lines[0]!;
             const supplier=await tx.organization.findUnique({
               where:{id:reservation.organization_id},
               select:{name:true,legal_name:true}});
@@ -704,17 +712,19 @@ export class OcppCommandOutbox {
               reservation_id:reservation.id,
               invoice_number:`RES-${reservation.id}`,
               currency:reservation.currency,
-              subtotal:reservation.reservation_fee,tax_total:0,
-              grand_total:reservation.reservation_fee,status:'DRAFT',
+              subtotal:quote.subtotal,tax_total:quote.taxTotal,
+              grand_total:quote.grandTotal,status:'DRAFT',
               billing_snapshot:{
                 source:'RESERVATION',
                 legal:{supplierName:supplier.legal_name??supplier.name},
-                policy:reservation.policy_snapshot,taxRatePercent:0},
+                policy:reservation.policy_snapshot,
+                taxRatePercent:Number(billing.taxRate?.mul(100)??0),
+                taxInclusive:billing.taxInclusive},
             }});
             await tx.invoiceItem.create({data:{
               invoice_id:invoice.id,description:'Reservation fee',item_type:'RESERVATION',
-              quantity:1,unit_price:reservation.reservation_fee,tax_rate:0,
-              tax_amount:0,line_total:reservation.reservation_fee,
+              quantity:1,unit_price:reservation.reservation_fee,
+              tax_rate:taxRateFraction,tax_amount:line.tax,line_total:line.total,
             }});
             // Existing RLS permits invoice_items insertion ONLY while the
             // parent invoice is DRAFT. Issue atomically after lines exist.

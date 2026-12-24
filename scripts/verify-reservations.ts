@@ -226,6 +226,8 @@ try{
     await owner.query(`UPDATE organization_settings SET reservation_fee_override=NULL,
       cancellation_fee_override=NULL WHERE organization_id=$1`,[org]);
     console.log('PASS reservation-optional direct charging and reservation-mandatory policy');
+    await owner.query(`UPDATE platform_settings SET tax_rate=0.1800,
+      tax_inclusive=true WHERE id=$1`,[platformPolicyId]);
     const start=new Date(Math.ceil((Date.now()+20000)/300000)*300000);
     const end=new Date(start.getTime()+300000);
     const create=(idx:number,who:string,key:string)=>reservations.create(who,{
@@ -457,7 +459,7 @@ try{
     assert.equal(bill.length,1);
     assert.equal(bill[0].status,'ISSUED');
     assert.equal(Number(bill[0].grand_total),42);
-    assert.equal(Number(bill[0].tax_total),0);
+    assert.equal(Number(bill[0].tax_total),6.40678);
     assert.equal(bill[0].billing_snapshot.legal.supplierName,'Reservations Fixture');
     const {InvoicesService}=await import('../dist/modules/invoices/invoices.service.js');
     const invoices=new InvoicesService(prisma);
@@ -469,6 +471,7 @@ try{
     const paidDetail=await invoices.get(user,bill[0].id);
     assert.equal(paidDetail.reservationId,paid.id);
     assert.equal(paidDetail.invoiceType,'RESERVATION');
+    assert.equal(paidDetail.taxTotal,'6.40678');
     await owner.query('UPDATE organizations SET legal_name=$2 WHERE id=$1',
       [org,'Renamed Supplier Must Not Change Issued Invoice']);
     assert.equal((await owner.query('SELECT billing_snapshot FROM invoices WHERE id=$1',
@@ -603,8 +606,16 @@ try{
     assert.equal(energyInvoice?.invoiceType,'CHARGING');
     assert.equal(energyInvoice?.reservationId,null);
     assert.equal((await invoices.get(user,energyInvoice!.id)).invoiceType,'CHARGING');
+    const chargedTax=await owner.query(`SELECT tax_total::text AS tax,
+      grand_total::text AS total FROM invoices WHERE id=$1`,[energyInvoice!.id]);
+    assert.equal(chargedTax.rows[0].tax,'2.135593');
+    assert.equal(chargedTax.rows[0].total,'14.000000');
     assert.equal((await wallet.balances(user,{currency:'INR'})).outstandingBills[0]!.amountDue,
       '14.000000');
+    await owner.query(`UPDATE platform_settings SET tax_rate=0,
+      tax_inclusive=false WHERE id=$1`,[platformPolicyId]);
+    assert.equal((await invoices.get(user,bill[0].id)).taxTotal,'6.40678');
+    assert.equal((await invoices.get(user,energyInvoice!.id)).taxTotal,'2.135593');
     console.log('PASS linked reservation idTag, physical completion, separate charging invoice and wallet debt');
     // A physical end remains FINISHING until the charger reports Available.
     await reportAvailableAfter('reservation-physical-disconnect',last);

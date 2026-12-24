@@ -12,6 +12,9 @@ import { PaymentsService } from '../src/modules/payments/payments.service.js';
 import { ProviderOrderError, type PaymentProvider, type ProviderOrder, type ProviderPayment,
   type ProviderRefund } from '../src/modules/payments/payment-provider.js';
 import { RazorpayAdapter } from '../src/modules/payments/razorpay.adapter.js';
+import { InvoicesService } from '../src/modules/invoices/invoices.service.js';
+import { invoiceDocumentSelect, invoicePdfData } from '../src/modules/invoices/invoice-document.js';
+import { renderInvoicePdf } from '../src/modules/invoices/invoice-pdf.js';
 
 const ownerUrl = process.env.PAYMENT_VERIFY_DATABASE_URL;
 if (!ownerUrl || new URL(ownerUrl).hostname !== '127.0.0.1' ||
@@ -1075,6 +1078,40 @@ test('isolated Postgres payment, wallet, invoice, webhook and isolation flow', a
       FROM wallets WHERE user_id=$1 AND currency='PKR'`, [userId]);
     assert.equal(pkrFractionalState.rows[0]?.balance, '8.376544');
     assert.equal(pkrFractionalState.rows[0]?.credits, 2);
+    const taxedSession = randomUUID(), taxedInvoice = randomUUID();
+    await owner.query(`INSERT INTO charging_sessions(id,organization_id,user_id,station_id,
+      charging_device_id,evse_id,connector_id,status,start_source)
+      VALUES($1,$2,$3,$4,$5,$6,$7,'COMPLETED','APP')`,
+    [taxedSession, orgId, userId, stationId, deviceId, evseId, connectorId]);
+    await owner.query(`INSERT INTO invoices(id,organization_id,user_id,charging_session_id,
+      invoice_number,currency,subtotal,tax_total,grand_total,status,billing_snapshot,issued_at)
+      VALUES($1,$2,$3,$4,$5,'PKR',1,0.18,1.18,'ISSUED',$6,now())`,
+    [taxedInvoice, orgId, userId, taxedSession,
+      `PAY-TAX-${runId.slice(0, 12)}`, JSON.stringify({legal:{supplierName:'Tax Supplier'}})]);
+    await owner.query(`INSERT INTO invoice_items(id,invoice_id,description,item_type,
+      quantity,unit_price,tax_rate,tax_amount,line_total)
+      VALUES($1,$2,'Taxed charging','ENERGY',1,1,0.18,0.18,1.18)`,
+    [randomUUID(), taxedInvoice]);
+    const walletTaxSettlement = await service.settleInvoice(userId, taxedInvoice,
+      'taxed-wallet-settlement');
+    assert.equal(walletTaxSettlement.status, 'PAID');
+    assert.equal((await service.settleInvoice(userId, taxedInvoice,
+      'taxed-wallet-settlement')).settlementId, walletTaxSettlement.settlementId);
+    const taxedState = await owner.query(`SELECT i.status,
+      (SELECT balance_cached::text FROM wallets WHERE user_id=$2 AND currency='PKR') AS balance,
+      (SELECT count(*)::int FROM invoice_settlements WHERE invoice_id=$1) AS settlements
+      FROM invoices i WHERE i.id=$1`, [taxedInvoice, userId]);
+    assert.deepEqual(taxedState.rows[0], {
+      status:'PAID', balance:'7.196544', settlements:1,
+    });
+    const documentRow = await prisma.withPlatformTransaction(tx =>
+      tx.invoice.findFirstOrThrow({where:{id:taxedInvoice},select:invoiceDocumentSelect}));
+    const pdfData = invoicePdfData(documentRow);
+    assert.deepEqual([pdfData.subtotal,pdfData.tax,pdfData.total],
+      ['1.000000','0.180000','1.180000']);
+    assert.match((await renderInvoicePdf(pdfData)).toString('latin1'), /^%PDF-/);
+    const taxedDetail = await new InvoicesService(prisma).get(userId, taxedInvoice);
+    assert.equal(new Prisma.Decimal(taxedDetail.outstandingAmount).toFixed(6), '0.000000');
   } finally {
     await prisma.onApplicationShutdown();
     await owner.end();

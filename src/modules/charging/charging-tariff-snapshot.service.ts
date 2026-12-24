@@ -8,7 +8,7 @@ type Tx = PrismaType.TransactionClient;
 
 /**
  * Immutable per-session commercial pricing. This does not charge a card or
- * debit a wallet. Zero tax is an explicitly temporary business configuration.
+ * debit a wallet. The effective tax settings are captured with the price.
  */
 @Injectable()
 export class ChargingTariffSnapshotService {
@@ -58,6 +58,8 @@ export class ChargingTariffSnapshotService {
     if (tariff && tariff.currency!==org.default_currency) throw new ApiException('TARIFF_CURRENCY_MISMATCH',
       'Tariff currency differs from organization currency',409);
     const components: Array<Record<string,unknown>>=[];
+    const taxRateFraction=settings.taxRate?.toFixed(4)??'0';
+    const taxInclusive=settings.taxInclusive;
     for (const element of tariff?.tariff_elements??[]) {
         const restrictions=element.restrictions as Record<string,unknown>;
         if (Object.keys(restrictions).length) {
@@ -65,7 +67,7 @@ export class ChargingTariffSnapshotService {
         }
         for (const p of element.tariff_price_components) {
           const common={pricePerUnit:p.price_per_unit.toFixed(6),
-            taxRateFraction:'0',taxInclusive:false};
+            taxRateFraction,taxInclusive};
           if (p.component_type==='ENERGY' && p.unit==='KWH') {
             components.push({type:'ENERGY',unit:'KWH',
               stepSizeWh:p.step_size, ...common});
@@ -79,7 +81,7 @@ export class ChargingTariffSnapshotService {
     }
     if(!tariff && settings.chargingRatePerKwh!==null)components.push({type:'ENERGY',unit:'KWH',
       stepSizeWh:1,pricePerUnit:settings.chargingRatePerKwh.toFixed(6),
-      taxRateFraction:'0',taxInclusive:false});
+      taxRateFraction,taxInclusive});
     if (!components.length) throw new ApiException('TARIFF_UNSUPPORTED',
       'Applicable tariff has no supported prices',409);
     return { tariffId: tariff?.id??null, currency:tariff?.currency??org.default_currency,
