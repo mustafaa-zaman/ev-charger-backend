@@ -1,7 +1,8 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Transform } from 'class-transformer';
-import { IsBoolean, IsIn, IsInt, IsNumber, IsISO8601, ValidateIf,
+import { IsBoolean, IsIn, IsInt, IsNumber, ValidateIf,
   IsString, IsUUID, Length, Matches, Max, Min } from 'class-validator';
+import { IsAbsoluteDateTime } from '../../common/absolute-datetime.js';
 
 export class AdminOrganizationCreateDto {
   @ApiProperty() @IsString() @Length(2,200) name!:string;
@@ -54,17 +55,15 @@ export class AdminStationHourDto {
   @ApiProperty() @IsBoolean() isClosed!:boolean;
 }
 export class AdminStationClosureDto {
-  @ApiProperty({format:'date-time'}) @IsISO8601({strict:true})
-  @Matches(/T.+(?:Z|[+-]\d{2}:\d{2})$/) startsAt!:string;
-  @ApiProperty({format:'date-time'}) @IsISO8601({strict:true})
-  @Matches(/T.+(?:Z|[+-]\d{2}:\d{2})$/) endsAt!:string;
+  @ApiProperty({format:'date-time'}) @IsAbsoluteDateTime() startsAt!:string;
+  @ApiProperty({format:'date-time'}) @IsAbsoluteDateTime() endsAt!:string;
   @ApiPropertyOptional() @ValidateIf((_, value) => value !== undefined) @IsString() @Length(1,255) reason?:string;
 }
 export class AdminStationClosureUpdateDto {
   @ApiPropertyOptional({format:'date-time'}) @ValidateIf((_, value) => value !== undefined)
-  @IsISO8601({strict:true}) @Matches(/T.+(?:Z|[+-]\d{2}:\d{2})$/) startsAt?:string;
+  @IsAbsoluteDateTime() startsAt?:string;
   @ApiPropertyOptional({format:'date-time'}) @ValidateIf((_, value) => value !== undefined)
-  @IsISO8601({strict:true}) @Matches(/T.+(?:Z|[+-]\d{2}:\d{2})$/) endsAt?:string;
+  @IsAbsoluteDateTime() endsAt?:string;
   @ApiPropertyOptional() @ValidateIf((_, value) => value !== undefined)
   @IsString() @Length(1,255) reason?:string;
 }
@@ -86,8 +85,8 @@ export class AdminChargerMetadataDto {
 export class AdminChargerCredentialDto {
   @ApiPropertyOptional({writeOnly:true,description:'Optional device password; generated when omitted'})
   @ValidateIf((_, value) => value !== undefined) @Matches(/^[\x21-\x7e]{16,128}$/) password?:string;
-  @ApiPropertyOptional({description:'Credential expiry in ISO 8601 format'})
-  @ValidateIf((_, value) => value !== undefined) @IsISO8601() validUntil?:string;
+  @ApiPropertyOptional({format:'date-time',description:'Credential expiry with Z or an explicit UTC offset'})
+  @ValidateIf((_, value) => value !== undefined) @IsAbsoluteDateTime() validUntil?:string;
 }
 export class AdminHardwareCapabilityDto {
   @ApiProperty() @IsString() @Length(2,100) capabilityKey!:string;
@@ -138,9 +137,9 @@ export class AdminTariffAssignmentDto {
   @ApiPropertyOptional({minimum:0,maximum:32767,default:100})
   @ValidateIf((_, value) => value !== undefined) @IsInt() @Min(0) @Max(32767) priority?:number;
   @ApiPropertyOptional({format:'date-time'}) @ValidateIf((_, value) => value !== undefined)
-  @IsISO8601({strict:true}) validFrom?:string;
+  @IsAbsoluteDateTime() validFrom?:string;
   @ApiPropertyOptional({format:'date-time'}) @ValidateIf((_, value) => value !== undefined)
-  @IsISO8601({strict:true}) validTo?:string;
+  @IsAbsoluteDateTime() validTo?:string;
 }
 export class AdminTariffUpdateDto {
   @ApiPropertyOptional() @ValidateIf((_, value) => value !== undefined)
@@ -156,10 +155,10 @@ export class AdminTariffAssignmentUpdateDto {
   @ValidateIf((_, value) => value !== undefined) @IsInt() @Min(0) @Max(32767) priority?:number;
   @ApiPropertyOptional({format:'date-time',nullable:true})
   @ValidateIf((_, value) => value !== undefined && value !== null)
-  @IsISO8601({strict:true}) validFrom?:string|null;
+  @IsAbsoluteDateTime() validFrom?:string|null;
   @ApiPropertyOptional({format:'date-time',nullable:true})
   @ValidateIf((_, value) => value !== undefined && value !== null)
-  @IsISO8601({strict:true}) validTo?:string|null;
+  @IsAbsoluteDateTime() validTo?:string|null;
 }
 export class AdminBillingSettingsDto {
   @ApiPropertyOptional({nullable:true}) @ValidateIf((_, value) => value !== undefined && value !== null)

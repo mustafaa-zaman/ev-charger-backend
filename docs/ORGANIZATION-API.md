@@ -39,6 +39,7 @@ All routes below are `GET /api/v1/organizations/:organizationId/...`.
 List routes use `page` and `limit` (maximum 100). Report filters `from` and
 `to` must be supplied together as an ISO time range of at most 366
 days where time filtering applies. Omitting both returns the approved all-time report.
+Report `from` and `to` filters require absolute datetimes with `Z` or an explicit UTC offset. Tariff assignment `validFrom` and `validTo` use the same rule; update still accepts `null` to clear a boundary. Returned absolute instants are UTC. Calendar dates and local operating hours keep their existing formats.
 Every query filters on the route organization; station resources also filter
 on assigned stations. Cross-organization access returns 403. An inaccessible
 resource ID returns 404. Charger credentials, raw QR payloads, payment provider

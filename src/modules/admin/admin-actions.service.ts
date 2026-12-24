@@ -64,9 +64,9 @@ export class AdminActionsService {
       if(!station)throw notFound('STATION');
       this.assertScope(scope,station.organization_id);
       if(station.organization.status!=='ACTIVE')throw conflict('ORGANIZATION');
+      const billing=await organizationBillingSettings(tx,station.organization_id);
       if(scope){
-        const settings=await organizationBillingSettings(tx,station.organization_id);
-        if(body.enabled && body.reservationRequired && !settings.reservationEnabled)
+        if(body.enabled && body.reservationRequired && !billing.reservationEnabled)
           throw new ApiException('INVALID_RESERVATION_SETTINGS',
             'Required reservations must have booking enabled',400);
       }
@@ -89,7 +89,6 @@ export class AdminActionsService {
       await tx.outboxEvent.create({data:{aggregate_type:'RESERVATION_POLICY',
         aggregate_id:policy.id,event_type:'RESERVATION_POLICY_UPDATED',
         payload:{policyId:policy.id,stationId},occurred_at:new Date()}});
-      const billing=await organizationBillingSettings(tx,station.organization_id);
       const taxRate=billing.taxRate?.toFixed(4)??'0.0000';
       return {id:policy.id,stationId,organizationId:station.organization_id,
         enabled:policy.enabled,feeMode:policy.reservation_fee.isZero()?'FREE':'PAID',

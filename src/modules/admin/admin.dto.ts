@@ -1,13 +1,14 @@
 import { ApiExtraModels, ApiProperty, ApiPropertyOptional, OmitType,
   getSchemaPath } from '@nestjs/swagger';
-import { IsBoolean, IsDateString, IsIn, IsInt, IsOptional, IsString, IsUUID, Length, Matches, Max, Min, ValidateIf } from 'class-validator';
+import { IsBoolean, IsIn, IsInt, IsOptional, IsString, IsUUID, Length, Matches, Max, Min, ValidateIf } from 'class-validator';
+import { IsAbsoluteDateTime } from '../../common/absolute-datetime.js';
 import { ManagementPaginationDto } from '../../common/pagination.js';
 
 export class AdminPendingStartResolutionDto {
   @ApiProperty({description:'Nonsecret reference to charger-side proof of no active transaction'})
   @IsString() @Length(8,200) evidenceReference!:string;
   @ApiProperty({format:'date-time',description:'Time of the verified charger-side observation'})
-  @IsDateString() observedAt!:string;
+  @IsAbsoluteDateTime() observedAt!:string;
 }
 
 export class AdminListQueryDto extends ManagementPaginationDto {

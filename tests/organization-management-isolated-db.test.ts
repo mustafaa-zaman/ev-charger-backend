@@ -387,6 +387,9 @@ test('CPO management uses non-owner RLS, scoped roles, audit and existing workfl
         'validFrom','validUntil'])assert.deepEqual(adminHour[key],orgHour[key]);
       for(const key of ['startsAt','endsAt','createdAt','updatedAt'])
         assert.deepEqual(adminDetailClosure[key],orgClosure[key]);
+      for(const key of ['startsAt','endsAt','createdAt','updatedAt'])
+        assert.match(String(orgClosure[key]),/Z$/,
+          `${key} must serialize as a UTC absolute instant`);
       await owner.query(`INSERT INTO station_closures(id,station_id,starts_at,ends_at)
         SELECT gen_random_uuid(),$1,$2::timestamptz+(g/2)*interval '1 hour',
           $2::timestamptz+interval '1 hour'+(g/2)*interval '1 hour'
@@ -566,6 +569,18 @@ test('CPO management uses non-owner RLS, scoped roles, audit and existing workfl
         `/chargers/${chargerId}/connectors/${connectorId}`,tokens.admin,
         {standard:'NACS'});
       assert.equal(afterFinish.statusCode,200,afterFinish.body);
+      const historicalUnlinkedCommand=id();
+      await owner.query(`INSERT INTO charger_commands(id,organization_id,
+        charging_device_id,command_type,protocol_version,command_payload,
+        status,idempotency_key,requested_at)
+        VALUES($1,$2,$3,'REMOTE_START','1.6J','{}','ACKNOWLEDGED',$4,now())`,
+      [historicalUnlinkedCommand,org,chargerId,`unlinked-finished-${tag}`]);
+      assert.equal((await adminCall('PATCH',
+        `/chargers/${chargerId}/connectors/${connectorId}`,tokens.admin,
+        {standard:'CCS2'})).statusCode,200,
+      'Unlinked historical acknowledged command has no physical work to protect');
+      await owner.query('DELETE FROM charger_commands WHERE id=$1',
+        [historicalUnlinkedCommand]);
       await owner.query(`UPDATE charger_commands SET status='UNKNOWN' WHERE id=$1`,
         [finishedCommand]);
       assert.equal((await adminCall('PATCH',
@@ -799,6 +814,10 @@ test('CPO management uses non-owner RLS, scoped roles, audit and existing workfl
         {name:'Energy',pricePerKwh:'28.123456'});
       assert.equal(tariff.statusCode,201,tariff.body);
       const tariffId=tariff.json().data.id as string;
+      assert.equal((await call('POST','/tariff-assignments',tokens.manager,
+        {stationId,tariffId,validFrom:'2028-01-01T10:00:00'})).statusCode,400);
+      assert.equal((await call('GET',
+        '/reports/charging?from=2028-01-01T10%3A00%3A00',tokens.manager)).statusCode,400);
       assert.equal((await call('POST','/tariff-assignments',tokens.manager,
         {stationId:foreignStation,tariffId})).statusCode,409);
       const assignment=await call('POST','/tariff-assignments',tokens.manager,

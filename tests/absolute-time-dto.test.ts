@@ -2,7 +2,11 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { plainToInstance } from 'class-transformer';
 import { validateSync } from 'class-validator';
-import { AdminStationClosureDto } from '../src/modules/admin/admin-config.dto.js';
+import { AdminChargerCredentialDto, AdminStationClosureDto,
+  AdminTariffAssignmentDto, AdminTariffAssignmentUpdateDto } from '../src/modules/admin/admin-config.dto.js';
+import { AdminPendingStartResolutionDto } from '../src/modules/admin/admin.dto.js';
+import { OrganizationReportQueryDto } from '../src/modules/organizations/organizations.dto.js';
+import { isAbsoluteDateTime } from '../src/common/absolute-datetime.js';
 import { CreateReservationDto } from '../src/modules/reservations/reservations.dto.js';
 
 test('closure and reservation instants require an explicit timezone', () => {
@@ -18,4 +22,42 @@ test('closure and reservation instants require an explicit timezone', () => {
         endsAt: '2027-01-01T16:00:00+05:00' })).length, 0);
     }
   }
+});
+
+test('all management absolute instants share strict UTC-offset validation', () => {
+  const stationId = '11111111-1111-4111-8111-111111111111';
+  const cases = [
+    [AdminChargerCredentialDto, 'validUntil', {}],
+    [AdminTariffAssignmentDto, 'validFrom', { stationId, tariffId: stationId }],
+    [AdminTariffAssignmentDto, 'validTo', { stationId, tariffId: stationId }],
+    [AdminTariffAssignmentUpdateDto, 'validFrom', {}],
+    [AdminTariffAssignmentUpdateDto, 'validTo', {}],
+    [AdminPendingStartResolutionDto, 'observedAt', { evidenceReference: 'verified-proof' }],
+    [OrganizationReportQueryDto, 'from', {}],
+    [OrganizationReportQueryDto, 'to', {}],
+  ] as const;
+  const valid = ['2028-02-29T10:15:30Z', '2028-02-29T15:45:30+05:30',
+    '2028-02-29T05:15:30-05:00'];
+  const invalid = ['2028-02-29T10:15:30', '2028-02-30T10:15:30Z',
+    '2028-02-29T24:15:30Z', '2028-02-29T10:15:30+24:00',
+    '2028-02-29T10:15:30+05:60', '2028-02-29'];
+  for (const [dto, field, base] of cases) {
+    for (const value of valid) {
+      const errors = validateSync(plainToInstance(dto, { ...base, [field]: value }));
+      assert.equal(errors.length, 0, `${dto.name}.${field}: ${value}`);
+    }
+    for (const value of invalid) {
+      const errors = validateSync(plainToInstance(dto, { ...base, [field]: value }));
+      assert.ok(errors.some(error => error.property === field),
+        `${dto.name}.${field}: ${value}`);
+    }
+  }
+  assert.equal(new Date(valid[0]).toISOString(), new Date(valid[1]).toISOString());
+  assert.equal(new Date(valid[0]).toISOString(), new Date(valid[2]).toISOString());
+  assert.ok(valid.every(isAbsoluteDateTime));
+  assert.ok(invalid.every(value => !isAbsoluteDateTime(value)));
+  assert.equal(validateSync(plainToInstance(AdminTariffAssignmentUpdateDto,
+    { validFrom: null, validTo: null })).length, 0);
+  assert.equal(validateSync(plainToInstance(AdminChargerCredentialDto, {})).length, 0);
+  assert.equal(validateSync(plainToInstance(OrganizationReportQueryDto, {})).length, 0);
 });

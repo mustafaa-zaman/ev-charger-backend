@@ -182,8 +182,8 @@ export class OrganizationsManageService {
         if(!station)throw missing();
         const own=await tx.reservationPolicy.findFirst({where:{organization_id:org,
           station_id:stationId}});
-        const row=own??await effectiveReservationPolicy(tx,org,stationId);
         const billing=await organizationBillingSettings(tx,org);
+        const row=own??await effectiveReservationPolicy(tx,org,stationId,billing);
         return {stationId,source:own?'STATION':'INHERITED',
           policy:this.policyResponse(row,billing)};
       });

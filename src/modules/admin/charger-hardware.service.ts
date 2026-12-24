@@ -90,6 +90,9 @@ export class ChargerHardwareService extends AdminConfigAccess {
               AND r.organization_id=c.organization_id
             WHERE c.charging_device_id=${deviceId}::uuid
               AND c.status IN ('PENDING','SENDING','ACKNOWLEDGED','UNKNOWN')
+              -- An unlinked acknowledged command has no open work to protect.
+              AND (c.status<>'ACKNOWLEDGED' OR c.charging_session_id IS NOT NULL
+                OR pg_input_is_valid(c.command_payload->>'reservationId','uuid'))
               AND (s.connector_id=${id}::uuid OR r.connector_id=${id}::uuid
                 OR (c.charging_session_id IS NULL AND r.id IS NULL))
               AND (c.status IN ('PENDING','SENDING')

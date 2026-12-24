@@ -5,9 +5,9 @@
 
 ## Product and ownership model
 
-The platform serves EV drivers through a Next.js PWA customer app, a Super Admin dashboard and organization dashboards. Direct charging companies, franchises and direct partners use the same organizations model, backend, OCPP integration and tenant boundaries. An employee can belong to several organizations, with separate access in each; station-limited employees can operate assigned stations only. Customers are global users and can charge across eligible public organizations.
+The product uses the same codebase in independent country-specific installations. Each country has its own VPS, backend instance and database; there is no cross-country routing, synchronization or shared database. The customer frontend is a Next.js installable PWA. Within each installation, direct charging companies, franchises and direct partners use the same organizations model, backend, OCPP integration and tenant boundaries. An employee can belong to several organizations, with separate access in each; station-limited employees can operate assigned stations only. Customers are users of their installation and can charge across its eligible public organizations.
 
-Independent external networks run their own backend. Their future OCPI or agreed integration is distinct from a direct organization and is not part of the initial database schema. UPI is available only in markets/providers that support it; cards and other payment methods are provider-dependent. Currency, tax, timezone and connector standards vary by location.
+Independent external networks run their own backend. Their future OCPI or agreed integration is distinct from a direct organization and is not part of the initial database schema. UPI is available only in markets/providers that support it; cards and other payment methods are provider-dependent. Each country's currency, tax, timezone and supported payment provider use existing configuration. Configuration changes affect future applicable transactions; finalized invoices and captured tax snapshots retain their original values.
 
 ## Initial architectural decisions
 
@@ -22,7 +22,7 @@ Independent external networks run their own backend. Their future OCPI or agreed
 | Realtime | Authenticated API WebSocket or SSE for live session updates |
 | Payments | Provider abstraction for region-appropriate UPI/cards, verified webhooks and reconciliation |
 | Files | External object storage through a provider-neutral interface |
-| Deployment | Stateless HTTP API, environment configuration, connection pooling and container-ready packaging; no selected cloud provider |
+| Deployment | One VPS, backend and database per country, using the same codebase and existing environment/settings; container-ready packaging and connection pooling |
 
 ## Current source layout
 

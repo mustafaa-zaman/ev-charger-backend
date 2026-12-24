@@ -1,6 +1,8 @@
 # OCPP deferred-billing deployment and acceptance
 
-This is a **safety-gated staged rollout**, not production certification. The existing wallet, payment, invoice and settlement architecture remains unchanged. Charging consumption accrues as an unpaid invoice in the user's wallet/account; the card provider integration can be added later. No fake provider capture or wallet top-up occurs.
+Apply this guide to each country-specific VPS, backend and database independently. The same codebase uses that country's configured currency, tax, timezone and supported payment provider. The customer frontend is a Next.js PWA; no cross-country database or routing is assumed.
+
+This is a **safety-gated staged rollout**, not production certification. The existing wallet, provider checkout, invoice and settlement architecture remains unchanged. Charging consumption accrues as an unpaid invoice in the user's wallet/account; payment activation is a separate acceptance step. No fake provider capture or wallet top-up occurs.
 
 ## Deployment
 

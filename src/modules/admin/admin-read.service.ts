@@ -134,9 +134,10 @@ export class AdminReadService {
         where:{organization_id:station.organization_id,station_id:stationId}});
       const organizationDefault=override?null:await tx.reservationPolicy.findFirst({
         where:{organization_id:station.organization_id,station_id:null}});
-      const effective=await effectiveReservationPolicy(tx,station.organization_id,stationId);
-      if(!effective)return {stationId,configured:false,policy:null};
       const billing=await organizationBillingSettings(tx,station.organization_id);
+      const effective=await effectiveReservationPolicy(tx,station.organization_id,
+        stationId,billing);
+      if(!effective)return {stationId,configured:false,policy:null};
       const taxRate=billing.taxRate?.toFixed(4)??'0.0000';
       return {stationId,configured:true,
         source:override?'STATION':organizationDefault?'ORGANIZATION':'PLATFORM',

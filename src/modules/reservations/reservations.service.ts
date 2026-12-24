@@ -24,11 +24,12 @@ const PHYSICALLY_BUSY = ['PREPARING','CHARGING','SUSPENDED_EV',
 const ACTIVE_SESSION_STATES = ['PENDING','START_REQUESTED','CHARGING','STOP_REQUESTED'] as const;
 
 export async function effectiveReservationPolicy(tx:Prisma.TransactionClient,
-  organizationId:string,stationId:string){
+  organizationId:string,stationId:string,
+  resolvedSettings?:Awaited<ReturnType<typeof organizationBillingSettings>>){
   const specific=await tx.reservationPolicy.findFirst({where:{station_id:stationId,
     organization_id:organizationId}});
   if(specific)return specific;
-  const settings=await organizationBillingSettings(tx,organizationId);
+  const settings=resolvedSettings??await organizationBillingSettings(tx,organizationId);
   const own=await tx.reservationPolicy.findFirst({where:{organization_id:organizationId,
     station_id:null}});
   if(own)return {...own,
@@ -129,12 +130,12 @@ export class ReservationsService {
       `;
       if(visibility[0]?.allowed!==true)throw new ApiException(
         'STATION_NOT_FOUND','Station not publicly available',404);
-      const [settings,policy]=await Promise.all([
+      const [settings,business]=await Promise.all([
         tx.organizationSetting.findUnique({where:{organization_id:station.organization_id},
           select:{reservation_enabled:true,public_station_listing:true}}),
-        effectiveReservationPolicy(tx,station.organization_id,stationId),
+        organizationBillingSettings(tx,station.organization_id),
       ]);
-      const business=await organizationBillingSettings(tx,station.organization_id);
+      const policy=await effectiveReservationPolicy(tx,station.organization_id,stationId,business);
       if(settings?.public_station_listing===false||!business.reservationEnabled||
         !policy?.enabled||policy.status!=='ACTIVE')
         return {stationId,reservable:false,reasonCode:'RESERVATIONS_DISABLED',slots:[]};
@@ -275,10 +276,9 @@ export class ReservationsService {
         SELECT ev_public_station_visible(${evse.station_id}::uuid) AS allowed`;
       if(eligibility[0]?.allowed!==true||station.organization.status!=='ACTIVE')
         throw new ApiException('STATION_UNAVAILABLE','Station not public',403);
-      const [business,policy]=await Promise.all([
-        organizationBillingSettings(tx,evse.organization_id),
-        effectiveReservationPolicy(tx,evse.organization_id,evse.station_id),
-      ]);
+      const business=await organizationBillingSettings(tx,evse.organization_id);
+      const policy=await effectiveReservationPolicy(tx,evse.organization_id,
+        evse.station_id,business);
       if(!business.reservationEnabled||!policy?.enabled||policy.status!=='ACTIVE')
         throw new ApiException('RESERVATIONS_DISABLED','Reservations disabled',409);
       const duration=(end.getTime()-start.getTime())/60000,local=slotClock(start,station.timezone);

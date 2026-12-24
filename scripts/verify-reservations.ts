@@ -937,6 +937,27 @@ try{
       const replay=await request('POST','/reservations',ownerToken,bookingBody);
       assert.equal(replay.statusCode,201,replay.body);
       assert.equal(replay.json().data.id,bookedId);
+      const withOffset=(millis:number,offsetMinutes:number)=>
+        new Date(millis+offsetMinutes*60_000).toISOString().replace('Z',
+          `${offsetMinutes<0?'-':'+'}${String(Math.floor(Math.abs(offsetMinutes)/60)).padStart(2,'0')}:${String(Math.abs(offsetMinutes)%60).padStart(2,'0')}`);
+      for(const offsetMinutes of [330,-300]){
+        const sameInstant=await request('POST','/reservations',ownerToken,{
+          ...bookingBody,startsAt:withOffset(startMs,offsetMinutes),
+          endsAt:withOffset(startMs+300000,offsetMinutes)});
+        assert.equal(sameInstant.statusCode,201,sameInstant.body);
+        assert.equal(sameInstant.json().data.id,bookedId);
+        assert.equal(sameInstant.json().data.startsAt,bookingBody.startsAt);
+      }
+      const storedInstant=await owner.query('SELECT starts_at,ends_at FROM reservations WHERE id=$1',
+        [bookedId]);
+      assert.equal(storedInstant.rows[0].starts_at.toISOString(),bookingBody.startsAt);
+      assert.equal(storedInstant.rows[0].ends_at.toISOString(),bookingBody.endsAt);
+      for(const invalidStart of [bookingBody.startsAt.slice(0,-1),
+        '2028-02-30T10:00:00Z','2028-01-01T10:00:00+24:00']){
+        const invalid=await request('POST','/reservations',ownerToken,{
+          ...bookingBody,startsAt:invalidStart});
+        assert.equal(invalid.statusCode,400,invalid.body);
+      }
       const changedVehicle=await request('POST','/reservations',ownerToken,
         {...bookingBody,vehicleId:dcVehicle});
       assert.equal(changedVehicle.statusCode,409,changedVehicle.body);

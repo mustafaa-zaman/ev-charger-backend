@@ -148,8 +148,8 @@ export class OrganizationsReadService {
           charging_devices:{select:stationChargerSelect},
         } });
       if (!row) throw missing();
-      const policy = await effectiveReservationPolicy(tx, org, id);
-      const billing=policy?await organizationBillingSettings(tx,org):null;
+      const billing=await organizationBillingSettings(tx,org);
+      const policy = await effectiveReservationPolicy(tx, org, id,billing);
       return { id: row.id,organizationId:row.organization_id,name: row.name, description: row.description,
         addressLine1: row.address_line_1, city: row.city, countryCode: row.country_code,
         latitude:row.latitude,longitude:row.longitude,

@@ -1,5 +1,7 @@
 # EV charging production acceptance — locked architecture (2026-11-23)
 
+Apply acceptance checks to each country-specific VPS, backend and database independently. The same codebase uses that country's configured currency, tax, timezone and supported payment provider. The customer frontend is a Next.js PWA. Historical invoices and captured tax snapshots stay unchanged when settings change.
+
 ## Release decision: NOT PRODUCTION READY
 
 This document is an executable acceptance checklist, **not** a claim that

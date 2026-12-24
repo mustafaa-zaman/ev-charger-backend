@@ -10,13 +10,14 @@ Read [engineering standards](docs/ENGINEERING-STANDARDS.md) and [project rules](
 - Use snake_case for database identifiers, camelCase for new HTTP fields and TypeScript members, PascalCase for classes and DTOs, and clear uppercase names for constants. Map database records into typed API responses. Preserve legacy fields and existing input formats unless a change is approved.
 - For each new or changed HTTP API, verify its method, authentication, permissions, DTO validation, typed nested response, status codes, pagination, Swagger schema, API documentation and actual HTTP tests. Reuse `ApiException`, `ApiDataResponse`, `ApiResponseInterceptor`, `HttpExceptionFilter`, `paginated()` and transaction helpers. The normal JSON envelope is `success`, `message`, `data` and optional `meta`; health, SSE, PDFs, webhooks and protocols have intentional exceptions.
 - Preserve backward compatibility. Never silently rename fields or change their types, precision, status codes or validation requirements. Every new or modified API needs accurate DTOs, Swagger schemas, permissions, validation and regression tests; register every new test in the appropriate CI suite.
-- Use Decimal and decimal strings for money, with six decimal places in new monetary contracts where applicable. Preserve existing tax, energy and power precision. Use ISO 8601 for absolute instants, `HH:mm:ss` for new local operating-hour responses and `YYYY-MM-DD` for calendar dates. Do not hardcode country, currency, tax or timezone.
+- Use Decimal and decimal strings for money, with six decimal places in new monetary contracts where applicable. Preserve existing tax, energy and power precision. Validate HTTP absolute instants with the shared RFC 3339-compatible validator: require `Z` or an explicit UTC offset, store the same instant and return UTC. Keep `HH:mm:ss` local operating-hour responses and `YYYY-MM-DD` calendar dates distinct. Do not hardcode country, currency, tax or timezone.
 
 ## Security and database
 
 - Do not add tables, columns, indexes, RLS policies or migrations without approval. Never edit an applied migration. Preserve ownership, RLS, permissions, transaction boundaries, lock order, idempotency and audit evidence. Never expose credentials, QR secrets or provider payloads.
 - Obtain explicit approval before changing charging, OCPP, reservations, payments, wallet, tax, authentication, authorization, database schema, RLS, concurrency locks, dependencies or infrastructure behavior.
 - Use only isolated disposable databases for destructive tests. Never run destructive tests against production or live databases. Audit configuration updates with relevant prior and new values in the same transaction, without sensitive data.
+- Reuse settings and other data already resolved inside a transaction. Require measured query plans and lock effects before optimizing database queries; preserve physically tested charging and reservation flows.
 
 ## Workflow
 
