@@ -233,7 +233,8 @@ export class OcppTransactionRepository {
       tx.chargingSession.findMany({where:{
         organization_id:identity.organizationId,charging_device_id:identity.id,
         protocol_transaction_id:transactionId,
-        status:{in:['CHARGING','STOP_REQUESTED']},
+        OR:[{status:{in:['CHARGING','STOP_REQUESTED']}},
+          {status:'FAILED',failure_code:'OPERATOR_FORCE_CLOSED'}],
         ...(connectorNumber!==undefined||evseNumericId!==undefined?
           {connector:{
             ...(connectorNumber!==undefined?{connector_number:connectorNumber}:{}),

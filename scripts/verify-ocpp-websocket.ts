@@ -160,6 +160,7 @@ const { OcppAdmissionState } = await import('../dist/modules/ocpp/ocpp-admission
 const { PrismaService } = await import('../dist/database/prisma.service.js');
 const { AdminConfigurationService } = await import('../dist/modules/admin/admin-configuration.service.js');
 const { AdminActionsService } = await import('../dist/modules/admin/admin-actions.service.js');
+const { StaffControlsService } = await import('../dist/modules/admin/staff-controls.service.js');
 const { ChargingEvidenceStore } = await import('../dist/modules/charging/charging-evidence.store.js');
 const { connectorStartEligible } = await import('../dist/modules/ocpp/connector-start-eligibility.js');
 const { ChargingService } = await import('../dist/modules/charging/charging.service.js');
@@ -2409,6 +2410,65 @@ try {
     WHERE charging_session_id=$1`,[extra201Sessions[5]])).rows[0].n,0);
   console.log('PASS 2.0.1 multi-connector Updated correlation, duplicate replay and reconnect');
   await runCertificationCases({app,owner,url,fixture,organization,station,adminId,opened,exchange});
+  const forceEvse=randomUUID(),forceConnector=randomUUID(),forceBooking=randomUUID();
+  const forceSession=randomUUID(),forceTransaction=`tx-force-201-${fixture}`;
+  await owner.query(`INSERT INTO evses(id,organization_id,station_id,charging_device_id,
+    evse_uid,evse_numeric_id,status) VALUES($1,$2,$3,$4,'force-201',9,'AVAILABLE')`,
+  [forceEvse,organization,station,device201]);
+  await owner.query(`INSERT INTO connectors(id,organization_id,station_id,charging_device_id,
+    evse_id,connector_number,connector_standard,power_type,current_status,last_status_at)
+    VALUES($1,$2,$3,$4,$5,1,'IEC_62196_T2','AC_3_PHASE','AVAILABLE',now())`,
+  [forceConnector,organization,station,device201,forceEvse]);
+  await owner.query(`INSERT INTO reservations(id,organization_id,user_id,station_id,
+    charging_device_id,evse_id,connector_id,reservation_code,status,starts_at,ends_at,
+    policy_snapshot,reservation_fee,currency)
+    VALUES($1,$2,$3,$4,$5,$6,$7,$8,'ACTIVE',
+      now()-interval '10 minutes',now()+interval '10 minutes','{}',0,'INR')`,
+  [forceBooking,organization,customer,station,device201,forceEvse,forceConnector,
+    `force-201-${fixture}`]);
+  await owner.query(`INSERT INTO charging_sessions(id,organization_id,user_id,station_id,
+    charging_device_id,evse_id,connector_id,reservation_id,status,start_source,
+    protocol_transaction_id,started_at,start_meter_wh)
+    VALUES($1,$2,$3,$4,$5,$6,$7,$8,'CHARGING','APP',$9,
+      now()-interval '10 minutes',100)`,
+  [forceSession,organization,customer,station,device201,forceEvse,forceConnector,
+    forceBooking,forceTransaction]);
+  await owner.query(`UPDATE charging_devices SET last_heartbeat_at=now()
+    WHERE id=$1`,[device201]);
+  assert.equal((await app.get(StaffControlsService).forceClose(adminId,forceSession,
+    'Fresh Available after physical stop')).status,'FAILED');
+  const forceUpdated={eventType:'Updated',timestamp:new Date().toISOString(),
+    triggerReason:'MeterValuePeriodic',seqNo:1,
+    transactionInfo:{transactionId:forceTransaction},evse:{id:9,connectorId:1}};
+  const forceFrames=[
+    ['force-meter-201',{...forceUpdated,meterValue:[{
+      timestamp:new Date().toISOString(),sampledValue:[{value:150}]}]}],
+    ['force-meterless-201',{...forceUpdated,seqNo:2}],
+    ['force-ended-201',{eventType:'Ended',timestamp:new Date().toISOString(),
+      triggerReason:'EVDeparted',seqNo:3,
+      transactionInfo:{transactionId:forceTransaction},evse:{id:9,connectorId:1}}],
+  ] as const;
+  for(const [messageId,payload] of forceFrames){
+    assert.deepEqual(await exchange(resumed201,[2,messageId,'TransactionEvent',payload]),
+      [3,messageId,{}]);
+  }
+  const forcedEvidence=await owner.query(`SELECT message_id,processing_status
+    FROM charger_events WHERE charging_device_id=$1 AND action='TransactionEvent'
+      AND message_id=ANY($2::text[]) ORDER BY message_id`,
+  [device201,forceFrames.map(frame=>frame[0])]);
+  assert.deepEqual(forcedEvidence.rows,forceFrames.map(frame=>({message_id:frame[0],
+    processing_status:'PROCESSED'})).sort((a,b)=>a.message_id.localeCompare(b.message_id)));
+  const forceState=await owner.query(`SELECT s.status,s.failure_code,
+    s.start_meter_wh::text AS start_meter_wh,s.end_meter_wh,
+    r.status AS reservation_status,
+    (SELECT count(*)::int FROM meter_values WHERE charging_session_id=s.id) AS meters,
+    (SELECT count(*)::int FROM invoices WHERE charging_session_id=s.id) AS invoices
+    FROM charging_sessions s JOIN reservations r ON r.id=s.reservation_id WHERE s.id=$1`,
+  [forceSession]);
+  assert.deepEqual(forceState.rows[0],{status:'FAILED',failure_code:'OPERATOR_FORCE_CLOSED',
+    start_meter_wh:'100.000000',end_meter_wh:null,reservation_status:'COMPLETED',
+    meters:0,invoices:0});
+  console.log('PASS late 2.0.1 metered Updated, meterless Updated and Ended after force-close');
   const closed = Promise.all([once(replacement,'close'),once(resumed201,'close')]);
   replacement.close(); resumed201.close();
   await closed;
