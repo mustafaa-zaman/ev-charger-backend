@@ -20,6 +20,9 @@ import { OrganizationBillingSettingsDto, OrganizationMemberCreateDto,
   OrganizationTariffCreateDto } from './organizations-manage.dto.js';
 import { OrganizationListQueryDto, OrganizationReportQueryDto } from './organizations.dto.js';
 import { BillingSettingsResponseDto } from '../charging/billing-settings-response.dto.js';
+import { StaffControlsService } from '../admin/staff-controls.service.js';
+import { StaffActionDto, StaffStopDto, StaffStopResponseDto,
+  StaffCancelResponseDto, StaffForceCloseResponseDto } from '../admin/staff-controls.dto.js';
 
 @ApiTags('organizations')
 @ApiBearerAuth()
@@ -32,8 +35,31 @@ export class OrganizationsController {
   constructor(@Inject(OrganizationsReadService) private readonly reads: OrganizationsReadService,
     @Inject(OrganizationsManageService) private readonly manage:OrganizationsManageService,
     @Inject(AdminConfigurationService) private readonly config:AdminConfigurationService,
-    @Inject(AdminActionsService) private readonly actions:AdminActionsService) {}
+    @Inject(AdminActionsService) private readonly actions:AdminActionsService,
+    @Inject(StaffControlsService) private readonly staffControls:StaffControlsService) {}
   private actor(r: AuthenticatedRequest) { return r.auth!.userId; }
+  @Post('charging/sessions/:sessionId/stop') @ApiDataResponse(StaffStopResponseDto)
+  @ApiOperation({summary:'Request remote Stop for this organization with a reason'})
+  staffStop(@Req() r:AuthenticatedRequest,
+    @Param('organizationId',ParseUUIDPipe) org:string,
+    @Param('sessionId',ParseUUIDPipe) id:string,@Body() body:StaffStopDto){
+    return this.staffControls.remoteStop(this.actor(r),id,body.idempotencyKey,body.reason,org);
+  }
+  @Post('reservations/:reservationId/cancel') @ApiDataResponse(StaffCancelResponseDto)
+  @ApiOperation({summary:'Cancel an organization booking and waive its fee'})
+  staffCancel(@Req() r:AuthenticatedRequest,
+    @Param('organizationId',ParseUUIDPipe) org:string,
+    @Param('reservationId',ParseUUIDPipe) id:string,@Body() body:StaffActionDto){
+    return this.staffControls.cancelReservation(this.actor(r),id,body.reason,org);
+  }
+  @Post('charging/sessions/:sessionId/force-close')
+  @ApiDataResponse(StaffForceCloseResponseDto)
+  @ApiOperation({summary:'Fail a stuck organization session with verified physical safety'})
+  staffForceClose(@Req() r:AuthenticatedRequest,
+    @Param('organizationId',ParseUUIDPipe) org:string,
+    @Param('sessionId',ParseUUIDPipe) id:string,@Body() body:StaffActionDto){
+    return this.staffControls.forceClose(this.actor(r),id,body.reason,org);
+  }
   @Get() profile(@Req() r: AuthenticatedRequest,
     @Param('organizationId', ParseUUIDPipe) org: string) {
     return this.reads.profile(this.actor(r), org);

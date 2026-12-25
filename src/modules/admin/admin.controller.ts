@@ -27,6 +27,9 @@ import { AdminOrganizationCreateDto, AdminFirstOrganizationOwnerDto, AdminOrgani
   AdminTariffCreateDto, AdminTariffAssignmentDto, AdminTariffUpdateDto,
   AdminTariffStatusDto, AdminTariffAssignmentUpdateDto, AdminBillingSettingsDto,
   AdminPlatformSettingsCreateDto, AdminPlatformSettingsDto } from './admin-config.dto.js';
+import { StaffControlsService } from './staff-controls.service.js';
+import { StaffActionDto, StaffStopDto, StaffStopResponseDto,
+  StaffCancelResponseDto, StaffForceCloseResponseDto } from './staff-controls.dto.js';
 
 @ApiTags('platform-admin')
 @ApiBearerAuth()
@@ -40,8 +43,28 @@ export class AdminController {
   constructor(private readonly reads: AdminReadService,
     private readonly actions: AdminActionsService,
     private readonly configuration: AdminConfigurationService,
-    private readonly pendingStarts: OcppPendingStartService) {}
+    private readonly pendingStarts: OcppPendingStartService,
+    private readonly staffControls:StaffControlsService) {}
   private actor(request: AuthenticatedRequest) { return request.auth!.userId; }
+
+  @Post('charging/sessions/:id/stop') @ApiDataResponse(StaffStopResponseDto)
+  @ApiOperation({summary:'Request a verified remote Stop with an operator reason'})
+  staffStop(@Req() r:AuthenticatedRequest,@Param('id',ParseUUIDPipe) id:string,
+    @Body() body:StaffStopDto){
+    return this.staffControls.remoteStop(this.actor(r),id,body.idempotencyKey,body.reason);
+  }
+  @Post('reservations/:id/cancel') @ApiDataResponse(StaffCancelResponseDto)
+  @ApiOperation({summary:'Cancel a booking and waive its remaining fee'})
+  staffCancel(@Req() r:AuthenticatedRequest,@Param('id',ParseUUIDPipe) id:string,
+    @Body() body:StaffActionDto){
+    return this.staffControls.cancelReservation(this.actor(r),id,body.reason);
+  }
+  @Post('charging/sessions/:id/force-close') @ApiDataResponse(StaffForceCloseResponseDto)
+  @ApiOperation({summary:'Fail a stuck session using disconnection or fresh Available evidence'})
+  staffForceClose(@Req() r:AuthenticatedRequest,@Param('id',ParseUUIDPipe) id:string,
+    @Body() body:StaffActionDto){
+    return this.staffControls.forceClose(this.actor(r),id,body.reason);
+  }
 
   @Get('dashboard') @ApiOperation({ summary: 'Actual platform dashboard counts and recent sessions' })
   dashboard(@Req() r: AuthenticatedRequest) { return this.reads.dashboard(this.actor(r)); }

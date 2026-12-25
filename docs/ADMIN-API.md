@@ -29,6 +29,9 @@ List endpoints accept `page` (1–1,000,000), `limit` (1–100), `sortOrder` (`a
 | POST | /chargers/:id/credentials/:credentialId/revoke | Revoke a credential |
 | POST | /chargers/:id/commission, /chargers/:id/decommission | Enable or safely disable WSS admission |
 | GET | /charging/sessions, /charging/sessions/:id | Recorded charging history |
+| POST | /charging/sessions/:id/stop | Request remote Stop for an active session with `{idempotencyKey,reason}`; returns `{sessionId,commandId,status:"STOP_REQUESTED"}` (201). A command acknowledgement does not prove physical stop. |
+| POST | /charging/sessions/:id/force-close | Fail a stuck CHARGING or STOP_REQUESTED session with `{reason}` only when disconnected or fresh current-connection Available evidence exists; returns `{sessionId,status:"FAILED",failureCode:"OPERATOR_FORCE_CLOSED"}` (201). No final meter or invoice is invented. |
+| POST | /reservations/:id/cancel | Waive and cancel a pending or confirmed booking with `{reason}`; returns `{reservationId,status:"CANCELLED",commandId?}` (201). Collected refundable fees go to the customer wallet. |
 | POST | /charging/sessions/:id/reconcile-pending-start | Super Admin verified no-transaction resolution for an uncertain start or a historical cancelled/failed start with an unresolved alert; requires `evidenceReference` and absolute `observedAt` with `Z` or explicit UTC offset, a current connected charger and later OCPP Available evidence; appends an audit record and resolution event without deleting the original alert |
 | GET | /payments, /wallet/transactions, /invoices | Recorded finance data only |
 | GET | /payments/:id, /invoices/:id | Read-only payment and invoice detail |

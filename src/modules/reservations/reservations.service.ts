@@ -689,12 +689,23 @@ export class ReservationsService {
   }
 
   async cancel(userId:string,id:string){
-    return this.prisma.withPlatformTransaction(async tx=>{
+    return this.prisma.withPlatformTransaction(tx=>this.cancelInTransaction(tx,userId,id));
+  }
+  async cancelForStaff(actor:string,id:string,reason:string,organizationId?:string){
+    const work=(tx:Prisma.TransactionClient)=>this.cancelInTransaction(tx,actor,id,
+      {reason,organizationId});
+    return organizationId?this.prisma.withOrganizationTransaction(actor,organizationId,
+      'org.stations.manage',tx=>work(tx),{write:true}):
+      this.prisma.withVerifiedPlatformTransaction(actor,work);
+  }
+  private async cancelInTransaction(tx:Prisma.TransactionClient,userId:string,id:string,
+    staff?:{reason:string;organizationId?:string}){
       await tx.$queryRaw`SELECT id FROM reservations WHERE id=${id}::uuid FOR UPDATE`;
       const booking=await tx.reservation.findUnique({where:{id},select:{
         id:true,user_id:true,organization_id:true,charging_device_id:true,
         status:true,policy_snapshot:true,ends_at:true}});
-      if(!booking||booking.user_id!==userId)
+      if(!booking||(staff?staff.organizationId&&
+        booking.organization_id!==staff.organizationId:booking.user_id!==userId))
         throw new ApiException('RESERVATION_NOT_FOUND','Reservation not found',404);
       if(booking.status==='CANCELLED')return {reservationId:id,status:'CANCELLED'};
       if(['ACTIVE','COMPLETED','EXPIRED','NO_SHOW'].includes(booking.status))
@@ -704,6 +715,68 @@ export class ReservationsService {
         select:{id:true}}))
         throw new ApiException('RESERVATION_START_UNRESOLVED',
           'Charging request or physical transaction must resolve before cancellation',409);
+      if(staff){
+        const now=new Date();
+        const reserve=await tx.chargerCommand.findFirst({where:{
+          charging_device_id:booking.charging_device_id,idempotency_key:'RESERVE:'+id},
+          select:{id:true,status:true,protocol_version:true}});
+        const device=await tx.chargingDevice.findUnique({
+          where:{id:booking.charging_device_id},
+          select:{connection_status:true,last_heartbeat_at:true,protocol_version:true}});
+        if(!device)throw new ApiException('CHARGER_UNAVAILABLE','Charger missing',503);
+        const online=device.connection_status==='CONNECTED'&&device.last_heartbeat_at&&
+          now.getTime()-device.last_heartbeat_at.getTime()<=180_000;
+        if(reserve?.status==='PENDING')await tx.chargerCommand.update({
+          where:{id:reserve.id},data:{status:'REJECTED',error_code:'OPERATOR_CANCELLED'}});
+        const tokenId=(booking.policy_snapshot as {chargingTokenId?:string}).chargingTokenId;
+        if(tokenId)await tx.chargingToken.updateMany({where:{id:tokenId,status:'ACTIVE'},
+          data:{status:'REVOKED'}});
+        await tx.reservation.update({where:{id},data:{status:'CANCELLED',
+          cancelled_at:now,cancellation_reason:'OPERATOR'}});
+        const snapshot=booking.policy_snapshot as {ocppReservationId?:number};
+        let commandId:string|undefined;
+        if(online&&reserve?.status!=='PENDING'&&snapshot.ocppReservationId){
+          const existing=await tx.chargerCommand.findFirst({where:{
+            charging_device_id:booking.charging_device_id,
+            idempotency_key:{startsWith:'CANCEL_RES:'+id}},
+            orderBy:[{requested_at:'desc'},{id:'desc'}],select:{id:true,status:true}});
+          if(existing&&existing.status!=='REJECTED')commandId=existing.id;
+          else{
+            const command=await tx.chargerCommand.create({data:{
+              organization_id:booking.organization_id,
+              charging_device_id:booking.charging_device_id,
+              command_type:'CANCEL_RESERVATION',protocol_version:device.protocol_version,
+              command_payload:{action:'CancelReservation',reservationId:id,
+                ocppReservationId:snapshot.ocppReservationId,connectorNumber:0,
+                evseNumericId:null,expiresAt:booking.ends_at.toISOString()},
+              status:'PENDING',idempotency_key:'CANCEL_RES:'+id+
+                (existing?':staff-retry:'+existing.id:''),
+              requested_by_user_id:userId,requested_at:now,
+              expires_at:new Date(now.getTime()+30_000),
+            }});
+            commandId=command.id;
+            await tx.outboxEvent.create({data:{aggregate_type:'CHARGER_COMMAND',
+              aggregate_id:command.id,event_type:'CHARGER_COMMAND_QUEUED',
+              payload:{commandId:command.id,reservationId:id},occurred_at:now}});
+          }
+        }
+        await tx.reservationEvent.create({data:{reservation_id:id,
+          event_type:'OPERATOR_CANCELLED',previous_status:booking.status,
+          new_status:'CANCELLED',event_data:{reason:staff.reason,commandId},occurred_at:now}});
+        await tx.$queryRaw`SELECT set_config('app.payment_writer', 'true', true)`;
+        await adjustReservationInvoice(tx,{reservationId:id,
+          retained:new Prisma.Decimal(0),creditNoteNumber:'RES-CN-'+id,
+          reason:'Operator reservation cancellation',at:now});
+        await tx.auditLog.create({data:{organization_id:booking.organization_id,
+          actor_user_id:userId,action:'STAFF_RESERVATION_CANCELLED',
+          resource_type:'RESERVATION',resource_id:id,
+          before_data:{status:booking.status},after_data:{status:'CANCELLED',reason:staff.reason,
+            commandId,online:!!online},occurred_at:now}});
+        await tx.outboxEvent.create({data:{aggregate_type:'RESERVATION',
+          aggregate_id:id,event_type:'RESERVATION_CANCELLED',
+          payload:{reservationId:id},occurred_at:now}});
+        return {reservationId:id,status:'CANCELLED',...(commandId?{commandId}:{})};
+      }
       const cancellations=await tx.chargerCommand.findMany({where:{
         charging_device_id:booking.charging_device_id,
         idempotency_key:{startsWith:'CANCEL_RES:'+id},
@@ -763,6 +836,5 @@ export class ReservationsService {
         aggregate_id:command.id,event_type:'CHARGER_COMMAND_QUEUED',
         payload:{commandId:command.id,reservationId:id},occurred_at:new Date()}});
       return {reservationId:id,status:'CANCEL_REQUESTED',commandId:command.id};
-    });
   }
 }

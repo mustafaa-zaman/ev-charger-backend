@@ -386,6 +386,10 @@ export class OcppLifecycleService {
     if (!Number.isSafeInteger(payload.transactionId) || payload.transactionId < 1) {
       throw new OcppLifecycleRejectedError('Invalid transaction ID');
     }
+    if(await this.transactions.forcedClosed(identity,String(payload.transactionId))){
+      await this.devices?.recordTransaction(identity,'StopTransaction',messageId,payload);
+      return {};
+    }
     const session = this.one(await this.matches(identity, {
       states: ['CHARGING', 'STOP_REQUESTED', 'COMPLETED'],
       protocolTransactionId: String(payload.transactionId),
@@ -565,6 +569,12 @@ export class OcppLifecycleService {
     const normalized = normalizeTransactionEvent201(payload);
     if (normalized.eventType === 'Updated') {
       throw new OcppLifecycleRejectedError('Updated handled by metering ingestion');
+    }
+    if(normalized.eventType==='Ended'&&await this.transactions.forcedClosed(identity,
+      normalized.transactionId,normalized.connectorNumber,normalized.evseNumericId)){
+      await this.devices?.recordTransaction(identity,'TransactionEvent',messageId,payload,
+        fromPending);
+      return {};
     }
     // The official OCPP 2.0.1 schema does not require EVSE, connector,
     // idToken or a meterValue on every Started/Ended event. Resolve only an

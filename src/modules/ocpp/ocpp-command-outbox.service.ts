@@ -319,7 +319,7 @@ export class OcppCommandOutbox {
               AND s.protocol_transaction_id=c.command_payload->>'protocolTransactionId')
             OR (c.command_type='RESERVE' AND r.status='PENDING' AND r.ends_at>statement_timestamp()
               AND st.status='ACTIVE' AND org.status='ACTIVE')
-            OR (c.command_type='CANCEL_RESERVATION' AND r.status IN ('CONFIRMED','NO_SHOW','EXPIRED'))
+            OR (c.command_type='CANCEL_RESERVATION' AND r.status IN ('CONFIRMED','NO_SHOW','EXPIRED','CANCELLED'))
           )
       ), last_work AS (
         SELECT charging_device_id,max(updated_at) AS processed_at
@@ -622,7 +622,7 @@ export class OcppCommandOutbox {
       if(current?.status!=='PENDING' || !reservation ||
           (row.command_type==='RESERVE' ? reservation.status!=='PENDING' ||
             reservation.ends_at<=new Date() :
-            !['CONFIRMED','NO_SHOW','EXPIRED'].includes(reservation.status)))return false;
+            !['CONFIRMED','NO_SHOW','EXPIRED','CANCELLED'].includes(reservation.status)))return false;
       const grace=(reservation.policy_snapshot as {gracePeriodMinutes?:number})
         .gracePeriodMinutes??0;
       if(row.command_type==='RESERVE' &&
@@ -691,7 +691,8 @@ export class OcppCommandOutbox {
         const grace=(reservation.policy_snapshot as {gracePeriodMinutes?:number})
           .gracePeriodMinutes??0;
         const lateAcceptance=booking && accepted &&
-          Date.now()>=reservation.starts_at.getTime()+grace*60_000;
+          (reservation.status==='CANCELLED'||
+            Date.now()>=reservation.starts_at.getTime()+grace*60_000);
         if(lateAcceptance){
           if(reservation.status==='PENDING'){
             await tx.reservation.update({where:{id:reservation.id},
@@ -705,7 +706,7 @@ export class OcppCommandOutbox {
               event_data:{reason:'LATE_RESERVE_ACCEPTANCE',commandId},
               occurred_at:new Date()}});
           }
-          if(['PENDING','EXPIRED'].includes(reservation.status)){
+          if(['PENDING','EXPIRED','CANCELLED'].includes(reservation.status)){
             const cancelKey='CANCEL_RES:'+reservation.id;
             const existing=await tx.chargerCommand.findFirst({where:{
               charging_device_id:reservation.charging_device_id,
@@ -734,7 +735,7 @@ export class OcppCommandOutbox {
         }
         const expected=booking?'PENDING':reservation.status;
         const next=booking?(accepted?'CONFIRMED':'EXPIRED'):
-          (['NO_SHOW','EXPIRED'].includes(reservation.status)?reservation.status:
+          (['NO_SHOW','EXPIRED','CANCELLED'].includes(reservation.status)?reservation.status:
             accepted?'CANCELLED':'CONFIRMED');
         if(reservation.status!==expected)return;
         await tx.reservation.update({where:{id:reservation.id},data:{

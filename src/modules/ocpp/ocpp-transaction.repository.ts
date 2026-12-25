@@ -24,6 +24,19 @@ export interface MeterEvidenceBatch {
 export class OcppTransactionRepository {
   constructor(private readonly prisma: PrismaService) {}
 
+  async forcedClosed(identity:ChargerIdentity,transactionId:string,
+    connectorNumber?:number,evseNumericId?:number):Promise<boolean>{
+    const rows=await this.prisma.withPlatformTransaction(tx=>
+      tx.chargingSession.findMany({where:{organization_id:identity.organizationId,
+        charging_device_id:identity.id,protocol_transaction_id:transactionId,
+        status:'FAILED',failure_code:'OPERATOR_FORCE_CLOSED',
+        ...(connectorNumber!==undefined||evseNumericId!==undefined?{connector:{
+          ...(connectorNumber!==undefined?{connector_number:connectorNumber}:{}),
+          ...(evseNumericId!==undefined?{evse:{evse_numeric_id:evseNumericId}}:{}),
+        }}:{})},select:{id:true},take:2}));
+    return rows.length===1;
+  }
+
   async stageLateStartIncident(identity:ChargerIdentity,messageId:string,
     raw:unknown,sessionId:string,connectorId:string):Promise<void>{
     await this.prisma.withPlatformTransaction(async tx=>{
@@ -307,6 +320,10 @@ export class OcppTransactionRepository {
 
   async recordUnmetered16(identity:ChargerIdentity,messageId:string,raw:unknown,
     transactionId:string,connectorNumber:number):Promise<void>{
+    if(await this.forcedClosed(identity,transactionId,connectorNumber)){
+      await this.recordUnattributedMeter(identity,messageId,raw);
+      return;
+    }
     const sessions=await this.prisma.withPlatformTransaction(tx=>tx.chargingSession.findMany({
       where:{organization_id:identity.organizationId,charging_device_id:identity.id,
         protocol_transaction_id:transactionId,
@@ -411,6 +428,11 @@ export class OcppTransactionRepository {
     if (!evidence.protocolTransactionId ||
         (evidence.samples.length === 0 && !evidence.telemetry?.length)) {
       throw new UnmatchedTransactionEvidenceError('Transaction and cumulative meter evidence required');
+    }
+    if(await this.forcedClosed(identity,evidence.protocolTransactionId,
+      evidence.connectorNumber,evidence.evseNumericId)){
+      await this.recordUnattributedMeter(identity,messageId,raw,action);
+      return;
     }
     await this.prisma.withPlatformTransaction(async (tx) => {
       await fenceOcppEvidence(tx,identity.id,identity.connectionEpoch);

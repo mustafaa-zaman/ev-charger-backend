@@ -8,7 +8,10 @@ import { StationClosureService } from './station-closure.service.js';
 import { ChargerHardwareService } from './charger-hardware.service.js';
 import { AdminAccessGuard } from './admin-access.guard.js';
 import { OcppPendingStartService } from '../ocpp/ocpp-pending-start.service.js';
+import { OcppModule } from '../ocpp/ocpp.module.js';
+import { ReservationsModule } from '../reservations/reservations.module.js';
+import { StaffControlsService } from './staff-controls.service.js';
 
-@Module({ imports: [PrismaModule], controllers: [AdminController], providers: [AdminReadService, AdminActionsService, StationClosureService, ChargerHardwareService, AdminConfigurationService, AdminAccessGuard, OcppPendingStartService],
-  exports: [AdminActionsService, StationClosureService, ChargerHardwareService, AdminConfigurationService] })
+@Module({ imports: [PrismaModule,OcppModule,ReservationsModule], controllers: [AdminController], providers: [AdminReadService, AdminActionsService, StationClosureService, ChargerHardwareService, AdminConfigurationService, AdminAccessGuard, OcppPendingStartService,StaffControlsService],
+  exports: [AdminActionsService, StationClosureService, ChargerHardwareService, AdminConfigurationService,StaffControlsService] })
 export class AdminModule {}

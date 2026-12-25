@@ -22,6 +22,25 @@ OWNER and MANAGER require `ALL_STATIONS`. OPERATOR requires
 existing ACTIVE user with a verified email or phone. It does not grant a
 platform role. The first owner action is rejected if an active owner exists.
 
+OWNER and MANAGER may use these `POST /api/v1/organizations/:organizationId`
+staff controls with `org.stations.manage` for their own organization. OPERATOR
+cannot mutate them. Each requires a nonblank `reason` (3–500 characters),
+records the actor in the audit log, and uses the normal response envelope:
+
+| Route | Body | Data on success (201) |
+| --- | --- | --- |
+| `/charging/sessions/:sessionId/stop` | `{idempotencyKey,reason}` | `{sessionId,commandId,status:"STOP_REQUESTED"}` |
+| `/charging/sessions/:sessionId/force-close` | `{reason}` | `{sessionId,status:"FAILED",failureCode:"OPERATOR_FORCE_CLOSED"}` |
+| `/reservations/:reservationId/cancel` | `{reason}` | `{reservationId,status:"CANCELLED",commandId?}` |
+
+Remote Stop follows the customer retry and physical-evidence rules. Force-close
+requires disconnection or fresh Available evidence on the current connection;
+it leaves meter and invoice fields untouched. Reservation cancellation revokes
+the booking token, queues CancelReservation when needed on an online charger,
+and waives the fee. Offline cancellation updates the booking immediately;
+any later ReserveNow acceptance cannot reconfirm or invoice it. Refundable
+collected fees are credited once to the customer's wallet.
+
 ## Read routes
 
 All routes below are `GET /api/v1/organizations/:organizationId/...`.

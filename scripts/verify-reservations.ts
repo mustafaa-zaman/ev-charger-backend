@@ -42,13 +42,17 @@ try{
   const prisma=new PrismaService();
   const admission=new OcppAdmissionState();
   try{
-    const org=randomUUID(),user=randomUUID(),other=randomUUID();
+    const org=randomUUID(),user=randomUUID(),other=randomUUID(),
+      manager=randomUUID(),admin=randomUUID();
     const stations=[randomUUID(),randomUUID()],devices=[randomUUID(),randomUUID()];
     const evses=[randomUUID(),randomUUID()],connectors=[randomUUID(),randomUUID()];
     const credentialIds:string[]=[];
     await owner.query(`INSERT INTO users(id,first_name,email,status) VALUES
       ($1,'Reservation Customer','reservation-one@example.test','ACTIVE'),
-      ($2,'Second Customer','reservation-two@example.test','ACTIVE')`,[user,other]);
+      ($2,'Second Customer','reservation-two@example.test','ACTIVE'),
+      ($3,'Manager','reservation-manager@example.test','ACTIVE'),
+      ($4,'Admin','reservation-admin@example.test','ACTIVE')`,
+      [user,other,manager,admin]);
     await owner.query(`INSERT INTO organizations(
       id,name,slug,country_code,default_currency,default_timezone,status)
       VALUES($1,'Reservations Fixture','reservations-fixture','IN','INR','Asia/Kolkata','ACTIVE')`,[org]);
@@ -60,6 +64,25 @@ try{
     await owner.query(`INSERT INTO organization_members(id,organization_id,user_id,
       role_id,status,access_scope) VALUES($1,$2,$3,$4,'ACTIVE','ALL_STATIONS')`,
       [randomUUID(),org,user,cpoRole]);
+    let operatorMembership:string|undefined;
+    for(const [key,member,scope] of [
+      ['MANAGER',manager,'ALL_STATIONS'],['OPERATOR',other,'ASSIGNED_STATIONS']
+    ] as const){
+      const role=randomUUID(),membership=randomUUID();
+      await owner.query(`INSERT INTO roles(id,organization_id,key,name,scope,is_system)
+        VALUES($1,$2,$3,$3,'ORGANIZATION',true)`,[role,org,key]);
+      if(key==='MANAGER')await owner.query(`INSERT INTO role_permissions(role_id,permission_id)
+        SELECT $1,id FROM permissions WHERE key='org.stations.manage'`,[role]);
+      await owner.query(`INSERT INTO organization_members(id,organization_id,user_id,
+        role_id,status,access_scope) VALUES($1,$2,$3,$4,'ACTIVE',$5)`,
+        [membership,org,member,role,scope]);
+      if(key==='OPERATOR')operatorMembership=membership;
+    }
+    const platformRole=randomUUID();
+    await owner.query(`INSERT INTO roles(id,key,name,scope,is_system)
+      VALUES($1,'SUPER_ADMIN','Super Admin','PLATFORM',true)`,[platformRole]);
+    await owner.query(`INSERT INTO user_platform_roles(user_id,role_id)
+      VALUES($1,$2)`,[admin,platformRole]);
     const alongsideCpoWrite=async <T>(label:string,operation:()=>Promise<T>):Promise<T>=>{
       let entered!:()=>void;
       const ready=new Promise<void>(resolve=>{entered=resolve;});
@@ -120,15 +143,37 @@ try{
         [randomUUID(),org,stations[i],i?'42.000000':'0.000000',
           i?10:0,i?10:0]);
     }
+    await owner.query(`INSERT INTO station_staff_assignments(
+      id,organization_id,organization_member_id,station_id)
+      VALUES($1,$2,$3,$4)`,[randomUUID(),org,operatorMembership,stations[1]]);
     const reservations=new ReservationsService(prisma,admission);
+    const [{StaffControlsService},{OcppCustomerStopService}]=await Promise.all([
+      import('../dist/modules/admin/staff-controls.service.js'),
+      import('../dist/modules/ocpp/ocpp-customer-stop.service.js'),
+    ]);
+    const staffControls=new StaffControlsService(prisma,
+      new OcppCustomerStopService(prisma),reservations);
     const sent:Array<{device:string;version:string;action:string;payload:Record<string,unknown>}>=[];
     let rejectNextReserve=false,rejectNextCancel=false,
-      timeoutNextReserve=false,timeoutNextCancel=false;
+      timeoutNextReserve=false,timeoutNextCancel=false,
+      lateAcceptedReservationId:string|null=null,
+      cancelDuringReserveId:string|null=null;
     const gateway={localDeviceIds:()=>devices,readyLocalDeviceIds:()=>devices,
       isLocalChargerReady:()=>true,isLocalLeaseValid:async()=>true,
       sendCommand:async(device:string,version:string,action:string,
         payload:Record<string,unknown>)=>{
         sent.push({device,version,action,payload});
+        if(action==='ReserveNow'&&lateAcceptedReservationId){
+          await owner.query(`UPDATE reservations SET starts_at=now()-interval '20 minutes'
+            WHERE id=$1`,[lateAcceptedReservationId]);
+          lateAcceptedReservationId=null;
+        }
+        if(action==='ReserveNow'&&cancelDuringReserveId){
+          const id=cancelDuringReserveId;
+          cancelDuringReserveId=null;
+          await staffControls.cancelReservation(manager,id,
+            'Operator cancels while charger responds',org);
+        }
         if(action==='ReserveNow'&&rejectNextReserve){
           rejectNextReserve=false;return {status:'Rejected'};
         }
@@ -722,9 +767,10 @@ try{
     assert.equal(await commands.drainLocalPending(16),0);
     assert.equal((await owner.query(`SELECT count(*)::int AS notes FROM credit_notes
       WHERE invoice_id=$1`,[partialInvoice.id])).rows[0].notes,2);
-    assert.equal((await owner.query(`SELECT count(*)::int AS movements FROM wallet_transactions
-      WHERE reservation_id=$1`,[partialCancellation.id])).rows[0].movements,0);
-    console.log('PASS cancellation caps credit at outstanding receivable after prior credits and collection');
+    const cancellationRefund=(await owner.query(`SELECT amount::text,direction,status
+      FROM wallet_transactions WHERE reservation_id=$1`,[partialCancellation.id])).rows;
+    assert.deepEqual(cancellationRefund,[{amount:'10.000000',direction:'CREDIT',status:'POSTED'}]);
+    console.log('PASS cancellation credits outstanding receivable and refunds collected funds once');
     const race=await Promise.allSettled([
       create(1,user,'race-reservation-A-123'),
       create(1,other,'race-reservation-B-123'),
@@ -748,6 +794,23 @@ try{
       SET starts_at=now()-interval '30 minutes',
           ends_at=now()+interval '10 minutes'
       WHERE id=$1`,[winner.value.id]);
+    await owner.query(`UPDATE stations SET updated_at=now()-interval '40 minutes'
+      WHERE id=$1`,[stations[1]]);
+    await owner.query(`UPDATE evses SET updated_at=now()-interval '40 minutes'
+      WHERE id=$1`,[evses[1]]);
+    await owner.query(`UPDATE charging_devices SET last_connected_at=now()-interval '40 minutes'
+      WHERE id=$1`,[devices[1]]);
+    await owner.query(`INSERT INTO connector_status_history(id,organization_id,connector_id,
+      status,source,recorded_at,created_at)
+      VALUES($1,$2,$3,'AVAILABLE','OCPP',now()-interval '31 minutes',
+        now()-interval '31 minutes')`,[randomUUID(),org,connectors[1]]);
+    for(let minute=31;minute>=19;minute-=2){
+      await owner.query(`INSERT INTO charger_events(id,organization_id,charging_device_id,
+        protocol_version,action,direction,payload,received_at,processing_status)
+        VALUES($1,$2,$3,'2.0.1','Heartbeat','IN','{}',
+          now()-($4::int * interval '1 minute'),'PROCESSED')`,
+      [randomUUID(),org,devices[1],minute]);
+    }
     const noShowInvoice=await seedCollectedReservationFee(winner.value.id);
     assert.equal(await reservations.reconcile(),1);
     assert.equal(await reservations.reconcile(),0);
@@ -767,6 +830,88 @@ try{
     assert.equal((await owner.query(`SELECT count(*)::int AS count FROM credit_notes
       WHERE invoice_id=$1`,[noShowInvoice.id])).rows[0].count,1);
     console.log('PASS partially collected no-show credits only outstanding receivable once');
+    const currentBookingStatus=async(id:string)=>(await owner.query(
+      'SELECT status FROM reservations WHERE id=$1',[id])).rows[0].status as string;
+    const expiredBeforeSend=await create(1,user,'grace-expired-before-send-123');
+    await owner.query(`UPDATE reservations SET starts_at=now()-interval '20 minutes'
+      WHERE id=$1`,[expiredBeforeSend.id]);
+    await owner.query(`UPDATE charger_commands SET command_payload=jsonb_set(command_payload,
+      '{sendNotBefore}',to_jsonb((now()-interval '20 minutes')::text))
+      WHERE idempotency_key=$1`,['RESERVE:'+expiredBeforeSend.id]);
+    const sentBeforeExpiry=sent.filter(command=>command.action==='ReserveNow').length;
+    await commands.drainLocalPending(16);
+    assert.equal(sent.filter(command=>command.action==='ReserveNow').length,
+      sentBeforeExpiry);
+    assert.equal(await currentBookingStatus(expiredBeforeSend.id),'EXPIRED');
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM invoices
+      WHERE reservation_id=$1`,[expiredBeforeSend.id])).rows[0].n,0);
+    const acceptedTooLate=await create(1,user,'grace-accepted-too-late-123');
+    lateAcceptedReservationId=acceptedTooLate.id;
+    assert.equal(await commands.drainLocalPending(16),1);
+    assert.equal(await currentBookingStatus(acceptedTooLate.id),'EXPIRED');
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM invoices
+      WHERE reservation_id=$1`,[acceptedTooLate.id])).rows[0].n,0);
+    assert.equal(await commands.drainLocalPending(16),1);
+    assert.equal(await currentBookingStatus(acceptedTooLate.id),'EXPIRED');
+    assert.equal(sent.at(-1)?.action,'CancelReservation');
+    console.log('PASS overdue ReserveNow never sends and late acceptance releases without invoice');
+    const offlineNoShow=await create(1,user,'offline-no-show-waiver-123');
+    assert.equal(await commands.drainLocalPending(16),1);
+    const offlineInvoice=await seedCollectedReservationFee(offlineNoShow.id);
+    await owner.query(`UPDATE reservations SET starts_at=now()-interval '30 minutes',
+      ends_at=now()+interval '10 minutes' WHERE id=$1`,[offlineNoShow.id]);
+    await owner.query(`UPDATE charging_devices SET connection_status='DISCONNECTED'
+      WHERE id=$1`,[devices[1]]);
+    assert.equal(await reservations.reconcile(),1);
+    const waived=(await owner.query(`SELECT e.event_data,
+      (SELECT coalesce(sum(amount),0)::text FROM credit_notes
+        WHERE invoice_id=$2) AS credited,
+      (SELECT coalesce(sum(amount),0)::text FROM wallet_transactions
+        WHERE reservation_id=$1 AND direction='CREDIT') AS refunded
+      FROM reservation_events e WHERE e.reservation_id=$1 AND e.event_type='NO_SHOW'`,
+      [offlineNoShow.id,offlineInvoice.id])).rows[0];
+    assert.equal(waived.event_data.reason,'CHARGER_AVAILABILITY_UNPROVEN');
+    assert.equal(new Prisma.Decimal(waived.credited).plus(waived.refunded).toFixed(6),
+      new Prisma.Decimal(offlineInvoice.grand_total).toFixed(6));
+    await owner.query(`UPDATE charging_devices SET connection_status='CONNECTED',
+      last_heartbeat_at=now() WHERE id=$1`,[devices[1]]);
+    console.log('PASS offline charger waives no-show fee and refunds collected portion');
+    const pendingStaff=await create(1,user,'staff-pending-cancel-123');
+    await assert.rejects(staffControls.cancelReservation(other,pendingStaff.id,
+      'Read only operator cannot cancel',org),/access denied/i);
+    await assert.rejects(staffControls.cancelReservation(manager,pendingStaff.id,
+      'Wrong organization cannot cancel',randomUUID()),/access denied/i);
+    assert.equal((await staffControls.cancelReservation(admin,pendingStaff.id,
+      'Admin waives pending booking')).status,'CANCELLED');
+    assert.equal(await currentBookingStatus(pendingStaff.id),'CANCELLED');
+    const offlineStaff=await create(1,user,'staff-offline-cancel-123');
+    assert.ok(await commands.drainLocalPending(16)>=1);
+    assert.equal(await currentBookingStatus(offlineStaff.id),'CONFIRMED');
+    const staffInvoice=await seedCollectedReservationFee(offlineStaff.id);
+    await owner.query(`UPDATE charging_devices SET connection_status='DISCONNECTED'
+      WHERE id=$1`,[devices[1]]);
+    const cancelled=await staffControls.cancelReservation(manager,offlineStaff.id,
+      'Charger is offline; waive booking fee',org);
+    assert.equal(cancelled.status,'CANCELLED');
+    assert.equal(await currentBookingStatus(offlineStaff.id),'CANCELLED');
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM credit_notes
+      WHERE invoice_id=$1`,[staffInvoice.id])).rows[0].n,1);
+    assert.equal((await owner.query(`SELECT amount::text FROM wallet_transactions
+      WHERE reservation_id=$1`,[offlineStaff.id])).rows[0].amount,'10.000000');
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM charger_commands
+      WHERE command_type='CANCEL_RESERVATION'
+        AND command_payload->>'reservationId'=$1`,[offlineStaff.id])).rows[0].n,0);
+    await owner.query(`UPDATE charging_devices SET connection_status='CONNECTED',
+      last_heartbeat_at=now() WHERE id=$1`,[devices[1]]);
+    const cancelledInFlight=await create(1,user,'staff-inflight-cancel-123');
+    cancelDuringReserveId=cancelledInFlight.id;
+    assert.equal(await commands.drainLocalPending(16),1);
+    assert.equal(await currentBookingStatus(cancelledInFlight.id),'CANCELLED');
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM invoices
+      WHERE reservation_id=$1`,[cancelledInFlight.id])).rows[0].n,0);
+    assert.equal(await commands.drainLocalPending(16),1);
+    assert.equal(await currentBookingStatus(cancelledInFlight.id),'CANCELLED');
+    console.log('PASS admin and CPO staff cancellation, read-only/cross-org denial, offline refund and late acceptance');
     // Confirm reservation/charging share the existing reservation_id and
     // the exact preauthorized OCPP idTag rather than creating a disconnected
     // direct-charging session. Charging generates its OWN separate invoice.
@@ -970,8 +1115,8 @@ try{
       (SELECT count(*)::int FROM payments) AS payments,
       (SELECT count(*)::int FROM wallet_transactions) AS wallets,
       (SELECT count(*)::int FROM invoice_settlements) AS settlements`);
-    assert.deepEqual(totals.rows[0],{payments:2,wallets:0,settlements:2},
-      'Only the two seeded partial reservation payments may exist');
+    assert.deepEqual(totals.rows[0],{payments:4,wallets:4,settlements:4},
+      'Only the four seeded reservation payments and policy refunds may exist');
     const [{AppModule},{OcppCommandWorker},{SessionTokenService},
       {HttpExceptionFilter},{RejectNulPipe},{OTP_DELIVERY}]=await Promise.all([
       import('../dist/app.module.js'),
@@ -999,6 +1144,8 @@ try{
         Buffer.from(process.env.AUTH_SIGNING_KEY_BASE64,'base64'));
       const ownerToken=(await tokens.issue(user)).accessToken;
       const otherToken=(await tokens.issue(other)).accessToken;
+      const managerToken=(await tokens.issue(manager)).accessToken;
+      const adminToken=(await tokens.issue(admin)).accessToken;
       const request=(method:'GET'|'POST',path:string,token:string,payload?:object)=>
         app.inject({method,url:`/api/v1${path}`,payload,
           headers:{authorization:`Bearer ${token}`}});
@@ -1115,6 +1262,37 @@ try{
       assert.equal((await owner.query('SELECT count(*)::int AS n FROM invoices WHERE reservation_id=$1',
         [bookedId])).rows[0].n,0);
       console.log('PASS authenticated HTTP reservation booking, overlap, ownership and cancellation');
+      await owner.query("UPDATE reservations SET status='EXPIRED' WHERE id=$1",
+        [dcBooking.json().data.id]);
+      const adminBooking=await create(0,user,'http-admin-staff-cancel-123');
+      const adminPath=`/admin/reservations/${adminBooking.id}/cancel`;
+      const deniedAdmin=await request('POST',adminPath,ownerToken,
+        {reason:'Customer cannot use staff cancellation'});
+      assert.equal(deniedAdmin.statusCode,403,deniedAdmin.body);
+      const invalidAdmin=await request('POST',adminPath,adminToken,{reason:'   '});
+      assert.equal(invalidAdmin.statusCode,400,invalidAdmin.body);
+      assert.equal(await currentBookingStatus(adminBooking.id),'PENDING');
+      const adminCancelled=await request('POST',adminPath,adminToken,
+        {reason:'Super Admin waives booking'});
+      assert.equal(adminCancelled.statusCode,201,adminCancelled.body);
+      assert.equal(adminCancelled.json().data.status,'CANCELLED');
+      const cpoBooking=await create(0,user,'http-cpo-staff-cancel-123');
+      const cpoPath=`/organizations/${org}/reservations/${cpoBooking.id}/cancel`;
+      const deniedCpo=await request('POST',cpoPath,otherToken,
+        {reason:'Read only operator cannot cancel'});
+      assert.equal(deniedCpo.statusCode,403,deniedCpo.body);
+      const crossCpo=await request('POST',
+        `/organizations/${randomUUID()}/reservations/${cpoBooking.id}/cancel`,
+        managerToken,{reason:'Wrong organization'});
+      assert.equal(crossCpo.statusCode,403,crossCpo.body);
+      const invalidCpo=await request('POST',cpoPath,managerToken,{reason:'   '});
+      assert.equal(invalidCpo.statusCode,400,invalidCpo.body);
+      assert.equal(await currentBookingStatus(cpoBooking.id),'PENDING');
+      const cpoCancelled=await request('POST',cpoPath,managerToken,
+        {reason:'CPO manager waives booking'});
+      assert.equal(cpoCancelled.statusCode,201,cpoCancelled.body);
+      assert.equal(cpoCancelled.json().data.status,'CANCELLED');
+      console.log('PASS admin/CPO cancellation HTTP permissions, input validation and response');
     }finally{await app.close();}
     // The earlier independent scenarios may leave an actionable booking
     // inside the 15-minute lookup window. Retire only those completed test
