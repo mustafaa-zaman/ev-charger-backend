@@ -129,7 +129,7 @@ export class ChargingService {
               connection_status: true, last_heartbeat_at: true, protocol_version: true,
               last_connected_at:true,
               charger_capabilities: { where: {
-                capability_key: 'remoteStart', is_supported: true,
+                capability_key: { in: ['remoteStart','remoteStop'] }, is_supported: true,
                 verified_at: { not: null } }, select: { id: true } },
             },
           });
@@ -142,7 +142,7 @@ export class ChargingService {
           device.connection_status !== 'CONNECTED' || !device.last_heartbeat_at ||
           now.getTime() - device.last_heartbeat_at.getTime() >= 180_000 ||
           !['1.6J', '2.0.1'].includes(device.protocol_version) ||
-          !device.charger_capabilities.length || active) continue;
+          device.charger_capabilities.length!==2 || active) continue;
 
         // Never offer immediate start against a near-future reservation,
         // including a reservation owned by this customer before its start.

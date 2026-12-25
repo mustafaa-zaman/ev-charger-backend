@@ -523,6 +523,10 @@ try {
     assert.equal(qrResolved.reasonCode,null);
     await owner.query(`UPDATE charger_capabilities SET is_supported=false
       WHERE charging_device_id=$1 AND capability_key='remoteStop'`,[ids.device]);
+    const stopUnverified=await new ChargingService(prisma,{} as never,
+      new ChargingTariffSnapshotService()).resolveQr(ids.user,qrCode);
+    assert.equal(stopUnverified.canStart,false);
+    assert.equal(stopUnverified.reasonCode,'CHARGER_OR_SLOT_UNAVAILABLE');
     await assert.rejects(pilot.requestStart(ids.user,commandInput),{code:'STOP_UNSUPPORTED'});
     await owner.query(`UPDATE charger_capabilities SET is_supported=true
       WHERE charging_device_id=$1 AND capability_key='remoteStop'`,[ids.device]);
