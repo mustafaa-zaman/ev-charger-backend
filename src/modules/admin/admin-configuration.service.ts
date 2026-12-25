@@ -25,6 +25,7 @@ import type { AdminClosureListQueryDto } from './admin.dto.js';
 
 function platformSettingAuditValues(setting:Prisma.PlatformSettingGetPayload<object>){
   return {chargingRatePerKwh:setting.charging_rate_per_kwh?.toString()??null,
+    maxUnpaidChargingSessions:setting.max_unpaid_charging_sessions,
     deferredBillingEnabled:setting.deferred_billing_enabled,
     reservationEnabled:setting.reservation_enabled,
     reservationRequired:setting.reservation_required,
@@ -761,6 +762,8 @@ export class AdminConfigurationService extends AdminConfigAccess {
     if(b.taxRate!==undefined && b.taxRate!==null && new Prisma.Decimal(b.taxRate).gt(1))
       throw new ApiException('INVALID_TAX_RATE','Tax rate must be at most 1',400);
     return {
+      ...(b.maxUnpaidChargingSessions!==undefined?
+        {max_unpaid_charging_sessions:b.maxUnpaidChargingSessions}:{}),
       ...(b.chargingRatePerKwh!==undefined?{charging_rate_per_kwh:b.chargingRatePerKwh}:{}),
       ...(b.deferredBillingEnabled!==undefined?{deferred_billing_enabled:b.deferredBillingEnabled}:{}),
       ...(b.reservationEnabled!==undefined?{reservation_enabled:b.reservationEnabled}:{}),
@@ -782,14 +785,18 @@ export class AdminConfigurationService extends AdminConfigAccess {
   async createPlatformSettings(actor:string,b:AdminPlatformSettingsCreateDto){
     const data=this.platformData(b);
     return this.prisma.withVerifiedPlatformTransaction(actor,async tx=>{
-      if(await tx.platformSetting.findUnique({where:{country_code_currency:{
-        country_code:b.countryCode,currency:b.currency}},select:{id:true}}))
+      const existing=await tx.platformSetting.findUnique({where:{country_code_currency:{
+        country_code:b.countryCode,currency:b.currency}}});
+      if(existing && Object.entries(platformSettingAuditValues(existing)).some(
+        ([key,value])=>key!=='maxUnpaidChargingSessions' && value!==null))
         throw new ApiException('PLATFORM_SETTINGS_EXISTS','Country/currency settings already exist',409);
-      const row=await tx.platformSetting.create({data:{country_code:b.countryCode,
-        currency:b.currency,...data}});
+      const row=existing ? await tx.platformSetting.update({where:{id:existing.id},data}) :
+        await tx.platformSetting.create({data:{country_code:b.countryCode,
+          currency:b.currency,...data}});
       await this.audit(tx,actor,null,'ADMIN_PLATFORM_SETTINGS_CREATED',
         'PLATFORM_SETTING',row.id,{countryCode:row.country_code,
-          currency:row.currency,...platformSettingAuditValues(row)});
+          currency:row.currency,...platformSettingAuditValues(row)},
+        existing?platformSettingAuditValues(existing):undefined);
       return {id:row.id,countryCode:row.country_code,currency:row.currency};
     });
   }

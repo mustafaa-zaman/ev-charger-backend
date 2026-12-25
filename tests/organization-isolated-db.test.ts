@@ -56,7 +56,10 @@ test('organization roles, RLS, station scope, finance and concurrent revocation'
     await owner.query(`INSERT INTO organization_settings(id,organization_id,
       public_station_listing) VALUES($1,$2,false)`, [id(), orgA]);
     await owner.query(`INSERT INTO platform_settings(id,country_code,currency,
-      charging_rate_per_kwh,tax_rate) VALUES($1,'PK','PKR',25.000000,0.1500)`, [id()]);
+      charging_rate_per_kwh,tax_rate) VALUES($1,'PK','PKR',25.000000,0.1500)
+      ON CONFLICT (country_code,currency) DO UPDATE SET
+        charging_rate_per_kwh=EXCLUDED.charging_rate_per_kwh,
+        tax_rate=EXCLUDED.tax_rate`, [id()]);
     const firstA = await adminService.assignFirstOwner(admin, orgA, userA);
     await adminService.assignFirstOwner(admin, orgB, userB);
     assert.equal(firstA.role, 'OWNER');

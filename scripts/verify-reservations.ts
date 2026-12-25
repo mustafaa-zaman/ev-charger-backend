@@ -202,7 +202,12 @@ try{
     const platformPolicyId=randomUUID();
     await owner.query(`INSERT INTO platform_settings(id,country_code,currency,
       reservation_enabled,reservation_required,reservation_fee,cancellation_fee)
-      VALUES($1,'IN','INR',true,true,3,2)`,[platformPolicyId]);
+      VALUES($1,'IN','INR',true,true,3,2)
+      ON CONFLICT (country_code,currency) DO UPDATE SET id=EXCLUDED.id,
+        reservation_enabled=EXCLUDED.reservation_enabled,
+        reservation_required=EXCLUDED.reservation_required,
+        reservation_fee=EXCLUDED.reservation_fee,
+        cancellation_fee=EXCLUDED.cancellation_fee`,[platformPolicyId]);
     await assert.rejects(qr.resolveQr(other,paidQr),{code:'RESERVATION_POLICY_INCOMPLETE'});
     await assert.rejects(mandatoryStart.requestStart(other,{
       connectorId:connectors[1]!,idempotencyKey:'incomplete-policy-start-01',

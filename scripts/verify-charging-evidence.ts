@@ -60,18 +60,20 @@ try {
     import('../dist/modules/ocpp/charger-password.js'),
   ]);
   const prisma = new PrismaService();
-  const cpoRole=randomUUID();
+  const cpoRole=randomUUID(),cpoUser=randomUUID();
+  await owner.query(`INSERT INTO users(id,first_name,email,status)
+    VALUES($1,'CPO Writer',$2,'ACTIVE')`,[cpoUser,`cpo-${cpoUser}@example.test`]);
   await owner.query(`INSERT INTO roles(id,organization_id,key,name,scope,is_system)
     VALUES($1,$2,'OWNER','Owner','ORGANIZATION',true)`,[cpoRole,ids.org]);
   await owner.query(`INSERT INTO role_permissions(role_id,permission_id)
     SELECT $1,id FROM permissions WHERE key='org.stations.manage'`,[cpoRole]);
   await owner.query(`INSERT INTO organization_members(id,organization_id,user_id,
     role_id,status,access_scope) VALUES($1,$2,$3,$4,'ACTIVE','ALL_STATIONS')`,
-    [randomUUID(),ids.org,ids.user,cpoRole]);
+    [randomUUID(),ids.org,cpoUser,cpoRole]);
   const alongsideCpoWrite=async <T>(label:string,operation:()=>Promise<T>):Promise<T>=>{
     let entered!:()=>void;
     const ready=new Promise<void>(resolve=>{entered=resolve;});
-    const writer=prisma.withOrganizationTransaction(ids.user,ids.org,
+    const writer=prisma.withOrganizationTransaction(cpoUser,ids.org,
       'org.stations.manage',async tx=>{
         entered();await tx.$queryRaw`SELECT pg_sleep(1.5)::text`;
       },{write:true});
@@ -410,6 +412,15 @@ try {
       await import('../dist/modules/charging/charging-tariff-snapshot.service.js');
     const pilot=new OcppCustomerStartService(prisma,new ChargingTariffSnapshotService(),admission);
     const commandInput={connectorId:freeConnector,idempotencyKey:'free-start-fixture-123'};
+    const defaultLimit=(await owner.query(`SELECT max_unpaid_charging_sessions AS limit
+      FROM platform_settings WHERE country_code='IN' AND currency='INR'`)).rows[0];
+    assert.equal(defaultLimit.limit,2);
+    await owner.query(`UPDATE platform_settings SET max_unpaid_charging_sessions=1
+      WHERE country_code='IN' AND currency='INR'`);
+    await assert.rejects(pilot.requestStart(ids.user,commandInput),
+      {code:'UNPAID_CHARGING_LIMIT_REACHED'});
+    await owner.query(`UPDATE platform_settings SET max_unpaid_charging_sessions=100
+      WHERE country_code='IN' AND currency='INR'`);
     const beforePayments=Number((await owner.query('SELECT count(*)::int AS count FROM payments')).rows[0].count);
     const beforeInvoices=Number((await owner.query('SELECT count(*)::int AS count FROM invoices')).rows[0].count);
     // Private station must never become publicly chargeable just because the
@@ -896,10 +907,15 @@ try {
       error instanceof Error && error.message.includes('No applicable charging price'));
     const platformId=randomUUID();
     await owner.query(`INSERT INTO platform_settings(id,country_code,currency,
-      charging_rate_per_kwh,deferred_billing_enabled) VALUES($1,'IN','INR',10,true)`,
+      charging_rate_per_kwh,deferred_billing_enabled) VALUES($1,'IN','INR',10,true)
+      ON CONFLICT (country_code,currency) DO UPDATE SET id=EXCLUDED.id,
+        charging_rate_per_kwh=EXCLUDED.charging_rate_per_kwh,
+        deferred_billing_enabled=EXCLUDED.deferred_billing_enabled`,
       [platformId]);
     await owner.query(`INSERT INTO platform_settings(id,country_code,currency,
-      charging_rate_per_kwh) VALUES($1,'US','USD',20)`,[randomUUID()]);
+      charging_rate_per_kwh) VALUES($1,'US','USD',20)
+      ON CONFLICT (country_code,currency) DO UPDATE SET
+        charging_rate_per_kwh=EXCLUDED.charging_rate_per_kwh`,[randomUUID()]);
     await owner.query('UPDATE organization_settings SET charging_rate_per_kwh=15 WHERE organization_id=$1',
       [ids.org]);
     assert.equal((await missingPrice()).components[0]?.pricePerUnit,'15.000000');

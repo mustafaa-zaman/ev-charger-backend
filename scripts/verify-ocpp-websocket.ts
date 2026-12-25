@@ -267,7 +267,10 @@ try {
   const gateway=app.get(OcppGatewayService);
   await owner.query(`INSERT INTO platform_settings(id,country_code,currency,
     charging_rate_per_kwh,deferred_billing_enabled)
-    VALUES($1,'IN','INR',10,true)`,[randomUUID()]);
+    VALUES($1,'IN','INR',10,true)
+    ON CONFLICT (country_code,currency) DO UPDATE SET
+      charging_rate_per_kwh=EXCLUDED.charging_rate_per_kwh,
+      deferred_billing_enabled=EXCLUDED.deferred_billing_enabled`,[randomUUID()]);
   process.env.OCPP_COMMAND_KEY_BASE64=randomBytes(32).toString('base64');
   const unaffectedOrg=randomUUID(),unaffectedStation=randomUUID();
   await owner.query(`INSERT INTO organizations(id,name,slug,country_code,

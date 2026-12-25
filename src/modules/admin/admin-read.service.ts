@@ -88,7 +88,8 @@ export class AdminReadService {
       const [total,rows]=await Promise.all([tx.platformSetting.count(),
         tx.platformSetting.findMany({orderBy:order(q),...page(q)})]);
       return paginated(rows.map(r=>({id:r.id,countryCode:r.country_code,
-        currency:r.currency,chargingRatePerKwh:r.charging_rate_per_kwh?.toFixed(6)??null,
+        currency:r.currency,maxUnpaidChargingSessions:r.max_unpaid_charging_sessions,
+        chargingRatePerKwh:r.charging_rate_per_kwh?.toFixed(6)??null,
         deferredBillingEnabled:r.deferred_billing_enabled,
         reservationEnabled:r.reservation_enabled,reservationRequired:r.reservation_required,
         slotMinutes:r.slot_minutes,maxDurationMinutes:r.max_duration_minutes,
@@ -106,6 +107,7 @@ export class AdminReadService {
       const r=await tx.platformSetting.findUnique({where:{id}});
       if(!r)throw new ApiException('PLATFORM_SETTINGS_NOT_FOUND','Settings missing',404);
       return {id:r.id,countryCode:r.country_code,currency:r.currency,
+        maxUnpaidChargingSessions:r.max_unpaid_charging_sessions,
         chargingRatePerKwh:r.charging_rate_per_kwh?.toFixed(6)??null,
         deferredBillingEnabled:r.deferred_billing_enabled,
         reservationEnabled:r.reservation_enabled,reservationRequired:r.reservation_required,

@@ -189,6 +189,9 @@ export class AdminBillingSettingsDto {
   @IsBoolean() taxInclusive?:boolean|null;
 }
 export class AdminPlatformSettingsDto {
+  @ApiPropertyOptional({minimum:1,maximum:100})
+  @ValidateIf((_, value) => value !== undefined)
+  @IsInt() @Min(1) @Max(100) maxUnpaidChargingSessions?:number;
   @ApiPropertyOptional({nullable:true}) @ValidateIf((_, value) => value !== undefined && value !== null)
   @Matches(/^(0|[1-9]\d{0,13})(\.\d{1,6})?$/) chargingRatePerKwh?:string|null;
   @ApiPropertyOptional({nullable:true}) @ValidateIf((_, value) => value !== undefined && value !== null)

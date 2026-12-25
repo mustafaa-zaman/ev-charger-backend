@@ -52,7 +52,11 @@ test('effective tax is snapped for charging invoices and historical documents', 
     [org, `tax-${org}`]);
     await owner.query(`INSERT INTO platform_settings(id,country_code,currency,
       charging_rate_per_kwh,deferred_billing_enabled,tax_rate,tax_inclusive)
-      VALUES($1,'PK','PKR',25,true,0,false)`, [platform]);
+      VALUES($1,'PK','PKR',25,true,0,false)
+      ON CONFLICT (country_code,currency) DO UPDATE SET id=EXCLUDED.id,
+        charging_rate_per_kwh=EXCLUDED.charging_rate_per_kwh,
+        deferred_billing_enabled=EXCLUDED.deferred_billing_enabled,
+        tax_rate=EXCLUDED.tax_rate,tax_inclusive=EXCLUDED.tax_inclusive`, [platform]);
     await owner.query(`INSERT INTO organization_settings(id,organization_id,public_station_listing)
       VALUES($1,$2,true)`, [randomUUID(), org]);
     await owner.query(`INSERT INTO stations(id,organization_id,name,slug,

@@ -57,7 +57,9 @@ test('CPO management uses non-owner RLS, scoped roles, audit and existing workfl
       ($2,'Foreign','phase2-foreign-'||$3,'PK','PKR','Asia/Karachi','ACTIVE')`,[org,foreignOrg,tag]);
     await owner.query(`INSERT INTO platform_settings(id,country_code,currency,
       charging_rate_per_kwh,tax_rate) VALUES($1,'PK','PKR',25,0.15)
-      ON CONFLICT (country_code,currency) DO NOTHING`,[id()]);
+      ON CONFLICT (country_code,currency) DO UPDATE SET
+        charging_rate_per_kwh=EXCLUDED.charging_rate_per_kwh,
+        tax_rate=EXCLUDED.tax_rate`,[id()]);
     await admin.assignFirstOwner(adminId,org,ownerId);
     await admin.assignFirstOwner(adminId,foreignOrg,customer);
     await owner.query(`INSERT INTO stations(id,organization_id,name,slug,
@@ -1082,16 +1084,22 @@ test('CPO management uses non-owner RLS, scoped roles, audit and existing workfl
         WHERE country_code='PK' AND currency='PKR'`)).rows[0]?.id;
       if(typeof platformSettingsId!=='string')
         throw new Error('Platform settings fixture missing');
+      assert.equal((await owner.query(`SELECT max_unpaid_charging_sessions AS limit
+        FROM platform_settings WHERE id=$1`,[platformSettingsId])).rows[0]?.limit,2);
       const platformChanged=await adminCall('PATCH',
         `/platform-settings/${platformSettingsId}`,tokens.admin,
-        {chargingRatePerKwh:'27.000000'});
+        {chargingRatePerKwh:'27.000000',maxUnpaidChargingSessions:3});
       assert.equal(platformChanged.statusCode,200,platformChanged.body);
+      assert.equal((await adminCall('GET',`/platform-settings/${platformSettingsId}`,
+        tokens.admin)).json().data.maxUnpaidChargingSessions,3);
       const platformAudit=(await owner.query(`SELECT before_data,after_data
         FROM audit_logs WHERE action='ADMIN_PLATFORM_SETTINGS_UPDATED'
         AND resource_id=$1 ORDER BY occurred_at DESC LIMIT 1`,
       [platformSettingsId])).rows[0];
       assert.equal(platformAudit.before_data.chargingRatePerKwh,'25');
       assert.equal(platformAudit.after_data.chargingRatePerKwh,'27');
+      assert.equal(platformAudit.before_data.maxUnpaidChargingSessions,2);
+      assert.equal(platformAudit.after_data.maxUnpaidChargingSessions,3);
       await owner.query(`DELETE FROM role_permissions rp USING roles r,permissions p
         WHERE rp.role_id=r.id AND rp.permission_id=p.id AND r.organization_id=$1
           AND r.key='MANAGER' AND p.key='org.stations.manage'`,[org]);

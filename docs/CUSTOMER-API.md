@@ -56,6 +56,8 @@ All paths below also use `/api/v1`. Bearer JWT is required except public station
 | --- | --- | --- |
 | POST | `/charging/qr/resolve` | `{ "code": "..." }` resolves an active QR to station, EVSE, connector and eligible customer reservation; `canStart` and `reasonCode` reflect current hardware, policy and tariff eligibility, without dispatching a command |
 | POST | `/charging/sessions/start` | `{ "connectorId": "uuid", "vehicleId"?: "uuid", "idempotencyKey": "..." }` returns `{ "sessionId", "commandId", "status": "START_REQUESTED" }`; physical charging begins only after correlated charger evidence |
+
+Charging start returns `UNPAID_CHARGING_LIMIT_REACHED` (409) when the customer's active sessions plus unpaid charging invoices across organizations reach the Super Admin's country/currency setting. The default limit is 2. An idempotent replay of an existing start still returns its original command.
 | POST | `/charging/sessions/:id/cancel-pending-start` | For an owned `START_REQUESTED` session only. Returns `CANCELLED` if all remote-start attempts are proven unsent or explicitly rejected; otherwise `CANCELLATION_PENDING` until charger-side no-transaction evidence is verified. This is distinct from Remote Stop. |
 | POST | `/charging/sessions/:id/stop` | `{ "idempotencyKey": "..." }` returns `{ "sessionId", "commandId", "status": "STOP_REQUESTED" }` for an owned active physical session; charger acknowledgement alone does not complete it |
 | GET | `/charging/sessions` | Paginated owned session history, including `pendingStartDeadline` and `cancellationStatus` |

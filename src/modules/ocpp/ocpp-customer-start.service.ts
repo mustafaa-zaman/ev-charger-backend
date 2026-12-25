@@ -90,11 +90,13 @@ export class OcppCustomerStartService {
         protocol_version:string;commissioned_at:Date|null;security_profile:number|null;
         connection_status:string;last_heartbeat_at:Date|null;last_connected_at:Date|null;
         vendor_configuration:Prisma.JsonValue;station_status:string;organization_status:string;
-        public_visible:boolean;closed:boolean;start_supported:boolean;evse_busy:boolean;
+        country_code:string;default_currency:string;public_visible:boolean;closed:boolean;
+        start_supported:boolean;evse_busy:boolean;
       }>>`
         SELECT d.protocol_version,d.commissioned_at,d.security_profile,d.connection_status,
           d.last_heartbeat_at,d.last_connected_at,d.vendor_configuration,
           s.status AS station_status,o.status AS organization_status,
+          o.country_code,o.default_currency,
           ev_public_station_visible(s.id) AS public_visible,
           EXISTS (SELECT 1 FROM station_closures sc WHERE sc.station_id=s.id
             AND sc.starts_at<=${now} AND sc.ends_at>${now}) AS closed,
@@ -200,6 +202,25 @@ export class OcppCustomerStartService {
         throw new ApiException('EVSE_NOT_CONFIGURED','OCPP 2.0.1 EVSE ID missing',409);
       }
       await this.admission.assertActiveForNewWork(tx,connector.charging_device_id);
+      const setting = await tx.platformSetting.findUnique({where:{country_code_currency:{
+        country_code:device.country_code,currency:device.default_currency}},
+        select:{max_unpaid_charging_sessions:true}});
+      if (!setting) throw new ApiException('PLATFORM_SETTINGS_MISSING',
+        'Charging limit settings are unavailable',503);
+      const activeCount = await tx.chargingSession.count({where:{user_id:userId,
+        status:{in:['PENDING','START_REQUESTED','CHARGING','STOP_REQUESTED']}}});
+      const [unpaid] = await tx.$queryRaw<Array<{count:number}>>`
+        SELECT COUNT(*)::integer AS count FROM invoices i
+        WHERE i.user_id=${userId}::uuid AND i.charging_session_id IS NOT NULL
+          AND i.status IN ('ISSUED','PARTIALLY_PAID')
+          AND i.grand_total -
+            COALESCE((SELECT SUM(s.amount_applied) FROM invoice_settlements s
+              WHERE s.invoice_id=i.id),0) -
+            COALESCE((SELECT SUM(c.amount) FROM credit_notes c
+              WHERE c.invoice_id=i.id),0) > 0`;
+      if (activeCount + (unpaid?.count ?? 0) >= setting.max_unpaid_charging_sessions)
+        throw new ApiException('UNPAID_CHARGING_LIMIT_REACHED',
+          'Settle an unpaid charging invoice before starting another session',409);
       const sessionId=randomUUID(), commandId=randomUUID();
       const authorizationId=randomUUID();
       let tokenId:string=randomUUID(),token=randomBytes(10).toString('hex');
