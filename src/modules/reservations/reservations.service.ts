@@ -691,7 +691,7 @@ export class ReservationsService {
   }
   private async cancelInTransaction(tx:Prisma.TransactionClient,userId:string,id:string,
     staff?:{reason:string;organizationId?:string}){
-      await tx.$queryRaw`SELECT id FROM reservations WHERE id=${id}::uuid FOR UPDATE`;
+      await tx.$queryRaw`SELECT id FROM reservations WHERE id=${id}::uuid FOR NO KEY UPDATE`;
       const booking=await tx.reservation.findUnique({where:{id},select:{
         id:true,user_id:true,organization_id:true,charging_device_id:true,
         status:true,policy_snapshot:true,ends_at:true}});

@@ -675,6 +675,115 @@ test('isolated Postgres payment, wallet, invoice, webhook and isolation flow', a
       prisma.withPaymentTransaction = transactionBeforeCancelRace;
       adapter.createOrder=createOrderBeforeCancelRace;
     }
+    const staffAdminId=randomUUID(),staffRoleId=randomUUID();
+    await owner.query(`INSERT INTO users(id,first_name,email,status)
+      VALUES($1,'Payment Race Admin',$2,'ACTIVE')`,
+    [staffAdminId,`payment-race-admin-${runId}@example.test`]);
+    await owner.query(`INSERT INTO roles(id,organization_id,key,name,scope,is_system)
+      VALUES($1,NULL,'SUPER_ADMIN','Super Admin','PLATFORM',true)`,[staffRoleId]);
+    await owner.query(`INSERT INTO user_platform_roles(user_id,role_id) VALUES($1,$2)`,
+      [staffAdminId,staffRoleId]);
+    const staffRace = async (method:'card'|'wallet') => {
+      const bookingId=randomUUID(),feeInvoiceId=randomUUID();
+      const startsAt=new Date(Date.now()+3_600_000);
+      const endsAt=new Date(startsAt.getTime()+1_800_000);
+      await owner.query(`INSERT INTO reservations(id,organization_id,user_id,station_id,
+        charging_device_id,evse_id,connector_id,reservation_code,status,starts_at,
+        ends_at,policy_snapshot,reservation_fee,currency)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8,'CONFIRMED',$9,$10,'{}',10,'INR')`,
+      [bookingId,orgId,userId,stationId,deviceId,evseId,connectorId,
+        `RACE-${bookingId.slice(0,20)}`,startsAt,endsAt]);
+      await owner.query(`INSERT INTO invoices(id,organization_id,user_id,reservation_id,
+        invoice_number,currency,subtotal,tax_total,grand_total,status,billing_snapshot,issued_at)
+        VALUES($1,$2,$3,$4,$5,'INR',10,0,10,'ISSUED','{}',now())`,
+      [feeInvoiceId,orgId,userId,bookingId,`STAFF-RACE-${bookingId.slice(0,12)}`]);
+      const walletBefore=await owner.query<{balance:string}>(`SELECT balance_cached::text AS balance
+        FROM wallets WHERE user_id=$1 AND currency='INR'`,[userId]);
+      const originalPayment=prisma.withPaymentTransaction.bind(prisma);
+      const originalCreateOrder=adapter.createOrder;
+      let paymentLocked!:()=>void,releasePaymentLock!:()=>void,staffDone!:()=>void;
+      const locked=new Promise<void>(resolve=>{paymentLocked=resolve;});
+      const paymentGate=new Promise<void>(resolve=>{releasePaymentLock=resolve;});
+      const cancelled=new Promise<void>(resolve=>{staffDone=resolve;});
+      let held=false;
+      prisma.withPaymentTransaction=async <T>(work:(tx:Prisma.TransactionClient)=>Promise<T>)=>
+        originalPayment(tx=>work(new Proxy(tx,{get(target,property,receiver){
+          if(property!=='$queryRaw')return Reflect.get(target,property,receiver);
+          return async (...args:unknown[])=>{
+            const result=await Reflect.apply(Reflect.get(target,property,receiver),target,args);
+            if(!held&&args.includes(feeInvoiceId)&&Array.isArray(args[0])&&
+              args[0].some(part=>typeof part==='string'&&part.includes('FROM invoices'))){
+              held=true;
+              paymentLocked();
+              await paymentGate;
+            }
+            return result;
+          };
+        }})));
+      if(method==='card')adapter.createOrder=async input=>{
+        await cancelled;
+        return originalCreateOrder(input);
+      };
+      try{
+        const paying=(method==='card'?
+          service.initiate(userId,{purpose:'INVOICE',invoiceId:feeInvoiceId,
+            idempotencyKey:randomUUID()}):
+          service.settleInvoice(userId,feeInvoiceId,`staff-race-${bookingId}`))
+          .then(value=>({value,error:null}),error=>({value:null,error}));
+        await locked;
+        const cancelling=reservationService.cancelForStaff(staffAdminId,bookingId,
+          'Staff cancellation during payment')
+          .then(value=>{staffDone();return {value,error:null};},
+            error=>{staffDone();return {value:null,error};});
+        const deadline=Date.now()+3_000;
+        let blocked=false;
+        while(Date.now()<deadline){
+          const waits=await owner.query(`SELECT l.pid FROM pg_locks l
+            JOIN pg_stat_activity a ON a.pid=l.pid
+            WHERE a.datname=current_database() AND NOT l.granted
+              AND a.query LIKE '%FROM invoices%'`);
+          if(waits.rows.length){blocked=true;break;}
+          await new Promise(resolve=>setTimeout(resolve,20));
+        }
+        assert.equal(blocked,true,`${method} staff cancellation must wait on invoice`);
+        releasePaymentLock();
+        const [payment,cancellation]=await Promise.all([paying,cancelling]);
+        assert.equal(cancellation.error,null,`${method} cancellation must not deadlock`);
+        assert.equal(cancellation.value?.status,'CANCELLED');
+        const state=await owner.query(`SELECT r.status AS reservation_status,
+          i.status AS invoice_status,
+          (SELECT count(*)::int FROM credit_notes WHERE invoice_id=i.id) AS notes,
+          (SELECT count(*)::int FROM invoice_settlements WHERE invoice_id=i.id) AS settlements,
+          (SELECT count(*)::int FROM wallet_transactions
+            WHERE reservation_id=r.id AND transaction_type='REFUND') AS refunds
+          FROM reservations r JOIN invoices i ON i.reservation_id=r.id WHERE r.id=$1`,
+        [bookingId]);
+        assert.equal(state.rows[0]?.reservation_status,'CANCELLED');
+        if(method==='card'){
+          assert.equal(payment.value,null);
+          assert.equal(payment.error?.code,'INVOICE_NOT_PAYABLE');
+          assert.deepEqual(state.rows[0],{reservation_status:'CANCELLED',
+            invoice_status:'CREDITED',notes:1,settlements:0,refunds:0});
+        }else{
+          assert.equal(payment.error,null,`wallet settlement must not deadlock`);
+          assert.equal(payment.value?.status,'PAID');
+          assert.deepEqual(state.rows[0],{reservation_status:'CANCELLED',
+            invoice_status:'PAID',notes:0,settlements:1,refunds:1});
+          const walletAfter=await owner.query<{balance:string}>(
+            `SELECT balance_cached::text AS balance FROM wallets
+              WHERE user_id=$1 AND currency='INR'`,[userId]);
+          assert.equal(walletAfter.rows[0]?.balance,walletBefore.rows[0]?.balance);
+        }
+      }finally{
+        releasePaymentLock();
+        staffDone();
+        prisma.withPaymentTransaction=originalPayment;
+        adapter.createOrder=originalCreateOrder;
+      }
+    };
+    await staffRace('card');
+    await staffRace('wallet');
+    console.log('PASS staff cancellation waits on invoice: card declines, wallet settles and refunds once');
     const noOrderIntentId = randomUUID();
     await owner.query(`INSERT INTO payment_intents(id,user_id,organization_id,
       charging_session_id,purpose,amount,currency,status,idempotency_key)
