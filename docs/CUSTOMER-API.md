@@ -101,7 +101,7 @@ Persist the idempotency key and internal `paymentId` before opening Checkout. Af
 
 If provider status cannot be verified temporarily, confirmation or order recovery returns `PAYMENT_PROVIDER_UNAVAILABLE` (503). Keep the original `paymentId` and idempotency key and retry status recovery; do not start an unrelated payment attempt while capture is uncertain. If an invoice becomes void or its currency or exact outstanding amount changes, an old Checkout order is not reusable and a captured payment requires reconciliation. A fully credited invoice cannot create a zero-value wallet debit; settlement returns `INVOICE_PAID` (409).
 
-For a reservation no-show, a policy credit note reduces only the invoice's unpaid receivable. Any fee already collected is separate from that credit note and requires operator review; the customer wallet is not credited automatically.
+For a reservation cancellation or fee-waived no-show, a policy credit note reduces the unpaid receivable. Any collected refundable portion is credited exactly once to the customer's in-app wallet and appears in wallet transaction history. The original invoice total and tax snapshot remain unchanged.
 
 Each country deployment runs one active payment provider with its own database. Keep test and live records in separate databases when changing mode; do not switch credentials or providers while old payment intents remain open. The India deployment uses Razorpay and INR. The existing Razorpay Checkout request and response fields above are unchanged. Payment amounts in Checkout are provider minor units, while wallet and invoice balances retain six-decimal precision.
 

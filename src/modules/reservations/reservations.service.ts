@@ -14,7 +14,7 @@ import { vehicleConnectorMatches } from '../vehicles/vehicle-compatibility.js';
 import { organizationBillingSettings } from '../charging/billing-settings.js';
 import { lockStationClosure } from '../stations/station-closure-lock.js';
 import { quoteChargingSession } from '../charging/charging-billing.js';
-import { reservationReceivableAdjustment } from './reservation-receivable-adjustment.js';
+import { adjustReservationInvoice } from './reservation-receivable-adjustment.js';
 
 // Physical charge duration has no guaranteed end. Future requests can
 // remain PENDING until a near-arrival ReserveNow is accepted by hardware;
@@ -549,7 +549,7 @@ export class ReservationsService {
       },select:{id:true},orderBy:[{starts_at:'asc'},{id:'asc'}],take:limit}));
     let completed=0;
     for(const {id} of due){
-      const changed=await this.prisma.withPlatformTransaction(async tx=>{
+      const changed=await this.prisma.withPaymentTransaction(async tx=>{
         await tx.$queryRaw`SELECT id FROM reservations WHERE id=${id}::uuid FOR NO KEY UPDATE`;
         const row=await tx.reservation.findUnique({where:{id},select:{
           id:true,status:true,starts_at:true,ends_at:true,
@@ -576,31 +576,14 @@ export class ReservationsService {
           new_status:status,occurred_at:now,
           event_data:{reason:status==='NO_SHOW'?'NO_CHARGING_DURING_GRACE':'BOOKING_WINDOW_PASSED'},
         }});
-        const invoiceRef=await tx.invoice.findFirst({where:{
-          reservation_id:id,status:{in:['ISSUED','PARTIALLY_PAID']}},
-          select:{id:true}});
-        if(invoiceRef)await tx.$queryRaw`SELECT id FROM invoices
-          WHERE id=${invoiceRef.id}::uuid FOR UPDATE`;
-        const invoice=invoiceRef?await tx.invoice.findUnique({where:{id:invoiceRef.id},
-          select:{id:true,status:true,grand_total:true,currency:true,
-            invoice_settlements:{select:{amount_applied:true}},
-            credit_notes:{select:{credit_note_number:true,amount:true}}}}):null;
-        if(invoice&&['ISSUED','PARTIALLY_PAID'].includes(invoice.status)&&
-          status==='NO_SHOW'&&p.noShowBehavior!=='RETAIN_FEE'){
-          const keep=p.noShowBehavior==='CREDIT'?new Prisma.Decimal(0):
-            Prisma.Decimal.min(invoice.grand_total,new Prisma.Decimal(p.noShowFee??'0'));
-          const {credit,outstanding}=reservationReceivableAdjustment(invoice,keep);
-          if(credit.gt(0)&&!invoice.credit_notes.some(note=>
-            note.credit_note_number==='RES-NOSHOW-'+id)){
-            await tx.creditNote.create({data:{
-              invoice_id:invoice.id,credit_note_number:'RES-NOSHOW-'+id,
-              amount:credit,currency:invoice.currency,
-              reason:'Reservation no-show policy adjustment',issued_at:now,
-            }});
-            if(credit.equals(outstanding))await tx.invoice.update({
-              where:{id:invoice.id},data:{status:'CREDITED'},
-            });
-          }
+        if(status==='NO_SHOW'&&p.noShowBehavior!=='RETAIN_FEE'){
+          const invoice=await tx.invoice.findFirst({where:{reservation_id:id},
+            select:{grand_total:true}});
+          if(invoice)await adjustReservationInvoice(tx,{reservationId:id,
+            retained:p.noShowBehavior==='CREDIT'?new Prisma.Decimal(0):
+              Prisma.Decimal.min(invoice.grand_total,new Prisma.Decimal(p.noShowFee??'0')),
+            creditNoteNumber:'RES-NOSHOW-'+id,
+            reason:'Reservation no-show policy adjustment',at:now});
         }
         if(status==='NO_SHOW'&&p.ocppReservationId&&
           !(await tx.chargerCommand.findFirst({where:{

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { Prisma } from '../../generated/prisma/client.js';
 
 type ReservationInvoiceBalance = {
@@ -6,7 +7,7 @@ type ReservationInvoiceBalance = {
   credit_notes: Array<{ amount: Prisma.Decimal }>;
 };
 
-/** Credit only the unpaid portion; collected funds need a separate reimbursement. */
+/** Split a policy adjustment between unpaid receivables and collected funds. */
 export function reservationReceivableAdjustment(invoice: ReservationInvoiceBalance,
   retained: Prisma.Decimal) {
   const credited = invoice.credit_notes.reduce((total, note) => total.plus(note.amount),
@@ -16,5 +17,55 @@ export function reservationReceivableAdjustment(invoice: ReservationInvoiceBalan
   const outstanding = invoice.grand_total.minus(credited).minus(collected);
   const credit = Prisma.Decimal.max(0, Prisma.Decimal.min(outstanding,
     invoice.grand_total.minus(retained).minus(credited)));
-  return { credit, outstanding };
+  const refund = Prisma.Decimal.max(0, Prisma.Decimal.min(collected,
+    invoice.grand_total.minus(retained).minus(credited).minus(credit)));
+  return { credit, refund, outstanding };
+}
+
+/** Caller locks the reservation first; this function locks its invoice, then its wallet. */
+export async function adjustReservationInvoice(tx: Prisma.TransactionClient, input: {
+  reservationId: string; retained: Prisma.Decimal; creditNoteNumber: string;
+  reason: string; at: Date;
+}): Promise<void> {
+  const invoiceRef = await tx.invoice.findFirst({where:{reservation_id:input.reservationId,
+    status:{in:['ISSUED','PARTIALLY_PAID','PAID','CREDITED']}},select:{id:true}});
+  if (!invoiceRef) return;
+  await tx.$queryRaw`SELECT id FROM invoices WHERE id=${invoiceRef.id}::uuid FOR UPDATE`;
+  const invoice = await tx.invoice.findUniqueOrThrow({where:{id:invoiceRef.id},
+    select:{id:true,status:true,grand_total:true,currency:true,organization_id:true,user_id:true,
+      invoice_settlements:{select:{amount_applied:true}},
+      credit_notes:{select:{credit_note_number:true,amount:true}}}});
+  const {credit,refund,outstanding}=reservationReceivableAdjustment(invoice,input.retained);
+  if (credit.gt(0) && !invoice.credit_notes.some(note=>
+    note.credit_note_number===input.creditNoteNumber)) {
+    await tx.creditNote.create({data:{invoice_id:invoice.id,
+      credit_note_number:input.creditNoteNumber,amount:credit,currency:invoice.currency,
+      reason:input.reason,issued_at:input.at}});
+    if (credit.equals(outstanding) && invoice.status!=='PAID')
+      await tx.invoice.update({where:{id:invoice.id},data:{status:'CREDITED'}});
+  }
+  if (refund.lte(0)) return;
+  const wallet=await tx.wallet.upsert({where:{user_id_currency:{
+    user_id:invoice.user_id,currency:invoice.currency}},
+    create:{user_id:invoice.user_id,currency:invoice.currency,status:'ACTIVE'},update:{}});
+  await tx.$queryRaw`SELECT id FROM wallets WHERE id=${wallet.id}::uuid FOR UPDATE`;
+  const idempotencyKey=`reservation-refund:${input.reservationId}`;
+  const already=await tx.walletTransaction.findUnique({where:{wallet_id_idempotency_key:{
+    wallet_id:wallet.id,idempotency_key:idempotencyKey}},select:{id:true}});
+  if (already) return;
+  const movement=await tx.walletTransaction.create({data:{wallet_id:wallet.id,
+    user_id:invoice.user_id,currency:invoice.currency,transaction_type:'REFUND',
+    direction:'CREDIT',amount:refund,reservation_id:input.reservationId,
+    idempotency_key:idempotencyKey,status:'POSTED',description:input.reason}});
+  const group=randomUUID();
+  await tx.financialLedgerEntry.createMany({data:[
+    {transaction_group_id:group,account_code:'RESERVATION_REFUND_EXPENSE',
+      organization_id:invoice.organization_id,user_id:invoice.user_id,
+      wallet_transaction_id:movement.id,debit_amount:refund,currency:invoice.currency,
+      posted_at:input.at},
+    {transaction_group_id:group,account_code:'CUSTOMER_WALLET_LIABILITY',
+      organization_id:invoice.organization_id,user_id:invoice.user_id,
+      wallet_transaction_id:movement.id,credit_amount:refund,currency:invoice.currency,
+      posted_at:input.at},
+  ]});
 }

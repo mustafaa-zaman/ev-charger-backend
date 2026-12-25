@@ -1482,6 +1482,90 @@ test('isolated Postgres payment, wallet, invoice, webhook and isolation flow', a
     assert.deepEqual(noShowState.rows[0], {
       reservation_status:'NO_SHOW', invoice_status:'PAID', settlements:1, credits:0,
     });
+    const noShowRefund=await owner.query(`SELECT amount::text AS amount FROM wallet_transactions
+      WHERE reservation_id=$1 AND transaction_type='REFUND' AND status='POSTED'`,
+    [noShowReservation]);
+    assert.deepEqual(noShowRefund.rows,[{amount:'10.000000'}]);
+    (service as unknown as {active: PaymentProvider}).active=adapter;
+    const refundFunding=await service.initiate(userId,{purpose:'WALLET_TOPUP',amount:'200.00',
+      currency:'INR',idempotencyKey:randomUUID()});
+    await service.applyPayment({id:`pay_refund_funding_${runId}`,
+      orderId:refundFunding.checkout.order_id,amountMinor:20000,
+      currency:'INR',status:'CAPTURED'});
+    const refundFixture=async(label:string,paid:number,retained:number,walletPaid:boolean)=>{
+      const reservationId=randomUUID(),invoiceId=randomUUID(),commandId=randomUUID();
+      const startsAt=new Date(Date.now()+60*60_000);
+      const endsAt=new Date(startsAt.getTime()+30*60_000);
+      await owner.query(`INSERT INTO reservations(id,organization_id,user_id,station_id,
+        charging_device_id,evse_id,connector_id,reservation_code,status,starts_at,ends_at,
+        policy_snapshot,reservation_fee,currency)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8,'CONFIRMED',$9,$10,$11,50,'INR')`,
+      [reservationId,orgId,userId,stationId,deviceId,evseId,connectorId,
+        `${label}-${runId.slice(0,12)}`,startsAt,endsAt,
+        JSON.stringify({startsAt:startsAt.toISOString(),cancellationCutoffMinutes:retained?120:0,
+          lateCancellationFee:String(retained)})]);
+      await owner.query(`INSERT INTO invoices(id,organization_id,user_id,reservation_id,
+        invoice_number,currency,subtotal,tax_total,grand_total,status,billing_snapshot,issued_at)
+        VALUES($1,$2,$3,$4,$5,'INR',50,0,50,'ISSUED','{}',now())`,
+      [invoiceId,orgId,userId,reservationId,`${label}-INV-${runId.slice(0,12)}`]);
+      if(walletPaid){
+        assert.equal((await service.settleInvoice(userId,invoiceId,`${label}-wallet-key`)).status,'PAID');
+      }else{
+        const intentId=randomUUID(),paymentId=randomUUID();
+        await owner.query(`INSERT INTO payment_intents(id,user_id,organization_id,purpose,
+          reservation_id,amount,currency,status,idempotency_key)
+          VALUES($1,$2,$3,'RESERVATION',$4,$5,'INR','CAPTURED',$6)`,
+        [intentId,userId,orgId,reservationId,paid,`${label}-intent`]);
+        await owner.query(`INSERT INTO payments(id,payment_intent_id,user_id,provider,
+          amount_authorized,amount_captured,currency,status,authorized_at,captured_at)
+          VALUES($1,$2,$3,'test',$4,$4,'INR','CAPTURED',now(),now())`,
+        [paymentId,intentId,userId,paid]);
+        await owner.query(`INSERT INTO invoice_settlements(id,invoice_id,user_id,payment_id,
+          amount_applied,currency,applied_at,idempotency_key)
+          VALUES($1,$2,$3,$4,$5,'INR',now(),$6)`,
+        [randomUUID(),invoiceId,userId,paymentId,paid,`${label}-settlement`]);
+        await owner.query('UPDATE invoices SET status=$2 WHERE id=$1',
+          [invoiceId,paid===50?'PAID':'PARTIALLY_PAID']);
+      }
+      await owner.query(`INSERT INTO charger_commands(id,organization_id,charging_device_id,
+        command_type,protocol_version,command_payload,status,idempotency_key,requested_at,expires_at)
+        VALUES($1,$2,$3,'CANCEL_RESERVATION','1.6J',$4,'PENDING',$5,now(),now()+interval '1 minute')`,
+      [commandId,orgId,deviceId,JSON.stringify({action:'CancelReservation',
+        reservationId,ocppReservationId:41,connectorNumber:0,evseNumericId:null,
+        expiresAt:endsAt.toISOString()}),`CANCEL_RES:${reservationId}`]);
+      const attempts=await Promise.all([commandOutbox.dispatch(commandId),
+        commandOutbox.dispatch(commandId)]);
+      assert.equal(attempts.filter(Boolean).length,1);
+      assert.equal(await commandOutbox.dispatch(commandId),false);
+      const financial=await owner.query(`SELECT r.status AS reservation_status,
+        i.status AS invoice_status,i.grand_total::text AS total,
+        COALESCE((SELECT SUM(amount) FROM credit_notes WHERE invoice_id=i.id),0)::text AS credit,
+        COALESCE((SELECT SUM(amount_applied) FROM invoice_settlements
+          WHERE invoice_id=i.id),0)::text AS paid,
+        COALESCE((SELECT SUM(amount) FROM wallet_transactions WHERE reservation_id=r.id
+          AND transaction_type='REFUND' AND status='POSTED'),0)::text AS refunded,
+        (SELECT count(*)::int FROM wallet_transactions WHERE reservation_id=r.id
+          AND transaction_type='REFUND' AND status='POSTED') AS refunds
+        FROM reservations r JOIN invoices i ON i.reservation_id=r.id WHERE r.id=$1`,
+      [reservationId]);
+      return financial.rows[0];
+    };
+    assert.deepEqual(await refundFixture('card-full',50,10,false),{
+      reservation_status:'CANCELLED',invoice_status:'PAID',total:'50.000000',
+      credit:'0',paid:'50.000000',refunded:'40.000000',refunds:1});
+    assert.deepEqual(await refundFixture('card-partial',20,10,false),{
+      reservation_status:'CANCELLED',invoice_status:'CREDITED',total:'50.000000',
+      credit:'30.000000',paid:'20.000000',refunded:'10.000000',refunds:1});
+    assert.deepEqual(await refundFixture('wallet-full',50,0,true),{
+      reservation_status:'CANCELLED',invoice_status:'PAID',total:'50.000000',
+      credit:'0',paid:'50.000000',refunded:'50.000000',refunds:1});
+    const refundLedger=await owner.query(`SELECT transaction_group_id,
+      SUM(debit_amount)::text AS debit,SUM(credit_amount)::text AS credit
+      FROM financial_ledger_entries WHERE transaction_group_id IN
+        (SELECT transaction_group_id FROM financial_ledger_entries
+          WHERE account_code='RESERVATION_REFUND_EXPENSE')
+      GROUP BY transaction_group_id HAVING SUM(debit_amount)<>SUM(credit_amount)`);
+    assert.equal(refundLedger.rows.length,0);
   } finally {
     await prisma.onApplicationShutdown();
     await owner.end();
