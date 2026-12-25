@@ -589,7 +589,7 @@ export class AdminConfigurationService extends AdminConfigAccess {
       }});
       await this.audit(tx,actor,b.organizationId,this.action(scope,'ADMIN_TARIFF_CREATED'),
         'TARIFF',tariff.id,{name:tariff.name,pricePerKwh:b.pricePerKwh,
-          currency:tariff.currency,status:tariff.status,taxPercent:0});
+          currency:tariff.currency,status:tariff.status});
       return {id:tariff.id,rate:b.pricePerKwh,currency:tariff.currency};
     });
   }

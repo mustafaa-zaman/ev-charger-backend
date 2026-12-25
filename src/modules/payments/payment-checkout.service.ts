@@ -69,7 +69,7 @@ export class PaymentCheckoutService implements OnModuleInit, OnModuleDestroy {
     const context = await this.prisma.withPaymentTransaction(async tx => {
       const user = await tx.user.findFirst({ where: { id: userId, status: 'ACTIVE' }, select: { id: true } });
       if (!user) throw new ApiException('USER_NOT_FOUND', 'User not found', 404);
-      await tx.$queryRaw`SELECT id FROM users WHERE id=${userId}::uuid FOR UPDATE`;
+      await tx.$queryRaw`SELECT id FROM users WHERE id=${userId}::uuid FOR NO KEY UPDATE`;
       let existing = await tx.paymentIntent.findUnique({
         where: { user_id_idempotency_key: { user_id: userId, idempotency_key: input.idempotencyKey } },
         include: { payments: true } });

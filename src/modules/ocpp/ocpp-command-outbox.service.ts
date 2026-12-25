@@ -654,7 +654,7 @@ export class OcppCommandOutbox {
       responseReceived?.();
       const accepted=result.status==='Accepted';
       await this.prisma.withPlatformTransaction(async tx=>{
-        await tx.$queryRaw`SELECT id FROM reservations WHERE id=${payload.reservationId}::uuid FOR UPDATE`;
+        await tx.$queryRaw`SELECT id FROM reservations WHERE id=${payload.reservationId}::uuid FOR NO KEY UPDATE`;
         const reservation=await tx.reservation.findUnique({
           where:{id:payload.reservationId},
           select:{id:true,user_id:true,organization_id:true,status:true,

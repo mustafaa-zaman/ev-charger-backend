@@ -190,9 +190,9 @@ test('effective tax is snapped for charging invoices and historical documents', 
         [reservation,org,user,station,device,evse,connector,
           `TAX-${reservation.slice(0,12)}`,startsAt,endsAt,JSON.stringify(snapshot)]);
         const displayed=await reservations.get(user,reservation);
-        assert.equal(displayed.taxRate,legacy?null:rate);
-        assert.equal(displayed.taxInclusive,legacy?null:inclusive);
-        assert.equal(displayed.totalPayable,legacy?null:shownTotal);
+        assert.equal(displayed.taxRate,legacy?'0.0000':rate);
+        assert.equal(displayed.taxInclusive,legacy?false:inclusive);
+        assert.equal(displayed.totalPayable,shownTotal);
         const payload={reservationId:reservation,ocppReservationId:1,
           action:'ReserveNow',connectorNumber:1,evseNumericId:null,
           encryptedToken:encryptToken('tax-reservation-token',`${command}:${reservation}`),

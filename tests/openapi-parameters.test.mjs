@@ -105,6 +105,8 @@ test('Swagger serves executable numeric query parameters across the API', async 
     'Cancellation commandId is absent when an unsent booking is cancelled');
     for(const field of ['taxRate','taxInclusive','totalPayable']){
       assert.ok(served.components.schemas.ReservationSlotResponseDto?.properties?.[field]);
+      assert.equal(served.components.schemas.ReservationResponseDto?.properties?.[field]
+        ?.nullable??false,false,`Legacy reservation ${field} has a non-null fallback`);
     }
     for(const field of ['pricePerUnit','taxRate','taxInclusive'])
       assert.ok(served.components.schemas.PublicTariffComponentDto?.properties?.[field]);

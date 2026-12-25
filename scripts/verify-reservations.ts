@@ -400,12 +400,6 @@ try{
       await cleanupBooking(differentStation.id);
     }finally{if(otherStationLockHeld)await owner.query('ROLLBACK');}
     console.log('PASS booking at another station ignores the closure lock');
-    const bookingFirst=await create(0,user,'booking-first-closure-race-123');
-    await assert.rejects(config.addClosure(user,stations[0]!,{
-      startsAt:start.toISOString(),endsAt:end.toISOString()},org),
-    {code:'CLOSURE_BOOKING_CONFLICT'});
-    await cleanupBooking(bookingFirst.id);
-    console.log('PASS booking-first closure creation rejects the overlapping booking');
     const waiting=async(expected:number)=>{
       const deadline=Date.now()+3000;
       while(Date.now()<deadline){
@@ -417,6 +411,35 @@ try{
       }
       throw new Error(`Expected ${expected} station-lock waiters`);
     };
+    const originalBookingTransaction=prisma.withPlatformTransaction.bind(prisma);
+    let bookingWritten!:()=>void,commitBooking!:()=>void;
+    const written=new Promise<void>(resolve=>{bookingWritten=resolve;});
+    const commit=new Promise<void>(resolve=>{commitBooking=resolve;});
+    let holdBooking=true;
+    prisma.withPlatformTransaction=async <T>(work:(tx:Prisma.TransactionClient)=>Promise<T>)=>
+      originalBookingTransaction(async tx=>{
+        const result=await work(tx);
+        if(holdBooking){bookingWritten();await commit;}
+        return result;
+      });
+    let bookingFirst:Awaited<ReturnType<typeof create>>|undefined;
+    try{
+      const booking=create(0,user,'booking-first-closure-race-123');
+      await written;
+      holdBooking=false;
+      const closing=config.addClosure(user,stations[0]!,{
+        startsAt:start.toISOString(),endsAt:end.toISOString()},org);
+      await waiting(1);
+      commitBooking();
+      bookingFirst=await booking;
+      await assert.rejects(closing,{code:'CLOSURE_BOOKING_CONFLICT'});
+    }finally{
+      commitBooking();
+      prisma.withPlatformTransaction=originalBookingTransaction;
+    }
+    assert.ok(bookingFirst);
+    await cleanupBooking(bookingFirst.id);
+    console.log('PASS closure waits for open booking commit, then rejects overlap');
     await owner.query('BEGIN');
     let stationLockHeld=true;
     try{

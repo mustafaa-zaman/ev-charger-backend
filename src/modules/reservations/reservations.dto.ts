@@ -45,9 +45,9 @@ export class ReservationResponseDto {
   @ApiProperty() startsAt!: Date;
   @ApiProperty() endsAt!: Date;
   @ApiProperty() reservationFee!: string;
-  @ApiProperty({type:String,nullable:true}) taxRate!:string|null;
-  @ApiProperty({type:Boolean,nullable:true}) taxInclusive!:boolean|null;
-  @ApiProperty({type:String,nullable:true}) totalPayable!:string|null;
+  @ApiProperty({type:String}) taxRate!:string;
+  @ApiProperty({type:Boolean}) taxInclusive!:boolean;
+  @ApiProperty({type:String}) totalPayable!:string;
   @ApiProperty() currency!: string;
   @ApiProperty() createdAt!: Date;
 }

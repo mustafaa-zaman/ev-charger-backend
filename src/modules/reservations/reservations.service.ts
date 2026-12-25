@@ -79,9 +79,10 @@ function response(r: { id: string; station_id: string; evse_id: string; status: 
     !Array.isArray(r.policy_snapshot)?r.policy_snapshot:{};
   return { id: r.id, stationId: r.station_id, evseId: r.evse_id, status: r.status,
     startsAt: r.starts_at, endsAt: r.ends_at, reservationFee: r.reservation_fee.toString(),
-    taxRate:typeof snapshot.taxRate==='string'?snapshot.taxRate:null,
-    taxInclusive:typeof snapshot.taxInclusive==='boolean'?snapshot.taxInclusive:null,
-    totalPayable:typeof snapshot.totalPayable==='string'?snapshot.totalPayable:null,
+    taxRate:typeof snapshot.taxRate==='string'?snapshot.taxRate:'0.0000',
+    taxInclusive:typeof snapshot.taxInclusive==='boolean'?snapshot.taxInclusive:false,
+    totalPayable:typeof snapshot.totalPayable==='string'?snapshot.totalPayable:
+      new Prisma.Decimal(r.reservation_fee.toString()).toFixed(6),
     currency: r.currency, createdAt: r.created_at };
 }
 
@@ -549,7 +550,7 @@ export class ReservationsService {
     let completed=0;
     for(const {id} of due){
       const changed=await this.prisma.withPlatformTransaction(async tx=>{
-        await tx.$queryRaw`SELECT id FROM reservations WHERE id=${id}::uuid FOR UPDATE`;
+        await tx.$queryRaw`SELECT id FROM reservations WHERE id=${id}::uuid FOR NO KEY UPDATE`;
         const row=await tx.reservation.findUnique({where:{id},select:{
           id:true,status:true,starts_at:true,ends_at:true,
           policy_snapshot:true,organization_id:true,charging_device_id:true}});

@@ -15,6 +15,8 @@ import { RazorpayAdapter } from '../src/modules/payments/razorpay.adapter.js';
 import { InvoicesService } from '../src/modules/invoices/invoices.service.js';
 import { invoiceDocumentSelect, invoicePdfData } from '../src/modules/invoices/invoice-document.js';
 import { renderInvoicePdf } from '../src/modules/invoices/invoice-pdf.js';
+import { ReservationsService } from '../src/modules/reservations/reservations.service.js';
+import { OcppAdmissionState } from '../src/modules/ocpp/ocpp-admission-state.js';
 
 const ownerUrl = process.env.PAYMENT_VERIFY_DATABASE_URL;
 if (!ownerUrl || new URL(ownerUrl).hostname !== '127.0.0.1' ||
@@ -106,6 +108,37 @@ test('isolated Postgres payment, wallet, invoice, webhook and isolation flow', a
       (error: { code?: string }) => error.code === 'PAYMENT_PROVIDER_MISMATCH');
     await assert.rejects(service.applyPayment({ ...captured, currency: 'USD' }),
       (error: { code?: string }) => error.code === 'PAYMENT_PROVIDER_MISMATCH');
+    const transactionBeforeInitiateRace = prisma.withPaymentTransaction.bind(prisma);
+    let initiateLocked!: () => void, releaseInitiate!: () => void;
+    const initiated = new Promise<void>(resolve => { initiateLocked = resolve; });
+    const initiateGate = new Promise<void>(resolve => { releaseInitiate = resolve; });
+    let holdInitiate = true;
+    prisma.withPaymentTransaction = async <T>(work: (tx: Prisma.TransactionClient) => Promise<T>) =>
+      transactionBeforeInitiateRace(async tx => {
+        const result = await work(tx);
+        if (holdInitiate) { initiateLocked(); await initiateGate; }
+        return result;
+      });
+    try {
+      const initiating = service.initiate(userId, request);
+      await initiated;
+      holdInitiate = false;
+      const applying = service.applyPayment(captured);
+      const appliedWhileInitiating = await Promise.race([applying,
+        new Promise<never>((_, reject) => setTimeout(() =>
+          reject(new Error('Payment application waited behind the user lock')), 3000))]);
+      assert.equal(appliedWhileInitiating.status, 'CAPTURED');
+      releaseInitiate();
+      const [newCheckout, applied] = await Promise.all([initiating, applying]);
+      assert.equal(newCheckout.checkout.amount, 50000);
+      assert.equal(applied.status, 'CAPTURED');
+      assert.equal((await owner.query(`SELECT count(*)::int AS credits FROM wallet_transactions
+        WHERE user_id=$1 AND transaction_type='TOPUP' AND status='POSTED'`,
+      [userId])).rows[0]?.credits, 1);
+    } finally {
+      releaseInitiate();
+      prisma.withPaymentTransaction = transactionBeforeInitiateRace;
+    }
     const simultaneous = await Promise.all([service.applyPayment(captured), service.applyPayment(captured)]);
     assert.deepEqual(simultaneous.map(result => result.status), ['CAPTURED', 'CAPTURED']);
     assert.equal((await service.applyPayment({ ...captured, status: 'FAILED' })).status, 'CAPTURED');
@@ -495,6 +528,49 @@ test('isolated Postgres payment, wallet, invoice, webhook and isolation flow', a
         invoice_number,currency,subtotal,tax_total,grand_total,status,billing_snapshot,issued_at)
         VALUES($1,$2,$3,$4,$5,'INR',$6,0,$6,'ISSUED','{}',now())`,
         [invoice, orgId, userId, session, number, value]);
+    }
+    const reservationService = new ReservationsService(prisma, new OcppAdmissionState());
+    const cancellingId = randomUUID(), cancellingCommand = randomUUID();
+    await owner.query(`INSERT INTO reservations(id,organization_id,user_id,station_id,
+      charging_device_id,evse_id,connector_id,reservation_code,status,starts_at,ends_at,
+      policy_snapshot,reservation_fee,currency)
+      VALUES($1,$2,$3,$4,$5,$6,$7,$8,'PENDING',now()+interval '1 hour',
+        now()+interval '90 minutes','{}',0,'INR')`,
+    [cancellingId, orgId, userId, stationId, deviceId, evseId, connectorId,
+      `CANCEL-${runId.slice(0,20)}`]);
+    await owner.query(`INSERT INTO charger_commands(id,organization_id,charging_device_id,
+      command_type,protocol_version,command_payload,status,idempotency_key,requested_at)
+      VALUES($1,$2,$3,'RESERVE','1.6J','{}','PENDING',$4,now())`,
+    [cancellingCommand, orgId, deviceId, `RESERVE:${cancellingId}`]);
+    const transactionBeforeCancelRace = prisma.withPaymentTransaction.bind(prisma);
+    let paymentPrepared!: () => void, releasePayment!: () => void;
+    const prepared = new Promise<void>(resolve => { paymentPrepared = resolve; });
+    const paymentGate = new Promise<void>(resolve => { releasePayment = resolve; });
+    let holdPayment = true;
+    prisma.withPaymentTransaction = async <T>(work: (tx: Prisma.TransactionClient) => Promise<T>) =>
+      transactionBeforeCancelRace(async tx => {
+        const result = await work(tx);
+        if (holdPayment) { paymentPrepared(); await paymentGate; }
+        return result;
+      });
+    try {
+      const initiating = service.initiate(userId, request);
+      await prepared;
+      holdPayment = false;
+      const cancelling = reservationService.cancel(userId, cancellingId);
+      const cancelledWhileInitiating = await Promise.race([cancelling,
+        new Promise<never>((_, reject) => setTimeout(() =>
+          reject(new Error('Reservation cancellation waited behind the user lock')), 3000))]);
+      assert.equal(cancelledWhileInitiating.status, 'CANCELLED');
+      releasePayment();
+      const [checkout, result] = await Promise.all([initiating, cancelling]);
+      assert.equal(checkout.checkout.amount, 50000);
+      assert.equal(result.status, 'CANCELLED');
+      assert.equal((await owner.query('SELECT status FROM reservations WHERE id=$1',
+        [cancellingId])).rows[0]?.status, 'CANCELLED');
+    } finally {
+      releasePayment();
+      prisma.withPaymentTransaction = transactionBeforeCancelRace;
     }
     const noOrderIntentId = randomUUID();
     await owner.query(`INSERT INTO payment_intents(id,user_id,organization_id,
@@ -1255,6 +1331,54 @@ test('isolated Postgres payment, wallet, invoice, webhook and isolation flow', a
     const competingSettlements = await owner.query(`SELECT count(*)::int AS count FROM invoice_settlements
       WHERE invoice_id=ANY($1::uuid[])`,[competingInvoices]);
     assert.equal(competingSettlements.rows[0]?.count,1);
+    const noShowReservation = randomUUID(), noShowInvoice = randomUUID();
+    await owner.query(`INSERT INTO reservations(id,organization_id,user_id,station_id,
+      charging_device_id,evse_id,connector_id,reservation_code,status,starts_at,ends_at,
+      policy_snapshot,reservation_fee,currency)
+      VALUES($1,$2,$3,$4,$5,$6,$7,$8,'CONFIRMED',now()-interval '30 minutes',
+        now()+interval '10 minutes',$9,10,'INR')`,
+    [noShowReservation, orgId, userId, stationId, deviceId, evseId, connectorId,
+      `NOSHOW-${runId.slice(0,20)}`, JSON.stringify({gracePeriodMinutes:0,
+        noShowBehavior:'CREDIT'})]);
+    await owner.query(`INSERT INTO invoices(id,organization_id,user_id,reservation_id,
+      invoice_number,currency,subtotal,tax_total,grand_total,status,billing_snapshot,issued_at)
+      VALUES($1,$2,$3,$4,$5,'INR',10,0,10,'ISSUED','{}',now())`,
+    [noShowInvoice, orgId, userId, noShowReservation, `PAY-NS-${runId.slice(0,12)}`]);
+    const waitForInvoiceLocks = async (expected: number) => {
+      const deadline = Date.now() + 1500;
+      while (Date.now() < deadline) {
+        const result = await owner.query(`SELECT count(*)::int AS waiting FROM pg_locks
+          WHERE NOT granted AND
+          pid IN (SELECT pid FROM pg_stat_activity WHERE datname=current_database())`);
+        if (result.rows[0]?.waiting >= expected) return;
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+      throw new Error(`Expected ${expected} invoice-lock waiters`);
+    };
+    await owner.query('BEGIN');
+    let invoiceHeld = true;
+    try {
+      await owner.query('SELECT id FROM invoices WHERE id=$1 FOR UPDATE', [noShowInvoice]);
+      const settlement = service.settleInvoice(userId, noShowInvoice, 'no-show-race-wallet');
+      await waitForInvoiceLocks(1);
+      const sweeping = reservationService.reconcile();
+      await waitForInvoiceLocks(2);
+      await owner.query('COMMIT');
+      invoiceHeld = false;
+      assert.equal((await settlement).status, 'PAID');
+      assert.equal(await sweeping, 1);
+    } finally {
+      if (invoiceHeld) await owner.query('ROLLBACK');
+    }
+    const noShowState = await owner.query(`SELECT r.status AS reservation_status,
+      i.status AS invoice_status,
+      (SELECT count(*)::int FROM invoice_settlements WHERE invoice_id=i.id) AS settlements,
+      (SELECT count(*)::int FROM credit_notes WHERE invoice_id=i.id) AS credits
+      FROM reservations r JOIN invoices i ON i.reservation_id=r.id WHERE r.id=$1`,
+    [noShowReservation]);
+    assert.deepEqual(noShowState.rows[0], {
+      reservation_status:'NO_SHOW', invoice_status:'PAID', settlements:1, credits:0,
+    });
   } finally {
     await prisma.onApplicationShutdown();
     await owner.end();
