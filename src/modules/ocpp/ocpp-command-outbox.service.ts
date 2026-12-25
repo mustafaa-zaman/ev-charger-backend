@@ -12,6 +12,7 @@ import { connectorStartEligible } from './connector-start-eligibility.js';
 import { env } from '../../config/env.js';
 import { withDatabaseWorkload } from '../../database/database-admission.js';
 import { adjustReservationInvoice } from '../reservations/reservation-receivable-adjustment.js';
+import { queueCancelReservationCommand } from '../reservations/cancel-reservation-command.js';
 
 export class UnsafeOcppCommandError extends Error {}
 
@@ -714,21 +715,14 @@ export class OcppCommandOutbox {
               orderBy:[{requested_at:'desc'},{id:'desc'}],
               select:{id:true,status:true}});
             if(!existing||existing.status==='REJECTED'){
-              const cancel=await tx.chargerCommand.create({data:{
-                organization_id:reservation.organization_id,
-                charging_device_id:reservation.charging_device_id,
-                command_type:'CANCEL_RESERVATION',protocol_version:row.protocol_version,
-                command_payload:{action:'CancelReservation',reservationId:reservation.id,
-                  ocppReservationId:payload.ocppReservationId,connectorNumber:0,
-                  evseNumericId:null,expiresAt:reservation.ends_at.toISOString()},
-                status:'PENDING',idempotency_key:cancelKey+
-                  (existing?':retry:'+existing.id:''),requested_at:new Date(),
-                expires_at:new Date(Date.now()+30_000),
-              }});
-              await tx.outboxEvent.create({data:{aggregate_type:'CHARGER_COMMAND',
-                aggregate_id:cancel.id,event_type:'CHARGER_COMMAND_QUEUED',
-                payload:{commandId:cancel.id,reservationId:reservation.id},
-                occurred_at:new Date()}});
+              await queueCancelReservationCommand(tx,{
+                organizationId:reservation.organization_id,
+                deviceId:reservation.charging_device_id,
+                protocolVersion:row.protocol_version,reservationId:reservation.id,
+                ocppReservationId:payload.ocppReservationId,
+                endsAt:reservation.ends_at,idempotencyKey:cancelKey+
+                  (existing?':retry:'+existing.id:''),requestedAt:new Date(),
+                expiresAt:new Date(Date.now()+30_000),outboxAt:new Date()});
             }
           }
           return;

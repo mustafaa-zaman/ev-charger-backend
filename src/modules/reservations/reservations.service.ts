@@ -15,6 +15,7 @@ import { organizationBillingSettings } from '../charging/billing-settings.js';
 import { lockStationClosure } from '../stations/station-closure-lock.js';
 import { quoteChargingSession } from '../charging/charging-billing.js';
 import { adjustReservationInvoice } from './reservation-receivable-adjustment.js';
+import { queueCancelReservationCommand } from './cancel-reservation-command.js';
 
 // Physical charge duration has no guaranteed end. Future requests can
 // remain PENDING until a near-arrival ReserveNow is accepted by hardware;
@@ -661,21 +662,12 @@ export class ReservationsService {
           const device=await tx.chargingDevice.findUnique({
             where:{id:row.charging_device_id},select:{protocol_version:true}});
           if(device){
-            const command=await tx.chargerCommand.create({data:{
-              organization_id:row.organization_id,
-              charging_device_id:row.charging_device_id,
-              command_type:'CANCEL_RESERVATION',protocol_version:device.protocol_version,
-              command_payload:{action:'CancelReservation',reservationId:id,
-                ocppReservationId:p.ocppReservationId,connectorNumber:0,
-                evseNumericId:null,expiresAt:row.ends_at.toISOString()},
-              status:'PENDING',idempotency_key:'CANCEL_RES:'+id,
-              requested_at:now,expires_at:new Date(now.getTime()+30000),
-            }});
-            await tx.outboxEvent.create({data:{
-              aggregate_type:'CHARGER_COMMAND',aggregate_id:command.id,
-              event_type:'CHARGER_COMMAND_QUEUED',
-              payload:{commandId:command.id,reservationId:id},occurred_at:now,
-            }});
+            await queueCancelReservationCommand(tx,{
+              organizationId:row.organization_id,deviceId:row.charging_device_id,
+              protocolVersion:device.protocol_version,reservationId:id,
+              ocppReservationId:p.ocppReservationId,endsAt:row.ends_at,
+              idempotencyKey:'CANCEL_RES:'+id,requestedAt:now,
+              expiresAt:new Date(now.getTime()+30000),outboxAt:now});
           }
         }
         await tx.outboxEvent.create({data:{aggregate_type:'RESERVATION',
@@ -742,22 +734,15 @@ export class ReservationsService {
             orderBy:[{requested_at:'desc'},{id:'desc'}],select:{id:true,status:true}});
           if(existing&&existing.status!=='REJECTED')commandId=existing.id;
           else{
-            const command=await tx.chargerCommand.create({data:{
-              organization_id:booking.organization_id,
-              charging_device_id:booking.charging_device_id,
-              command_type:'CANCEL_RESERVATION',protocol_version:device.protocol_version,
-              command_payload:{action:'CancelReservation',reservationId:id,
-                ocppReservationId:snapshot.ocppReservationId,connectorNumber:0,
-                evseNumericId:null,expiresAt:booking.ends_at.toISOString()},
-              status:'PENDING',idempotency_key:'CANCEL_RES:'+id+
+            commandId=await queueCancelReservationCommand(tx,{
+              organizationId:booking.organization_id,
+              deviceId:booking.charging_device_id,
+              protocolVersion:device.protocol_version,reservationId:id,
+              ocppReservationId:snapshot.ocppReservationId,endsAt:booking.ends_at,
+              idempotencyKey:'CANCEL_RES:'+id+
                 (existing?':staff-retry:'+existing.id:''),
-              requested_by_user_id:userId,requested_at:now,
-              expires_at:new Date(now.getTime()+30_000),
-            }});
-            commandId=command.id;
-            await tx.outboxEvent.create({data:{aggregate_type:'CHARGER_COMMAND',
-              aggregate_id:command.id,event_type:'CHARGER_COMMAND_QUEUED',
-              payload:{commandId:command.id,reservationId:id},occurred_at:now}});
+              requestedByUserId:userId,requestedAt:now,
+              expiresAt:new Date(now.getTime()+30_000),outboxAt:now});
           }
         }
         await tx.reservationEvent.create({data:{reservation_id:id,
@@ -815,26 +800,18 @@ export class ReservationsService {
         where:{id:booking.charging_device_id},select:{protocol_version:true}});
       if(!charger)throw new ApiException('CHARGER_UNAVAILABLE','Charger missing',503);
       const requestedAt=new Date();
-      const command=await tx.chargerCommand.create({data:{
-        organization_id:booking.organization_id,
-        charging_device_id:booking.charging_device_id,
-        command_type:'CANCEL_RESERVATION',protocol_version:charger.protocol_version,
-        command_payload:{action:'CancelReservation',reservationId:id,
-          ocppReservationId:snapshot.ocppReservationId,
-          connectorNumber:0,evseNumericId:null,expiresAt:booking.ends_at.toISOString()},
-        status:'PENDING',
-        idempotency_key:'CANCEL_RES:'+id+(cancellations.length?
+      const commandId=await queueCancelReservationCommand(tx,{
+        organizationId:booking.organization_id,deviceId:booking.charging_device_id,
+        protocolVersion:charger.protocol_version,reservationId:id,
+        ocppReservationId:snapshot.ocppReservationId,endsAt:booking.ends_at,
+        idempotencyKey:'CANCEL_RES:'+id+(cancellations.length?
           ':retry'+cancellations.length:''),
-        requested_by_user_id:userId,requested_at:requestedAt,
-        expires_at:booking.ends_at,
-      }});
+        requestedByUserId:userId,requestedAt,expiresAt:booking.ends_at,
+        outboxAt:new Date()});
       await tx.reservationEvent.create({data:{reservation_id:id,
         event_type:'CANCELLATION_REQUESTED',previous_status:'CONFIRMED',
-        new_status:'CONFIRMED',event_data:{commandId:command.id},
+        new_status:'CONFIRMED',event_data:{commandId},
         occurred_at:requestedAt}});
-      await tx.outboxEvent.create({data:{aggregate_type:'CHARGER_COMMAND',
-        aggregate_id:command.id,event_type:'CHARGER_COMMAND_QUEUED',
-        payload:{commandId:command.id,reservationId:id},occurred_at:new Date()}});
-      return {reservationId:id,status:'CANCEL_REQUESTED',commandId:command.id};
+      return {reservationId:id,status:'CANCEL_REQUESTED',commandId};
   }
 }
