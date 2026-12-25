@@ -147,6 +147,54 @@ try{
       id,organization_id,organization_member_id,station_id)
       VALUES($1,$2,$3,$4)`,[randomUUID(),org,operatorMembership,stations[1]]);
     const reservations=new ReservationsService(prisma,admission);
+    const fullDayStation=randomUUID(),fullDayDevice=randomUUID();
+    const fullDayPorts=[randomUUID(),randomUUID()];
+    await owner.query(`INSERT INTO stations(id,organization_id,name,slug,
+      address_line_1,city,country_code,latitude,longitude,timezone,status,
+      opening_type,is_public) VALUES
+      ($1,$2,'Full-day slots','full-day-slots','Test Road','Delhi','IN',
+        28.6,77.2,'Asia/Kolkata','ACTIVE','24_HOURS',true)`,[fullDayStation,org]);
+    await owner.query(`INSERT INTO charging_devices(id,organization_id,station_id,
+      protocol_version,charge_point_identity,connection_status,
+      commissioned_at,security_profile,last_heartbeat_at,last_connected_at)
+      VALUES($1,$2,$3,'1.6J','full-day-slots-charger','CONNECTED',
+        now(),2,now(),now()-interval '10 seconds')`,[fullDayDevice,org,fullDayStation]);
+    for(const key of ['reserveNow','cancelReservation']){
+      await owner.query(`INSERT INTO charger_capabilities(id,charging_device_id,
+        capability_key,is_supported,verified_at) VALUES($1,$2,$3,true,now())`,
+      [randomUUID(),fullDayDevice,key]);
+    }
+    for(const [index,evseId] of fullDayPorts.entries()){
+      await owner.query(`INSERT INTO evses(id,organization_id,station_id,
+        charging_device_id,evse_uid,evse_numeric_id,status)
+        VALUES($1,$2,$3,$4,$5,$6,'AVAILABLE')`,
+      [evseId,org,fullDayStation,fullDayDevice,`full-day-port-${index+1}`,index+1]);
+      await owner.query(`INSERT INTO connectors(id,organization_id,station_id,
+        charging_device_id,evse_id,connector_number,connector_standard,
+        power_type,current_status,last_status_at) VALUES
+        ($1,$2,$3,$4,$5,$6,'IEC_62196_T2','AC_3_PHASE','AVAILABLE',now())`,
+      [randomUUID(),org,fullDayStation,fullDayDevice,evseId,index+1]);
+    }
+    await owner.query(`INSERT INTO reservation_policies(id,organization_id,
+      station_id,enabled,max_duration_minutes,max_advance_days,
+      grace_period_minutes,cancellation_cutoff_minutes,no_show_behavior,
+      reservation_fee,currency,status,slot_minutes,late_cancellation_fee,no_show_fee)
+      VALUES($1,$2,$3,true,30,30,10,0,'CREDIT',0,'INR','ACTIVE',5,0,0)`,
+    [randomUUID(),org,fullDayStation]);
+    const futureDay=new Date(Date.now()+7*86_400_000);
+    const dayParts=Object.fromEntries(new Intl.DateTimeFormat('en-US',{
+      timeZone:'Asia/Kolkata',year:'numeric',month:'2-digit',day:'2-digit',
+    }).formatToParts(futureDay).map(part=>[part.type,part.value]));
+    const fullDayDate=`${dayParts.year}-${dayParts.month}-${dayParts.day}`;
+    const fullDaySlots=await reservations.slots(fullDayStation,fullDayDate);
+    assert.equal(fullDaySlots.slots.length,576);
+    const lastStart=`${fullDayDate}T18:25:00.000Z`;
+    for(const evseId of fullDayPorts){
+      const portSlots=fullDaySlots.slots.filter(slot=>slot.evseId===evseId);
+      assert.equal(portSlots.length,288);
+      assert.equal(portSlots.at(-1)?.startsAt,lastStart);
+    }
+    console.log('PASS full local day returns all 576 five-minute slots on two ports');
     const [{StaffControlsService},{OcppCustomerStopService}]=await Promise.all([
       import('../dist/modules/admin/staff-controls.service.js'),
       import('../dist/modules/ocpp/ocpp-customer-stop.service.js'),

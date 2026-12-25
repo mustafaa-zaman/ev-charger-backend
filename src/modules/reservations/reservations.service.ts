@@ -315,7 +315,6 @@ export class ReservationsService {
           totalPayable,currency:policy.currency,
           provisional:true,physicalEndUnverified:uncertainEnd,
           reasonCode:uncertainEnd?'ACTIVE_SESSION_END_UNKNOWN':null});
-        if(slots.length>=500)return {stationId,reservable:true,reasonCode:null,slots};
       }
     }
     return {stationId,reservable:true,reasonCode:null,slots};
