@@ -135,6 +135,70 @@ function operating(openingType:string,hours:Array<{
 export class ReservationsService {
   constructor(@Inject(PrismaService) private readonly prisma: PrismaService,
     private readonly admission:OcppAdmissionState) {}
+  private async noShowAvailabilityReason(tx:Prisma.TransactionClient, row:{
+    station_id:string;charging_device_id:string;evse_id:string;connector_id:string|null;
+    starts_at:Date}, graceEnd:Date):Promise<string|null>{
+    const [station,closure,device,evse,connector]=await Promise.all([
+      tx.station.findUnique({where:{id:row.station_id},
+        select:{status:true,updated_at:true}}),
+      tx.stationClosure.findFirst({where:{station_id:row.station_id,
+        starts_at:{lt:graceEnd},ends_at:{gt:row.starts_at}},select:{id:true}}),
+      tx.chargingDevice.findUnique({where:{id:row.charging_device_id},
+        select:{connection_status:true,last_connected_at:true,last_heartbeat_at:true}}),
+      tx.evse.findUnique({where:{id:row.evse_id},
+        select:{status:true,updated_at:true}}),
+      row.connector_id?tx.connector.findUnique({where:{id:row.connector_id},
+        select:{current_status:true}}):Promise.resolve(null),
+    ]);
+    if(!station||station.status!=='ACTIVE'||station.updated_at>row.starts_at||closure)
+      return 'STATION_UNAVAILABLE_DURING_GRACE';
+    if(!device||device.connection_status!=='CONNECTED'||
+      !device.last_connected_at||device.last_connected_at>row.starts_at||
+      !device.last_heartbeat_at||device.last_heartbeat_at<graceEnd)
+      return 'CHARGER_AVAILABILITY_UNPROVEN';
+    if(!evse||!['AVAILABLE','RESERVED'].includes(evse.status)||
+      evse.updated_at>row.starts_at||
+      !connector||!['AVAILABLE','RESERVED'].includes(connector.current_status))
+      return 'CONNECTOR_UNAVAILABLE_DURING_GRACE';
+    const protocol=await tx.chargingDevice.findUnique({
+      where:{id:row.charging_device_id},select:{protocol_version:true}});
+    if(protocol?.protocol_version==='1.6J'){
+      const [atStart,changes]=await Promise.all([
+        tx.chargerEvent.findFirst({where:{charging_device_id:row.charging_device_id,
+          action:'ControllerStatus',direction:'IN',received_at:{lte:row.starts_at}},
+          select:{payload:true},orderBy:{received_at:'desc'}}),
+        tx.chargerEvent.findMany({where:{charging_device_id:row.charging_device_id,
+          action:'ControllerStatus',direction:'IN',received_at:{
+            gt:row.starts_at,lte:graceEnd}},select:{payload:true}}),
+      ]);
+      const available=(payload:Prisma.JsonValue|undefined)=>payload&&
+        typeof payload==='object'&&!Array.isArray(payload)&&
+        payload.status==='AVAILABLE';
+      if(!available(atStart?.payload)||changes.some(event=>!available(event.payload)))
+        return 'CONTROLLER_AVAILABILITY_UNPROVEN';
+    }
+    const [atStart,unavailable]=await Promise.all([
+      tx.connectorStatusHistory.findFirst({where:{connector_id:row.connector_id!,
+        source:'OCPP',created_at:{lte:row.starts_at}},
+        select:{status:true},orderBy:{created_at:'desc'}}),
+      tx.connectorStatusHistory.findFirst({where:{connector_id:row.connector_id!,
+        source:'OCPP',created_at:{gt:row.starts_at,lte:graceEnd},
+        status:{notIn:['AVAILABLE','RESERVED']}},select:{id:true}}),
+    ]);
+    if(!atStart||!['AVAILABLE','RESERVED'].includes(atStart.status)||unavailable)
+      return 'CONNECTOR_AVAILABILITY_UNPROVEN';
+    const heartbeats=await tx.chargerEvent.findMany({where:{
+      charging_device_id:row.charging_device_id,action:'Heartbeat',direction:'IN',
+      processing_status:'PROCESSED',received_at:{
+        gte:new Date(row.starts_at.getTime()-180_000),lte:graceEnd}},
+      select:{received_at:true},orderBy:{received_at:'asc'}});
+    if(!heartbeats.length||heartbeats[0]!.received_at>row.starts_at||
+      graceEnd.getTime()-heartbeats.at(-1)!.received_at.getTime()>180_000||
+      heartbeats.some((event,index)=>index>0&&event.received_at.getTime()-
+        heartbeats[index-1]!.received_at.getTime()>180_000))
+      return 'CHARGER_AVAILABILITY_UNPROVEN';
+    return null;
+  }
   async slots(stationId:string,calendarDate?:string){
     if(!calendarDate||!/^\d{4}-\d{2}-\d{2}$/.test(calendarDate)||
       Number.isNaN(Date.parse(calendarDate+'T00:00:00Z')))
@@ -552,20 +616,24 @@ export class ReservationsService {
       const changed=await this.prisma.withPaymentTransaction(async tx=>{
         await tx.$queryRaw`SELECT id FROM reservations WHERE id=${id}::uuid FOR NO KEY UPDATE`;
         const row=await tx.reservation.findUnique({where:{id},select:{
-          id:true,status:true,starts_at:true,ends_at:true,
-          policy_snapshot:true,organization_id:true,charging_device_id:true}});
+          id:true,status:true,starts_at:true,ends_at:true,station_id:true,
+          evse_id:true,connector_id:true,policy_snapshot:true,
+          organization_id:true,charging_device_id:true}});
         if(!row||!['PENDING','CONFIRMED'].includes(row.status))return false;
         const p=row.policy_snapshot as {gracePeriodMinutes?:number;
           noShowBehavior?:string;noShowFee?:string;ocppReservationId?:number};
-        const expired=row.ends_at<=now;
-        const noShow=row.status==='CONFIRMED' &&
-          row.starts_at.getTime()+(p.gracePeriodMinutes??0)*60000<now.getTime();
+        const graceEnd=new Date(row.starts_at.getTime()+
+          (p.gracePeriodMinutes??0)*60_000);
+        const expired=row.status==='PENDING' && graceEnd<=now || row.ends_at<=now;
+        const noShow=row.status==='CONFIRMED' && graceEnd<now;
         if(!expired&&!noShow)return false;
         const active=await tx.chargingSession.findFirst({where:{
           reservation_id:id,status:{in:['PENDING','START_REQUESTED','CHARGING',
             'STOP_REQUESTED','COMPLETED']}},select:{id:true}});
         if(active)return false;
         const status=row.status==='PENDING'?'EXPIRED':'NO_SHOW';
+        const waiver=status==='NO_SHOW'?
+          await this.noShowAvailabilityReason(tx,row,graceEnd):null;
         await tx.reservation.update({where:{id},data:{status}});
         const tokenId=(p as {chargingTokenId?:string}).chargingTokenId;
         if(tokenId)await tx.chargingToken.updateMany({
@@ -574,16 +642,17 @@ export class ReservationsService {
         await tx.reservationEvent.create({data:{
           reservation_id:id,event_type:status,previous_status:row.status,
           new_status:status,occurred_at:now,
-          event_data:{reason:status==='NO_SHOW'?'NO_CHARGING_DURING_GRACE':'BOOKING_WINDOW_PASSED'},
+          event_data:{reason:waiver??(status==='NO_SHOW'?
+            'NO_CHARGING_DURING_GRACE':'BOOKING_WINDOW_PASSED')},
         }});
-        if(status==='NO_SHOW'&&p.noShowBehavior!=='RETAIN_FEE'){
+        if(status==='NO_SHOW'&&(waiver||p.noShowBehavior!=='RETAIN_FEE')){
           const invoice=await tx.invoice.findFirst({where:{reservation_id:id},
             select:{grand_total:true}});
           if(invoice)await adjustReservationInvoice(tx,{reservationId:id,
-            retained:p.noShowBehavior==='CREDIT'?new Prisma.Decimal(0):
+            retained:waiver||p.noShowBehavior==='CREDIT'?new Prisma.Decimal(0):
               Prisma.Decimal.min(invoice.grand_total,new Prisma.Decimal(p.noShowFee??'0')),
             creditNoteNumber:'RES-NOSHOW-'+id,
-            reason:'Reservation no-show policy adjustment',at:now});
+            reason:waiver??'Reservation no-show policy adjustment',at:now});
         }
         if(status==='NO_SHOW'&&p.ocppReservationId&&
           !(await tx.chargerCommand.findFirst({where:{

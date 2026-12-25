@@ -71,6 +71,13 @@ Charging start returns `UNPAID_CHARGING_LIMIT_REACHED` (409) when the customer's
 | GET | `/reservations`, `/reservations/:id` | Paginated owned reservations and detail |
 | GET | `/reservations/notifications`, `/reservations/:id/events` | Owned booking notices and status history |
 | POST | `/reservations/:id/cancel` | Cancels an unsent pending booking or returns `CANCEL_REQUESTED` for a confirmed booking; hardware cancellation and fee effects follow the existing policy |
+
+A pending booking expires without an invoice if ReserveNow was not accepted by
+start plus its saved grace period. A late acceptance releases the charger hold
+through CancelReservation and never issues a fee invoice. A confirmed no-show
+keeps its configured fee only when charger, connector, controller and station
+availability during the grace window is proven by stored evidence. Disconnection,
+faults or missing evidence waive the full fee; the reservation event records why.
 | GET | `/wallet`, `/wallet/transactions`, `/wallet/transactions/:id` | Owned balances and recorded transaction history; amounts are decimal strings |
 | GET | `/payment-methods`, `/payments/history`, `/payments/:id` | Masked methods, owned attempts, receipts, refunds and payment intent status; reads do not capture or credit funds |
 | GET | `/payments/providers` | Available provider and public Checkout key; secret credentials are never returned |

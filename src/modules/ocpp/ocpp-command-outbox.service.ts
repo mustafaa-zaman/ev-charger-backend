@@ -319,7 +319,7 @@ export class OcppCommandOutbox {
               AND s.protocol_transaction_id=c.command_payload->>'protocolTransactionId')
             OR (c.command_type='RESERVE' AND r.status='PENDING' AND r.ends_at>statement_timestamp()
               AND st.status='ACTIVE' AND org.status='ACTIVE')
-            OR (c.command_type='CANCEL_RESERVATION' AND r.status IN ('CONFIRMED','NO_SHOW'))
+            OR (c.command_type='CANCEL_RESERVATION' AND r.status IN ('CONFIRMED','NO_SHOW','EXPIRED'))
           )
       ), last_work AS (
         SELECT charging_device_id,max(updated_at) AS processed_at
@@ -607,7 +607,8 @@ export class OcppCommandOutbox {
       const current=await tx.chargerCommand.findUnique({where:{id:commandId},
         select:{status:true}});
       const reservation=await tx.reservation.findUnique({
-        where:{id:payload.reservationId},select:{status:true,ends_at:true}});
+        where:{id:payload.reservationId},select:{status:true,starts_at:true,
+          ends_at:true,policy_snapshot:true}});
       if(row.command_type==='RESERVE'){
         const device=await tx.chargingDevice.findUnique({where:{id:row.charging_device_id},
           select:{station:{select:{status:true,organization:{select:{status:true}}}}}});
@@ -620,7 +621,25 @@ export class OcppCommandOutbox {
       }
       if(current?.status!=='PENDING' || !reservation ||
           (row.command_type==='RESERVE' ? reservation.status!=='PENDING' ||
-            reservation.ends_at<=new Date() : !['CONFIRMED','NO_SHOW'].includes(reservation.status)))return false;
+            reservation.ends_at<=new Date() :
+            !['CONFIRMED','NO_SHOW','EXPIRED'].includes(reservation.status)))return false;
+      const grace=(reservation.policy_snapshot as {gracePeriodMinutes?:number})
+        .gracePeriodMinutes??0;
+      if(row.command_type==='RESERVE' &&
+          Date.now()>=reservation.starts_at.getTime()+grace*60_000){
+        await tx.chargerCommand.update({where:{id:commandId},data:{
+          status:'REJECTED',error_code:'RESERVATION_GRACE_EXPIRED'}});
+        await tx.reservation.update({where:{id:payload.reservationId},
+          data:{status:'EXPIRED'}});
+        const tokenId=(reservation.policy_snapshot as {chargingTokenId?:string})
+          .chargingTokenId;
+        if(tokenId)await tx.chargingToken.updateMany({where:{id:tokenId,
+          status:'ACTIVE'},data:{status:'REVOKED'}});
+        await tx.reservationEvent.create({data:{reservation_id:payload.reservationId,
+          event_type:'EXPIRED',previous_status:'PENDING',new_status:'EXPIRED',
+          event_data:{reason:'RESERVATION_GRACE_EXPIRED'},occurred_at:new Date()}});
+        return false;
+      }
       await tx.chargerCommand.update({where:{id:commandId},data:{
         status:'SENDING',sent_at:row.command_type==='RESERVE'?null:new Date(),
       }});
@@ -657,8 +676,9 @@ export class OcppCommandOutbox {
         await tx.$queryRaw`SELECT id FROM reservations WHERE id=${payload.reservationId}::uuid FOR NO KEY UPDATE`;
         const reservation=await tx.reservation.findUnique({
           where:{id:payload.reservationId},
-          select:{id:true,user_id:true,organization_id:true,status:true,
-            reservation_fee:true,currency:true,policy_snapshot:true},
+          select:{id:true,user_id:true,organization_id:true,charging_device_id:true,
+            status:true,starts_at:true,ends_at:true,reservation_fee:true,currency:true,
+            policy_snapshot:true},
         });
         const updated=await tx.chargerCommand.updateMany({
           where:{id:commandId,status:'SENDING'},data:{
@@ -668,9 +688,54 @@ export class OcppCommandOutbox {
         });
         if(!updated.count || !reservation)return;
         const booking=row.command_type==='RESERVE';
+        const grace=(reservation.policy_snapshot as {gracePeriodMinutes?:number})
+          .gracePeriodMinutes??0;
+        const lateAcceptance=booking && accepted &&
+          Date.now()>=reservation.starts_at.getTime()+grace*60_000;
+        if(lateAcceptance){
+          if(reservation.status==='PENDING'){
+            await tx.reservation.update({where:{id:reservation.id},
+              data:{status:'EXPIRED'}});
+            const tokenId=(reservation.policy_snapshot as {chargingTokenId?:string})
+              .chargingTokenId;
+            if(tokenId)await tx.chargingToken.updateMany({where:{id:tokenId,
+              status:'ACTIVE'},data:{status:'REVOKED'}});
+            await tx.reservationEvent.create({data:{reservation_id:reservation.id,
+              event_type:'EXPIRED',previous_status:'PENDING',new_status:'EXPIRED',
+              event_data:{reason:'LATE_RESERVE_ACCEPTANCE',commandId},
+              occurred_at:new Date()}});
+          }
+          if(['PENDING','EXPIRED'].includes(reservation.status)){
+            const cancelKey='CANCEL_RES:'+reservation.id;
+            const existing=await tx.chargerCommand.findFirst({where:{
+              charging_device_id:reservation.charging_device_id,
+              idempotency_key:{startsWith:cancelKey}},
+              orderBy:[{requested_at:'desc'},{id:'desc'}],
+              select:{id:true,status:true}});
+            if(!existing||existing.status==='REJECTED'){
+              const cancel=await tx.chargerCommand.create({data:{
+                organization_id:reservation.organization_id,
+                charging_device_id:reservation.charging_device_id,
+                command_type:'CANCEL_RESERVATION',protocol_version:row.protocol_version,
+                command_payload:{action:'CancelReservation',reservationId:reservation.id,
+                  ocppReservationId:payload.ocppReservationId,connectorNumber:0,
+                  evseNumericId:null,expiresAt:reservation.ends_at.toISOString()},
+                status:'PENDING',idempotency_key:cancelKey+
+                  (existing?':retry:'+existing.id:''),requested_at:new Date(),
+                expires_at:new Date(Date.now()+30_000),
+              }});
+              await tx.outboxEvent.create({data:{aggregate_type:'CHARGER_COMMAND',
+                aggregate_id:cancel.id,event_type:'CHARGER_COMMAND_QUEUED',
+                payload:{commandId:cancel.id,reservationId:reservation.id},
+                occurred_at:new Date()}});
+            }
+          }
+          return;
+        }
         const expected=booking?'PENDING':reservation.status;
         const next=booking?(accepted?'CONFIRMED':'EXPIRED'):
-          (reservation.status==='NO_SHOW'?'NO_SHOW':accepted?'CANCELLED':'CONFIRMED');
+          (['NO_SHOW','EXPIRED'].includes(reservation.status)?reservation.status:
+            accepted?'CANCELLED':'CONFIRMED');
         if(reservation.status!==expected)return;
         await tx.reservation.update({where:{id:reservation.id},data:{
           status:next,...(!booking && accepted && expected==='CONFIRMED'?
