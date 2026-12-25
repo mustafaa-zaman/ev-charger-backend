@@ -108,6 +108,18 @@ export class OcppCommandOutbox {
   constructor(private readonly prisma: PrismaService,
     private readonly gateway: OcppGatewayService) {}
 
+  private async expirePendingReservation(tx:Prisma.TransactionClient,
+    reservationId:string,policySnapshot:Prisma.JsonValue,reason:string,
+    commandId?:string):Promise<void>{
+    await tx.reservation.update({where:{id:reservationId},data:{status:'EXPIRED'}});
+    const tokenId=(policySnapshot as {chargingTokenId?:string}).chargingTokenId;
+    if(tokenId)await tx.chargingToken.updateMany({where:{id:tokenId,status:'ACTIVE'},
+      data:{status:'REVOKED'}});
+    await tx.reservationEvent.create({data:{reservation_id:reservationId,
+      event_type:'EXPIRED',previous_status:'PENDING',new_status:'EXPIRED',
+      event_data:{reason,...(commandId?{commandId}:{})},occurred_at:new Date()}});
+  }
+
   // Internal orchestration only. A public caller must never be permitted to
   // send arbitrary commands or supply arbitrary charger IDs.
   async enqueue(input: {
@@ -630,15 +642,8 @@ export class OcppCommandOutbox {
           Date.now()>=reservation.starts_at.getTime()+grace*60_000){
         await tx.chargerCommand.update({where:{id:commandId},data:{
           status:'REJECTED',error_code:'RESERVATION_GRACE_EXPIRED'}});
-        await tx.reservation.update({where:{id:payload.reservationId},
-          data:{status:'EXPIRED'}});
-        const tokenId=(reservation.policy_snapshot as {chargingTokenId?:string})
-          .chargingTokenId;
-        if(tokenId)await tx.chargingToken.updateMany({where:{id:tokenId,
-          status:'ACTIVE'},data:{status:'REVOKED'}});
-        await tx.reservationEvent.create({data:{reservation_id:payload.reservationId,
-          event_type:'EXPIRED',previous_status:'PENDING',new_status:'EXPIRED',
-          event_data:{reason:'RESERVATION_GRACE_EXPIRED'},occurred_at:new Date()}});
+        await this.expirePendingReservation(tx,payload.reservationId,
+          reservation.policy_snapshot,'RESERVATION_GRACE_EXPIRED');
         return false;
       }
       await tx.chargerCommand.update({where:{id:commandId},data:{
@@ -696,16 +701,8 @@ export class OcppCommandOutbox {
             Date.now()>=reservation.starts_at.getTime()+grace*60_000);
         if(lateAcceptance){
           if(reservation.status==='PENDING'){
-            await tx.reservation.update({where:{id:reservation.id},
-              data:{status:'EXPIRED'}});
-            const tokenId=(reservation.policy_snapshot as {chargingTokenId?:string})
-              .chargingTokenId;
-            if(tokenId)await tx.chargingToken.updateMany({where:{id:tokenId,
-              status:'ACTIVE'},data:{status:'REVOKED'}});
-            await tx.reservationEvent.create({data:{reservation_id:reservation.id,
-              event_type:'EXPIRED',previous_status:'PENDING',new_status:'EXPIRED',
-              event_data:{reason:'LATE_RESERVE_ACCEPTANCE',commandId},
-              occurred_at:new Date()}});
+            await this.expirePendingReservation(tx,reservation.id,
+              reservation.policy_snapshot,'LATE_RESERVE_ACCEPTANCE',commandId);
           }
           if(['PENDING','EXPIRED','CANCELLED'].includes(reservation.status)){
             const cancelKey='CANCEL_RES:'+reservation.id;
