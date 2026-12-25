@@ -1436,6 +1436,16 @@ try {
         now()-interval '10 minutes',0)`,
       [forcedSession,ids.org,ids.user,ids.station,ids.device,staffEvse,
         staffConnector,staffAuth,forcedTx]);
+    const forcedBooking=randomUUID();
+    await owner.query(`INSERT INTO reservations(id,organization_id,user_id,
+      station_id,charging_device_id,evse_id,connector_id,reservation_code,
+      status,starts_at,ends_at,policy_snapshot,reservation_fee,currency)
+      VALUES($1,$2,$3,$4,$5,$6,$7,$8,'ACTIVE',
+        now()-interval '10 minutes',now()+interval '10 minutes','{}',0,'INR')`,
+      [forcedBooking,ids.org,ids.user,ids.station,ids.device,staffEvse,
+        staffConnector,`force-${forcedBooking.slice(0,24)}`]);
+    await owner.query('UPDATE charging_sessions SET reservation_id=$2 WHERE id=$1',
+      [forcedSession,forcedBooking]);
     await owner.query(`UPDATE charging_devices SET connection_status='CONNECTED',
       last_heartbeat_at=now() WHERE id=$1`,[ids.device]);
     await assert.rejects(staff.forceClose(cpoUser,forcedSession,
@@ -1461,6 +1471,19 @@ try {
       FROM charging_sessions WHERE id=$1`,[forcedSession])).rows[0];
     assert.deepEqual(failed,{status:'FAILED',failure_code:'OPERATOR_FORCE_CLOSED',
       stopped_at:null,end_meter_wh:null});
+    assert.equal((await owner.query('SELECT status FROM reservations WHERE id=$1',
+      [forcedBooking])).rows[0].status,'COMPLETED');
+    assert.equal((await owner.query(`SELECT event_data->>'reason' AS reason
+      FROM reservation_events WHERE reservation_id=$1
+        AND event_type='RESERVATION_CHARGING_COMPLETED'`,
+      [forcedBooking])).rows[0].reason,'OPERATOR_FORCE_CLOSED');
+    const {StationClosureService}=await import(
+      '../dist/modules/admin/station-closure.service.js');
+    const closureStart=new Date(),closureEnd=new Date(closureStart.getTime()+60_000);
+    assert.ok((await new StationClosureService(prisma).addClosure(adminUser,ids.station,{
+      startsAt:closureStart.toISOString(),endsAt:closureEnd.toISOString(),
+      reason:'Force-closed booking no longer blocks station closure',
+    })).id);
     const lifecycle=new OcppLifecycleService(prisma,store,meterRepo,statusRepository);
     const forcedIdentity={id:ids.device,organizationId:ids.org,
       version:'1.6J' as const,protocol:'ocpp1.6' as const};
@@ -1473,6 +1496,8 @@ try {
         samples:[{reportedAt:new Date(),meterWh:new Prisma.Decimal(100)}]});
     assert.equal((await owner.query(`SELECT count(*)::int AS n FROM charger_events
       WHERE message_id IN ('force-late-stop-1','force-late-meter-1')`)).rows[0].n,2);
+    assert.equal((await owner.query('SELECT status FROM reservations WHERE id=$1',
+      [forcedBooking])).rows[0].status,'COMPLETED');
     assert.equal((await owner.query(`SELECT count(*)::int AS n FROM invoices
       WHERE charging_session_id=$1`,[forcedSession])).rows[0].n,0);
     console.log('PASS staff Stop and disconnected force-close retain late Stop/meter audit without billing');
@@ -1500,6 +1525,51 @@ try {
       'Fresh current-connection Available evidence')).status,'FAILED');
     assert.equal((await owner.query('SELECT status FROM evses WHERE id=$1',
       [staffEvse])).rows[0].status,'AVAILABLE');
+    const device201=randomUUID(),evse201=randomUUID(),connector201=randomUUID(),
+      session201=randomUUID(),booking201=randomUUID(),transaction201='force-201';
+    await owner.query(`INSERT INTO charging_devices(id,organization_id,station_id,
+      protocol_version,charge_point_identity,connection_status,security_profile,
+      commissioned_at) VALUES($1,$2,$3,'2.0.1',$4,'DISCONNECTED',2,now())`,
+      [device201,ids.org,ids.station,`force-201-${device201}`]);
+    await owner.query(`INSERT INTO evses(id,organization_id,station_id,
+      charging_device_id,evse_uid,evse_numeric_id,status)
+      VALUES($1,$2,$3,$4,'force-201',1,'CHARGING')`,
+      [evse201,ids.org,ids.station,device201]);
+    await owner.query(`INSERT INTO connectors(id,organization_id,station_id,
+      charging_device_id,evse_id,connector_number,connector_standard,power_type,
+      current_status) VALUES($1,$2,$3,$4,$5,1,'CCS2','DC','CHARGING')`,
+      [connector201,ids.org,ids.station,device201,evse201]);
+    await owner.query(`INSERT INTO reservations(id,organization_id,user_id,
+      station_id,charging_device_id,evse_id,connector_id,reservation_code,
+      status,starts_at,ends_at,policy_snapshot,reservation_fee,currency)
+      VALUES($1,$2,$3,$4,$5,$6,$7,$8,'ACTIVE',
+        now()-interval '10 minutes',now()+interval '10 minutes','{}',0,'INR')`,
+      [booking201,ids.org,ids.user,ids.station,device201,evse201,
+        connector201,`force-${booking201.slice(0,24)}`]);
+    await owner.query(`INSERT INTO charging_sessions(id,organization_id,user_id,
+      station_id,charging_device_id,evse_id,connector_id,reservation_id,status,
+      start_source,protocol_transaction_id,started_at,start_meter_wh)
+      VALUES($1,$2,$3,$4,$5,$6,$7,$8,'CHARGING','APP',$9,
+        now()-interval '10 minutes',0)`,
+      [session201,ids.org,ids.user,ids.station,device201,evse201,
+        connector201,booking201,transaction201]);
+    assert.equal((await staff.forceClose(adminUser,session201,
+      'Disconnected 2.0.1 charger')).status,'FAILED');
+    const identity201={id:device201,organizationId:ids.org,
+      version:'2.0.1' as const,protocol:'ocpp2.0.1' as const};
+    assert.deepEqual(await lifecycle.event201(identity201,'force-late-ended-201',{
+      eventType:'Ended',timestamp:new Date().toISOString(),triggerReason:'RemoteStop',
+      seqNo:1,transactionInfo:{transactionId:transaction201},
+      evse:{id:1,connectorId:1},
+    }),{});
+    assert.deepEqual((await owner.query(`SELECT s.status AS session_status,
+      r.status AS booking_status FROM charging_sessions s JOIN reservations r
+        ON r.id=s.reservation_id WHERE s.id=$1`,[session201])).rows[0],
+      {session_status:'FAILED',booking_status:'COMPLETED'});
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM invoices
+      WHERE reservation_id=$1 OR charging_session_id=$2`,
+      [booking201,session201])).rows[0].n,0);
+    console.log('PASS force-close completes linked bookings; closure and late protocol ends stay safe');
     console.log('PASS fresh Available status allows force-close while stale physical status is refused');
 
   } finally {

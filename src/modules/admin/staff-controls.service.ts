@@ -35,7 +35,8 @@ export class StaffControlsService {
       const session=await tx.chargingSession.findFirst({where:{id:sessionId,
         ...(org?{organization_id:org}:{})},select:{id:true,organization_id:true,
           charging_device_id:true,connector_id:true,evse_id:true,status:true,
-          started_at:true,stopped_at:true,charging_token_id:true}});
+          started_at:true,stopped_at:true,charging_token_id:true,
+          reservation_id:true}});
       if(!session)throw new ApiException('CHARGING_SESSION_NOT_FOUND',
         'Charging session not found',404);
       if(!['CHARGING','STOP_REQUESTED'].includes(session.status)||session.stopped_at)
@@ -63,6 +64,15 @@ export class StaffControlsService {
       const now=new Date();
       await tx.chargingSession.update({where:{id:session.id},data:{
         status:'FAILED',failure_code:'OPERATOR_FORCE_CLOSED',failure_reason:reason}});
+      if(session.reservation_id){
+        const completed=await tx.reservation.updateMany({where:{
+          id:session.reservation_id,status:'ACTIVE'},data:{status:'COMPLETED'}});
+        if(completed.count)await tx.reservationEvent.create({data:{
+          reservation_id:session.reservation_id,
+          event_type:'RESERVATION_CHARGING_COMPLETED',previous_status:'ACTIVE',
+          new_status:'COMPLETED',event_data:{sessionId:session.id,
+            reason:'OPERATOR_FORCE_CLOSED'},occurred_at:now}});
+      }
       await tx.evse.update({where:{id:session.evse_id},data:{
         status:freshAvailable?'AVAILABLE':'UNKNOWN'}});
       await tx.chargingSessionEvent.create({data:{
