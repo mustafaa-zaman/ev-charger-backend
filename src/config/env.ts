@@ -1,4 +1,22 @@
+import { isIP } from 'node:net';
 import { z } from 'zod';
+
+export function parseTrustedProxyCidrs(raw: string): string[] {
+  if (!raw.trim()) return [];
+  return raw.split(',').map((value) => {
+    const entry = value.trim();
+    const parts = entry.split('/');
+    const family = isIP(parts[0] ?? '');
+    if (!entry || !family || parts.length > 2 ||
+      (parts.length === 2 && (!/^(?:0|[1-9]\d*)$/.test(parts[1] ?? '') ||
+        Number(parts[1]) > (family === 4 ? 32 : 128))) ||
+      (family === 4 && (entry === '0.0.0.0' || entry === '0.0.0.0/0')) ||
+      (family === 6 && (entry === '::' || entry === '::/0'))) {
+      throw new Error('Invalid trusted proxy IP or CIDR');
+    }
+    return entry;
+  });
+}
 
 const schema = z
   .object({
@@ -26,6 +44,7 @@ const schema = z
     SMS_MONTHLY_REQUEST_LIMIT: z.coerce.number().int().min(1).max(10000000).default(300),
     GOOGLE_CLIENT_IDS: z.string().default(''),
     CORS_ORIGINS: z.string().default(''),
+    TRUSTED_PROXY_CIDRS: z.string().default(''),
     SWAGGER_ENABLED: z.enum(['true', 'false']).optional(),
     TLS_CERT_PATH: z.string().min(1).optional(),
     TLS_KEY_PATH: z.string().min(1).optional(),
@@ -35,6 +54,12 @@ const schema = z
     RAZORPAY_WEBHOOK_SECRET: z.string().optional(),
   })
   .superRefine((value, context) => {
+    try {
+      parseTrustedProxyCidrs(value.TRUSTED_PROXY_CIDRS);
+    } catch {
+      context.addIssue({ code: 'custom', path: ['TRUSTED_PROXY_CIDRS'],
+        message: 'List only valid proxy IPs or CIDRs' });
+    }
     if (value.NODE_ENV === 'production' && !value.DATABASE_URL) {
       context.addIssue({
         code: 'custom',
@@ -75,4 +100,5 @@ export const env = {
     result.data.SWAGGER_ENABLED === 'true' ||
     (result.data.SWAGGER_ENABLED === undefined && result.data.NODE_ENV !== 'production'),
   googleClientIds: result.data.GOOGLE_CLIENT_IDS.split(',').map((value) => value.trim()).filter(Boolean),
+  trustedProxyCidrs: parseTrustedProxyCidrs(result.data.TRUSTED_PROXY_CIDRS),
 };

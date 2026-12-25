@@ -10,6 +10,7 @@ Build with `docker build -f Dockerfile.ocpp -t ev-ocpp:deferred .`. Run on persi
 
 Required production environment:
 - `NODE_ENV=production`, `HOST=0.0.0.0`, `PORT=3000`, `DATABASE_URL`
+- `TRUSTED_PROXY_CIDRS` is optional. Set it to a comma-separated list of the reverse proxy's IP addresses or CIDRs only when the API is reached through that proxy. Leave it empty for direct connections. The proxy must replace incoming `X-Forwarded-For` with the real client address; never trust a public network range.
 - `TLS_CERT_PATH`, `TLS_KEY_PATH` pointing to readable files inside the container
 - `AUTH_SIGNING_KEY_BASE64`, `OTP_HASH_KEY_BASE64` and any auth service credentials
 - `OCPP_COMMAND_KEY_BASE64`: independently generated 32-byte random AES-GCM key encoded as base64. Rotate only with a command-reconciliation plan (old encrypted pending envelopes cannot be decrypted with a new key).
