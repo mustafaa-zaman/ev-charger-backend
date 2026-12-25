@@ -3,9 +3,18 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
 import pg from 'pg';
+import type { Prisma } from '../src/generated/prisma/client.js';
 import { PrismaService } from '../src/database/prisma.service.js';
 import { OcppEventRetentionService } from '../src/modules/ocpp/ocpp-event-retention.service.js';
 import { connectorHardwareEvidenceSafe } from '../src/modules/ocpp/connector-start-eligibility.js';
+
+class CountingRetentionService extends OcppEventRetentionService {
+  detailedQueries=0;
+  protected override deleteDetailed(tx:Prisma.TransactionClient,limit:number):Promise<number>{
+    this.detailedQueries++;
+    return super.deleteDetailed(tx,limit);
+  }
+}
 
 const ownerUrl = new URL(process.env.MIGRATION_DATABASE_URL ?? '');
 const appUrl = new URL(process.env.DATABASE_URL ?? '');
@@ -88,6 +97,67 @@ test('bounded event cleanup retains physical and latest availability evidence un
       '1.6J',new Date(Date.now()-60*60_000)));
     assert.equal(eligible,true);
   } finally {
+    await prisma.onApplicationShutdown();
+    await owner.end();
+  }
+});
+
+test('detailed cleanup cools down hourly and drains a multi-batch backlog',async()=>{
+  const owner=new pg.Client({connectionString:ownerUrl.toString()});
+  await owner.connect();
+  const prisma=new PrismaService();
+  const cleanup=new CountingRetentionService(prisma);
+  const org=randomUUID(),station=randomUUID(),device=randomUUID();
+  const tag=randomUUID().replaceAll('-','').slice(0,16);
+  try{
+    await owner.query(`INSERT INTO organizations(id,name,slug,country_code,
+      default_currency,default_timezone,status)
+      VALUES($1,'Retention backlog',$2,'IN','INR','Asia/Kolkata','ACTIVE')`,
+      [org,`retention-backlog-${tag}`]);
+    await owner.query(`INSERT INTO stations(id,organization_id,name,slug,
+      address_line_1,city,country_code,latitude,longitude,timezone,status,
+      opening_type) VALUES($1,$2,'Retention backlog',$3,'Road','Delhi','IN',
+        28.6,77.2,'Asia/Kolkata','ACTIVE','24_HOURS')`,
+      [station,org,`retention-backlog-station-${tag}`]);
+    await owner.query(`INSERT INTO charging_devices(id,organization_id,
+      station_id,protocol_version,charge_point_identity,connection_status)
+      VALUES($1,$2,$3,'1.6J',$4,'DISCONNECTED')`,
+      [device,org,station,`retention-backlog-${tag}`]);
+    const oldIds:string[]=[];
+    for(let day=20;day>15;day--){
+      const id=randomUUID();oldIds.push(id);
+      await owner.query(`INSERT INTO charger_events(id,organization_id,
+        charging_device_id,protocol_version,action,direction,payload,
+        received_at,processing_status) VALUES($1,$2,$3,'1.6J',
+          'ControllerStatus','IN','{}',now()-$4::integer*interval '1 day',
+          'PROCESSED')`,[id,org,device,day]);
+    }
+    const latest=randomUUID();
+    await owner.query(`INSERT INTO charger_events(id,organization_id,
+      charging_device_id,protocol_version,action,direction,payload,
+      received_at,processing_status) VALUES($1,$2,$3,'1.6J',
+        'ControllerStatus','IN','{}',now()-interval '1 day','PROCESSED')`,
+      [latest,org,device]);
+    assert.equal(await cleanup.cleanup(2),2);
+    assert.equal(await cleanup.cleanup(2),2);
+    assert.equal(await cleanup.cleanup(2),1);
+    assert.equal(cleanup.detailedQueries,3);
+    assert.equal(await cleanup.cleanup(2),0);
+    assert.equal(cleanup.detailedQueries,3);
+    const heartbeat=randomUUID();
+    await owner.query(`INSERT INTO charger_events(id,organization_id,
+      charging_device_id,protocol_version,action,direction,payload,
+      received_at,processing_status) VALUES($1,$2,$3,'1.6J',
+        'Heartbeat','IN','{}',now()-interval '20 days','PROCESSED')`,
+      [heartbeat,org,device]);
+    assert.equal(await cleanup.cleanup(2),1);
+    assert.equal(cleanup.detailedQueries,3);
+    const remaining=(await owner.query(`SELECT id FROM charger_events
+      WHERE charging_device_id=$1`,[device])).rows.map(row=>row.id as string);
+    assert.deepEqual(remaining,[latest]);
+    assert.equal((await owner.query(`SELECT count(*)::integer AS n FROM charger_events
+      WHERE id=ANY($1::uuid[])`,[oldIds])).rows[0].n,0);
+  }finally{
     await prisma.onApplicationShutdown();
     await owner.end();
   }

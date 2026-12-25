@@ -1,16 +1,28 @@
 import { Injectable } from '@nestjs/common';
+import type { Prisma } from '../../generated/prisma/client.js';
 import { PrismaService } from '../../database/prisma.service.js';
 
 @Injectable()
 export class OcppEventRetentionService {
+  private nextDetailedScanAt=0;
+  private detailedBacklog=false;
+  private detailedScanInFlight=false;
   constructor(private readonly prisma: PrismaService) {}
 
-  cleanup(limit = 200): Promise<number> {
+  async cleanup(limit = 200): Promise<number> {
     if (!Number.isInteger(limit) || limit < 1 || limit > 500)
       throw new RangeError('Event cleanup batch size must be 1-500');
-    return this.prisma.withPlatformTransaction(async (tx) => {
-      await tx.$executeRaw`SET LOCAL statement_timeout = '5s'`;
-      const simple = await tx.$executeRaw`
+    const runDetailed=!this.detailedScanInFlight&&
+      (this.detailedBacklog||Date.now()>=this.nextDetailedScanAt);
+    if(runDetailed){
+      this.detailedScanInFlight=true;
+      this.detailedBacklog=false;
+      this.nextDetailedScanAt=Date.now()+60*60_000;
+    }
+    try{
+      const removed=await this.prisma.withPlatformTransaction(async (tx) => {
+        await tx.$executeRaw`SET LOCAL statement_timeout = '5s'`;
+        const simple = await tx.$executeRaw`
       WITH candidates AS (
         SELECT e.id FROM charger_events e
         WHERE e.received_at < now() - interval '10 days'
@@ -21,8 +33,18 @@ export class OcppEventRetentionService {
         FOR UPDATE OF e SKIP LOCKED
       )
       DELETE FROM charger_events e USING candidates c WHERE e.id=c.id`;
-      if (simple) return simple;
-      return tx.$executeRaw`
+        const detailed=runDetailed?await this.deleteDetailed(tx,limit):0;
+        return {simple,detailed};
+      });
+      if(runDetailed&&removed.detailed===limit)this.detailedBacklog=true;
+      return removed.simple+removed.detailed;
+    }finally{
+      if(runDetailed)this.detailedScanInFlight=false;
+    }
+  }
+
+  protected deleteDetailed(tx:Prisma.TransactionClient,limit:number):Promise<number>{
+    return tx.$executeRaw`
       WITH candidates AS (
         SELECT e.id FROM charger_events e
         WHERE e.received_at < now() - interval '10 days'
@@ -46,6 +68,5 @@ export class OcppEventRetentionService {
         FOR UPDATE OF e SKIP LOCKED
       )
       DELETE FROM charger_events e USING candidates c WHERE e.id=c.id`;
-    });
   }
 }
