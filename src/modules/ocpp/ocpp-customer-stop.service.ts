@@ -29,8 +29,10 @@ export class OcppCustomerStopService {
     const scope=`REMOTE_STOP:${key}`;
     const result=await withDatabaseWorkload('stop', () => this.prisma.withPlatformTransaction(async (tx) => {
       const [session]=await tx.$queryRaw<Array<{id:string;user_id:string;organization_id:string;
-        charging_device_id:string;status:string;protocol_transaction_id:string|null}>>`
-        SELECT id,user_id,organization_id,charging_device_id,status,protocol_transaction_id
+        charging_device_id:string;status:string;protocol_transaction_id:string|null;
+        stopped_at:Date|null;end_meter_wh:Prisma.Decimal|null}>>`
+        SELECT id,user_id,organization_id,charging_device_id,status,protocol_transaction_id,
+          stopped_at,end_meter_wh
         FROM charging_sessions WHERE id=${sessionId}::uuid FOR UPDATE`;
       if (!session || session.user_id !== userId) {
         throw new ApiException('CHARGING_SESSION_NOT_FOUND','Charging session not found',404);
@@ -48,8 +50,19 @@ export class OcppCustomerStopService {
         }
         return {sessionId:session.id,commandId:previous.id,status:'STOP_REQUESTED' as const};
       }
-      if (session.status !== 'CHARGING' || !session.protocol_transaction_id) {
+      if (!['CHARGING','STOP_REQUESTED'].includes(session.status) ||
+          !session.protocol_transaction_id || session.stopped_at || session.end_meter_wh !== null) {
         throw new ApiException('CHARGING_NOT_ACTIVE','No active physical charging transaction to stop',409);
+      }
+      if (session.status === 'STOP_REQUESTED') {
+        const latest = await tx.chargerCommand.findFirst({where:{
+          charging_session_id:session.id,command_type:'REMOTE_STOP'},
+          orderBy:[{requested_at:'desc'},{id:'desc'}],
+          select:{status:true,requested_at:true}});
+        if (!latest || ['PENDING','SENDING'].includes(latest.status) ||
+            Date.now() - latest.requested_at.getTime() < 30_000)
+          throw new ApiException('STOP_RETRY_NOT_READY',
+            'Wait for the previous Stop attempt before retrying',409);
       }
       const [device]=await tx.$queryRaw<Array<{protocol_version:string;commissioned_at:Date|null;
         security_profile:number|null;stop_supported:boolean}>>`
@@ -84,7 +97,7 @@ export class OcppCustomerStopService {
       });
       await tx.chargingSessionEvent.create({data:{
         organization_id:session.organization_id,charging_session_id:session.id,
-        event_type:'STOP_REQUESTED',previous_status:'CHARGING',new_status:'STOP_REQUESTED',
+        event_type:'STOP_REQUESTED',previous_status:session.status,new_status:'STOP_REQUESTED',
         event_data:{eventKey:`user-stop:${command.id}`,commandId:command.id},
         occurred_at:now,source:'APP',
       }});

@@ -221,6 +221,48 @@ try {
     assert.equal(Number(final.energy),2.25);
     assert.equal(Number(final.initial),100);
     assert.equal(Number(final.final),2350);
+    const retryEvse=randomUUID(),retryConnector=randomUUID(),retrySession=randomUUID();
+    await owner.query(`INSERT INTO evses(id,organization_id,station_id,charging_device_id,
+      evse_uid,status) VALUES($1,$2,$3,$4,'retry-stop-evse','CHARGING')`,
+      [retryEvse,ids.org,ids.station,ids.device]);
+    await owner.query(`INSERT INTO connectors(id,organization_id,station_id,charging_device_id,
+      evse_id,connector_number,connector_standard,power_type,current_status)
+      VALUES($1,$2,$3,$4,$5,3,'IEC_62196_T2','AC_3_PHASE','CHARGING')`,
+      [retryConnector,ids.org,ids.station,ids.device,retryEvse]);
+    await owner.query(`INSERT INTO charging_sessions(id,organization_id,user_id,station_id,
+      charging_device_id,evse_id,connector_id,status,start_source,protocol_transaction_id,started_at)
+      VALUES($1,$2,$3,$4,$5,$6,$7,'CHARGING','APP','stop-retry-physical',now())`,
+      [retrySession,ids.org,ids.user,ids.station,ids.device,retryEvse,retryConnector]);
+    process.env.OCPP_COMMAND_WORKER_ENABLED='true';
+    const firstRetryStop=await userStops.requestStop(ids.user,retrySession,'stop-retry-first-123');
+    await assert.rejects(userStops.requestStop(ids.user,retrySession,'stop-retry-too-soon'),
+      {code:'STOP_RETRY_NOT_READY'});
+    await owner.query(`UPDATE charger_commands SET status='ACKNOWLEDGED',
+      requested_at=now()-interval '31 seconds' WHERE id=$1`,[firstRetryStop.commandId]);
+    const retryAttempts=await Promise.allSettled([
+      userStops.requestStop(ids.user,retrySession,'stop-retry-parallel-a'),
+      userStops.requestStop(ids.user,retrySession,'stop-retry-parallel-b'),
+    ]);
+    const acceptedRetries=retryAttempts.filter(result=>result.status==='fulfilled');
+    assert.equal(acceptedRetries.length,1);
+    assert.equal(retryAttempts.filter(result=>result.status==='rejected' &&
+      result.reason.code==='STOP_RETRY_NOT_READY').length,1);
+    const newerStop=acceptedRetries[0]?.value;
+    assert.ok(newerStop);
+    const usedKey=retryAttempts[0]?.status==='fulfilled'?
+      'stop-retry-parallel-a':'stop-retry-parallel-b';
+    assert.deepEqual(await userStops.requestStop(ids.user,retrySession,usedKey),newerStop);
+    await owner.query(`UPDATE charger_commands SET status='REJECTED',
+      error_code='CHARGER_REJECTED' WHERE id=$1`,[firstRetryStop.commandId]);
+    assert.equal(await rejected.reconcileRejected(),0);
+    assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
+      [retrySession])).rows[0].status,'STOP_REQUESTED');
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM charger_commands
+      WHERE charging_session_id=$1 AND command_type='REMOTE_STOP'`,
+      [retrySession])).rows[0].n,2);
+    await owner.query(`UPDATE charging_sessions SET status='FAILED' WHERE id=$1`,[retrySession]);
+    process.env.OCPP_COMMAND_WORKER_ENABLED='false';
+    console.log('PASS stop retry cooldown, parallel winner, replay and late old reply');
     assert.equal((await owner.query('SELECT count(*)::int AS count FROM meter_values WHERE charging_session_id=$1',
       [ids.session])).rows[0].count,3);
     assert.equal((await owner.query('SELECT count(*)::int AS count FROM charging_session_events WHERE charging_session_id=$1',
@@ -462,6 +504,11 @@ try {
     assert.equal(qrResolved.connectorId,freeConnector);
     assert.equal(qrResolved.canStart,true);
     assert.equal(qrResolved.reasonCode,null);
+    await owner.query(`UPDATE charger_capabilities SET is_supported=false
+      WHERE charging_device_id=$1 AND capability_key='remoteStop'`,[ids.device]);
+    await assert.rejects(pilot.requestStart(ids.user,commandInput),{code:'STOP_UNSUPPORTED'});
+    await owner.query(`UPDATE charger_capabilities SET is_supported=true
+      WHERE charging_device_id=$1 AND capability_key='remoteStop'`,[ids.device]);
     const initiated=await alongsideCpoWrite('customer Start',()=>pilot.requestStart(ids.user,{
       ...commandInput,connectorId:qrResolved.connectorId!,
     }));

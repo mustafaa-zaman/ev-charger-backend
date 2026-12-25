@@ -91,7 +91,7 @@ export class OcppCustomerStartService {
         connection_status:string;last_heartbeat_at:Date|null;last_connected_at:Date|null;
         vendor_configuration:Prisma.JsonValue;station_status:string;organization_status:string;
         country_code:string;default_currency:string;public_visible:boolean;closed:boolean;
-        start_supported:boolean;evse_busy:boolean;
+        start_supported:boolean;stop_supported:boolean;evse_busy:boolean;
       }>>`
         SELECT d.protocol_version,d.commissioned_at,d.security_profile,d.connection_status,
           d.last_heartbeat_at,d.last_connected_at,d.vendor_configuration,
@@ -103,6 +103,9 @@ export class OcppCustomerStartService {
           EXISTS (SELECT 1 FROM charger_capabilities cp WHERE cp.charging_device_id=d.id
             AND cp.capability_key='remoteStart' AND cp.is_supported AND cp.verified_at IS NOT NULL)
             AS start_supported,
+          EXISTS (SELECT 1 FROM charger_capabilities cp WHERE cp.charging_device_id=d.id
+            AND cp.capability_key='remoteStop' AND cp.is_supported AND cp.verified_at IS NOT NULL)
+            AS stop_supported,
           EXISTS (SELECT 1 FROM charging_sessions cs WHERE cs.evse_id=${connector.evse_id}::uuid
             AND cs.status IN ('PENDING','START_REQUESTED','CHARGING','STOP_REQUESTED')) AS evse_busy
         FROM charging_devices d
@@ -134,6 +137,8 @@ export class OcppCustomerStartService {
         throw new ApiException('REMOTE_START_UNAVAILABLE',
           'Remote start requires verified charger capability',503);
       }
+      if (!device.stop_supported) throw new ApiException('STOP_UNSUPPORTED',
+        'Remote stop must be verified before charging starts',503);
       if (device.evse_busy) throw new ApiException('EVSE_BUSY','EVSE is already reserved for active charging',409);
       if (input.vehicleId) {
         // vehicles and vehicle_connectors use owner-only RLS even in the

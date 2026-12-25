@@ -292,6 +292,7 @@ try {
     standard:'IEC_62196_T2',powerType:'AC_3_PHASE'});
   await config.commissionCharger(adminId,unaffected.id);
   await config.capability(adminId,unaffected.id,{capabilityKey:'remoteStart',isSupported:true});
+  await config.capability(adminId,unaffected.id,{capabilityKey:'remoteStop',isSupported:true});
   const unaffectedQr=await config.issueQr(adminId,{stationId:unaffectedStation,
     evseId:unaffectedEvse.id,connectorId:unaffectedPort.id});
   for(const [version,protocol] of [['1.6J','ocpp1.6'],['2.0.1','ocpp2.0.1']] as const){
@@ -376,6 +377,7 @@ try {
       isSupported:version==='1.6J'});
     await config.capability(adminId,registered.id,{capabilityKey:'remoteStart',
       isSupported:true});
+    await config.capability(adminId,registered.id,{capabilityKey:'remoteStop',isSupported:true});
     await owner.query(`UPDATE charging_devices SET last_connected_at=now()-interval '7 minutes'
       WHERE id=$1`,[registered.id]);
     const idleStatusAt=new Date(Date.now()-6*60_000);

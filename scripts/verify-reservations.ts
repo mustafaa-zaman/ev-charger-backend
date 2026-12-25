@@ -106,7 +106,7 @@ try{
         power_type,current_status,last_status_at) VALUES(
         $1,$2,$3,$4,$5,1,'IEC_62196_T2','AC_3_PHASE','AVAILABLE',now()-interval '5 seconds')`,
         [connectors[i],org,stations[i],devices[i],evses[i]]);
-      for(const key of ['reserveNow','cancelReservation','remoteStart']){
+      for(const key of ['reserveNow','cancelReservation','remoteStart','remoteStop']){
         await owner.query(`INSERT INTO charger_capabilities(
           id,charging_device_id,capability_key,is_supported,verified_at)
           VALUES($1,$2,$3,true,now())`,[randomUUID(),devices[i],key]);
