@@ -47,19 +47,19 @@ export class AdminController {
     private readonly staffControls:StaffControlsService) {}
   private actor(request: AuthenticatedRequest) { return request.auth!.userId; }
 
-  @Post('charging/sessions/:id/stop') @ApiDataResponse(StaffStopResponseDto)
+  @Post('charging/sessions/:id/stop') @ApiDataResponse(StaffStopResponseDto,{status:201})
   @ApiOperation({summary:'Request a verified remote Stop with an operator reason'})
   staffStop(@Req() r:AuthenticatedRequest,@Param('id',ParseUUIDPipe) id:string,
     @Body() body:StaffStopDto){
     return this.staffControls.remoteStop(this.actor(r),id,body.idempotencyKey,body.reason);
   }
-  @Post('reservations/:id/cancel') @ApiDataResponse(StaffCancelResponseDto)
+  @Post('reservations/:id/cancel') @ApiDataResponse(StaffCancelResponseDto,{status:201})
   @ApiOperation({summary:'Cancel a booking and waive its remaining fee'})
   staffCancel(@Req() r:AuthenticatedRequest,@Param('id',ParseUUIDPipe) id:string,
     @Body() body:StaffActionDto){
     return this.staffControls.cancelReservation(this.actor(r),id,body.reason);
   }
-  @Post('charging/sessions/:id/force-close') @ApiDataResponse(StaffForceCloseResponseDto)
+  @Post('charging/sessions/:id/force-close') @ApiDataResponse(StaffForceCloseResponseDto,{status:201})
   @ApiOperation({summary:'Fail a stuck session using disconnection or fresh Available evidence'})
   staffForceClose(@Req() r:AuthenticatedRequest,@Param('id',ParseUUIDPipe) id:string,
     @Body() body:StaffActionDto){

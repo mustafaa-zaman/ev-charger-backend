@@ -81,6 +81,27 @@ test('Swagger serves executable numeric query parameters across the API', async 
       assert.equal(response?.['200'],undefined,
         `POST ${path} must not document an unobserved 200 response`);
     }
+    for(const [path,model,fields] of [
+      ['/api/v1/admin/charging/sessions/{id}/stop','StaffStopResponseDto',
+        ['sessionId','commandId','status']],
+      ['/api/v1/admin/reservations/{id}/cancel','StaffCancelResponseDto',
+        ['reservationId','status']],
+      ['/api/v1/admin/charging/sessions/{id}/force-close','StaffForceCloseResponseDto',
+        ['sessionId','status','failureCode']],
+      ['/api/v1/organizations/{organizationId}/charging/sessions/{sessionId}/stop',
+        'StaffStopResponseDto',['sessionId','commandId','status']],
+      ['/api/v1/organizations/{organizationId}/reservations/{reservationId}/cancel',
+        'StaffCancelResponseDto',['reservationId','status']],
+      ['/api/v1/organizations/{organizationId}/charging/sessions/{sessionId}/force-close',
+        'StaffForceCloseResponseDto',['sessionId','status','failureCode']],
+    ]){
+      const responses=served.paths[path]?.post?.responses;
+      assert.equal(responses?.['201']?.content?.['application/json']?.schema?.allOf?.[1]
+        ?.properties?.data?.$ref,`#/components/schemas/${model}`,
+      `POST ${path} must document its 201 data envelope`);
+      for(const field of fields)assert.ok(served.components.schemas[model]?.properties?.[field],
+        `${model}.${field} missing from Swagger`);
+    }
     for(const [path,status,model,fields] of [
       ['/api/v1/reservations','201','ReservationResponseDto',
         ['id','stationId','evseId','status','startsAt','endsAt','reservationFee',

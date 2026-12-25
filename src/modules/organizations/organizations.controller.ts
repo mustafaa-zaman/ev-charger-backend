@@ -38,14 +38,14 @@ export class OrganizationsController {
     @Inject(AdminActionsService) private readonly actions:AdminActionsService,
     @Inject(StaffControlsService) private readonly staffControls:StaffControlsService) {}
   private actor(r: AuthenticatedRequest) { return r.auth!.userId; }
-  @Post('charging/sessions/:sessionId/stop') @ApiDataResponse(StaffStopResponseDto)
+  @Post('charging/sessions/:sessionId/stop') @ApiDataResponse(StaffStopResponseDto,{status:201})
   @ApiOperation({summary:'Request remote Stop for this organization with a reason'})
   staffStop(@Req() r:AuthenticatedRequest,
     @Param('organizationId',ParseUUIDPipe) org:string,
     @Param('sessionId',ParseUUIDPipe) id:string,@Body() body:StaffStopDto){
     return this.staffControls.remoteStop(this.actor(r),id,body.idempotencyKey,body.reason,org);
   }
-  @Post('reservations/:reservationId/cancel') @ApiDataResponse(StaffCancelResponseDto)
+  @Post('reservations/:reservationId/cancel') @ApiDataResponse(StaffCancelResponseDto,{status:201})
   @ApiOperation({summary:'Cancel an organization booking and waive its fee'})
   staffCancel(@Req() r:AuthenticatedRequest,
     @Param('organizationId',ParseUUIDPipe) org:string,
@@ -53,7 +53,7 @@ export class OrganizationsController {
     return this.staffControls.cancelReservation(this.actor(r),id,body.reason,org);
   }
   @Post('charging/sessions/:sessionId/force-close')
-  @ApiDataResponse(StaffForceCloseResponseDto)
+  @ApiDataResponse(StaffForceCloseResponseDto,{status:201})
   @ApiOperation({summary:'Fail a stuck organization session with verified physical safety'})
   staffForceClose(@Req() r:AuthenticatedRequest,
     @Param('organizationId',ParseUUIDPipe) org:string,
