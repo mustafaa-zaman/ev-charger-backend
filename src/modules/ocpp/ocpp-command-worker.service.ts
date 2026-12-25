@@ -1,4 +1,4 @@
-import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import { Injectable, Logger, OnModuleDestroy, OnModuleInit, Optional } from '@nestjs/common';
 import { OcppCommandOutbox } from './ocpp-command-outbox.service.js';
 import { ChargingReconciliationService } from '../charging/charging-reconciliation.service.js';
 import { ChargingInvoiceAccrualService } from '../charging/charging-invoice-accrual.service.js';
@@ -9,6 +9,7 @@ import { OcppGatewayService } from './ocpp-gateway.service.js';
 import { OcppPendingStartService } from './ocpp-pending-start.service.js';
 import { withDatabaseWorkload } from '../../database/database-admission.js';
 import { env } from '../../config/env.js';
+import { OcppEventRetentionService } from './ocpp-event-retention.service.js';
 
 // Opt-in to avoid multiple instances sending on a shared queue before
 // production-grade per-charger ownership and worker coordination is configured.
@@ -32,7 +33,8 @@ export class OcppCommandWorker implements OnModuleInit, OnModuleDestroy {
     private readonly leases: OcppConnectionLeaseService,
     private readonly gateway: OcppGatewayService,
     private readonly reservations: ReservationsService,
-    private readonly pendingStarts: OcppPendingStartService) {}
+    private readonly pendingStarts: OcppPendingStartService,
+    @Optional() private readonly eventRetention?: OcppEventRetentionService) {}
 
   async onModuleInit(): Promise<void> {
     if (process.env.OCPP_COMMAND_WORKER_ENABLED !== 'true') return;
@@ -149,6 +151,7 @@ export class OcppCommandWorker implements OnModuleInit, OnModuleDestroy {
           this.logger.log({ message: 'OCPP operational heartbeat', ...stats,...timings });
         }
       }
+      await this.eventRetention?.cleanup(200);
     } finally {
       this.maintenanceBusy = false;
     }

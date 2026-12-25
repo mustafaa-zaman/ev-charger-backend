@@ -119,7 +119,7 @@ jobs:
           DATABASE_URL: postgresql://ev_charger_app:ci_app@127.0.0.1:5432/ev_payment_test
           MIGRATION_DATABASE_URL: postgresql://postgres:ci_owner@127.0.0.1:5432/ev_payment_test
           PAYMENT_VERIFY_DATABASE_URL: postgresql://postgres:ci_owner@127.0.0.1:5432/ev_payment_test
-        run: node --import tsx --test tests/payment-isolated-db.test.ts tests/payment-webhook-http.test.ts tests/payment-routes-http.test.ts
+        run: node --import tsx --test tests/payment-isolated-db.test.ts tests/payment-webhook-http.test.ts tests/payment-routes-http.test.ts tests/ocpp-event-retention-isolated-db.test.ts
       - name: Verify invoice email outbox on isolated PostgreSQL
         env:
           DATABASE_URL: postgresql://ev_charger_app:ci_app@127.0.0.1:5432/ev_invoice_email_test
