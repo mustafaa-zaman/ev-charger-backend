@@ -1450,6 +1450,31 @@ try {
         staffConnector,`force-${forcedBooking.slice(0,24)}`]);
     await owner.query('UPDATE charging_sessions SET reservation_id=$2 WHERE id=$1',
       [forcedSession,forcedBooking]);
+    const forcedIdentity={id:ids.device,organizationId:ids.org,
+      version:'1.6J' as const,protocol:'ocpp1.6' as const};
+    class CountingPrismaService extends PrismaService {
+      transactionCount=0;
+      override withPlatformTransaction<T>(work:(tx:Prisma.TransactionClient)=>Promise<T>):
+        Promise<T>{
+        this.transactionCount++;
+        return super.withPlatformTransaction(work);
+      }
+    }
+    const countingPrisma=new CountingPrismaService();
+    try{
+      const countedMeter=new OcppTransactionRepository(countingPrisma);
+      await countedMeter.recordMeterEvidence(forcedIdentity,'normal-meter-one-transaction',
+        'MeterValues',{transactionId:Number(forcedTx),meterValue:[]},{
+          protocolTransactionId:forcedTx,connectorNumber:4,
+          samples:[{reportedAt:new Date(),meterWh:new Prisma.Decimal(50)}]});
+      assert.equal(countingPrisma.transactionCount,1);
+      countingPrisma.transactionCount=0;
+      await countedMeter.recordUnmetered16(forcedIdentity,
+        'normal-unmetered-one-transaction',
+        {transactionId:Number(forcedTx),meterValue:[]},forcedTx,4);
+      assert.equal(countingPrisma.transactionCount,1);
+    }finally{await countingPrisma.onApplicationShutdown();}
+    console.log('PASS normal metered and unmetered OCPP frames use one transaction each');
     await owner.query(`UPDATE charging_devices SET connection_status='CONNECTED',
       last_heartbeat_at=now() WHERE id=$1`,[ids.device]);
     await assert.rejects(staff.forceClose(cpoUser,forcedSession,
@@ -1489,8 +1514,6 @@ try {
       reason:'Force-closed booking no longer blocks station closure',
     })).id);
     const lifecycle=new OcppLifecycleService(prisma,store,meterRepo,statusRepository);
-    const forcedIdentity={id:ids.device,organizationId:ids.org,
-      version:'1.6J' as const,protocol:'ocpp1.6' as const};
     assert.deepEqual(await lifecycle.stop16(forcedIdentity,'force-late-stop-1',{
       transactionId:Number(forcedTx),meterStop:100,
       timestamp:new Date().toISOString()}),{});
