@@ -876,6 +876,155 @@ try{
     await owner.query(`UPDATE charging_devices SET connection_status='CONNECTED',
       last_heartbeat_at=now() WHERE id=$1`,[devices[1]]);
     console.log('PASS offline charger waives no-show fee and refunds collected portion');
+    const evidenceUser=randomUUID();
+    await owner.query(`INSERT INTO users(id,first_name,email,status)
+      VALUES($1,'No-show Evidence',$2,'ACTIVE')`,
+      [evidenceUser,`no-show-${evidenceUser}@example.test`]);
+    const checkNoShowEvidence=async(label:string,index:number,
+      change:(fixture:{startAt:Date;graceEnd:Date;eventIds:string[];
+        historyIds:string[];closureIds:string[]})=>Promise<void>,waive:boolean,
+      graceLagMs=3_000)=>{
+      const stationId=stations[index]!,deviceId=devices[index]!,evseId=evses[index]!,
+        connectorId=connectors[index]!;
+      const startAt=new Date(Date.now()-15*60_000-graceLagMs);
+      const graceEnd=new Date(startAt.getTime()+15*60_000);
+      const [savedStation,savedDevice,savedEvse,savedConnector]=await Promise.all([
+        owner.query('SELECT status,updated_at FROM stations WHERE id=$1',[stationId]),
+        owner.query(`SELECT connection_status,last_connected_at,last_heartbeat_at
+          FROM charging_devices WHERE id=$1`,[deviceId]),
+        owner.query('SELECT status,updated_at FROM evses WHERE id=$1',[evseId]),
+        owner.query('SELECT current_status,last_status_at FROM connectors WHERE id=$1',
+          [connectorId]),
+      ]);
+      const eventIds:string[]=[],historyIds:string[]=[],closureIds:string[]=[];
+      const reservationId=randomUUID(),invoiceId=randomUUID();
+      try{
+        await owner.query(`UPDATE stations SET status='ACTIVE',updated_at=$2 WHERE id=$1`,
+          [stationId,new Date(startAt.getTime()-60_000)]);
+        await owner.query(`UPDATE charging_devices SET connection_status='CONNECTED',
+          last_connected_at=$2,last_heartbeat_at=$3 WHERE id=$1`,
+          [deviceId,new Date(startAt.getTime()-60_000),
+            new Date(graceEnd.getTime()-30_000)]);
+        await owner.query(`UPDATE evses SET status='AVAILABLE',updated_at=$2 WHERE id=$1`,
+          [evseId,new Date(startAt.getTime()-60_000)]);
+        await owner.query(`UPDATE connectors SET current_status='AVAILABLE',
+          last_status_at=$2 WHERE id=$1`,[connectorId,
+            new Date(graceEnd.getTime()-30_000)]);
+        const historyId=randomUUID();historyIds.push(historyId);
+        await owner.query(`INSERT INTO connector_status_history(id,organization_id,
+          connector_id,status,source,recorded_at,created_at)
+          VALUES($1,$2,$3,'AVAILABLE','OCPP',$4,$4)`,
+          [historyId,org,connectorId,new Date(startAt.getTime()-30_000)]);
+        for(let minute=0;minute<16;minute++){
+          const eventId=randomUUID();eventIds.push(eventId);
+          await owner.query(`INSERT INTO charger_events(id,organization_id,
+            charging_device_id,protocol_version,action,direction,payload,
+            received_at,processing_status) VALUES($1,$2,$3,$4,'Heartbeat',
+              'IN','{}',$5,'PROCESSED')`,[eventId,org,deviceId,
+              index?'2.0.1':'1.6J',new Date(startAt.getTime()-30_000+minute*60_000)]);
+        }
+        await change({startAt,graceEnd,eventIds,historyIds,closureIds});
+        await owner.query(`INSERT INTO reservations(id,organization_id,user_id,
+          station_id,charging_device_id,evse_id,connector_id,reservation_code,
+          status,starts_at,ends_at,policy_snapshot,reservation_fee,currency)
+          VALUES($1,$2,$3,$4,$5,$6,$7,$8,'CONFIRMED',$9,$10,$11::jsonb,10,'INR')`,
+          [reservationId,org,evidenceUser,stationId,deviceId,evseId,connectorId,
+            'no-show-'+reservationId.slice(0,24),startAt,
+            graceEnd,JSON.stringify({gracePeriodMinutes:15,
+              noShowBehavior:'RETAIN_FEE',noShowFee:'10'})]);
+        await owner.query(`INSERT INTO invoices(id,organization_id,user_id,
+          reservation_id,invoice_number,currency,subtotal,tax_total,grand_total,
+          status,billing_snapshot,issued_at)
+          VALUES($1,$2,$3,$4,$5,'INR',10,0,10,'ISSUED','{}',now())`,
+          [invoiceId,org,evidenceUser,reservationId,'NOSHOW-'+reservationId.slice(0,24)]);
+        await reservations.reconcile();
+        const result=(await owner.query(`SELECT r.status,e.event_data,
+          COALESCE((SELECT sum(c.amount) FROM credit_notes c
+            WHERE c.invoice_id=$2),0)::text AS credited
+          FROM reservations r JOIN reservation_events e ON e.reservation_id=r.id
+          WHERE r.id=$1 AND e.event_type='NO_SHOW'`,
+          [reservationId,invoiceId])).rows[0];
+        assert.equal(result?.status,'NO_SHOW',label);
+        assert.equal(new Prisma.Decimal(result.credited).toFixed(6),
+          waive?'10.000000':'0.000000',label);
+        assert.equal(result.event_data.reason==='NO_CHARGING_DURING_GRACE',
+          !waive,label);
+      }finally{
+        await owner.query('DELETE FROM station_closures WHERE id=ANY($1::uuid[])',
+          [closureIds]);
+        await owner.query('DELETE FROM connector_status_history WHERE id=ANY($1::uuid[])',
+          [historyIds]);
+        await owner.query('DELETE FROM charger_events WHERE id=ANY($1::uuid[])',
+          [eventIds]);
+        await owner.query('UPDATE stations SET status=$2,updated_at=$3 WHERE id=$1',
+          [stationId,savedStation.rows[0].status,savedStation.rows[0].updated_at]);
+        await owner.query(`UPDATE charging_devices SET connection_status=$2,
+          last_connected_at=$3,last_heartbeat_at=$4 WHERE id=$1`,
+          [deviceId,savedDevice.rows[0].connection_status,
+            savedDevice.rows[0].last_connected_at,savedDevice.rows[0].last_heartbeat_at]);
+        await owner.query('UPDATE evses SET status=$2,updated_at=$3 WHERE id=$1',
+          [evseId,savedEvse.rows[0].status,savedEvse.rows[0].updated_at]);
+        await owner.query(`UPDATE connectors SET current_status=$2,last_status_at=$3
+          WHERE id=$1`,[connectorId,savedConnector.rows[0].current_status,
+            savedConnector.rows[0].last_status_at]);
+      }
+    };
+    await checkNoShowEvidence('heartbeat 30 seconds before grace end',1,
+      async()=>{},false);
+    await checkNoShowEvidence('repeated Available remains chargeable',1,
+      async({startAt,graceEnd,historyIds})=>{
+        const historyId=randomUUID();historyIds.push(historyId);
+        await owner.query(`INSERT INTO connector_status_history(id,organization_id,
+          connector_id,status,source,recorded_at,created_at)
+          VALUES($1,$2,$3,'AVAILABLE','OCPP',$4,$4)`,
+          [historyId,org,connectors[1],new Date(startAt.getTime()+60_000)]);
+        await owner.query('UPDATE evses SET updated_at=$2 WHERE id=$1',
+          [evses[1],new Date(graceEnd.getTime()-60_000)]);
+      },false);
+    await checkNoShowEvidence('1.6J without ControllerStatus remains chargeable',0,
+      async()=>{},false,20*60_000);
+    await checkNoShowEvidence('disconnected charger waives fee',1,async()=>{
+      await owner.query(`UPDATE charging_devices SET connection_status='DISCONNECTED'
+        WHERE id=$1`,[devices[1]]);
+    },true);
+    await checkNoShowEvidence('reconnected charger waives fee',1,
+      async({startAt})=>{
+        await owner.query('UPDATE charging_devices SET last_connected_at=$2 WHERE id=$1',
+          [devices[1],new Date(startAt.getTime()+60_000)]);
+      },true);
+    await checkNoShowEvidence('heartbeat gap waives fee',1,async({eventIds})=>{
+      await owner.query('DELETE FROM charger_events WHERE id=ANY($1::uuid[])',
+        [eventIds.slice(-4)]);
+    },true);
+    await checkNoShowEvidence('connector fault waives fee',1,
+      async({startAt,historyIds})=>{
+        const historyId=randomUUID();historyIds.push(historyId);
+        await owner.query(`INSERT INTO connector_status_history(id,organization_id,
+          connector_id,status,source,recorded_at,created_at)
+          VALUES($1,$2,$3,'FAULTED','OCPP',$4,$4)`,
+          [historyId,org,connectors[1],new Date(startAt.getTime()+60_000)]);
+      },true);
+    await checkNoShowEvidence('station closure waives fee',1,
+      async({startAt,closureIds})=>{
+        const closureId=randomUUID();closureIds.push(closureId);
+        await owner.query(`INSERT INTO station_closures(id,station_id,starts_at,ends_at)
+          VALUES($1,$2,$3,$4)`,[closureId,stations[1],
+            new Date(startAt.getTime()+60_000),new Date(startAt.getTime()+120_000)]);
+      },true);
+    await checkNoShowEvidence('inactive station waives fee',1,async()=>{
+      await owner.query("UPDATE stations SET status='INACTIVE' WHERE id=$1",[stations[1]]);
+    },true);
+    await checkNoShowEvidence('1.6J controller fault waives fee',0,
+      async({startAt,eventIds})=>{
+        const eventId=randomUUID();eventIds.push(eventId);
+        await owner.query(`INSERT INTO charger_events(id,organization_id,
+          charging_device_id,protocol_version,action,direction,payload,
+          received_at,processing_status) VALUES($1,$2,$3,'1.6J',
+            'ControllerStatus','IN',$4::jsonb,$5,'PROCESSED')`,
+          [eventId,org,devices[0],JSON.stringify({status:'FAULTED'}),
+            new Date(startAt.getTime()+60_000)]);
+      },true,20*60_000);
+    console.log('PASS no-show fee follows grace heartbeat and physical availability evidence');
     const pendingStaff=await create(1,user,'staff-pending-cancel-123');
     await assert.rejects(staffControls.cancelReservation(other,pendingStaff.id,
       'Read only operator cannot cancel',org),/access denied/i);

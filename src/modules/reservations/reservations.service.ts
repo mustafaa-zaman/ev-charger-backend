@@ -154,10 +154,9 @@ export class ReservationsService {
       return 'STATION_UNAVAILABLE_DURING_GRACE';
     if(!device||device.connection_status!=='CONNECTED'||
       !device.last_connected_at||device.last_connected_at>row.starts_at||
-      !device.last_heartbeat_at||device.last_heartbeat_at<graceEnd)
+      !device.last_heartbeat_at)
       return 'CHARGER_AVAILABILITY_UNPROVEN';
     if(!evse||!['AVAILABLE','RESERVED'].includes(evse.status)||
-      evse.updated_at>row.starts_at||
       !connector||!['AVAILABLE','RESERVED'].includes(connector.current_status))
       return 'CONNECTOR_UNAVAILABLE_DURING_GRACE';
     const protocol=await tx.chargingDevice.findUnique({
@@ -174,7 +173,8 @@ export class ReservationsService {
       const available=(payload:Prisma.JsonValue|undefined)=>payload&&
         typeof payload==='object'&&!Array.isArray(payload)&&
         payload.status==='AVAILABLE';
-      if(!available(atStart?.payload)||changes.some(event=>!available(event.payload)))
+      if(atStart&&!available(atStart.payload)||
+        changes.some(event=>!available(event.payload)))
         return 'CONTROLLER_AVAILABILITY_UNPROVEN';
     }
     const [atStart,unavailable]=await Promise.all([
