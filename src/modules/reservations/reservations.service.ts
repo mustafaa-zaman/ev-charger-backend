@@ -145,7 +145,8 @@ export class ReservationsService {
       tx.stationClosure.findFirst({where:{station_id:row.station_id,
         starts_at:{lt:graceEnd},ends_at:{gt:row.starts_at}},select:{id:true}}),
       tx.chargingDevice.findUnique({where:{id:row.charging_device_id},
-        select:{connection_status:true,last_connected_at:true,last_heartbeat_at:true}}),
+        select:{connection_status:true,last_connected_at:true,last_heartbeat_at:true,
+          protocol_version:true}}),
       tx.evse.findUnique({where:{id:row.evse_id},
         select:{status:true,updated_at:true}}),
       row.connector_id?tx.connector.findUnique({where:{id:row.connector_id},
@@ -160,9 +161,7 @@ export class ReservationsService {
     if(!evse||!['AVAILABLE','RESERVED'].includes(evse.status)||
       !connector||!['AVAILABLE','RESERVED'].includes(connector.current_status))
       return 'CONNECTOR_UNAVAILABLE_DURING_GRACE';
-    const protocol=await tx.chargingDevice.findUnique({
-      where:{id:row.charging_device_id},select:{protocol_version:true}});
-    if(protocol?.protocol_version==='1.6J'){
+    if(device.protocol_version==='1.6J'){
       const [atStart,changes]=await Promise.all([
         tx.chargerEvent.findFirst({where:{charging_device_id:row.charging_device_id,
           action:'ControllerStatus',direction:'IN',received_at:{lte:row.starts_at}},

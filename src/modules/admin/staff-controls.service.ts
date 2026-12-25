@@ -35,7 +35,7 @@ export class StaffControlsService {
       const session=await tx.chargingSession.findFirst({where:{id:sessionId,
         ...(org?{organization_id:org}:{})},select:{id:true,organization_id:true,
           charging_device_id:true,connector_id:true,evse_id:true,status:true,
-          started_at:true,stopped_at:true,charging_token_id:true,
+          started_at:true,stopped_at:true,
           reservation_id:true}});
       if(!session)throw new ApiException('CHARGING_SESSION_NOT_FOUND',
         'Charging session not found',404);
