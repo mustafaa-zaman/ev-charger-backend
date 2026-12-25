@@ -14,6 +14,7 @@ import { OcppAdmissionState } from './ocpp-admission-state.js';
 import { connectorStartEligible } from './connector-start-eligibility.js';
 import { connectionTimeoutEvidence } from './pending-start-timeout.js';
 import { OcppCommandWorker } from './ocpp-command-worker.service.js';
+import { countUnpaidInvoices } from '../invoices/unpaid-invoice-balance.js';
 
 /**
  * Deferred charging: capture an immutable tariff when creating the session,
@@ -214,16 +215,8 @@ export class OcppCustomerStartService {
         'Charging limit settings are unavailable',503);
       const activeCount = await tx.chargingSession.count({where:{user_id:userId,
         status:{in:['PENDING','START_REQUESTED','CHARGING','STOP_REQUESTED']}}});
-      const [unpaid] = await tx.$queryRaw<Array<{count:number}>>`
-        SELECT COUNT(*)::integer AS count FROM invoices i
-        WHERE i.user_id=${userId}::uuid AND i.charging_session_id IS NOT NULL
-          AND i.status IN ('ISSUED','PARTIALLY_PAID')
-          AND i.grand_total -
-            COALESCE((SELECT SUM(s.amount_applied) FROM invoice_settlements s
-              WHERE s.invoice_id=i.id),0) -
-            COALESCE((SELECT SUM(c.amount) FROM credit_notes c
-              WHERE c.invoice_id=i.id),0) > 0`;
-      if (activeCount + (unpaid?.count ?? 0) >= setting.max_unpaid_charging_sessions)
+      const unpaidCount=await countUnpaidInvoices(tx,userId,true);
+      if (activeCount + unpaidCount >= setting.max_unpaid_charging_sessions)
         throw new ApiException('UNPAID_CHARGING_LIMIT_REACHED',
           'Settle an unpaid charging invoice before starting another session',409);
       const sessionId=randomUUID(), commandId=randomUUID();
