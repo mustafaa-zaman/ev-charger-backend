@@ -17,6 +17,7 @@ import { invoiceDocumentSelect, invoicePdfData } from '../src/modules/invoices/i
 import { renderInvoicePdf } from '../src/modules/invoices/invoice-pdf.js';
 import { ReservationsService } from '../src/modules/reservations/reservations.service.js';
 import { OcppAdmissionState } from '../src/modules/ocpp/ocpp-admission-state.js';
+import { OcppCommandOutbox } from '../src/modules/ocpp/ocpp-command-outbox.service.js';
 
 const ownerUrl = process.env.PAYMENT_VERIFY_DATABASE_URL;
 if (!ownerUrl || new URL(ownerUrl).hostname !== '127.0.0.1' ||
@@ -531,46 +532,100 @@ test('isolated Postgres payment, wallet, invoice, webhook and isolation flow', a
     }
     const reservationService = new ReservationsService(prisma, new OcppAdmissionState());
     const cancellingId = randomUUID(), cancellingCommand = randomUUID();
+    const cancellationInvoiceId = randomUUID();
+    const reservationStart = new Date(Date.now() + 3_600_000);
+    const reservationEnd = new Date(reservationStart.getTime() + 1_800_000);
     await owner.query(`INSERT INTO reservations(id,organization_id,user_id,station_id,
       charging_device_id,evse_id,connector_id,reservation_code,status,starts_at,ends_at,
       policy_snapshot,reservation_fee,currency)
-      VALUES($1,$2,$3,$4,$5,$6,$7,$8,'PENDING',now()+interval '1 hour',
-        now()+interval '90 minutes','{}',0,'INR')`,
+      VALUES($1,$2,$3,$4,$5,$6,$7,$8,'CONFIRMED',$9,$10,$11,10,'INR')`,
     [cancellingId, orgId, userId, stationId, deviceId, evseId, connectorId,
-      `CANCEL-${runId.slice(0,20)}`]);
+      `CANCEL-${runId.slice(0,20)}`, reservationStart, reservationEnd,
+      JSON.stringify({startsAt:reservationStart.toISOString(),cancellationCutoffMinutes:0,
+        lateCancellationFee:'0'})]);
+    await owner.query(`INSERT INTO invoices(id,organization_id,user_id,reservation_id,
+      invoice_number,currency,subtotal,tax_total,grand_total,status,billing_snapshot,issued_at)
+      VALUES($1,$2,$3,$4,$5,'INR',10,0,10,'ISSUED','{}',now())`,
+    [cancellationInvoiceId, orgId, userId, cancellingId,
+      `PAY-CANCEL-${runId.slice(0,12)}`]);
     await owner.query(`INSERT INTO charger_commands(id,organization_id,charging_device_id,
-      command_type,protocol_version,command_payload,status,idempotency_key,requested_at)
-      VALUES($1,$2,$3,'RESERVE','1.6J','{}','PENDING',$4,now())`,
-    [cancellingCommand, orgId, deviceId, `RESERVE:${cancellingId}`]);
+      command_type,protocol_version,command_payload,status,idempotency_key,requested_at,expires_at)
+      VALUES($1,$2,$3,'CANCEL_RESERVATION','1.6J',$4,'PENDING',$5,now(),now()+interval '1 minute')`,
+    [cancellingCommand, orgId, deviceId,
+      JSON.stringify({action:'CancelReservation',reservationId:cancellingId,
+        ocppReservationId:17,connectorNumber:0,evseNumericId:null,
+        expiresAt:reservationEnd.toISOString()}),`CANCEL_RES:${cancellingId}`]);
+    const sentActions:string[]=[];
+    const commandOutbox=new OcppCommandOutbox(prisma,{
+      isLocalChargerReady:()=>true,
+      isLocalLeaseValid:async()=>true,
+      sendCommand:async (_device:string,_version:string,action:string)=>{
+        sentActions.push(action);
+        return {status:'Accepted'};
+      },
+    } as never);
     const transactionBeforeCancelRace = prisma.withPaymentTransaction.bind(prisma);
-    let paymentPrepared!: () => void, releasePayment!: () => void;
-    const prepared = new Promise<void>(resolve => { paymentPrepared = resolve; });
-    const paymentGate = new Promise<void>(resolve => { releasePayment = resolve; });
-    let holdPayment = true;
+    const createOrderBeforeCancelRace=adapter.createOrder;
+    let paymentLocked!:()=>void,releasePayment!:()=>void,commandFinished!:()=>void;
+    const locked=new Promise<void>(resolve=>{paymentLocked=resolve;});
+    const paymentGate=new Promise<void>(resolve=>{releasePayment=resolve;});
+    const finished=new Promise<void>(resolve=>{commandFinished=resolve;});
+    let held=false;
+    adapter.createOrder=async input=>{
+      await finished;
+      return createOrderBeforeCancelRace(input);
+    };
     prisma.withPaymentTransaction = async <T>(work: (tx: Prisma.TransactionClient) => Promise<T>) =>
-      transactionBeforeCancelRace(async tx => {
-        const result = await work(tx);
-        if (holdPayment) { paymentPrepared(); await paymentGate; }
-        return result;
-      });
+      transactionBeforeCancelRace(tx=>work(new Proxy(tx,{get(target,property,receiver){
+        if(property!=='$queryRaw')return Reflect.get(target,property,receiver);
+        return async (...args:unknown[])=>{
+          const result=await Reflect.apply(Reflect.get(target,property,receiver),target,args);
+          if(!held&&args.includes(cancellationInvoiceId)&&Array.isArray(args[0])&&
+            args[0].some(part=>typeof part==='string'&&part.includes('FROM invoices'))){
+            held=true;
+            paymentLocked();
+            await paymentGate;
+          }
+          return result;
+        };
+      }})));
     try {
-      const initiating = service.initiate(userId, request);
-      await prepared;
-      holdPayment = false;
-      const cancelling = reservationService.cancel(userId, cancellingId);
-      const cancelledWhileInitiating = await Promise.race([cancelling,
-        new Promise<never>((_, reject) => setTimeout(() =>
-          reject(new Error('Reservation cancellation waited behind the user lock')), 3000))]);
-      assert.equal(cancelledWhileInitiating.status, 'CANCELLED');
+      const initiating=service.initiate(userId,{purpose:'INVOICE',
+        invoiceId:cancellationInvoiceId,idempotencyKey:randomUUID()})
+        .then(value=>({value,error:null}),error=>({value:null,error}));
+      await locked;
+      const cancelling=commandOutbox.dispatch(cancellingCommand).finally(commandFinished);
+      const deadline=Date.now()+2500;
+      let waiting=false;
+      while(Date.now()<deadline){
+        const locks=await owner.query(`SELECT l.locktype FROM pg_locks l
+          JOIN pg_stat_activity a ON a.pid=l.pid
+          WHERE a.datname=current_database() AND NOT l.granted
+            AND a.query LIKE '%FROM invoices%'`);
+        if(locks.rows.length){waiting=true;break;}
+        await new Promise(resolve=>setTimeout(resolve,20));
+      }
+      assert.equal(waiting,true,'Accepted cancellation must wait for the invoice row lock');
       releasePayment();
-      const [checkout, result] = await Promise.all([initiating, cancelling]);
-      assert.equal(checkout.checkout.amount, 50000);
-      assert.equal(result.status, 'CANCELLED');
-      assert.equal((await owner.query('SELECT status FROM reservations WHERE id=$1',
-        [cancellingId])).rows[0]?.status, 'CANCELLED');
+      assert.equal(await cancelling,true);
+      const result=await initiating;
+      assert.equal(result.value,null);
+      assert.equal(result.error?.code,'INVOICE_NOT_PAYABLE');
+      assert.deepEqual(sentActions,['CancelReservation']);
+      const state=await owner.query(`SELECT r.status AS reservation_status,
+        c.status AS command_status,i.status AS invoice_status,
+        (SELECT count(*)::int FROM credit_notes WHERE invoice_id=i.id) AS notes,
+        (SELECT count(*)::int FROM invoice_settlements WHERE invoice_id=i.id) AS settlements
+        FROM reservations r JOIN charger_commands c ON c.id=$2
+        JOIN invoices i ON i.reservation_id=r.id WHERE r.id=$1`,
+      [cancellingId,cancellingCommand]);
+      assert.deepEqual(state.rows[0],{reservation_status:'CANCELLED',
+        command_status:'ACKNOWLEDGED',invoice_status:'CREDITED',notes:1,settlements:0});
     } finally {
       releasePayment();
+      commandFinished();
       prisma.withPaymentTransaction = transactionBeforeCancelRace;
+      adapter.createOrder=createOrderBeforeCancelRace;
     }
     const noOrderIntentId = randomUUID();
     await owner.query(`INSERT INTO payment_intents(id,user_id,organization_id,
