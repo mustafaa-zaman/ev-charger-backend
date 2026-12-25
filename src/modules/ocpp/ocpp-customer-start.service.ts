@@ -40,7 +40,8 @@ export class OcppCustomerStartService {
     const now = new Date(), scopedKey = `REMOTE_START:${input.idempotencyKey}`;
     try {
     const result=await this.prisma.withPlatformTransaction(async (tx) => {
-      const user = await tx.user.findUnique({where:{id:userId},select:{status:true}});
+      const [user] = await tx.$queryRaw<Array<{status:string}>>`
+        SELECT status FROM users WHERE id=${userId}::uuid FOR NO KEY UPDATE`;
       if (user?.status !== 'ACTIVE') {
         throw new ApiException('USER_INACTIVE','User not eligible to start charging',403);
       }

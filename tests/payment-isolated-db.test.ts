@@ -18,6 +18,7 @@ import { renderInvoicePdf } from '../src/modules/invoices/invoice-pdf.js';
 import { ReservationsService } from '../src/modules/reservations/reservations.service.js';
 import { OcppAdmissionState } from '../src/modules/ocpp/ocpp-admission-state.js';
 import { OcppCommandOutbox } from '../src/modules/ocpp/ocpp-command-outbox.service.js';
+import { UsersService } from '../src/modules/users/users.service.js';
 
 const ownerUrl = process.env.PAYMENT_VERIFY_DATABASE_URL;
 if (!ownerUrl || new URL(ownerUrl).hostname !== '127.0.0.1' ||
@@ -530,6 +531,53 @@ test('isolated Postgres payment, wallet, invoice, webhook and isolation flow', a
         VALUES($1,$2,$3,$4,$5,'INR',$6,0,$6,'ISSUED','{}',now())`,
         [invoice, orgId, userId, session, number, value]);
     }
+    const closureUserId = randomUUID(), closureSessionId = randomUUID(), closureInvoiceId = randomUUID();
+    await owner.query(`INSERT INTO users(id,first_name,email,status) VALUES
+      ($1,'Closure',$2,'ACTIVE')`, [closureUserId, `closure-${runId}@example.test`]);
+    const closureService = new UsersService(prisma);
+    let startLocked!: () => void, releaseStart!: () => void;
+    const startHasLock = new Promise<void>(resolve => { startLocked = resolve; });
+    const startGate = new Promise<void>(resolve => { releaseStart = resolve; });
+    const starting = prisma.withPlatformTransaction(async tx => {
+      await tx.$queryRaw`SELECT id FROM users WHERE id=${closureUserId}::uuid FOR NO KEY UPDATE`;
+      startLocked();
+      await startGate;
+      await tx.$executeRaw`INSERT INTO charging_sessions(id,organization_id,user_id,station_id,
+        charging_device_id,evse_id,connector_id,status,start_source)
+        VALUES(${closureSessionId}::uuid,${orgId}::uuid,${closureUserId}::uuid,
+        ${stationId}::uuid,${deviceId}::uuid,${evseId}::uuid,${connectorId}::uuid,'PENDING','APP')`;
+    });
+    await startHasLock;
+    const closingDuringStart = closureService.requestClosure(closureUserId);
+    try {
+      const deadline = Date.now() + 3_000;
+      let waiting = false;
+      while (Date.now() < deadline) {
+        const locks = await owner.query(`SELECT count(*)::int AS waiting FROM pg_locks
+          WHERE NOT granted AND pid IN
+          (SELECT pid FROM pg_stat_activity WHERE datname=current_database())`);
+        if (locks.rows[0]?.waiting > 0) { waiting = true; break; }
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+      assert.equal(waiting, true, 'closure must wait for the start user lock');
+    } finally { releaseStart(); }
+    await starting;
+    await assert.rejects(closingDuringStart,
+      (error: {code?: string}) => error.code === 'ACCOUNT_CLOSURE_ACTIVE_CHARGING');
+    assert.equal((await owner.query('SELECT status FROM users WHERE id=$1',
+      [closureUserId])).rows[0]?.status, 'ACTIVE');
+    await owner.query(`UPDATE charging_sessions SET status='COMPLETED' WHERE id=$1`,
+      [closureSessionId]);
+    await owner.query(`INSERT INTO invoices(id,organization_id,user_id,charging_session_id,
+      invoice_number,currency,subtotal,tax_total,grand_total,status,billing_snapshot,issued_at)
+      VALUES($1,$2,$3,$4,$5,'INR',5,0,5,'ISSUED','{}',now())`,
+    [closureInvoiceId, orgId, closureUserId, closureSessionId, `PAY-CLOSE-${runId.slice(0,12)}`]);
+    await assert.rejects(closureService.requestClosure(closureUserId),
+      (error: {code?: string}) => error.code === 'ACCOUNT_CLOSURE_OUTSTANDING_INVOICE');
+    await owner.query('DELETE FROM invoices WHERE id=$1', [closureInvoiceId]);
+    await closureService.requestClosure(closureUserId);
+    assert.equal((await owner.query('SELECT status FROM users WHERE id=$1',
+      [closureUserId])).rows[0]?.status, 'CLOSED');
     const reservationService = new ReservationsService(prisma, new OcppAdmissionState());
     const cancellingId = randomUUID(), cancellingCommand = randomUUID();
     const cancellationInvoiceId = randomUUID();

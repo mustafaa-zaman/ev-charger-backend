@@ -4,7 +4,7 @@ import type { SessionListQueryDto, UpdateProfileDto } from './users.dto.js';
 import { paginated } from '../../common/api-response.js';
 import { ApiException } from '../../common/api-exception.js';
 import { displayName, httpsProfileImageUrl } from '../../common/profile-fields.js';
-import type { Prisma } from '../../generated/prisma/client.js';
+import { Prisma } from '../../generated/prisma/client.js';
 
 const profileSelect = {
   id: true, first_name: true, last_name: true, email: true, phone_e164: true,
@@ -78,6 +78,32 @@ export class UsersService {
 
   async requestClosure(userId: string): Promise<void> {
     await this.prisma.withRlsContext({ userId }, async (tx) => {
+      const [user] = await tx.$queryRaw<Array<{ id: string; status: string }>>`
+        SELECT id, status FROM users WHERE id=${userId}::uuid FOR NO KEY UPDATE`;
+      if (!user || user.status !== 'ACTIVE')
+        throw new ApiException('USER_INACTIVE', 'User is not active', 409);
+      const activeSession = await tx.chargingSession.findFirst({
+        where: { user_id: userId,
+          status: { in: ['PENDING', 'START_REQUESTED', 'CHARGING', 'STOP_REQUESTED'] } },
+        select: { id: true },
+      });
+      if (activeSession)
+        throw new ApiException('ACCOUNT_CLOSURE_ACTIVE_CHARGING',
+          'Finish active charging before closing the account', 409);
+      const invoices = await tx.invoice.findMany({ where: { user_id: userId,
+        status: { in: ['ISSUED', 'PARTIALLY_PAID'] } },
+        select: { grand_total: true, invoice_settlements: { select: { amount_applied: true } },
+          credit_notes: { select: { amount: true } } } });
+      const hasOutstanding = invoices.some((invoice) => {
+        const collected = invoice.invoice_settlements.reduce((sum, settlement) =>
+          sum.plus(settlement.amount_applied), new Prisma.Decimal(0));
+        const credited = invoice.credit_notes.reduce((sum, credit) =>
+          sum.plus(credit.amount), new Prisma.Decimal(0));
+        return invoice.grand_total.minus(collected).minus(credited).gt(0);
+      });
+      if (hasOutstanding)
+        throw new ApiException('ACCOUNT_CLOSURE_OUTSTANDING_INVOICE',
+          'Settle outstanding invoices before closing the account', 409);
       await tx.user.update({ where: { id: userId }, data: { status: 'CLOSED' } });
       await tx.userSession.updateMany({ where: { user_id: userId, revoked_at: null },
         data: { revoked_at: new Date() } });
