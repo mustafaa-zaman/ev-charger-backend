@@ -2,6 +2,7 @@
 import 'dotenv/config';
 import 'reflect-metadata';
 import assert from 'node:assert/strict';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { once } from 'node:events';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import pg from 'pg';
@@ -1676,6 +1677,131 @@ try {
   assert.deepEqual((await owner.query('SELECT * FROM charging_sessions WHERE id=$1',[activeSession16])).rows[0],
     sessionBefore16);
   console.log('PASS refused 1.6 MeterValues are acknowledged as stored evidence without touching billing');
+
+  // OCPP 1.6 §3.7.1 and 2.0.1 E13: after a database failure the exact transaction frame is
+  // processed again under its message ID, whether or not the failed transaction had committed.
+  {
+    type Fault='rolled back'|'committed';
+    const { ChargingInvoiceAccrualService } =
+      await import('../dist/modules/charging/charging-invoice-accrual.service.js');
+    const database=app.get(PrismaService),transact=database.withPlatformTransaction.bind(database);
+    const evidence=app.get(ChargingEvidenceStore),ingest=evidence.ingest.bind(evidence);
+    // Only the armed frame's own evidence write carries the fault; background work never does.
+    const faults=new AsyncLocalStorage<Fault>();
+    let armed:{id:string;fault:Fault}|undefined;
+    const faulty=<T>(id:string,work:()=>Promise<T>)=>armed?.id===id?faults.run(armed.fault,work):work();
+    database.withPlatformTransaction=async work=>{
+      const fault=faults.getStore();
+      const result=await transact(async tx=>{
+        const value=await work(tx);
+        if(fault==='rolled back')throw new Error('Simulated database failure');
+        return value;
+      });
+      if(fault==='committed')throw new Error('Simulated lost commit reply');
+      return result;
+    };
+    evidence.ingest=item=>faulty(item.eventKey.split(':').at(-1)!,()=>ingest(item));
+    meterStore.recordMeterEvidence=(...args)=>faulty(args[1],()=>recordMeter(...args));
+    try{
+      for(const [version,protocol] of [['1.6J','ocpp1.6'],['2.0.1','ocpp2.0.1']] as const){
+        const is16=version==='1.6J',identity=`retry-${version.replaceAll('.','')}-${fixture}`;
+        const unit=await config.provisionCharger(adminId,{stationId:station,identity,protocolVersion:version});
+        const evse=await config.addEvse(adminId,unit.id,{evseUid:identity,numericId:1});
+        const port=await config.addConnector(adminId,unit.id,{evseId:evse.id,connectorNumber:1,
+          standard:'IEC_62196_T2',powerType:'AC_3_PHASE'});
+        await config.commissionCharger(adminId,unit.id);
+        const ws=await opened(connect(identity,protocol,unit.password));
+        assert.equal((await exchange(ws,[2,`${identity}-boot`,'BootNotification',is16?
+          {chargePointVendor:'Fixture',chargePointModel:'Retry'}:
+          {chargingStation:{vendorName:'Fixture',model:'Retry'},reason:'PowerUp'}]))[0],3);
+        for(const [index,[fault,booked]] of ([['rolled back',false],['committed',false],
+          ['rolled back',true],['committed',true]] as const).entries()){
+          // Also the 2.0.1 transaction ID, which the schema limits to 36 characters.
+          const name=`${identity}-${index}`;
+          const idTag=randomUUID().slice(0,20),token=randomUUID(),authorization=randomUUID();
+          const session=randomUUID(),booking=booked?randomUUID():null;
+          const place=[organization,customer,station,unit.id,evse.id,port.id];
+          await owner.query(`INSERT INTO charging_tokens(id,user_id,token_uid_hash,token_type,status)
+            VALUES($1,$2,$3,'APP','ACTIVE')`,[token,customer,createHash('sha256').update(idTag).digest('hex')]);
+          await owner.query(`INSERT INTO charging_authorizations(id,charging_token_id,organization_id,user_id,
+            station_id,charging_device_id,evse_id,connector_id,authorization_method,status,authorized_at,expires_at)
+            VALUES($1,$2,$3,$4,$5,$6,$7,$8,'APP','AUTHORIZED',now()-interval '5 minutes',now()+interval '1 hour')`,
+          [authorization,token,...place]);
+          if(booking)await owner.query(`INSERT INTO reservations(id,reservation_code,organization_id,user_id,
+            station_id,charging_device_id,evse_id,connector_id,status,starts_at,ends_at,policy_snapshot,
+            reservation_fee,currency) VALUES($1,$2,$3,$4,$5,$6,$7,$8,'CONFIRMED',
+              now()-interval '5 minutes',now()+interval '30 minutes','{}'::jsonb,0,'INR')`,
+          [booking,`RT-${booking.slice(0,24)}`,...place]);
+          await owner.query(`INSERT INTO charging_sessions(id,charging_token_id,authorization_id,reservation_id,
+            organization_id,user_id,station_id,charging_device_id,evse_id,connector_id,status,start_source)
+            VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'START_REQUESTED','APP')`,
+          [session,token,authorization,booking,...place]);
+          await owner.query(`INSERT INTO session_tariff_snapshots(id,organization_id,charging_session_id,
+            currency,snapshot,calculated_at) VALUES($1,$2,$3,'INR',$4::jsonb,now())`,
+          [randomUUID(),organization,session,JSON.stringify({version:1,legal:{supplierName:'Synthetic Test Operator'},
+            components:[{type:'ENERGY',unit:'KWH',stepSizeWh:1,pricePerUnit:'7.000000',
+              taxRateFraction:'0',taxInclusive:false}]})]);
+          const base=Date.now()-1000;
+          let transactionId:string|number=name;
+          const at=(step:number)=>new Date(base+step*100).toISOString();
+          const event=(eventType:string,seqNo:number,context:string,extra={})=>(value:number)=>{
+            const timestamp=at(seqNo);
+            return {eventType,seqNo,timestamp,triggerReason:'Trigger',transactionInfo:{transactionId},
+              evse:{id:1,connectorId:1},meterValue:[{timestamp,sampledValue:[{value,context}]}],...extra};
+          };
+          const steps:Array<[action:string,wh:number,body:(wh:number)=>object]>=is16?[
+            ['StartTransaction',1000,meterStart=>({connectorId:1,idTag,meterStart,timestamp:at(0)})],
+            ['MeterValues',1500,wh=>({connectorId:1,transactionId,meterValue:[{timestamp:at(1),
+              sampledValue:[{value:String(wh),unit:'Wh'}]}]})],
+            ['StopTransaction',2000,meterStop=>({transactionId,meterStop,timestamp:at(2)})],
+          ]:[
+            ['TransactionEvent',1000,event('Started',0,'Transaction.Begin',{idToken:{idToken:idTag,type:'Central'}})],
+            ['TransactionEvent',1500,event('Updated',1,'Sample.Periodic')],
+            ['TransactionEvent',2000,event('Ended',2,'Transaction.End')],
+          ];
+          for(const [step,[action,wh,body]] of steps.entries()){
+            const id=`${name}-${step}`,label=`${id} ${action}, ${fault}, ${booked?'booked':'walk-in'}`,frame=[2,id,action,body(wh)];
+            armed={id,fault};
+            const failed=await exchange(ws,frame);
+            armed=undefined;
+            assert.deepEqual(failed.slice(0,3),[4,id,'InternalError'],label);
+            assert.equal((await exchange(ws,[2,id,action,body(wh+1)]))[2],'ProtocolError',label);
+            const accepted=await exchange(ws,frame);
+            assert.equal(accepted[0],3,`${label}: ${JSON.stringify(accepted)}`);
+            if(step===0){
+              const answer=accepted[2] as {transactionId?:number;idTagInfo?:{status:string};
+                idTokenInfo?:{status:string}};
+              assert.equal((answer.idTagInfo??answer.idTokenInfo)?.status,'Accepted',label);
+              transactionId=answer.transactionId??transactionId;
+            }
+            assert.deepEqual(await exchange(ws,frame),accepted,label);
+          }
+          await app.get(ChargingInvoiceAccrualService).accrue(session);
+          assert.deepEqual((await owner.query(`SELECT s.status,s.protocol_transaction_id AS transaction,
+            s.energy_kwh::float AS energy,r.status AS booking,
+            (SELECT array_agg(e.event_type ORDER BY e.occurred_at) FROM charging_session_events e
+              WHERE e.charging_session_id=s.id AND e.event_type LIKE 'TRANSACTION_%') AS events,
+            (SELECT array_agg(m.value::float ORDER BY m.value) FROM meter_values m
+              WHERE m.charging_session_id=s.id) AS meters,
+            (SELECT count(*)::int FROM reservation_events e WHERE e.reservation_id=r.id) AS booking_events,
+            (SELECT array_agg(i.status||' '||i.grand_total::float) FROM invoices i
+              WHERE i.charging_session_id=s.id) AS invoices
+            FROM charging_sessions s LEFT JOIN reservations r ON r.id=s.reservation_id WHERE s.id=$1`,
+          [session])).rows[0],{status:'COMPLETED',transaction:String(transactionId),energy:1,
+            booking:booked?'COMPLETED':null,events:['TRANSACTION_STARTED','TRANSACTION_ENDED'],
+            meters:[1000,1500,2000],booking_events:booked?2:0,invoices:['ISSUED 7']},name);
+        }
+        const retired=once(ws,'close');
+        ws.close();
+        await retired;
+        console.log(`PASS ${version} start, meter and stop resent after a database failure are processed once`);
+      }
+    }finally{
+      database.withPlatformTransaction=transact;
+      evidence.ingest=ingest;
+      meterStore.recordMeterEvidence=recordMeter;
+    }
+  }
   assert.equal((await exchange(v16,[2,'owned-power-16','MeterValues',{
     connectorId:1,transactionId:42,
     meterValue:[{timestamp:new Date().toISOString(),

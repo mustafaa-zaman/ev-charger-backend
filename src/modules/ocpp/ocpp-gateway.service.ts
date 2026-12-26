@@ -504,7 +504,6 @@ export class OcppGatewayService implements OnModuleDestroy {
         // Storage key for transaction evidence; replies always carry the wire message ID.
         let evidenceId = frame.messageId;
         let retryableCall=false;
-        const stop16=identity.version==='1.6J'&&frame.action==='StopTransaction';
         let resuming = false;
         try {
           if (frame.action === 'BootNotification') canResume = false;
@@ -789,11 +788,10 @@ export class OcppGatewayService implements OnModuleDestroy {
           else this.logger.warn(detail);
           response = JSON.stringify(acknowledged?[3, frame.messageId, {}]:
             [4, frame.messageId, code, 'Request could not be processed', {}]);
-          retryableCall=code==='InternalError'&&(stop16||
-            identity.version==='2.0.1'&&frame.action==='TransactionEvent'&&
-            (frame.payload as {eventType?:unknown}).eventType==='Ended');
+          retryableCall=code==='InternalError'&&['StartTransaction','StopTransaction',
+            'MeterValues','TransactionEvent'].includes(frame.action);
         }
-        // A transient terminal-evidence failure must allow the exact original
+        // A transient transaction-evidence failure must allow the exact original
         // CALL to retry. Durable transaction and sequence checks make replay
         // idempotent; a changed body under the same ID remains forbidden.
         seen.set(frame.messageId, retryableCall?{fingerprint}:{fingerprint,response});
