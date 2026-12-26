@@ -617,7 +617,21 @@ try{
     const retained=(await owner.query(`SELECT ends_at FROM station_closures WHERE id=$1`,
       [activeClosure])).rows[0];
     assert.ok(retained && retained.ends_at<=new Date());
-    const free=await create(0,user,'free-booking-fixture-123');
+    for(const offsetMs of [1,1000]){
+      await assert.rejects(reservations.create(user,{
+        evseId:evses[0]!,startsAt:new Date(start.getTime()+offsetMs).toISOString(),
+        endsAt:new Date(end.getTime()+offsetMs).toISOString(),
+        idempotencyKey:`unaligned-slot-${offsetMs}-123`,
+      }),{code:'POLICY_SLOT_CONFLICT'});
+    }
+    const withIndiaOffset=(instant:Date)=>new Date(instant.getTime()+330*60_000)
+      .toISOString().replace('Z','+05:30');
+    const free=await reservations.create(user,{
+      evseId:evses[0]!,startsAt:withIndiaOffset(start),endsAt:withIndiaOffset(end),
+      idempotencyKey:'free-booking-fixture-123',
+    });
+    assert.equal((await create(0,user,'free-booking-fixture-123')).id,free.id);
+    console.log('PASS reservation booking rejects sub-minute timestamps and accepts equivalent offsets');
     const paid=await create(1,user,'paid-booking-fixture-123');
     const seedCollectedReservationFee=async(reservationId:string)=>{
       const invoice=(await owner.query<{id:string;grand_total:string;currency:string;

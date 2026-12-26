@@ -373,7 +373,8 @@ export class ReservationsService {
       const duration=(end.getTime()-start.getTime())/60000,local=slotClock(start,station.timezone);
       if(duration>policy.max_duration_minutes||duration%policy.slot_minutes!==0||
         start.getTime()>now.getTime()+policy.max_advance_days*86400000||
-        local.minute%policy.slot_minutes!==0)
+        local.minute%policy.slot_minutes!==0||
+        start.getTime()%60_000!==0||end.getTime()%60_000!==0)
         throw new ApiException('POLICY_SLOT_CONFLICT','Outside permitted booking window',409);
       const [hours,closures,busy,charging,ports]=await Promise.all([
         tx.stationOperatingHour.findMany({where:{station_id:evse.station_id}}),
