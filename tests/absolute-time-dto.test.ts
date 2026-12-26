@@ -4,10 +4,22 @@ import { plainToInstance } from 'class-transformer';
 import { validateSync } from 'class-validator';
 import { AdminChargerCredentialDto, AdminStationClosureDto,
   AdminTariffAssignmentDto, AdminTariffAssignmentUpdateDto } from '../src/modules/admin/admin-config.dto.js';
-import { AdminPendingStartResolutionDto } from '../src/modules/admin/admin.dto.js';
+import { AdminPendingStartResolutionDto, AdminReservationPolicyDto } from '../src/modules/admin/admin.dto.js';
 import { OrganizationReportQueryDto } from '../src/modules/organizations/organizations.dto.js';
 import { isAbsoluteDateTime } from '../src/common/absolute-datetime.js';
 import { CreateReservationDto } from '../src/modules/reservations/reservations.dto.js';
+
+test('reservation policy requires at least one advance day', () => {
+  const policy={enabled:true,feeMode:'FREE',reservationFee:'0',currency:'INR',
+    slotMinutes:30,maxDurationMinutes:60,maxAdvanceDays:1,
+    cancellationCutoffMinutes:0,gracePeriodMinutes:5,noShowBehavior:'EXPIRE',
+    lateCancellationFee:'0',noShowFee:'0'};
+  assert.equal(validateSync(plainToInstance(AdminReservationPolicyDto,policy)).length,0);
+  assert.ok(validateSync(plainToInstance(AdminReservationPolicyDto,
+    {...policy,maxAdvanceDays:0})).some(error=>error.property==='maxAdvanceDays'));
+  assert.equal(validateSync(plainToInstance(AdminReservationPolicyDto,
+    {...policy,maxAdvanceDays:30})).length,0);
+});
 
 test('closure and reservation instants require an explicit timezone', () => {
   for (const dto of [AdminStationClosureDto, CreateReservationDto]) {

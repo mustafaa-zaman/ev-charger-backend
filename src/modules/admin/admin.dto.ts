@@ -310,7 +310,7 @@ export class AdminReservationPolicyDto {
   @ApiProperty({minimum:5,maximum:1440}) @IsInt() @Min(5) @Max(1440) slotMinutes!:number;
   @ApiPropertyOptional({default:false}) @ValidateIf((_, value) => value !== undefined) @IsBoolean() reservationRequired?:boolean;
   @ApiProperty({minimum:5,maximum:1440}) @IsInt() @Min(5) @Max(1440) maxDurationMinutes!:number;
-  @ApiProperty({minimum:0,maximum:365}) @IsInt() @Min(0) @Max(365) maxAdvanceDays!:number;
+  @ApiProperty({minimum:1,maximum:365}) @IsInt() @Min(1) @Max(365) maxAdvanceDays!:number;
   @ApiProperty({minimum:0,maximum:1440}) @IsInt() @Min(0) @Max(1440) cancellationCutoffMinutes!:number;
   @ApiProperty({minimum:0,maximum:1440}) @IsInt() @Min(0) @Max(1440) gracePeriodMinutes!:number;
   @ApiProperty({enum:['EXPIRE','RETAIN_FEE','CREDIT']})

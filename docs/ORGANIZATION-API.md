@@ -151,7 +151,7 @@ contact records. UUID path parameters are validated before service execution.
   `maxDurationMinutes`, `maxAdvanceDays`, `cancellationCutoffMinutes`,
   `gracePeriodMinutes`, `noShowBehavior`, `lateCancellationFee`, `noShowFee`,
   and optional `reservationRequired`. Monetary fields are decimal strings with
-  at most six fractional digits. Policy responses add effective `taxRate`,
+  at most six fractional digits. `maxAdvanceDays` is 1–365. Policy responses add effective `taxRate`,
   `taxInclusive` and `totalPayable`. GET responses include `source` and `policy`;
   an absent organization override returns `source: INHERITED` and `policy: null`.
   An enabled policy cannot require booking while the effective organization

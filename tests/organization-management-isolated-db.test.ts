@@ -844,6 +844,10 @@ test('CPO management uses non-owner RLS, scoped roles, audit and existing workfl
         cancellationCutoffMinutes:10,gracePeriodMinutes:5,noShowBehavior:'EXPIRE',
         lateCancellationFee:'0',noShowFee:'0'};
       assert.equal((await call('PATCH','/reservation-policy',tokens.manager,
+        {...policy,maxAdvanceDays:0})).statusCode,400);
+      assert.equal((await call('PATCH','/reservation-policy',tokens.manager,
+        {...policy,maxAdvanceDays:1})).statusCode,200);
+      assert.equal((await call('PATCH','/reservation-policy',tokens.manager,
         {...policy,enabled:false,reservationRequired:true})).statusCode,200);
       assert.equal((await call('PATCH','/reservation-policy',tokens.manager,policy)).statusCode,200);
       assert.equal((await call('GET','/reservation-policy',tokens.manager)).statusCode,200);
