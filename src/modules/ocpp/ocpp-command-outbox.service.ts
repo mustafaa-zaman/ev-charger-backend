@@ -11,7 +11,7 @@ import { quoteChargingSession } from '../charging/charging-billing.js';
 import { connectorStartEligible } from './connector-start-eligibility.js';
 import { env } from '../../config/env.js';
 import { withDatabaseWorkload } from '../../database/database-admission.js';
-import { adjustReservationInvoice } from '../reservations/reservation-receivable-adjustment.js';
+import { adjustAcceptedReservationCancellation } from '../reservations/reservation-receivable-adjustment.js';
 import { queueCancelReservationCommand } from '../reservations/cancel-reservation-command.js';
 
 export class UnsafeOcppCommandError extends Error {}
@@ -807,26 +807,8 @@ export class OcppCommandOutbox {
         if(!booking && accepted && reservation.status==='CONFIRMED'){
           const policy=reservation.policy_snapshot as {lateCancellationFee?:string;
             cancellationCutoffMinutes?:number;startsAt?:string};
-          const invoice=await tx.invoice.findFirst({where:{reservation_id:reservation.id},
-            select:{grand_total:true}});
-          if(invoice){
-            const now=new Date(),cutoff=Number(policy.cancellationCutoffMinutes??0);
-            // The policy depends on the customer's FIRST durable cancellation
-            // request, not the charger's eventual response (or a later retry).
-            const originalRequest=await tx.reservationEvent.findFirst({where:{
-              reservation_id:reservation.id,event_type:'CANCELLATION_REQUESTED',
-            },select:{occurred_at:true},orderBy:[{occurred_at:'asc'},{id:'asc'}]});
-            const requestedAt=originalRequest?.occurred_at??row.requested_at;
-            const onTime=!policy.startsAt ||
-              requestedAt.getTime()<=new Date(policy.startsAt).getTime()-cutoff*60_000;
-            const retained=onTime?new Prisma.Decimal(0):
-              Prisma.Decimal.min(invoice.grand_total,
-                new Prisma.Decimal(policy.lateCancellationFee??'0'));
-            await adjustReservationInvoice(tx,{reservationId:reservation.id,retained,
-              creditNoteNumber:`RES-CN-${reservation.id}`,
-              reason:onTime?'Timely reservation cancellation':'Late cancellation adjustment',
-              at:now});
-          }
+          await adjustAcceptedReservationCancellation(tx,{reservationId:reservation.id,
+            policy,fallbackRequestedAt:row.requested_at,at:new Date()});
         }
         await tx.outboxEvent.create({data:{
           aggregate_type:'RESERVATION',aggregate_id:reservation.id,

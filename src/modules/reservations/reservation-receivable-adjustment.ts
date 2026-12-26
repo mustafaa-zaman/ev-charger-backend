@@ -69,3 +69,27 @@ export async function adjustReservationInvoice(tx: Prisma.TransactionClient, inp
       posted_at:input.at},
   ]});
 }
+
+/** Preserve the first customer request time even when hardware answers later. */
+export async function adjustAcceptedReservationCancellation(tx:Prisma.TransactionClient,
+  input:{reservationId:string;policy:{lateCancellationFee?:string;
+    cancellationCutoffMinutes?:number;startsAt?:string};fallbackRequestedAt:Date;
+    at:Date}):Promise<void>{
+  const invoice=await tx.invoice.findFirst({where:{reservation_id:input.reservationId},
+    select:{grand_total:true}});
+  if(!invoice)return;
+  const original=await tx.reservationEvent.findFirst({where:{
+    reservation_id:input.reservationId,event_type:'CANCELLATION_REQUESTED'},
+    select:{occurred_at:true},orderBy:[{occurred_at:'asc'},{id:'asc'}]});
+  const requestedAt=original?.occurred_at??input.fallbackRequestedAt;
+  const cutoff=Number(input.policy.cancellationCutoffMinutes??0);
+  const onTime=!input.policy.startsAt ||
+    requestedAt.getTime()<=new Date(input.policy.startsAt).getTime()-cutoff*60_000;
+  const retained=onTime?new Prisma.Decimal(0):
+    Prisma.Decimal.min(invoice.grand_total,
+      new Prisma.Decimal(input.policy.lateCancellationFee??'0'));
+  await adjustReservationInvoice(tx,{reservationId:input.reservationId,retained,
+    creditNoteNumber:`RES-CN-${input.reservationId}`,
+    reason:onTime?'Timely reservation cancellation':'Late cancellation adjustment',
+    at:input.at});
+}

@@ -14,7 +14,7 @@ import { vehicleConnectorMatches } from '../vehicles/vehicle-compatibility.js';
 import { organizationBillingSettings } from '../charging/billing-settings.js';
 import { lockStationClosure } from '../stations/station-closure-lock.js';
 import { quoteChargingSession } from '../charging/charging-billing.js';
-import { adjustReservationInvoice } from './reservation-receivable-adjustment.js';
+import { adjustAcceptedReservationCancellation, adjustReservationInvoice } from './reservation-receivable-adjustment.js';
 import { queueCancelReservationCommand } from './cancel-reservation-command.js';
 
 // Physical charge duration has no guaranteed end. Future requests can
@@ -623,7 +623,9 @@ export class ReservationsService {
           organization_id:true,charging_device_id:true}});
         if(!row||!['PENDING','CONFIRMED'].includes(row.status))return false;
         const p=row.policy_snapshot as {gracePeriodMinutes?:number;
-          noShowBehavior?:string;noShowFee?:string;ocppReservationId?:number};
+          noShowBehavior?:string;noShowFee?:string;ocppReservationId?:number;
+          lateCancellationFee?:string;cancellationCutoffMinutes?:number;
+          startsAt?:string};
         const graceEnd=new Date(row.starts_at.getTime()+
           (p.gracePeriodMinutes??0)*60_000);
         const expired=row.status==='PENDING' && graceEnd<=now || row.ends_at<=now;
@@ -633,9 +635,43 @@ export class ReservationsService {
           reservation_id:id,status:{in:['PENDING','START_REQUESTED','CHARGING',
             'STOP_REQUESTED','COMPLETED']}},select:{id:true}});
         if(active)return false;
+        const cancellation=row.status==='CONFIRMED'?
+          await tx.chargerCommand.findFirst({where:{
+            charging_device_id:row.charging_device_id,
+            idempotency_key:{startsWith:'CANCEL_RES:'+id}},
+            select:{id:true,status:true,error_code:true,requested_at:true,expires_at:true},
+            orderBy:[{requested_at:'desc'},{id:'desc'}]}):null;
+        if(cancellation?.status==='ACKNOWLEDGED'){
+          await tx.reservation.update({where:{id},data:{status:'CANCELLED',
+            cancelled_at:now,cancellation_reason:'CUSTOMER'}});
+          const tokenId=(p as {chargingTokenId?:string}).chargingTokenId;
+          if(tokenId)await tx.chargingToken.updateMany({where:{id:tokenId,status:'ACTIVE'},
+            data:{status:'REVOKED'}});
+          await tx.reservationEvent.create({data:{reservation_id:id,
+            event_type:'CANCELLATION_ACCEPTED',previous_status:'CONFIRMED',
+            new_status:'CANCELLED',event_data:{commandId:cancellation.id},occurred_at:now}});
+          await adjustAcceptedReservationCancellation(tx,{reservationId:id,
+            policy:p,fallbackRequestedAt:cancellation.requested_at,at:now});
+          await tx.outboxEvent.create({data:{aggregate_type:'RESERVATION',
+            aggregate_id:id,event_type:'RESERVATION_CANCELLED',
+            payload:{reservationId:id},occurred_at:now}});
+          return true;
+        }
+        const unresolved=cancellation &&
+          ['PENDING','SENDING','UNKNOWN'].includes(cancellation.status);
+        const deadline=cancellation?.expires_at??row.ends_at;
+        if(unresolved && now<deadline)return false;
+        if(cancellation?.status==='PENDING')await tx.chargerCommand.updateMany({
+          where:{id:cancellation.id,status:'PENDING'},
+          data:{status:'REJECTED',error_code:'EXPIRED_BEFORE_SEND'}});
+        const cancellationWaiver=cancellation?.status==='UNKNOWN'||
+          cancellation?.status==='SENDING'?'CANCELLATION_OUTCOME_UNKNOWN':
+          cancellation?.status==='PENDING'||cancellation?.status==='EXPIRED'||
+          cancellation?.error_code==='EXPIRED_BEFORE_SEND'?
+            'CANCELLATION_EXPIRED_UNSENT':null;
         const status=row.status==='PENDING'?'EXPIRED':'NO_SHOW';
         const waiver=status==='NO_SHOW'?
-          await this.noShowAvailabilityReason(tx,row,graceEnd):null;
+          cancellationWaiver??await this.noShowAvailabilityReason(tx,row,graceEnd):null;
         await tx.reservation.update({where:{id},data:{status}});
         const tokenId=(p as {chargingTokenId?:string}).chargingTokenId;
         if(tokenId)await tx.chargingToken.updateMany({

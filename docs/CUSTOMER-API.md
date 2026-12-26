@@ -80,6 +80,10 @@ through CancelReservation and never issues a fee invoice. A confirmed no-show
 keeps its configured fee only when charger, connector, controller and station
 availability during the grace window is proven by stored evidence. Disconnection,
 faults or missing evidence waive the full fee; the reservation event records why.
+An unresolved customer cancellation keeps a confirmed booking from being finalized
+as a no-show while its command can still complete. Once the command expires,
+an uncertain or unsent outcome waives the fee and retains the command evidence
+for review; an accepted cancellation uses the first request time for its fee.
 | GET | `/wallet`, `/wallet/transactions`, `/wallet/transactions/:id` | Owned balances and recorded transaction history; amounts are decimal strings |
 | GET | `/payment-methods`, `/payments/history`, `/payments/:id` | Masked methods, owned attempts, receipts, refunds and payment intent status; reads do not capture or credit funds |
 | GET | `/payments/providers` | Available provider and public Checkout key; secret credentials are never returned |
