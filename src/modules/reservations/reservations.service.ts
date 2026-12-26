@@ -24,6 +24,8 @@ const ARRIVAL_RESERVATION_HORIZON_MS = 15*60_000;
 const PHYSICALLY_BUSY = ['PREPARING','CHARGING','SUSPENDED_EV',
   'SUSPENDED_EVSE','FINISHING'] as const;
 const ACTIVE_SESSION_STATES = ['PENDING','START_REQUESTED','CHARGING','STOP_REQUESTED'] as const;
+const RESERVATION_CAPABILITIES = ['reserveNow','cancelReservation',
+  'remoteStart','remoteStop'] as const;
 
 export async function effectiveReservationPolicy(tx:Prisma.TransactionClient,
   organizationId:string,stationId:string,
@@ -230,7 +232,7 @@ export class ReservationsService {
         include:{charging_device:{select:{protocol_version:true,commissioned_at:true,
           connection_status:true,last_heartbeat_at:true,last_connected_at:true,
           security_profile:true,
-          charger_capabilities:{where:{capability_key:{in:['reserveNow','cancelReservation']},
+          charger_capabilities:{where:{capability_key:{in:[...RESERVATION_CAPABILITIES]},
             is_supported:true,verified_at:{not:null}},select:{capability_key:true}}}},
           connectors:{where:{current_status:{in:['AVAILABLE',...PHYSICALLY_BUSY]}},
             select:{id:true,evse_id:true,connector_number:true,current_status:true,last_status_at:true},
@@ -242,7 +244,7 @@ export class ReservationsService {
         p.charging_device.last_heartbeat_at&&
         Date.now()-p.charging_device.last_heartbeat_at.getTime()<180000&&
         ['1.6J','2.0.1'].includes(p.charging_device.protocol_version)&&
-        ['reserveNow','cancelReservation'].every(k=>
+        RESERVATION_CAPABILITIES.every(k=>
           p.charging_device.charger_capabilities.some(x=>x.capability_key===k))&&
         p.connectors.length);
       if(!valid.length)return {response:{stationId,reservable:false,
@@ -393,7 +395,7 @@ export class ReservationsService {
         select:{commissioned_at:true,security_profile:true,connection_status:true,
           last_heartbeat_at:true,last_connected_at:true,protocol_version:true,
           charger_capabilities:{where:{
-            capability_key:{in:['reserveNow','cancelReservation']},
+            capability_key:{in:[...RESERVATION_CAPABILITIES]},
             is_supported:true,verified_at:{not:null}},select:{capability_key:true}}}});
       const uncertainEnd=!!charging;
       const sufficientlyFuture=start.getTime()-now.getTime()>ARRIVAL_RESERVATION_HORIZON_MS;
@@ -418,7 +420,7 @@ export class ReservationsService {
         device.connection_status!=='CONNECTED'||!device.last_heartbeat_at||
         Date.now()-device.last_heartbeat_at.getTime()>180000||
         !['1.6J','2.0.1'].includes(device.protocol_version)||
-        !['reserveNow','cancelReservation'].every(k=>
+        !RESERVATION_CAPABILITIES.every(k=>
           device.charger_capabilities.some(x=>x.capability_key===k))||
         !connector||closures||busy||(uncertainEnd&&!sufficientlyFuture)||
         !operating(station.opening_type,hours,start,end,station.timezone))

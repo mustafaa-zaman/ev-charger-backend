@@ -159,7 +159,7 @@ try{
       commissioned_at,security_profile,last_heartbeat_at,last_connected_at)
       VALUES($1,$2,$3,'1.6J','full-day-slots-charger','CONNECTED',
         now(),2,now(),now()-interval '10 seconds')`,[fullDayDevice,org,fullDayStation]);
-    for(const key of ['reserveNow','cancelReservation']){
+    for(const key of ['reserveNow','cancelReservation','remoteStart','remoteStop']){
       await owner.query(`INSERT INTO charger_capabilities(id,charging_device_id,
         capability_key,is_supported,verified_at) VALUES($1,$2,$3,true,now())`,
       [randomUUID(),fullDayDevice,key]);
@@ -380,6 +380,24 @@ try{
     assert.equal((await reservations.slots(stations[0]!,dateKey)).reservable,true);
     assert.equal((await reservations.slots(stations[1]!,dateKey)).reservable,true);
     console.log('PASS reservation availability requires current-connection status and safe controller');
+    for(let version=0;version<2;version++){
+      for(const capability of ['reserveNow','cancelReservation','remoteStart','remoteStop']){
+        await owner.query(`UPDATE charger_capabilities SET is_supported=false
+          WHERE charging_device_id=$1 AND capability_key=$2`,[devices[version],capability]);
+        assert.equal((await reservations.slots(stations[version]!,dateKey)).reservable,false);
+        await assert.rejects(create(version,user,`missing-${version}-${capability}-123`),
+          {code:'RESERVATION_SLOT_UNAVAILABLE'});
+        await owner.query(`UPDATE charger_capabilities SET is_supported=true,verified_at=NULL
+          WHERE charging_device_id=$1 AND capability_key=$2`,[devices[version],capability]);
+        assert.equal((await reservations.slots(stations[version]!,dateKey)).reservable,false);
+        await assert.rejects(create(version,user,`unverified-${version}-${capability}-123`),
+          {code:'RESERVATION_SLOT_UNAVAILABLE'});
+        await owner.query(`UPDATE charger_capabilities SET verified_at=now()
+          WHERE charging_device_id=$1 AND capability_key=$2`,[devices[version],capability]);
+      }
+      assert.equal((await reservations.slots(stations[version]!,dateKey)).reservable,true);
+    }
+    console.log('PASS both OCPP versions require four supported, verified reservation capabilities');
     // Keep an older physical session on another EVSE while the authenticated
     // socket's credential expires. Its recovery connection must admit no new
     // start or booking on this device, even though it remains CONNECTED.
@@ -440,7 +458,7 @@ try{
       VALUES($1,$2,$3,$4,$5,1,'IEC_62196_T2','AC_3_PHASE','AVAILABLE',
         now()-interval '5 seconds')`,
     [secondConnector,org,stations[0],secondDevice,secondEvse]);
-    for(const key of ['reserveNow','cancelReservation']){
+    for(const key of ['reserveNow','cancelReservation','remoteStart','remoteStop']){
       await owner.query(`INSERT INTO charger_capabilities(id,charging_device_id,
         capability_key,is_supported,verified_at) VALUES($1,$2,$3,true,now())`,
       [randomUUID(),secondDevice,key]);
