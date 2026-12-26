@@ -47,7 +47,8 @@ export async function connectorHardwareEvidenceSafe(tx:Prisma.TransactionClient,
         SELECT payload->>'status' AS status FROM charger_events
         WHERE charging_device_id=${port.charging_device_id}::uuid
           AND action='ControllerStatus' AND direction='IN'
-        ORDER BY (payload->>'reportedAt')::timestamptz DESC, received_at DESC LIMIT 1`
+        ORDER BY (payload->>'reportedAt')::timestamptz DESC,
+          (payload->>'status'='AVAILABLE'), received_at DESC LIMIT 1`
         .then(controller=>!controller[0]||controller[0].status==='AVAILABLE');
       controllerCache?.set(port.charging_device_id,ready);
     }

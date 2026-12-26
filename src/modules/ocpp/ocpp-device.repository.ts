@@ -449,12 +449,18 @@ export class OcppDeviceRepository {
             !['AVAILABLE','UNAVAILABLE','FAULTED'].includes(evidence.status))
           throw new InvalidStatusEvidenceError('Invalid controller status');
         const controllerRaw=raw as {info?:string;vendorErrorCode?:string};
-        const [latest]=await tx.$queryRaw<Array<{reported_at:Date}>>`
-          SELECT (payload->>'reportedAt')::timestamptz AS reported_at FROM charger_events
+        // Every reader of this evidence lets a fault win over Available at an equal time.
+        const [latest]=await tx.$queryRaw<Array<{reported_at:Date;status:string}>>`
+          SELECT (payload->>'reportedAt')::timestamptz AS reported_at,payload->>'status' AS status
+          FROM charger_events
           WHERE charging_device_id=${identity.id}::uuid
             AND action='ControllerStatus' AND direction='IN'
-          ORDER BY (payload->>'reportedAt')::timestamptz DESC, received_at DESC LIMIT 1`;
-        const behindMs=behindFastClock(latest?.reported_at,evidence.reportedAt);
+          ORDER BY (payload->>'reportedAt')::timestamptz DESC,
+            (payload->>'status'='AVAILABLE'), received_at DESC LIMIT 1`;
+        const tiedWithFault=!!latest && evidence.status==='AVAILABLE' &&
+          latest.status!=='AVAILABLE' &&
+          evidence.reportedAt.getTime()===latest.reported_at.getTime();
+        const behindMs=tiedWithFault?0:behindFastClock(latest?.reported_at,evidence.reportedAt);
         const fault=behindMs!==null && OUT_OF_SERVICE.includes(evidence.status);
         await tx.chargerEvent.create({data:this.event(identity,'ControllerStatus',messageId,{
           connectorId:0,status:evidence.status,errorCode:evidence.errorCode,
@@ -464,7 +470,8 @@ export class OcppDeviceRepository {
             vendorErrorFingerprint:diagnosticId(controllerRaw.vendorErrorCode)}:{}),
           ...(controllerRaw.info?{infoFingerprint:diagnosticId(controllerRaw.info)}:{}),
         })});
-        return !latest || evidence.reportedAt>=latest.reported_at?undefined:{behindMs};
+        return !latest || evidence.reportedAt>=latest.reported_at && !tiedWithFault?
+          undefined:{behindMs};
       }
       const matching = await tx.connector.findMany({ where: {
         charging_device_id: identity.id, connector_number: evidence.connectorNumber,
@@ -485,8 +492,13 @@ export class OcppDeviceRepository {
         current.current_status==='FINISHING' && evidence.status==='AVAILABLE' && !later;
       const newer=!current?.last_status_at || evidence.reportedAt>current.last_status_at ||
         sameTimeFinish;
-      const behindMs=behindFastClock(current?.last_status_at,evidence.reportedAt);
-      const applied=newer || behindMs!==null && OUT_OF_SERVICE.includes(evidence.status);
+      // At an equal time a fault wins over any other status, whichever arrived first.
+      const tied=current?.last_status_at?.getTime()===evidence.reportedAt.getTime();
+      const wasFault=!!current && OUT_OF_SERVICE.includes(current.current_status);
+      const isFault=OUT_OF_SERVICE.includes(evidence.status);
+      const behindMs=tied && wasFault && !isFault?0:
+        behindFastClock(current?.last_status_at,evidence.reportedAt);
+      const applied=newer || isFault && (behindMs!==null || tied && !wasFault);
       const reported=raw as {status?:string;connectorStatus?:string};
       await tx.chargerEvent.create({ data: this.event(identity, 'StatusNotification', messageId,{
         connectorId:evidence.connectorNumber,

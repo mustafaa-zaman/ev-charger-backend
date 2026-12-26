@@ -2900,12 +2900,29 @@ try {
       await unit.status(v16?'Charging':'Occupied',1,same);
       await unit.status('Available',1,same);
       assert.equal((await unit.shown())[0],v16?'CHARGING':'UNKNOWN');
+      // A fault wins at an equal time, in whichever order the two arrive.
+      for(const order of [['Faulted','Available'],['Available','Faulted']]){
+        await unit.status('Available');
+        assert.deepEqual(await unit.shown(),available);
+        const tied=new Date(Date.now()+unit.offset).toISOString();
+        for(const state of order)await unit.status(state,1,tied);
+        assert.deepEqual(await unit.shown(),faulted,`connector ${order.join()}`);
+        await refused();
+      }
       await unit.status('Available');
       if(v16){
         await unit.status('Faulted',0);
         for(const ms of [10_000,4*minute])await unit.status('Available',0,late(ms));
         assert.deepEqual(await unit.shown(),['AVAILABLE','UNKNOWN',false]);
         await refused();
+        for(const order of [['Faulted','Available'],['Available','Faulted']]){
+          await unit.status('Available',0);
+          assert.deepEqual(await unit.shown(),available);
+          const tied=new Date(Date.now()+unit.offset).toISOString();
+          for(const state of order)await unit.status(state,0,tied);
+          assert.deepEqual(await unit.shown(),['AVAILABLE','UNKNOWN',false],order.join());
+          await refused();
+        }
         await unit.status('Available',0);
         assert.deepEqual(await unit.shown(),available);
       }
@@ -2955,6 +2972,67 @@ try {
       unit.ws.terminate();
     }
     console.log(`PASS ${version} status held behind a corrected clock is requested once and charging resumes`);
+
+    for(const target of v16?[0,1]:[1]){ // A tie is settled by asking the charger, not by guessing.
+      const unit=await clockUnit(0);
+      await unit.status('Available');
+      let asked=0;
+      unit.ws.on('message',(raw:WebSocket.RawData)=>{
+        const [type,id,action]=JSON.parse(raw.toString()) as [number,string,string];
+        if(type!==2||action!=='TriggerMessage')return;
+        asked++;
+        unit.ws.send(JSON.stringify([3,id,{status:'Accepted'}]));
+        void unit.status('Available',target);
+      });
+      const tied=new Date().toISOString();
+      await unit.status('Faulted',target,tied);
+      await unit.status('Available',target,tied);
+      assert.deepEqual(await unit.shown(),target?['FAULTED','FAULTED',false]:
+        ['AVAILABLE','UNKNOWN',false]);
+      for(let attempt=0;!isDeepStrictEqual(await unit.shown(),available);attempt++){
+        assert.ok(attempt<40,'Tied status was not recovered');
+        await new Promise(resolve=>setTimeout(resolve,250));
+      }
+      assert.equal(asked,1);
+      unit.ws.terminate();
+    }
+    console.log(`PASS ${version} fault wins an equal timestamp until the charger reports again`);
+
+    // Without TriggerMessage support there is no fresh evidence, so the charger stays blocked
+    // until it reports a newer status itself.
+    await Promise.all((['Rejected','NotImplemented','CALLERROR','silent'] as const).map(async(answer,index)=>{
+      await new Promise(resolve=>setTimeout(resolve,index*300));
+      const unit=await clockUnit(3_000);
+      let asked=0;
+      unit.ws.on('message',(raw:WebSocket.RawData)=>{
+        const [type,id,action]=JSON.parse(raw.toString()) as [number,string,string];
+        if(type!==2||action!=='TriggerMessage')return;
+        asked++;
+        if(answer==='CALLERROR')unit.ws.send(JSON.stringify([4,id,'NotImplemented','',{}]));
+        else if(answer!=='silent')unit.ws.send(JSON.stringify([3,id,{status:answer}]));
+      });
+      const targets=v16?[1,0]:[1];
+      for(const target of targets)await unit.status('Available',target);
+      for(const target of targets)await unit.status('Faulted',target);
+      unit.offset=0;
+      for(const target of targets)await unit.status('Available',target);
+      const blocked=v16?['FAULTED','UNKNOWN',false]:['FAULTED','FAULTED',false];
+      for(let attempt=0;asked<targets.length;attempt++){
+        assert.ok(attempt<100,`${version} ${answer}: current status was not requested`);
+        await new Promise(resolve=>setTimeout(resolve,250));
+      }
+      await new Promise(resolve=>setTimeout(resolve,1_000));
+      assert.deepEqual((await unit.shown()).slice(0,2),blocked.slice(0,2),answer);
+      await assert.rejects(unit.request(),{code:'CONNECTOR_UNAVAILABLE'});
+      for(const target of targets)await unit.status('Available',target);
+      assert.deepEqual((await unit.shown()).slice(0,2),available.slice(0,2),answer);
+      const started=await unit.request();
+      assert.equal(await unit.start(started),'Accepted',answer);
+      assert.deepEqual(await unit.finish(started.sessionId),billed);
+      assert.equal(asked,targets.length,answer);
+      unit.ws.terminate();
+    }));
+    console.log(`PASS ${version} charger without TriggerMessage stays blocked until it reports a newer status`);
   }
   const closed = Promise.all([once(replacement,'close'),once(resumed201,'close')]);
   replacement.close(); resumed201.close();

@@ -51,7 +51,7 @@ export class StationsService {
             WHERE latest.charging_device_id=d.id AND latest.action='ControllerStatus'
               AND latest.direction='IN'
             ORDER BY (latest.payload->>'reportedAt')::timestamptz DESC,
-              latest.received_at DESC LIMIT 1),'AVAILABLE')='AVAILABLE'
+              (latest.payload->>'status'='AVAILABLE'),latest.received_at DESC LIMIT 1),'AVAILABLE')='AVAILABLE'
           AND NOT EXISTS (SELECT 1 FROM station_closures sc WHERE sc.station_id=c.station_id
             AND sc.starts_at<=now() AND sc.ends_at>now())`)) : null;
     if(availableIds?.length===0)return paginated([],query.page,query.limit,0);
@@ -149,7 +149,7 @@ export class StationsService {
         WHERE charging_device_id IN (${Prisma.join(devices.map(d=>d.id))})
           AND action='ControllerStatus' AND direction='IN'
         ORDER BY charging_device_id,(payload->>'reportedAt')::timestamptz DESC,
-          received_at DESC`:[];
+          (payload->>'status'='AVAILABLE'),received_at DESC`:[];
       const activeSessions=await tx.chargingSession.findMany({where:{station_id:id,
         status:{in:['PENDING','START_REQUESTED','CHARGING','STOP_REQUESTED']}},
         select:{evse_id:true,status:true}});
