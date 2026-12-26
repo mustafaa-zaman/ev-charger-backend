@@ -18,7 +18,7 @@ import type { ChargerIdentity } from './ocpp.types.js';
 import { normalizeStatus16 } from './ocpp16.adapter.js';
 import { normalizeStatus201 } from './ocpp201.adapter.js';
 import { InvalidStatusEvidenceError } from './status-evidence.js';
-import { InvalidMeterEvidenceError, normalizeMeterValues16, validateMeterValues16Envelope, normalizeTransactionEvent201, normalizeMeterValues201 } from './transaction-evidence.js';
+import { InvalidMeterEvidenceError, MAX_METER_CLOCK_SKEW_MS, normalizeMeterValues16, validateMeterValues16Envelope, normalizeTransactionEvent201, normalizeMeterValues201 } from './transaction-evidence.js';
 import { OcppTransactionRepository, UnmatchedTransactionEvidenceError } from './ocpp-transaction.repository.js';
 import { UnmatchedChargingEvidenceError } from '../charging/charging-evidence.store.js';
 import { OcppLifecycleService, OcppLifecycleRejectedError,
@@ -36,6 +36,7 @@ const BOOT_TIMEOUT_MS = 30_000;
 const TRANSPORT_PING_INTERVAL_MS = 45_000;
 const TRANSPORT_PONG_TIMEOUT_MS = 30_000;
 const PROTOCOL_ACTIVITY_WRITE_INTERVAL_MS = 30_000;
+const STATUS_REQUEST_RETRY_MS = 60_000;
 const RECONNECT_ACTIONS = new Set([
   'Heartbeat', 'StatusNotification', 'Authorize', 'StartTransaction',
   'StopTransaction', 'MeterValues', 'TransactionEvent',
@@ -313,6 +314,17 @@ export class OcppGatewayService implements OnModuleDestroy {
           .then(attempted=>{timeoutProbe=attempted?'done':'pending';});
       },0).unref();
     };
+    // OCPP 1.6 §5.17 and 2.0.1 F06: a status held behind a fast clock is asked for again once
+    // that time has passed. Three attempts at most; a newer status ends it.
+    const statusRequests=new Map<string,NodeJS.Timeout>();
+    const requestStatus=(connector:string,payload:Record<string,unknown>,delayMs:number,
+      attempts:number)=>{
+      statusRequests.set(connector,setTimeout(()=>{
+        void this.requestCurrentStatus(identity,ws,payload);
+        if(attempts>1)requestStatus(connector,payload,STATUS_REQUEST_RETRY_MS,attempts-1);
+        else statusRequests.delete(connector);
+      },delayMs).unref());
+    };
     const connectedAt = Date.now();
     let lastTransportActivityAt = connectedAt;
     let outstandingPing:{nonce:Buffer;sentAt:number}|undefined;
@@ -549,7 +561,20 @@ export class OcppGatewayService implements OnModuleDestroy {
             } else {
               const evidence = identity.version === '1.6J'
                 ? normalizeStatus16(frame.payload) : normalizeStatus201(frame.payload);
-              await this.devices.recordStatus(identity, frame.messageId, frame.payload, evidence);
+              const older=await this.devices.recordStatus(
+                identity, frame.messageId, frame.payload, evidence);
+              const connector=`${evidence.evseNumericId??''}:${evidence.connectorNumber}`;
+              if(!older){
+                clearTimeout(statusRequests.get(connector));
+                statusRequests.delete(connector);
+              }else if(older.behindMs!==null && !statusRequests.has(connector) &&
+                  ws.readyState===WebSocket.OPEN){
+                requestStatus(connector,{requestedMessage:'StatusNotification',
+                  ...(identity.version==='2.0.1'?{evse:{id:evidence.evseNumericId,
+                    connectorId:evidence.connectorNumber}}:
+                    evidence.connectorNumber?{connectorId:evidence.connectorNumber}:{})},
+                Math.min(older.behindMs,MAX_METER_CLOCK_SKEW_MS)+1_000,3);
+              }
               if(evidence.status==='FAULTED'||evidence.errorCode){
                 this.logger.warn({message:'OCPP connector fault reported',...charger,
                   ocppMessageId:diagnosticId(frame.messageId),
@@ -831,6 +856,8 @@ export class OcppGatewayService implements OnModuleDestroy {
       this.logger.log({message:'OCPP charger disconnected',...charger,closeCode,booted});
       clearInterval(idleCheck);
       clearInterval(leaseCheck);
+      for(const timer of statusRequests.values())clearTimeout(timer);
+      statusRequests.clear();
       this.commands.disconnected(identity.id, ws);
       if (this.connections.get(identity.id) !== ws) return;
       this.connections.delete(identity.id);
@@ -886,6 +913,22 @@ export class OcppGatewayService implements OnModuleDestroy {
         errorType:error instanceof Error?error.name:'UnknownError'});
     }
     return true;
+  }
+
+  private async requestCurrentStatus(identity:AuthenticatedCharger,ws:WebSocket,
+    payload:Record<string,unknown>):Promise<void>{
+    if(this.connections.get(identity.id)!==ws || ws.readyState!==WebSocket.OPEN)return;
+    try{
+      // Yields to a waiting customer command after one second.
+      const response=await this.commands.sendCommand(identity.id,identity.version,
+        'TriggerMessage',payload,10_000,undefined,undefined,1_000);
+      this.logger.log({message:'Current charger status requested',chargerId:identity.id,
+        protocolVersion:identity.version,status:diagnosticCode(String(response.status))});
+    }catch(error){
+      this.logger.warn({message:'Current charger status unavailable',
+        chargerId:identity.id,protocolVersion:identity.version,
+        errorType:error instanceof Error?error.name:'UnknownError'});
+    }
   }
 
   /** Returns why a transaction CALL was refused; any other failure stays a CALLERROR. */

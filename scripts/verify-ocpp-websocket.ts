@@ -3,6 +3,7 @@ import 'dotenv/config';
 import 'reflect-metadata';
 import assert from 'node:assert/strict';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { isDeepStrictEqual } from 'node:util';
 import { once } from 'node:events';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import pg from 'pg';
@@ -2879,38 +2880,81 @@ try {
     }
     console.log(`PASS ${version} charger clock behind: booking starts; expired${v16?'':' or uncorrelated'} start is refused`);
 
-    { // Faults while the clock is ahead, and after it is corrected.
+    { // Charger time orders statuses: a late Available never clears a newer fault.
       const unit=await clockUnit(4*minute);
       const refused=()=>assert.rejects(unit.request(),{code:'CONNECTOR_UNAVAILABLE'});
+      const faulted=['FAULTED','FAULTED',false];
+      const late=(ms:number)=>new Date(Date.now()+4*minute-ms).toISOString();
       await unit.status('Available');
       assert.equal(await unit.status('Faulted'),true);
-      assert.deepEqual(await unit.shown(),['FAULTED','FAULTED',false]);
+      assert.deepEqual(await unit.shown(),faulted);
+      for(const ms of [10_000,4*minute]){
+        await unit.status('Available',1,late(ms));
+        assert.deepEqual(await unit.shown(),faulted);
+      }
       await refused();
       await unit.status('Available');
       assert.deepEqual(await unit.shown(),available);
-      // An equal time is not a correction: the second frame still cannot replace the first.
+      // An equal time cannot replace the first status either.
       const same=new Date(Date.now()+unit.offset).toISOString();
       await unit.status(v16?'Charging':'Occupied',1,same);
       await unit.status('Available',1,same);
       assert.equal((await unit.shown())[0],v16?'CHARGING':'UNKNOWN');
-      unit.offset=0;
-      await unit.status('Faulted');
-      assert.deepEqual(await unit.shown(),['FAULTED','FAULTED',false]);
-      await refused();
       await unit.status('Available');
       if(v16){
-        unit.offset=4*minute;
         await unit.status('Faulted',0);
+        for(const ms of [10_000,4*minute])await unit.status('Available',0,late(ms));
         assert.deepEqual(await unit.shown(),['AVAILABLE','UNKNOWN',false]);
         await refused();
-        unit.offset=0;
         await unit.status('Available',0);
+        assert.deepEqual(await unit.shown(),available);
       }
-      assert.deepEqual(await unit.shown(),available);
-      assert.equal(await unit.start(await unit.request()),'Accepted');
+      // Once the clock is corrected a fault applies at once, and still only a newer time clears it.
+      unit.offset=0;
+      if(v16){
+        await unit.status('Faulted',0);
+        await unit.status('Available',0,late(10_000));
+        assert.deepEqual(await unit.shown(),['AVAILABLE','UNKNOWN',false]);
+        await refused();
+      }
+      await unit.status('Faulted');
+      await unit.status('Available',1,late(10_000));
+      assert.deepEqual(await unit.shown(),v16?['FAULTED','UNKNOWN',false]:faulted);
+      await refused();
       unit.ws.terminate();
     }
-    console.log(`PASS ${version} faults apply while the charger clock is ahead and after it is corrected`);
+    console.log(`PASS ${version} late Available never clears a newer fault, before or after a clock correction`);
+
+    { // A corrected clock must not block the charger: the held status is requested again.
+      const unit=await clockUnit(12_000);
+      await unit.status('Available');
+      if(v16)await unit.status('Faulted',0);
+      await unit.status('Faulted');
+      unit.offset=0;
+      const asked:unknown[]=[];
+      unit.ws.on('message',(raw:WebSocket.RawData)=>{
+        const [type,id,action,payload]=JSON.parse(raw.toString()) as [number,string,string,{connectorId?:number}];
+        if(type!==2||action!=='TriggerMessage')return;
+        asked.push(payload);
+        unit.ws.send(JSON.stringify([3,id,{status:'Accepted'}]));
+        void unit.status('Available',v16?payload.connectorId??0:1);
+      });
+      if(v16)await unit.status('Available',0);
+      await unit.status('Available');
+      assert.deepEqual(await unit.shown(),v16?['FAULTED','UNKNOWN',false]:['FAULTED','FAULTED',false]);
+      for(let attempt=0;!isDeepStrictEqual(await unit.shown(),available);attempt++){
+        assert.ok(attempt<100,`${version} status was not recovered`);
+        await new Promise(resolve=>setTimeout(resolve,250));
+      }
+      assert.deepEqual(asked,v16?[{requestedMessage:'StatusNotification'},
+        {requestedMessage:'StatusNotification',connectorId:1}]:
+        [{requestedMessage:'StatusNotification',evse:{id:1,connectorId:1}}]);
+      const started=await unit.request();
+      assert.equal(await unit.start(started),'Accepted');
+      assert.deepEqual(await unit.finish(started.sessionId),billed);
+      unit.ws.terminate();
+    }
+    console.log(`PASS ${version} status held behind a corrected clock is requested once and charging resumes`);
   }
   const closed = Promise.all([once(replacement,'close'),once(resumed201,'close')]);
   replacement.close(); resumed201.close();
