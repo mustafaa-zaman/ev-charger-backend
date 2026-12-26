@@ -1176,6 +1176,34 @@ try{
         import('../dist/modules/charging/charging-invoice-accrual.service.js'),
       ]);
     const starts=new OcppCustomerStartService(prisma,new ChargingTariffSnapshotService(),admission);
+    const connectorQr='reservation-cancellation-pending-qr';
+    await owner.query(`INSERT INTO qr_codes(id,organization_id,station_id,evse_id,
+      connector_id,public_code_hash,status,issued_at)
+      VALUES($1,$2,$3,$4,$5,$6,'ACTIVE',now())`,
+      [randomUUID(),org,stations[0],evses[0],connectors[0],
+        createHash('sha256').update(connectorQr).digest('hex')]);
+    const cancellationGateId=randomUUID();
+    await owner.query(`INSERT INTO charger_commands(id,organization_id,
+      charging_device_id,command_type,protocol_version,command_payload,
+      status,idempotency_key,requested_at,expires_at)
+      VALUES($1,$2,$3,'CANCEL_RESERVATION','1.6J',$4::jsonb,
+        'PENDING',$5,now(),now()+interval '5 minutes')`,
+      [cancellationGateId,org,devices[0],JSON.stringify({action:'CancelReservation',
+        reservationId:free.id}),`CANCEL_RES:${free.id}`]);
+    for(const status of ['PENDING','SENDING','ACKNOWLEDGED','UNKNOWN']){
+      await owner.query('UPDATE charger_commands SET status=$2 WHERE id=$1',
+        [cancellationGateId,status]);
+      const blocked=await qr.resolveQr(user,connectorQr);
+      assert.equal(blocked.canStart,false,status);
+      assert.equal(blocked.reasonCode,'RESERVATION_CANCELLATION_PENDING',status);
+      await assert.rejects(starts.requestStart(user,{
+        connectorId:connectors[0]!,idempotencyKey:`pending-cancel-start-${status}`,
+      }),{code:'RESERVATION_CANCELLATION_PENDING'});
+    }
+    await owner.query("UPDATE charger_commands SET status='REJECTED' WHERE id=$1",
+      [cancellationGateId]);
+    assert.equal((await qr.resolveQr(user,connectorQr)).canStart,true);
+    console.log('PASS QR and Start share cancellation command status gate');
     const started=await starts.requestStart(user,{
       connectorId:connectors[0]!,idempotencyKey:'linked-reservation-session-123',
     });

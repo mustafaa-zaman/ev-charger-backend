@@ -6,7 +6,7 @@ import { PrismaService } from '../../database/prisma.service.js';
 import { prepareDeferredBillingStartCommand, decryptToken } from './ocpp-command-outbox.service.js';
 import { ChargingTariffSnapshotService } from '../charging/charging-tariff-snapshot.service.js';
 import { decideChargingTransition } from '../charging/lifecycle.js';
-import { findRelevantChargingReservations } from '../reservations/charging-reservation-lookup.js';
+import { findRelevantChargingReservations, reservationCancellationPending } from '../reservations/charging-reservation-lookup.js';
 import { effectiveReservationPolicy } from '../reservations/reservations.service.js';
 import { vehicleConnectorMatches } from '../vehicles/vehicle-compatibility.js';
 import { lockDeviceLifecycle } from './device-lifecycle-lock.js';
@@ -169,11 +169,8 @@ export class OcppCustomerStartService {
         if(!current||current.status!==reserved[0]!.status||current.ends_at<=now)
           throw new ApiException('RESERVATION_RESOURCE_CONFLICT',
             'Reservation changed or expired while starting charging',409);
-        const cancelling=await tx.chargerCommand.findFirst({where:{
-          charging_device_id:connector.charging_device_id,
-          idempotency_key:{startsWith:'CANCEL_RES:'+reserved[0]!.id},
-          status:{in:['PENDING','SENDING','ACKNOWLEDGED','UNKNOWN']},
-        },select:{id:true}});
+        const cancelling=await reservationCancellationPending(tx,
+          connector.charging_device_id,reserved[0]!.id);
         if(cancelling)throw new ApiException('RESERVATION_CANCELLATION_PENDING',
           'Reservation cancellation must be resolved before charging',409);
       }

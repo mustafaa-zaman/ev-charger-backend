@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { findRelevantChargingReservations } from '../reservations/charging-reservation-lookup.js';
+import { findRelevantChargingReservations, reservationCancellationPending } from '../reservations/charging-reservation-lookup.js';
 import { effectiveReservationPolicy } from '../reservations/reservations.service.js';
 import { Inject, Injectable, Logger, type MessageEvent } from '@nestjs/common';
 import { Observable } from 'rxjs';
@@ -161,6 +161,11 @@ export class ChargingService {
         }
         if (booked && booked.connector_id !== port.id) {
           reasonCode = 'RESERVATION_RESOURCE_CONFLICT';
+          continue;
+        }
+        if (booked && await reservationCancellationPending(tx,
+          port.charging_device_id,booked.id)) {
+          reasonCode = 'RESERVATION_CANCELLATION_PENDING';
           continue;
         }
         if (!booked && reservationRequired) {
