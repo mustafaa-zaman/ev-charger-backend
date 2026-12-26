@@ -6,6 +6,7 @@ import { paginated } from '../../common/api-response.js';
 import { AuthService } from '../auth/auth.service.js';
 import type { NearbyQueryDto, StationListQueryDto } from './stations.dto.js';
 import { organizationBillingSettings } from '../charging/billing-settings.js';
+import { MAX_METER_CLOCK_SKEW_MS } from '../ocpp/transaction-evidence.js';
 import { ChargingTariffSnapshotService } from '../charging/charging-tariff-snapshot.service.js';
 
 const stationSummary = { id: true, name: true, city: true, country_code: true,
@@ -17,6 +18,7 @@ function summary(s: { id: string; name: string; city: string; country_code: stri
 }
 const visible = { is_public: true, status: 'ACTIVE' } as const;
 const FRESH_MS = 5 * 60_000;
+const CLOCK_SKEW_SECONDS = MAX_METER_CLOCK_SKEW_MS / 1000;
 @Injectable()
 export class StationsService {
   constructor(@Inject(PrismaService) private readonly prisma: PrismaService,
@@ -34,7 +36,7 @@ export class StationsService {
         WHERE c.current_status='AVAILABLE' AND e.status='AVAILABLE'
           ${query.connectorStandard ? Prisma.sql`AND c.connector_standard=${query.connectorStandard}` : Prisma.empty}
           ${query.minPowerKw !== undefined ? Prisma.sql`AND c.max_power_kw>=${query.minPowerKw}` : Prisma.empty}
-          AND c.last_status_at<=now()+interval '1 minute'
+          AND c.last_status_at<=now()+make_interval(secs=>${CLOCK_SKEW_SECONDS})
           AND (EXISTS (SELECT 1 FROM connector_status_history h
             WHERE h.connector_id=c.id AND h.recorded_at=c.last_status_at
               AND h.source='OCPP'
@@ -48,7 +50,7 @@ export class StationsService {
           AND COALESCE((SELECT latest.payload->>'status' FROM charger_events latest
             WHERE latest.charging_device_id=d.id AND latest.action='ControllerStatus'
               AND latest.direction='IN'
-            ORDER BY (latest.payload->>'reportedAt')::timestamptz DESC,
+            ORDER BY LEAST((latest.payload->>'reportedAt')::timestamptz,latest.received_at) DESC,
               latest.received_at DESC LIMIT 1),'AVAILABLE')='AVAILABLE'
           AND NOT EXISTS (SELECT 1 FROM station_closures sc WHERE sc.station_id=c.station_id
             AND sc.starts_at<=now() AND sc.ends_at>now())`)) : null;
@@ -146,14 +148,14 @@ export class StationsService {
           payload->>'status' AS status FROM charger_events
         WHERE charging_device_id IN (${Prisma.join(devices.map(d=>d.id))})
           AND action='ControllerStatus' AND direction='IN'
-        ORDER BY charging_device_id,(payload->>'reportedAt')::timestamptz DESC,
+        ORDER BY charging_device_id,LEAST((payload->>'reportedAt')::timestamptz,received_at) DESC,
           received_at DESC`:[];
       const activeSessions=await tx.chargingSession.findMany({where:{station_id:id,
         status:{in:['PENDING','START_REQUESTED','CHARGING','STOP_REQUESTED']}},
         select:{evse_id:true,status:true}});
       const freshPorts=await tx.$queryRaw<Array<{id:string}>>`
         SELECT c.id FROM connectors c JOIN charging_devices d ON d.id=c.charging_device_id
-        WHERE c.station_id=${id}::uuid AND c.last_status_at<=now()+interval '1 minute'
+        WHERE c.station_id=${id}::uuid AND c.last_status_at<=now()+make_interval(secs=>${CLOCK_SKEW_SECONDS})
           AND (EXISTS (SELECT 1 FROM connector_status_history h
             WHERE h.connector_id=c.id AND h.recorded_at=c.last_status_at
               AND h.source='OCPP' AND h.created_at>=d.last_connected_at)

@@ -2469,6 +2469,213 @@ try {
     start_meter_wh:'100.000000',end_meter_wh:null,reservation_status:'COMPLETED',
     meters:0,invoices:0});
   console.log('PASS late 2.0.1 metered Updated, meterless Updated and Ended after force-close');
+
+  // Charger clock differs from the server. Start times are offsets from the server's own
+  // authorized_at, so the 5-minute limit is tested exactly whatever the machine load.
+  const { ChargingInvoiceAccrualService } =
+    await import('../dist/modules/charging/charging-invoice-accrual.service.js');
+  const minute=60_000,behind=-4*minute-50_000,ahead=4*minute+50_000;
+  let clockSerial=0;
+  for(const version of ['1.6J','2.0.1'] as const){
+    const v16=version==='1.6J';
+    /** A commissioned charger with its own customer, whose clock is `offset` ms from ours. */
+    const clockUnit=async(offset:number)=>{
+      const tag=`clock-${++clockSerial}-${fixture}`,user=randomUUID();
+      await owner.query("INSERT INTO users(id,first_name,email,status) VALUES($1,'Clock',$2,'ACTIVE')",
+        [user,`${tag}@example.test`]);
+      const device=await config.provisionCharger(adminId,{stationId:station,identity:tag,protocolVersion:version});
+      const evse=await config.addEvse(adminId,device.id,{evseUid:tag,numericId:1});
+      const connector=await config.addConnector(adminId,device.id,{evseId:evse.id,connectorNumber:1,
+        standard:'CHADEMO',powerType:'DC'});
+      await config.commissionCharger(adminId,device.id);
+      for(const capabilityKey of ['remoteStart','remoteStop','reserveNow','cancelReservation'])
+        await config.capability(adminId,device.id,{capabilityKey,isSupported:true});
+      const ws=await opened(connect(tag,v16?'ocpp1.6':'ocpp2.0.1',device.password));
+      const calls:Array<[string,Record<string,unknown>]>=[];
+      ws.on('message',(raw:WebSocket.RawData)=>{
+        const [type,id,action,payload]=JSON.parse(raw.toString()) as [number,string,string,Record<string,unknown>];
+        if(type!==2||!/Start|Reserve/.test(action))return;
+        calls.push([action,payload]);
+        ws.send(JSON.stringify([3,id,{status:'Accepted'}]));
+      });
+      const unit={offset,seq:0,transaction:`tx-${tag}` as string|number,ws,user,evse:evse.id,
+        connector:connector.id};
+      const at=()=>new Date(Date.now()+unit.offset).toISOString();
+      const send=async(action:string,payload:unknown)=>{
+        await new Promise(resolve=>setTimeout(resolve,10));
+        return exchange(ws,[2,`${tag}-${++clockSerial}`,action,payload]);
+      };
+      const status=async(state:string,connectorId=1,timestamp=at())=>(await send('StatusNotification',v16
+        ?{connectorId,status:state,errorCode:state==='Faulted'?'GroundFailure':'NoError',timestamp}
+        :{evseId:1,connectorId,connectorStatus:state,timestamp}))[0]===3;
+      /** The connector's stored state, then what customers see on the station and in the search. */
+      const shown=async()=>{
+        const query=new StationListQueryDto();
+        Object.assign(query,{availability:'AVAILABLE',connectorStandard:'CHADEMO'});
+        const stations=app.get(StationsService);
+        return [(await owner.query('SELECT current_status FROM connectors WHERE id=$1',
+          [connector.id])).rows[0].current_status,
+        (await stations.chargers(station)).find(row=>row.id===device.id)!.evses[0]!.connectors[0]!.status,
+        (await stations.list(query)).data.some(row=>row.id===station)];
+      };
+      const deliver=async(idempotencyKey:string)=>{
+        const command=(await owner.query('SELECT id FROM charger_commands WHERE idempotency_key LIKE $1',
+          [`%${idempotencyKey}`])).rows[0].id as string;
+        await app.get(OcppCommandOutbox).dispatch(command);
+        for(let attempt=0;(await owner.query('SELECT status FROM charger_commands WHERE id=$1',
+          [command])).rows[0].status!=='ACKNOWLEDGED';attempt++){
+          assert.ok(attempt<200,`${tag} command was not acknowledged`);
+          await new Promise(resolve=>setTimeout(resolve,25));
+        }
+        return calls.at(-1)![1];
+      };
+      const request=async()=>{
+        const idempotencyKey=`${tag}-${++clockSerial}`;
+        const {sessionId}=await app.get(OcppCustomerStartService).requestStart(user,
+          {connectorId:connector.id,idempotencyKey});
+        const call=await deliver(idempotencyKey);
+        const authorizedAt=(await owner.query(`SELECT a.authorized_at FROM charging_authorizations a
+          JOIN charging_sessions s ON s.authorization_id=a.id WHERE s.id=$1`,[sessionId])).rows[0].authorized_at as Date;
+        return {sessionId,call,startAt:new Date(authorizedAt.getTime()+unit.offset).toISOString()};
+      };
+      const start=async({call,startAt}:Awaited<ReturnType<typeof request>>)=>{
+        const reply=(await send(v16?'StartTransaction':'TransactionEvent',v16
+          ?{connectorId:1,idTag:call.idTag,meterStart:1000,timestamp:startAt}
+          :{eventType:'Started',timestamp:startAt,triggerReason:'RemoteStart',seqNo:unit.seq++,
+            transactionInfo:{transactionId:unit.transaction,remoteStartId:call.remoteStartId},
+            evse:{id:1,connectorId:1},idToken:call.idToken,meterValue:[{timestamp:startAt,
+              sampledValue:[{value:1000,context:'Transaction.Begin'}]}]}))[2] as
+          {transactionId?:number;idTagInfo?:{status:string};idTokenInfo?:{status:string}};
+        if(v16)unit.transaction=reply.transactionId!;
+        return (reply.idTagInfo??reply.idTokenInfo)?.status;
+      };
+      /** Stops at 2000 Wh and returns the settled session and its issued invoice. */
+      const finish=async(sessionId:string)=>{
+        const time=at();
+        assert.equal((await send(v16?'StopTransaction':'TransactionEvent',v16
+          ?{transactionId:unit.transaction,meterStop:2000,timestamp:time}
+          :{eventType:'Ended',timestamp:time,triggerReason:'RemoteStop',seqNo:unit.seq++,
+            transactionInfo:{transactionId:unit.transaction},evse:{id:1,connectorId:1},
+            meterValue:[{timestamp:time,sampledValue:[{value:2000,context:'Transaction.End'}]}]}))[0],3);
+        await app.get(ChargingInvoiceAccrualService,{strict:false}).accrue(sessionId);
+        return (await owner.query(`SELECT s.status,s.energy_kwh::float AS kwh,i.status AS invoice,
+          i.grand_total::float AS total FROM charging_sessions s JOIN invoices i ON i.charging_session_id=s.id
+          WHERE s.id=$1`,[sessionId])).rows;
+      };
+      for(let attempt=0;(await owner.query('SELECT connection_status FROM charging_devices WHERE id=$1',
+        [device.id])).rows[0].connection_status!=='CONNECTED';attempt++){
+        assert.ok(attempt<200,`${tag} connection was not recorded`);
+        await new Promise(resolve=>setTimeout(resolve,25));
+      }
+      // As in the certification cases: the Docker database clock can step backwards.
+      await owner.query(`UPDATE charging_devices SET last_connected_at=last_connected_at-interval '1 minute'
+        WHERE id=$1`,[device.id]);
+      assert.equal((await send('BootNotification',v16?{chargePointVendor:'Fixture',chargePointModel:'Clock'}
+        :{chargingStation:{vendorName:'Fixture',model:'Clock'},reason:'PowerUp'}))[0],3);
+      return Object.assign(unit,{send,status,shown,deliver,request,start,finish});
+    };
+    const available=['AVAILABLE','AVAILABLE',true];
+    const billed=[{status:'COMPLETED',kwh:1,invoice:'ISSUED',total:10}];
+    const sessionState=async(id:string)=>(await owner.query(
+      'SELECT status FROM charging_sessions WHERE id=$1',[id])).rows[0].status;
+
+    for(const offset of [behind,ahead]){
+      const unit=await clockUnit(offset);
+      assert.equal(await unit.status('Available'),true);
+      assert.deepEqual(await unit.shown(),available);
+      const started=await unit.request();
+      assert.equal(await unit.start(started),'Accepted',`${version} ${offset}`);
+      assert.deepEqual(await unit.finish(started.sessionId),billed);
+      assert.equal(await unit.status('Available'),true);
+      assert.deepEqual(await unit.shown(),available);
+      unit.ws.terminate();
+    }
+    { // Beyond the limit: behind refuses the start, ahead refuses the status.
+      const unit=await clockUnit(behind-20_000);
+      assert.equal(await unit.status('Available'),true);
+      const started=await unit.request();
+      assert.equal(await unit.start(started),'Invalid');
+      assert.equal(await sessionState(started.sessionId),'START_REQUESTED');
+      unit.offset=ahead+20_000;
+      assert.equal(await unit.status('Faulted'),false);
+      unit.ws.terminate();
+    }
+    console.log(`PASS ${version} charger clock within 5 minutes starts and bills; beyond it is refused`);
+
+    { // Tolerance never extends an expiry.
+      const unit=await clockUnit(-4*minute);
+      await unit.status('Available');
+      const started=await unit.request();
+      await owner.query(`UPDATE charging_tokens SET valid_from=$2::timestamptz-interval '1 hour',
+        valid_until=$2::timestamptz-interval '1 second'
+        WHERE id=(SELECT charging_token_id FROM charging_sessions WHERE id=$1)`,
+      [started.sessionId,started.startAt]);
+      assert.equal(await unit.start(started),'Invalid');
+      assert.equal(await sessionState(started.sessionId),'START_REQUESTED');
+      unit.ws.terminate();
+    }
+    if(!v16){ // Without a token or remoteStartId, an earlier start is another transaction.
+      const unit=await clockUnit(-minute);
+      await unit.status('Available');
+      const {sessionId,startAt}=await unit.request();
+      assert.equal((await unit.send('TransactionEvent',{eventType:'Started',timestamp:startAt,
+        triggerReason:'CablePluggedIn',seqNo:0,transactionInfo:{transactionId:unit.transaction},
+        evse:{id:1,connectorId:1}}))[2],'PropertyConstraintViolation');
+      assert.equal(await sessionState(sessionId),'START_REQUESTED');
+      unit.ws.terminate();
+    }
+    { // A start on a booking.
+      const unit=await clockUnit(-4*minute);
+      await unit.status('Available');
+      const startsAt=Math.ceil((Date.now()+20_000)/(5*minute))*5*minute;
+      const booking=await app.get(ReservationsService).create(unit.user,{evseId:unit.evse,
+        startsAt:new Date(startsAt).toISOString(),endsAt:new Date(startsAt+5*minute).toISOString(),
+        idempotencyKey:`clock-booking-${++clockSerial}-${fixture}`});
+      await unit.deliver(`RESERVE:${booking.id}`);
+      await owner.query("UPDATE reservations SET starts_at=now()-interval '10 seconds' WHERE id=$1",
+        [booking.id]);
+      const started=await unit.request();
+      assert.equal(await unit.start(started),'Accepted');
+      assert.deepEqual(await unit.finish(started.sessionId),billed);
+      assert.equal((await owner.query('SELECT status FROM reservations WHERE id=$1',
+        [booking.id])).rows[0].status,'COMPLETED');
+      unit.ws.terminate();
+    }
+    console.log(`PASS ${version} charger clock behind: booking starts; expired${v16?'':' or uncorrelated'} start is refused`);
+
+    { // Faults while the clock is ahead, and after it is corrected.
+      const unit=await clockUnit(4*minute);
+      const refused=()=>assert.rejects(unit.request(),{code:'CONNECTOR_UNAVAILABLE'});
+      await unit.status('Available');
+      assert.equal(await unit.status('Faulted'),true);
+      assert.deepEqual(await unit.shown(),['FAULTED','FAULTED',false]);
+      await refused();
+      await unit.status('Available');
+      assert.deepEqual(await unit.shown(),available);
+      // An equal time is not a correction: the second frame still cannot replace the first.
+      const same=new Date(Date.now()+unit.offset).toISOString();
+      await unit.status(v16?'Charging':'Occupied',1,same);
+      await unit.status('Available',1,same);
+      assert.equal((await unit.shown())[0],v16?'CHARGING':'UNKNOWN');
+      unit.offset=0;
+      await unit.status('Faulted');
+      assert.deepEqual(await unit.shown(),['FAULTED','FAULTED',false]);
+      await refused();
+      await unit.status('Available');
+      if(v16){
+        unit.offset=4*minute;
+        await unit.status('Faulted',0);
+        assert.deepEqual(await unit.shown(),['AVAILABLE','UNKNOWN',false]);
+        await refused();
+        unit.offset=0;
+        await unit.status('Available',0);
+      }
+      assert.deepEqual(await unit.shown(),available);
+      assert.equal(await unit.start(await unit.request()),'Accepted');
+      unit.ws.terminate();
+    }
+    console.log(`PASS ${version} faults apply while the charger clock is ahead and after it is corrected`);
+  }
   const closed = Promise.all([once(replacement,'close'),once(resumed201,'close')]);
   replacement.close(); resumed201.close();
   await closed;

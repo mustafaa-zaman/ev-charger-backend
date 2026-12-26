@@ -459,8 +459,13 @@ export class OcppDeviceRepository {
       const sameTimeFinish=!!current?.last_status_at &&
         evidence.reportedAt.getTime()===current.last_status_at.getTime() &&
         current.current_status==='FINISHING' && evidence.status==='AVAILABLE' && !later;
+      // A stored time still ahead of the server came from a fast charger clock. A lower
+      // time after it means that clock was corrected, not that this frame is older.
+      const clockCorrected=!!current?.last_status_at &&
+        current.last_status_at.getTime()>Date.now() &&
+        evidence.reportedAt<current.last_status_at;
       const newer=!current?.last_status_at || evidence.reportedAt>current.last_status_at ||
-        sameTimeFinish;
+        clockCorrected || sameTimeFinish;
       const reported=raw as {status?:string;connectorStatus?:string};
       await tx.chargerEvent.create({ data: this.event(identity, 'StatusNotification', messageId,{
         connectorId:evidence.connectorNumber,
