@@ -2,6 +2,8 @@
 
 **Status:** Implemented customer discovery, charging and reservation endpoints. Base path: `/api/v1`. All normal REST responses use `{ "success": true, "message": "Operation successful", "data": ... }`; errors use `{ "success": false, "message": "...", "data": null, "error": { "code": "..." } }` with the matching HTTP status. Paginated results add `meta: { page, limit, total, totalPages }`. Public fields use camelCase. Swagger is available at `/api/docs` when enabled.
 
+`DELETE /users/me` requests account closure (202). A sole active OWNER of an active organization receives 409 `LAST_ORGANIZATION_OWNER`; assign another active, verified OWNER first. Active charging and outstanding invoice guards still apply. If ownership changes during the request, 409 `ACCOUNT_CLOSURE_OWNER_CHANGED` permits a safe retry.
+
 ## Vehicles (bearer JWT required)
 
 | Method | Path | Action |

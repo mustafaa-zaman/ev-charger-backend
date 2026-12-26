@@ -72,6 +72,8 @@ export class OrganizationsManageService {
   }
   memberCreate(actor:string,org:string,b:OrganizationMemberCreateDto){
     return this.write(actor,org,'org.staff.manage',async tx=>{
+      if(b.role==='OWNER')await tx.$queryRaw`
+        SELECT id FROM users WHERE id=${b.userId}::uuid FOR SHARE`;
       const user=await tx.user.findUnique({where:{id:b.userId},select:{status:true,
         email_verified_at:true,phone_verified_at:true}});
       if(!user || user.status!=='ACTIVE' ||
@@ -102,6 +104,8 @@ export class OrganizationsManageService {
         'Revoked membership cannot be changed',409);
       const nextRole=(b.role??row.role.key) as Role;
       const nextStatus=b.status??row.status;
+      if(nextRole==='OWNER' && row.role.key!=='OWNER')await tx.$queryRaw`
+        SELECT id FROM users WHERE id=${row.user_id}::uuid FOR SHARE`;
       if(row.role.key==='OWNER' && row.status==='ACTIVE' &&
         (nextRole!=='OWNER' || nextStatus!=='ACTIVE')){
         const [owners]=await tx.$queryRaw<Array<{others:bigint;target_usable:boolean}>>`

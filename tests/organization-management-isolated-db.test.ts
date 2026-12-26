@@ -18,6 +18,8 @@ import { StationClosureService } from '../src/modules/admin/station-closure.serv
 import { ChargerHardwareService } from '../src/modules/admin/charger-hardware.service.js';
 import { organizationBillingSettings } from '../src/modules/charging/billing-settings.js';
 import { effectiveReservationPolicy } from '../src/modules/reservations/reservations.service.js';
+import { UsersService } from '../src/modules/users/users.service.js';
+import { ApiException } from '../src/common/api-exception.js';
 
 const ownerUrl=process.env.MIGRATION_DATABASE_URL,appUrl=process.env.DATABASE_URL;
 for(const value of [ownerUrl,appUrl]){
@@ -1113,6 +1115,51 @@ test('CPO management uses non-owner RLS, scoped roles, audit and existing workfl
       assert.equal((await call('GET','/stations',tokens.manager)).statusCode,401);
       await owner.query(`UPDATE organizations SET status='SUSPENDED' WHERE id=$1`,[org]);
       assert.equal((await call('GET','/stations',tokens.owner)).statusCode,403);
+      const sole=id(),replacement=id(),raceA=id(),raceB=id(),ordinary=id();
+      const soleOrg=id(),raceOrg=id();
+      await owner.query(`INSERT INTO users(id,first_name,email,status,email_verified_at)
+        VALUES($1,'Sole','sole-'||$6||'@example.test','ACTIVE',now()),
+          ($2,'Replacement','replacement-'||$6||'@example.test','SUSPENDED',now()),
+          ($3,'Race A','race-a-'||$6||'@example.test','ACTIVE',now()),
+          ($4,'Race B','race-b-'||$6||'@example.test','ACTIVE',now()),
+          ($5,'Ordinary','ordinary-'||$6||'@example.test','ACTIVE',now())`,
+      [sole,replacement,raceA,raceB,ordinary,tag]);
+      await owner.query(`INSERT INTO organizations(id,name,slug,country_code,
+        default_currency,default_timezone,status) VALUES
+        ($1,'Closure sole','closure-sole-'||$3,'PK','PKR','Asia/Karachi','ACTIVE'),
+        ($2,'Closure race','closure-race-'||$3,'PK','PKR','Asia/Karachi','ACTIVE')`,
+      [soleOrg,raceOrg,tag]);
+      await admin.assignFirstOwner(adminId,soleOrg,sole);
+      await admin.assignFirstOwner(adminId,raceOrg,raceA);
+      const closureService=new UsersService(prisma);
+      await assert.rejects(closureService.requestClosure(sole),
+        {code:'LAST_ORGANIZATION_OWNER'});
+      const soleRole=(await owner.query(`SELECT id FROM roles WHERE organization_id=$1
+        AND key='OWNER'`,[soleOrg])).rows[0].id as string;
+      await owner.query(`INSERT INTO organization_members(id,organization_id,user_id,
+        role_id,status,access_scope) VALUES($1,$2,$3,$4,'ACTIVE','ALL_STATIONS')`,
+      [id(),soleOrg,replacement,soleRole]);
+      await assert.rejects(closureService.requestClosure(sole),
+        {code:'LAST_ORGANIZATION_OWNER'});
+      await owner.query("UPDATE users SET status='ACTIVE' WHERE id=$1",[replacement]);
+      await closureService.requestClosure(sole);
+      await closureService.requestClosure(ordinary);
+      const raceRole=(await owner.query(`SELECT id FROM roles WHERE organization_id=$1
+        AND key='OWNER'`,[raceOrg])).rows[0].id as string;
+      await owner.query(`INSERT INTO organization_members(id,organization_id,user_id,
+        role_id,status,access_scope) VALUES($1,$2,$3,$4,'ACTIVE','ALL_STATIONS')`,
+      [id(),raceOrg,raceB,raceRole]);
+      const closureRace=await Promise.allSettled([
+        closureService.requestClosure(raceA),closureService.requestClosure(raceB)]);
+      assert.equal(closureRace.filter(result=>result.status==='fulfilled').length,1);
+      assert.equal(closureRace.filter(result=>result.status==='rejected' &&
+        result.reason instanceof ApiException &&
+        result.reason.code==='LAST_ORGANIZATION_OWNER').length,1);
+      assert.equal((await owner.query(`SELECT count(*)::int AS n FROM organization_members m
+        JOIN users u ON u.id=m.user_id JOIN roles r ON r.id=m.role_id
+        WHERE m.organization_id=$1 AND m.status='ACTIVE' AND u.status='ACTIVE'
+          AND r.key='OWNER'`,[raceOrg])).rows[0].n,1);
+      console.log('PASS account closure protects sole, suspended-replacement and concurrent owners');
     }finally{await app.close();}
   }finally{await prisma.onApplicationShutdown();await owner.end();}
 });
