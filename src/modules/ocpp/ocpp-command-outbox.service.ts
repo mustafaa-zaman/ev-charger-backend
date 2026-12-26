@@ -83,6 +83,8 @@ export function decryptToken(envelope: EncryptionEnvelope, aad: string): string 
     decipher.final()]).toString('utf8');
 }
 
+const UNSENT_CANCEL_RETRY_MS = 5_000;
+
 @Injectable()
 export class OcppCommandOutbox {
   private readonly logger = new Logger(OcppCommandOutbox.name);
@@ -835,11 +837,27 @@ export class OcppCommandOutbox {
       });
     }catch(error){
       const neverSent=!gatewayInvoked || error instanceof OcppCommandNotSentError;
+      const now=new Date();
+      // Only a proven-unsent cancellation returns to the queue. A frame that
+      // may have reached the charger is never resent automatically.
+      const retryAt=neverSent && row.command_type==='CANCEL_RESERVATION' &&
+        row.expires_at && row.expires_at>now?
+        new Date(now.getTime()+UNSENT_CANCEL_RETRY_MS).toISOString():null;
       this.logger.warn({message:neverSent?'Reservation command was not sent':
         'Reservation command outcome uncertain',
         chargerId:row.charging_device_id,commandId,action:payload.action,
-        errorCode:neverSent?'EXPIRED_BEFORE_SEND':'COMMAND_OUTCOME_UNKNOWN',
+        errorCode:retryAt?'NOT_SENT':
+          neverSent?'EXPIRED_BEFORE_SEND':'COMMAND_OUTCOME_UNKNOWN',
         errorType:error instanceof Error?error.name:'UnknownError'});
+      if(retryAt){
+        const requeued=await this.prisma.withPlatformTransaction(tx=>
+          tx.chargerCommand.updateMany({where:{id:commandId,status:'SENDING'},
+            data:{status:'PENDING',sent_at:null,error_code:null,command_payload:{
+              ...(row.command_payload as Prisma.JsonObject),sendNotBefore:retryAt}}}));
+        if(requeued.count)this.logger.log({message:'Unsent reservation cancellation requeued',
+          chargerId:row.charging_device_id,commandId,sendNotBefore:retryAt});
+        return true;
+      }
       await this.prisma.withPlatformTransaction(async tx=>{
         const updated=await tx.chargerCommand.updateMany({
           where:{id:commandId,status:'SENDING'},

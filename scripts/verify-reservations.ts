@@ -205,11 +205,18 @@ try{
     let rejectNextReserve=false,rejectNextCancel=false,
       timeoutNextReserve=false,timeoutNextCancel=false,
       lateAcceptedReservationId:string|null=null,
-      cancelDuringReserveId:string|null=null;
-    const gateway={localDeviceIds:()=>devices,readyLocalDeviceIds:()=>devices,
-      isLocalChargerReady:()=>true,isLocalLeaseValid:async()=>true,
+      cancelDuringReserveId:string|null=null,
+      unsentNext:string|null=null,chargersOnline=true;
+    const {OcppCommandNotSentError}=await import('../dist/modules/ocpp/ocpp-command-router.js');
+    const gateway={localDeviceIds:()=>devices,
+      readyLocalDeviceIds:()=>chargersOnline?devices:[],
+      isLocalChargerReady:()=>chargersOnline,isLocalLeaseValid:async()=>true,
       sendCommand:async(device:string,version:string,action:string,
         payload:Record<string,unknown>)=>{
+        if(unsentNext){
+          const reason=unsentNext;
+          unsentNext=null;throw new OcppCommandNotSentError(reason);
+        }
         sent.push({device,version,action,payload});
         if(action==='ReserveNow'&&lateAcceptedReservationId){
           await owner.query(`UPDATE reservations SET starts_at=now()-interval '20 minutes'
@@ -1207,6 +1214,94 @@ try{
     assert.notEqual(retry.commandId,oldCancel.commandId);
     assert.ok(await commands.drainLocalPending(16)>=1);
     assert.equal((await reservations.get(user,cancelledAfterRejection.id)).status,'CANCELLED');
+    const commandState=async(id:string)=>(await owner.query(
+      'SELECT status,error_code,sent_at FROM charger_commands WHERE id=$1',[id])).rows[0];
+    const retryNow=(id:string)=>owner.query(`UPDATE charger_commands SET command_payload=
+      jsonb_set(command_payload,'{sendNotBefore}',to_jsonb($2::text)) WHERE id=$1`,
+      [id,new Date(Date.now()-1000).toISOString()]);
+    for(const [idx,version] of (['1.6J','2.0.1'] as const).entries()){
+      const cancelled=(from:number)=>sent.slice(from).filter(call=>
+        call.device===devices[idx]&&call.action==='CancelReservation').length;
+      const confirmed=async(key:string)=>{
+        const id=(await create(idx,user,`${key}-${idx}-fixture-123`)).id;
+        assert.ok(await commands.drainLocalPending(16)>=1);
+        assert.equal(await currentBookingStatus(id),'CONFIRMED');
+        // First request, before the cutoff: it must still decide the late fee.
+        await owner.query(`INSERT INTO reservation_events(
+          id,reservation_id,event_type,previous_status,new_status,event_data,occurred_at)
+          VALUES($1,$2,'CANCELLATION_REQUESTED','CONFIRMED','CONFIRMED','{}',$3)`,
+        [randomUUID(),id,originalRequestAt]);
+        return id;
+      };
+      const assertCancelled=async(id:string,commandId:string,from:number)=>{
+        assert.equal(cancelled(from),1);
+        assert.equal((await commandState(commandId)).status,'ACKNOWLEDGED');
+        assert.equal(await currentBookingStatus(id),'CANCELLED');
+        await commands.drainLocalPending(16);
+        assert.equal(cancelled(from),1);
+        if(idx)assert.equal((await owner.query(`SELECT i.grand_total=sum(n.amount) AS credited
+          FROM invoices i JOIN credit_notes n ON n.invoice_id=i.id
+          WHERE i.reservation_id=$1 GROUP BY i.id`,[id])).rows[0].credited,true);
+      };
+      for(const reason of ['socket dropped','queue busy']){
+        const id=await confirmed(`unsent-${reason.replace(' ','-')}`),from=sent.length;
+        const {commandId}=await reservations.cancel(user,id);
+        assert.ok(commandId);
+        unsentNext=reason;
+        const before=Date.now();
+        assert.ok(await commands.drainLocalPending(16)>=1);
+        assert.deepEqual(await commandState(commandId),{status:'PENDING',error_code:null,sent_at:null});
+        const retryAt=(await owner.query(`SELECT command_payload->>'sendNotBefore' AS at
+          FROM charger_commands WHERE id=$1`,[commandId])).rows[0].at;
+        assert.ok(new Date(retryAt).getTime()>=before+5_000);
+        assert.equal((await reservations.cancel(user,id)).commandId,commandId);
+        await commands.drainLocalPending(16);
+        assert.equal(await commands.dispatch(commandId),false);
+        assert.equal(cancelled(from),0,'No resend before the retry delay');
+        await retryNow(commandId);
+        // Two workers holding the same retry still write one frame.
+        await Promise.all([commands.dispatch(commandId),commands.dispatch(commandId)]);
+        await assertCancelled(id,commandId,from);
+      }
+      const offlineId=await confirmed('cancel-while-offline'),from=sent.length;
+      chargersOnline=false;
+      const offlineCancel=await reservations.cancel(user,offlineId);
+      assert.ok(offlineCancel.commandId);
+      assert.equal(await commands.drainLocalPending(16),0);
+      assert.equal(await commands.dispatch(offlineCancel.commandId),false);
+      assert.equal((await commandState(offlineCancel.commandId)).status,'PENDING');
+      chargersOnline=true;
+      assert.ok(await commands.drainLocalPending(16)>=1);
+      await assertCancelled(offlineId,offlineCancel.commandId,from);
+
+      const unsentReserve=await create(idx,user,`unsent-reserve-${idx}-fixture-123`);
+      const reserveId=(await owner.query('SELECT id FROM charger_commands WHERE idempotency_key=$1',
+        ['RESERVE:'+unsentReserve.id])).rows[0].id;
+      unsentNext='socket dropped';
+      assert.ok(await commands.drainLocalPending(16)>=1);
+      assert.deepEqual(await commandState(reserveId),
+        {status:'UNKNOWN',error_code:'EXPIRED_BEFORE_SEND',sent_at:null});
+      assert.equal(await currentBookingStatus(unsentReserve.id),'PENDING');
+      await owner.query("UPDATE reservations SET status='EXPIRED' WHERE id=$1",[unsentReserve.id]);
+      console.log(`PASS ${version} unsent CancelReservation is delivered once later; unsent ReserveNow is not resent`);
+    }
+    const expiringId=(await create(0,user,'unsent-cancel-expires-1234')).id;
+    assert.ok(await commands.drainLocalPending(16)>=1);
+    const expiring=await reservations.cancel(user,expiringId);
+    assert.ok(expiring.commandId);
+    unsentNext='queue busy';
+    assert.ok(await commands.drainLocalPending(16)>=1);
+    await retryNow(expiring.commandId);
+    await owner.query("UPDATE charger_commands SET expires_at=now()-interval '1 second' WHERE id=$1",
+      [expiring.commandId]);
+    const beforeExpiry=sent.length;
+    await commands.drainLocalPending(16);
+    await commands.reconcileExpired();
+    assert.equal(sent.length,beforeExpiry);
+    assert.deepEqual(await commandState(expiring.commandId),
+      {status:'UNKNOWN',error_code:'EXPIRED_BEFORE_SEND',sent_at:null});
+    await owner.query("UPDATE reservations SET status='EXPIRED' WHERE id=$1",[expiringId]);
+    console.log('PASS requeued cancellation that expires while waiting is never sent');
     const unconfirmedCancel=await create(0,user,'cancel-timeout-reservation-1234');
     assert.ok(await commands.drainLocalPending(16)>=1);
     timeoutNextCancel=true;

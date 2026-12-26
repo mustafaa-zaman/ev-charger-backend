@@ -1310,6 +1310,116 @@ try {
       await owner.query("UPDATE charging_sessions SET status='FAILED' WHERE id=$1",[blocked.sessionId]);
       console.log(`PASS ${version} start checks ${change} at the final socket boundary`);
     }
+    {
+      const name=`cancel-${version.replaceAll('.','')}-${fixture}`;
+      const charger=await config.provisionCharger(adminId,{stationId:station,identity:name,
+        protocolVersion:version});
+      const evse=await config.addEvse(adminId,charger.id,{evseUid:name,numericId:1});
+      const port=await config.addConnector(adminId,charger.id,{evseId:evse.id,connectorNumber:1,
+        standard:'IEC_62196_T2',powerType:'AC_3_PHASE'});
+      await config.commissionCharger(adminId,charger.id);
+      const outbox=app.get(OcppCommandOutbox);
+      const received:number[]=[];
+      let socket:WebSocket,reply:'accept'|'drop'='accept';
+      const reconnect=async()=>{
+        socket=await opened(connect(name,protocol,charger.password));
+        socket.on('message',(raw:WebSocket.RawData)=>{
+          const frame=JSON.parse(raw.toString()) as [number,string,string,{reservationId:number}];
+          if(frame[0]!==2||frame[2]!=='CancelReservation')return;
+          received.push(frame[3].reservationId);
+          if(frame[3].reservationId===901)return;
+          if(reply==='drop')socket.terminate();
+          else socket.send(JSON.stringify([3,frame[1],{status:'Accepted'}]));
+        });
+        assert.equal((await exchange(socket,[2,`cancel-boot-${randomUUID().slice(0,8)}`,
+          'BootNotification',boot[3]]))[0],3);
+        await until(async()=>gateway.isLocalChargerReady(charger.id,version));
+      };
+      const until=async(done:()=>Promise<boolean>)=>{
+        for(let attempt=0;!await done();attempt++){
+          if(attempt===400)throw new Error('Reservation cancellation fixture timed out');
+          await new Promise(resolve=>setTimeout(resolve,50));
+        }
+      };
+      const drop=async()=>{
+        socket.terminate();
+        await until(async()=>!gateway.isLocalChargerReady(charger.id,version));
+      };
+      const book=async(ocppId:number)=>{
+        const id=randomUUID();
+        await owner.query(`INSERT INTO reservations(id,organization_id,user_id,station_id,
+          charging_device_id,evse_id,connector_id,reservation_code,status,starts_at,ends_at,
+          policy_snapshot,currency) VALUES($1,$2,$3,$4,$5,$6,$7,$8,'CONFIRMED',
+          now()+interval '20 minutes',now()+interval '1 hour',$9,'INR')`,
+        [id,organization,customer,station,charger.id,evse.id,port.id,
+          `${ocppId}-${name}`,JSON.stringify({ocppReservationId:ocppId})]);
+        return id;
+      };
+      const cancel=async(id:string)=>{
+        const result=await app.get(ReservationsService).cancel(customer,id);
+        assert.ok(result.commandId);
+        return result.commandId;
+      };
+      const state=async(id:string)=>(await owner.query(`SELECT c.status,c.error_code,
+        c.sent_at IS NOT NULL AS sent,r.status AS booking FROM charger_commands c
+        JOIN reservations r ON r.id=(c.command_payload->>'reservationId')::uuid
+        WHERE c.id=$1`,[id])).rows[0];
+      const deliver=async(id:string)=>until(()=>outbox.dispatch(id));
+      const times=(ocppId:number)=>received.filter(value=>value===ocppId).length;
+      const waiting={status:'PENDING',error_code:null,sent:false,booking:'CONFIRMED'};
+      const done={status:'ACKNOWLEDGED',error_code:null,sent:true,booking:'CANCELLED'};
+
+      await reconnect();
+      // One unanswered CALL keeps the charger queue busy past the 15 s wait.
+      const held=assert.rejects(gateway.sendCommand(charger.id,version,'CancelReservation',
+        {reservationId:901},60_000));
+      await until(async()=>times(901)===1);
+      const queued=await cancel(await book(77));
+      assert.equal(await outbox.dispatch(queued),true);
+      assert.deepEqual(await state(queued),waiting);
+      // Second attempt: the socket drops while the CALL is still queued.
+      await new Promise(resolve=>setTimeout(resolve,5_100));
+      const dropped=outbox.dispatch(queued);
+      await until(async()=>(await state(queued)).status==='SENDING');
+      await new Promise(resolve=>setTimeout(resolve,300));
+      await drop();
+      await Promise.all([held,dropped]);
+      assert.equal(await dropped,true);
+      assert.deepEqual(await state(queued),waiting);
+      assert.equal(times(77),0);
+      await reconnect();
+      await deliver(queued);
+      assert.equal(await outbox.dispatch(queued),false);
+      assert.equal(times(77),1);
+      assert.deepEqual(await state(queued),done);
+      console.log(`PASS ${version} unsent CancelReservation survives a busy queue and dropped socket, delivered once`);
+
+      await drop();
+      const offline=await cancel(await book(78));
+      assert.equal(await outbox.dispatch(offline),false);
+      assert.deepEqual(await state(offline),waiting);
+      await reconnect();
+      await deliver(offline);
+      assert.equal(times(78),1);
+      assert.deepEqual(await state(offline),done);
+      console.log(`PASS ${version} offline customer cancellation is delivered once after reconnect`);
+
+      reply='drop';
+      const unanswered=await cancel(await book(79));
+      await deliver(unanswered);
+      reply='accept';
+      await until(async()=>!gateway.isLocalChargerReady(charger.id,version));
+      await reconnect();
+      await new Promise(resolve=>setTimeout(resolve,5_100));
+      assert.equal(await outbox.dispatch(unanswered),false);
+      assert.equal(times(79),1);
+      assert.deepEqual(await state(unanswered),{status:'UNKNOWN',
+        error_code:'COMMAND_OUTCOME_UNKNOWN',sent:true,booking:'CONFIRMED'});
+      await owner.query("UPDATE reservations SET status='EXPIRED' WHERE charging_device_id=$1 AND status='CONFIRMED'",
+        [charger.id]);
+      await drop();
+      console.log(`PASS ${version} sent but unanswered CancelReservation is never resent`);
+    }
     // Hold the serialized socket with one unanswered CALL. The next start is
     // claimed but cannot cross the final send boundary before its DB deadline.
     const blockerFrame=once(dynamic,'message');
