@@ -4,7 +4,8 @@ import type { SessionListQueryDto, UpdateProfileDto } from './users.dto.js';
 import { paginated } from '../../common/api-response.js';
 import { ApiException } from '../../common/api-exception.js';
 import { displayName, httpsProfileImageUrl } from '../../common/profile-fields.js';
-import type { Prisma } from '../../generated/prisma/client.js';
+import { Prisma } from '../../generated/prisma/client.js';
+import { countUnpaidInvoices } from '../invoices/unpaid-invoice-balance.js';
 
 const profileSelect = {
   id: true, first_name: true, last_name: true, email: true, phone_e164: true,
@@ -77,7 +78,62 @@ export class UsersService {
   }
 
   async requestClosure(userId: string): Promise<void> {
-    await this.prisma.withRlsContext({ userId }, async (tx) => {
+    const ownerOrganizations=(tx:Prisma.TransactionClient)=>
+      tx.$queryRaw<Array<{organization_id:string}>>`
+        SELECT DISTINCT m.organization_id FROM organization_members m
+        JOIN organizations o ON o.id=m.organization_id AND o.status='ACTIVE'
+        JOIN roles r ON r.id=m.role_id AND r.organization_id=m.organization_id
+        JOIN role_permissions rp ON rp.role_id=r.id
+        JOIN permissions p ON p.id=rp.permission_id
+        WHERE m.user_id=${userId}::uuid AND m.status='ACTIVE'
+          AND m.access_scope='ALL_STATIONS' AND r.scope='ORGANIZATION'
+          AND r.is_system AND r.key='OWNER' AND p.key='org.staff.manage'
+        ORDER BY m.organization_id`;
+    const owned=await this.prisma.withPlatformTransaction(ownerOrganizations);
+    await this.prisma.withPlatformTransaction(async (tx) => {
+      // Match CPO membership writes: organization mutexes precede user locks.
+      for(const {organization_id} of owned)
+        await tx.$queryRaw`SELECT pg_advisory_xact_lock(
+          hashtextextended('cpo:' || ${organization_id}, 0))::text`;
+      const [user] = await tx.$queryRaw<Array<{ id: string; status: string }>>`
+        SELECT id, status FROM users WHERE id=${userId}::uuid FOR NO KEY UPDATE`;
+      if (!user || user.status !== 'ACTIVE')
+        throw new ApiException('USER_INACTIVE', 'User is not active', 409);
+      const current=await ownerOrganizations(tx);
+      const locked=new Set(owned.map(row=>row.organization_id));
+      if(current.some(row=>!locked.has(row.organization_id)))
+        throw new ApiException('ACCOUNT_CLOSURE_OWNER_CHANGED',
+          'Organization ownership changed; retry account closure',409);
+      for(const {organization_id} of current){
+        const [owners]=await tx.$queryRaw<Array<{others:bigint;target_usable:boolean}>>`
+          SELECT count(DISTINCT m.id) FILTER (WHERE m.user_id<>${userId}::uuid) AS others,
+            coalesce(bool_or(m.user_id=${userId}::uuid),false) AS target_usable
+          FROM organization_members m
+          JOIN organizations o ON o.id=m.organization_id AND o.status='ACTIVE'
+          JOIN users u ON u.id=m.user_id AND u.status='ACTIVE'
+          JOIN roles r ON r.id=m.role_id AND r.organization_id=m.organization_id
+          JOIN role_permissions rp ON rp.role_id=r.id
+          JOIN permissions p ON p.id=rp.permission_id
+          WHERE m.organization_id=${organization_id}::uuid AND m.status='ACTIVE'
+            AND m.access_scope='ALL_STATIONS'
+            AND (u.email_verified_at IS NOT NULL OR u.phone_verified_at IS NOT NULL)
+            AND r.scope='ORGANIZATION' AND r.is_system AND r.key='OWNER'
+            AND p.key='org.staff.manage'`;
+        if(owners?.target_usable && owners.others===0n)
+          throw new ApiException('LAST_ORGANIZATION_OWNER',
+            'Assign another active owner before closing this account',409);
+      }
+      const activeSession = await tx.chargingSession.findFirst({
+        where: { user_id: userId,
+          status: { in: ['PENDING', 'START_REQUESTED', 'CHARGING', 'STOP_REQUESTED'] } },
+        select: { id: true },
+      });
+      if (activeSession)
+        throw new ApiException('ACCOUNT_CLOSURE_ACTIVE_CHARGING',
+          'Finish active charging before closing the account', 409);
+      if (await countUnpaidInvoices(tx,userId,false)>0)
+        throw new ApiException('ACCOUNT_CLOSURE_OUTSTANDING_INVOICE',
+          'Settle outstanding invoices before closing the account', 409);
       await tx.user.update({ where: { id: userId }, data: { status: 'CLOSED' } });
       await tx.userSession.updateMany({ where: { user_id: userId, revoked_at: null },
         data: { revoked_at: new Date() } });

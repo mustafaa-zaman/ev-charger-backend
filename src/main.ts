@@ -18,7 +18,8 @@ async function bootstrap(): Promise<void> {
     new FastifyAdapter({ logger: { redact: {
       paths:['req.headers.authorization','req.headers.cookie','req.body.password',
         'req.headers.x-razorpay-signature','res.body.password','response.body.password'],censor:'[Redacted]',
-    } }, trustProxy: false,
+    } },
+      trustProxy: env.trustedProxyCidrs.length ? env.trustedProxyCidrs : false,
       ...(env.TLS_CERT_PATH && env.TLS_KEY_PATH ? { https: {
         cert: readFileSync(env.TLS_CERT_PATH), key: readFileSync(env.TLS_KEY_PATH),
       } } : {}) }),

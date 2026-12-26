@@ -60,18 +60,37 @@ try {
     import('../dist/modules/ocpp/charger-password.js'),
   ]);
   const prisma = new PrismaService();
-  const cpoRole=randomUUID();
+  const cpoRole=randomUUID(),cpoUser=randomUUID(),
+    operatorUser=randomUUID(),adminUser=randomUUID();
+  await owner.query(`INSERT INTO users(id,first_name,email,status)
+    VALUES($1,'CPO Writer',$2,'ACTIVE'),
+      ($3,'Read Only Operator',$4,'ACTIVE'),($5,'Platform Admin',$6,'ACTIVE')`,
+    [cpoUser,`cpo-${cpoUser}@example.test`,operatorUser,
+      `operator-${operatorUser}@example.test`,adminUser,`admin-${adminUser}@example.test`]);
   await owner.query(`INSERT INTO roles(id,organization_id,key,name,scope,is_system)
     VALUES($1,$2,'OWNER','Owner','ORGANIZATION',true)`,[cpoRole,ids.org]);
   await owner.query(`INSERT INTO role_permissions(role_id,permission_id)
     SELECT $1,id FROM permissions WHERE key='org.stations.manage'`,[cpoRole]);
   await owner.query(`INSERT INTO organization_members(id,organization_id,user_id,
     role_id,status,access_scope) VALUES($1,$2,$3,$4,'ACTIVE','ALL_STATIONS')`,
-    [randomUUID(),ids.org,ids.user,cpoRole]);
+    [randomUUID(),ids.org,cpoUser,cpoRole]);
+  const operatorRole=randomUUID(),operatorMember=randomUUID(),platformRole=randomUUID();
+  await owner.query(`INSERT INTO roles(id,organization_id,key,name,scope,is_system)
+    VALUES($1,$2,'OPERATOR','Operator','ORGANIZATION',true)`, [operatorRole,ids.org]);
+  await owner.query(`INSERT INTO organization_members(id,organization_id,user_id,
+    role_id,status,access_scope) VALUES($1,$2,$3,$4,'ACTIVE','ASSIGNED_STATIONS')`,
+    [operatorMember,ids.org,operatorUser,operatorRole]);
+  await owner.query(`INSERT INTO station_staff_assignments(id,organization_id,
+    organization_member_id,station_id) VALUES($1,$2,$3,$4)`,
+    [randomUUID(),ids.org,operatorMember,ids.station]);
+  await owner.query(`INSERT INTO roles(id,key,name,scope,is_system)
+    VALUES($1,'SUPER_ADMIN','Super Admin','PLATFORM',true)`,[platformRole]);
+  await owner.query(`INSERT INTO user_platform_roles(user_id,role_id)
+    VALUES($1,$2)`,[adminUser,platformRole]);
   const alongsideCpoWrite=async <T>(label:string,operation:()=>Promise<T>):Promise<T>=>{
     let entered!:()=>void;
     const ready=new Promise<void>(resolve=>{entered=resolve;});
-    const writer=prisma.withOrganizationTransaction(ids.user,ids.org,
+    const writer=prisma.withOrganizationTransaction(cpoUser,ids.org,
       'org.stations.manage',async tx=>{
         entered();await tx.$queryRaw`SELECT pg_sleep(1.5)::text`;
       },{write:true});
@@ -219,6 +238,48 @@ try {
     assert.equal(Number(final.energy),2.25);
     assert.equal(Number(final.initial),100);
     assert.equal(Number(final.final),2350);
+    const retryEvse=randomUUID(),retryConnector=randomUUID(),retrySession=randomUUID();
+    await owner.query(`INSERT INTO evses(id,organization_id,station_id,charging_device_id,
+      evse_uid,status) VALUES($1,$2,$3,$4,'retry-stop-evse','CHARGING')`,
+      [retryEvse,ids.org,ids.station,ids.device]);
+    await owner.query(`INSERT INTO connectors(id,organization_id,station_id,charging_device_id,
+      evse_id,connector_number,connector_standard,power_type,current_status)
+      VALUES($1,$2,$3,$4,$5,3,'IEC_62196_T2','AC_3_PHASE','CHARGING')`,
+      [retryConnector,ids.org,ids.station,ids.device,retryEvse]);
+    await owner.query(`INSERT INTO charging_sessions(id,organization_id,user_id,station_id,
+      charging_device_id,evse_id,connector_id,status,start_source,protocol_transaction_id,started_at)
+      VALUES($1,$2,$3,$4,$5,$6,$7,'CHARGING','APP','stop-retry-physical',now())`,
+      [retrySession,ids.org,ids.user,ids.station,ids.device,retryEvse,retryConnector]);
+    process.env.OCPP_COMMAND_WORKER_ENABLED='true';
+    const firstRetryStop=await userStops.requestStop(ids.user,retrySession,'stop-retry-first-123');
+    await assert.rejects(userStops.requestStop(ids.user,retrySession,'stop-retry-too-soon'),
+      {code:'STOP_RETRY_NOT_READY'});
+    await owner.query(`UPDATE charger_commands SET status='ACKNOWLEDGED',
+      requested_at=now()-interval '31 seconds' WHERE id=$1`,[firstRetryStop.commandId]);
+    const retryAttempts=await Promise.allSettled([
+      userStops.requestStop(ids.user,retrySession,'stop-retry-parallel-a'),
+      userStops.requestStop(ids.user,retrySession,'stop-retry-parallel-b'),
+    ]);
+    const acceptedRetries=retryAttempts.filter(result=>result.status==='fulfilled');
+    assert.equal(acceptedRetries.length,1);
+    assert.equal(retryAttempts.filter(result=>result.status==='rejected' &&
+      result.reason.code==='STOP_RETRY_NOT_READY').length,1);
+    const newerStop=acceptedRetries[0]?.value;
+    assert.ok(newerStop);
+    const usedKey=retryAttempts[0]?.status==='fulfilled'?
+      'stop-retry-parallel-a':'stop-retry-parallel-b';
+    assert.deepEqual(await userStops.requestStop(ids.user,retrySession,usedKey),newerStop);
+    await owner.query(`UPDATE charger_commands SET status='REJECTED',
+      error_code='CHARGER_REJECTED' WHERE id=$1`,[firstRetryStop.commandId]);
+    assert.equal(await rejected.reconcileRejected(),0);
+    assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
+      [retrySession])).rows[0].status,'STOP_REQUESTED');
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM charger_commands
+      WHERE charging_session_id=$1 AND command_type='REMOTE_STOP'`,
+      [retrySession])).rows[0].n,2);
+    await owner.query(`UPDATE charging_sessions SET status='FAILED' WHERE id=$1`,[retrySession]);
+    process.env.OCPP_COMMAND_WORKER_ENABLED='false';
+    console.log('PASS stop retry cooldown, parallel winner, replay and late old reply');
     assert.equal((await owner.query('SELECT count(*)::int AS count FROM meter_values WHERE charging_session_id=$1',
       [ids.session])).rows[0].count,3);
     assert.equal((await owner.query('SELECT count(*)::int AS count FROM charging_session_events WHERE charging_session_id=$1',
@@ -410,6 +471,15 @@ try {
       await import('../dist/modules/charging/charging-tariff-snapshot.service.js');
     const pilot=new OcppCustomerStartService(prisma,new ChargingTariffSnapshotService(),admission);
     const commandInput={connectorId:freeConnector,idempotencyKey:'free-start-fixture-123'};
+    const defaultLimit=(await owner.query(`SELECT max_unpaid_charging_sessions AS limit
+      FROM platform_settings WHERE country_code='IN' AND currency='INR'`)).rows[0];
+    assert.equal(defaultLimit.limit,2);
+    await owner.query(`UPDATE platform_settings SET max_unpaid_charging_sessions=1
+      WHERE country_code='IN' AND currency='INR'`);
+    await assert.rejects(pilot.requestStart(ids.user,commandInput),
+      {code:'UNPAID_CHARGING_LIMIT_REACHED'});
+    await owner.query(`UPDATE platform_settings SET max_unpaid_charging_sessions=100
+      WHERE country_code='IN' AND currency='INR'`);
     const beforePayments=Number((await owner.query('SELECT count(*)::int AS count FROM payments')).rows[0].count);
     const beforeInvoices=Number((await owner.query('SELECT count(*)::int AS count FROM invoices')).rows[0].count);
     // Private station must never become publicly chargeable just because the
@@ -451,6 +521,15 @@ try {
     assert.equal(qrResolved.connectorId,freeConnector);
     assert.equal(qrResolved.canStart,true);
     assert.equal(qrResolved.reasonCode,null);
+    await owner.query(`UPDATE charger_capabilities SET is_supported=false
+      WHERE charging_device_id=$1 AND capability_key='remoteStop'`,[ids.device]);
+    const stopUnverified=await new ChargingService(prisma,{} as never,
+      new ChargingTariffSnapshotService()).resolveQr(ids.user,qrCode);
+    assert.equal(stopUnverified.canStart,false);
+    assert.equal(stopUnverified.reasonCode,'CHARGER_OR_SLOT_UNAVAILABLE');
+    await assert.rejects(pilot.requestStart(ids.user,commandInput),{code:'STOP_UNSUPPORTED'});
+    await owner.query(`UPDATE charger_capabilities SET is_supported=true
+      WHERE charging_device_id=$1 AND capability_key='remoteStop'`,[ids.device]);
     const initiated=await alongsideCpoWrite('customer Start',()=>pilot.requestStart(ids.user,{
       ...commandInput,connectorId:qrResolved.connectorId!,
     }));
@@ -896,10 +975,15 @@ try {
       error instanceof Error && error.message.includes('No applicable charging price'));
     const platformId=randomUUID();
     await owner.query(`INSERT INTO platform_settings(id,country_code,currency,
-      charging_rate_per_kwh,deferred_billing_enabled) VALUES($1,'IN','INR',10,true)`,
+      charging_rate_per_kwh,deferred_billing_enabled) VALUES($1,'IN','INR',10,true)
+      ON CONFLICT (country_code,currency) DO UPDATE SET id=EXCLUDED.id,
+        charging_rate_per_kwh=EXCLUDED.charging_rate_per_kwh,
+        deferred_billing_enabled=EXCLUDED.deferred_billing_enabled`,
       [platformId]);
     await owner.query(`INSERT INTO platform_settings(id,country_code,currency,
-      charging_rate_per_kwh) VALUES($1,'US','USD',20)`,[randomUUID()]);
+      charging_rate_per_kwh) VALUES($1,'US','USD',20)
+      ON CONFLICT (country_code,currency) DO UPDATE SET
+        charging_rate_per_kwh=EXCLUDED.charging_rate_per_kwh`,[randomUUID()]);
     await owner.query('UPDATE organization_settings SET charging_rate_per_kwh=15 WHERE organization_id=$1',
       [ids.org]);
     assert.equal((await missingPrice()).components[0]?.pricePerUnit,'15.000000');
@@ -948,6 +1032,9 @@ try {
         Buffer.from(process.env.AUTH_SIGNING_KEY_BASE64,'base64'));
       const ownerToken=(await tokens.issue(ids.user)).accessToken;
       const otherToken=(await tokens.issue(otherUser)).accessToken;
+      const cpoToken=(await tokens.issue(cpoUser)).accessToken;
+      const operatorToken=(await tokens.issue(operatorUser)).accessToken;
+      const adminToken=(await tokens.issue(adminUser)).accessToken;
       const request=(path:string,token:string,payload:object)=>app.inject({
         method:'POST',url:`/api/v1${path}`,payload,
         headers:{authorization:`Bearer ${token}`},
@@ -1033,6 +1120,81 @@ try {
       assert.equal((await owner.query('SELECT status FROM charging_sessions WHERE id=$1',
         [httpSessionId])).rows[0].status,'STOP_REQUESTED');
       console.log('PASS authenticated HTTP charging start/stop, ownership, idempotency and ACK separation');
+      const seedStaffSession=async(connectorNumber:number)=>{
+        const evse=randomUUID(),connector=randomUUID(),auth=randomUUID(),session=randomUUID();
+        await owner.query(`INSERT INTO evses(id,organization_id,station_id,
+          charging_device_id,evse_uid,evse_numeric_id,status)
+          VALUES($1,$2,$3,$4,$5,$6,'CHARGING')`,
+        [evse,ids.org,ids.station,ids.device,`staff-http-${connectorNumber}`,connectorNumber]);
+        await owner.query(`INSERT INTO connectors(id,organization_id,station_id,
+          charging_device_id,evse_id,connector_number,connector_standard,
+          power_type,current_status,last_status_at)
+          VALUES($1,$2,$3,$4,$5,$6,'IEC_62196_T2','AC_3_PHASE','CHARGING',now())`,
+        [connector,ids.org,ids.station,ids.device,evse,connectorNumber]);
+        await owner.query(`INSERT INTO charging_authorizations(id,user_id,
+          organization_id,station_id,charging_device_id,evse_id,connector_id,
+          authorization_method,status,authorized_at,expires_at)
+          VALUES($1,$2,$3,$4,$5,$6,$7,'APP','AUTHORIZED',
+            now()-interval '1 minute',now()+interval '1 hour')`,
+        [auth,ids.user,ids.org,ids.station,ids.device,evse,connector]);
+        await owner.query(`INSERT INTO charging_sessions(id,organization_id,user_id,
+          station_id,charging_device_id,evse_id,connector_id,authorization_id,
+          status,start_source,protocol_transaction_id,started_at,start_meter_wh)
+          VALUES($1,$2,$3,$4,$5,$6,$7,$8,'CHARGING','APP',$9,
+            now()-interval '10 minutes',0)`,
+        [session,ids.org,ids.user,ids.station,ids.device,evse,connector,auth,
+          String(99000+connectorNumber)]);
+        return session;
+      };
+      const cpoSession=await seedStaffSession(6);
+      const cpoStopPath=`/organizations/${ids.org}/charging/sessions/${cpoSession}/stop`;
+      const staffStopBody={idempotencyKey:'cpo-http-stop-123',reason:'Customer requests help'};
+      const beforeStaffDenials=(await snapshot()).rows[0];
+      assert.equal((await request(cpoStopPath,operatorToken,staffStopBody)).statusCode,403);
+      assert.equal((await request(`/organizations/${randomUUID()}/charging/sessions/${cpoSession}/stop`,
+        cpoToken,staffStopBody)).statusCode,403);
+      assert.equal((await request(cpoStopPath,cpoToken,
+        {...staffStopBody,reason:'   '})).statusCode,400);
+      assert.deepEqual((await snapshot()).rows[0],beforeStaffDenials);
+      const cpoHttpStop=await request(cpoStopPath,cpoToken,staffStopBody);
+      assert.equal(cpoHttpStop.statusCode,201,cpoHttpStop.body);
+      assert.equal(cpoHttpStop.json().data.status,'STOP_REQUESTED');
+      assert.deepEqual((await request(cpoStopPath,cpoToken,staffStopBody)).json().data,
+        cpoHttpStop.json().data);
+      const cpoForcePath=`/organizations/${ids.org}/charging/sessions/${cpoSession}/force-close`;
+      assert.equal((await request(cpoForcePath,cpoToken,
+        {reason:'Connector still charging'})).statusCode,409);
+      assert.equal((await request(cpoForcePath,operatorToken,
+        {reason:'Read only denial'})).statusCode,403);
+      assert.equal((await request(cpoForcePath,cpoToken,{reason:'   '})).statusCode,400);
+      await owner.query(`UPDATE charging_devices SET connection_status='DISCONNECTED'
+        WHERE id=$1`,[ids.device]);
+      const cpoHttpForce=await request(cpoForcePath,cpoToken,
+        {reason:'Disconnected charger cannot be stopped remotely'});
+      assert.equal(cpoHttpForce.statusCode,201,cpoHttpForce.body);
+      assert.equal(cpoHttpForce.json().data.status,'FAILED');
+      const adminSession=await seedStaffSession(7);
+      const adminStopPath=`/admin/charging/sessions/${adminSession}/stop`;
+      assert.equal((await request(adminStopPath,ownerToken,
+        {idempotencyKey:'admin-http-stop-123',reason:'Customer request'})).statusCode,403);
+      assert.equal((await request(adminStopPath,adminToken,
+        {idempotencyKey:'admin-http-stop-123',reason:'   '})).statusCode,400);
+      const adminHttpStop=await request(adminStopPath,adminToken,
+        {idempotencyKey:'admin-http-stop-123',reason:'Admin requests remote Stop'});
+      assert.equal(adminHttpStop.statusCode,201,adminHttpStop.body);
+      const adminForcePath=`/admin/charging/sessions/${adminSession}/force-close`;
+      assert.equal((await request(adminForcePath,ownerToken,
+        {reason:'Customer denied'})).statusCode,403);
+      assert.equal((await request(adminForcePath,adminToken,{reason:'   '})).statusCode,400);
+      const adminHttpForce=await request(adminForcePath,adminToken,
+        {reason:'Disconnected charger force close'});
+      assert.equal(adminHttpForce.statusCode,201,adminHttpForce.body);
+      assert.equal(adminHttpForce.json().data.failureCode,'OPERATOR_FORCE_CLOSED');
+      assert.equal((await owner.query(`SELECT count(*)::int AS n FROM invoices
+        WHERE charging_session_id IN ($1,$2)`,[cpoSession,adminSession])).rows[0].n,0);
+      await owner.query(`UPDATE charging_devices SET connection_status='CONNECTED',
+        last_heartbeat_at=now() WHERE id=$1`,[ids.device]);
+      console.log('PASS admin/CPO staff Stop and force-close HTTP permissions, validation and effects');
     }finally{await app.close();}
     process.env.OCPP_COMMAND_WORKER_ENABLED='false';
     console.log('PASS authorized tariff-backed deferred charging and invoice accrual');
@@ -1245,6 +1407,197 @@ try {
       x.currency==='INR')?.amountDue??'0');
     assert.equal(dueAfterPartial.minus(dueBeforePartial).toFixed(6),'70.000000');
     console.log('PASS partial boundary recovery uses actual persisted meter chronology');
+
+    const [{StaffControlsService},{ReservationsService},
+      {OcppLifecycleService}]=await Promise.all([
+        import('../dist/modules/admin/staff-controls.service.js'),
+        import('../dist/modules/reservations/reservations.service.js'),
+        import('../dist/modules/ocpp/ocpp-lifecycle.service.js'),
+      ]);
+    const staff=new StaffControlsService(prisma,userStops,
+      new ReservationsService(prisma,admission));
+    const staffEvse=randomUUID(),staffConnector=randomUUID(),staffAuth=randomUUID();
+    await owner.query(`INSERT INTO evses(id,organization_id,station_id,
+      charging_device_id,evse_uid,evse_numeric_id,status)
+      VALUES($1,$2,$3,$4,'staff-control-evse',4,'CHARGING')`,
+      [staffEvse,ids.org,ids.station,ids.device]);
+    await owner.query(`INSERT INTO connectors(id,organization_id,station_id,
+      charging_device_id,evse_id,connector_number,connector_standard,
+      power_type,current_status,last_status_at)
+      VALUES($1,$2,$3,$4,$5,4,'IEC_62196_T2','AC_3_PHASE','CHARGING',now())`,
+      [staffConnector,ids.org,ids.station,ids.device,staffEvse]);
+    await owner.query(`INSERT INTO charging_authorizations(
+      id,user_id,organization_id,station_id,charging_device_id,evse_id,
+      connector_id,authorization_method,status,authorized_at,expires_at)
+      VALUES($1,$2,$3,$4,$5,$6,$7,'APP','AUTHORIZED',
+        now()-interval '1 minute',now()+interval '1 hour')`,
+      [staffAuth,ids.user,ids.org,ids.station,ids.device,staffEvse,staffConnector]);
+    const forcedSession=randomUUID(),forcedTx='99001';
+    await owner.query(`INSERT INTO charging_sessions(id,organization_id,user_id,
+      station_id,charging_device_id,evse_id,connector_id,authorization_id,
+      status,start_source,protocol_transaction_id,started_at,start_meter_wh)
+      VALUES($1,$2,$3,$4,$5,$6,$7,$8,'CHARGING','APP',$9,
+        now()-interval '10 minutes',0)`,
+      [forcedSession,ids.org,ids.user,ids.station,ids.device,staffEvse,
+        staffConnector,staffAuth,forcedTx]);
+    const forcedBooking=randomUUID();
+    await owner.query(`INSERT INTO reservations(id,organization_id,user_id,
+      station_id,charging_device_id,evse_id,connector_id,reservation_code,
+      status,starts_at,ends_at,policy_snapshot,reservation_fee,currency)
+      VALUES($1,$2,$3,$4,$5,$6,$7,$8,'ACTIVE',
+        now()-interval '10 minutes',now()+interval '10 minutes','{}',0,'INR')`,
+      [forcedBooking,ids.org,ids.user,ids.station,ids.device,staffEvse,
+        staffConnector,`force-${forcedBooking.slice(0,24)}`]);
+    await owner.query('UPDATE charging_sessions SET reservation_id=$2 WHERE id=$1',
+      [forcedSession,forcedBooking]);
+    const forcedIdentity={id:ids.device,organizationId:ids.org,
+      version:'1.6J' as const,protocol:'ocpp1.6' as const};
+    class CountingPrismaService extends PrismaService {
+      transactionCount=0;
+      override withPlatformTransaction<T>(work:(tx:Prisma.TransactionClient)=>Promise<T>):
+        Promise<T>{
+        this.transactionCount++;
+        return super.withPlatformTransaction(work);
+      }
+    }
+    const countingPrisma=new CountingPrismaService();
+    try{
+      const countedMeter=new OcppTransactionRepository(countingPrisma);
+      await countedMeter.recordMeterEvidence(forcedIdentity,'normal-meter-one-transaction',
+        'MeterValues',{transactionId:Number(forcedTx),meterValue:[]},{
+          protocolTransactionId:forcedTx,connectorNumber:4,
+          samples:[{reportedAt:new Date(),meterWh:new Prisma.Decimal(50)}]});
+      assert.equal(countingPrisma.transactionCount,1);
+      countingPrisma.transactionCount=0;
+      await countedMeter.recordUnmetered16(forcedIdentity,
+        'normal-unmetered-one-transaction',
+        {transactionId:Number(forcedTx),meterValue:[]},forcedTx,4);
+      assert.equal(countingPrisma.transactionCount,1);
+    }finally{await countingPrisma.onApplicationShutdown();}
+    console.log('PASS normal metered and unmetered OCPP frames use one transaction each');
+    await owner.query(`UPDATE charging_devices SET connection_status='CONNECTED',
+      last_heartbeat_at=now() WHERE id=$1`,[ids.device]);
+    await assert.rejects(staff.forceClose(cpoUser,forcedSession,
+      'Charger still reports charging',ids.org),/Remote Stop or fresh Available/);
+    await assert.rejects(staff.forceClose(cpoUser,forcedSession,
+      'Other organization',randomUUID()),/access denied/i);
+    await assert.rejects(staff.forceClose(operatorUser,forcedSession,
+      'Read only operator cannot force close',ids.org),/access denied/i);
+    process.env.OCPP_COMMAND_WORKER_ENABLED='true';
+    await assert.rejects(staff.remoteStop(operatorUser,forcedSession,
+      'operator-stop-denied-123','Read only operator',ids.org),/access denied/i);
+    const staffStop=await staff.remoteStop(cpoUser,forcedSession,
+      'staff-remote-stop-123','Customer requests help',ids.org);
+    assert.equal(staffStop.status,'STOP_REQUESTED');
+    assert.deepEqual(await staff.remoteStop(cpoUser,forcedSession,
+      'staff-remote-stop-123','Customer requests help',ids.org),staffStop);
+    process.env.OCPP_COMMAND_WORKER_ENABLED='false';
+    await owner.query(`UPDATE charging_devices SET connection_status='DISCONNECTED'
+      WHERE id=$1`,[ids.device]);
+    assert.equal((await staff.forceClose(cpoUser,forcedSession,
+      'Disconnected charger has no physical continuation',ids.org)).status,'FAILED');
+    const failed=(await owner.query(`SELECT status,failure_code,stopped_at,end_meter_wh
+      FROM charging_sessions WHERE id=$1`,[forcedSession])).rows[0];
+    assert.deepEqual(failed,{status:'FAILED',failure_code:'OPERATOR_FORCE_CLOSED',
+      stopped_at:null,end_meter_wh:null});
+    assert.equal((await owner.query('SELECT status FROM reservations WHERE id=$1',
+      [forcedBooking])).rows[0].status,'COMPLETED');
+    assert.equal((await owner.query(`SELECT event_data->>'reason' AS reason
+      FROM reservation_events WHERE reservation_id=$1
+        AND event_type='RESERVATION_CHARGING_COMPLETED'`,
+      [forcedBooking])).rows[0].reason,'OPERATOR_FORCE_CLOSED');
+    const {StationClosureService}=await import(
+      '../dist/modules/admin/station-closure.service.js');
+    const closureStart=new Date(),closureEnd=new Date(closureStart.getTime()+60_000);
+    assert.ok((await new StationClosureService(prisma).addClosure(adminUser,ids.station,{
+      startsAt:closureStart.toISOString(),endsAt:closureEnd.toISOString(),
+      reason:'Force-closed booking no longer blocks station closure',
+    })).id);
+    const lifecycle=new OcppLifecycleService(prisma,store,meterRepo,statusRepository);
+    assert.deepEqual(await lifecycle.stop16(forcedIdentity,'force-late-stop-1',{
+      transactionId:Number(forcedTx),meterStop:100,
+      timestamp:new Date().toISOString()}),{});
+    await meterRepo.recordMeterEvidence(forcedIdentity,'force-late-meter-1','MeterValues',
+      {transactionId:Number(forcedTx),meterValue:[]},{
+        protocolTransactionId:forcedTx,connectorNumber:4,
+        samples:[{reportedAt:new Date(),meterWh:new Prisma.Decimal(100)}]});
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM charger_events
+      WHERE message_id IN ('force-late-stop-1','force-late-meter-1')`)).rows[0].n,2);
+    assert.equal((await owner.query('SELECT status FROM reservations WHERE id=$1',
+      [forcedBooking])).rows[0].status,'COMPLETED');
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM invoices
+      WHERE charging_session_id=$1`,[forcedSession])).rows[0].n,0);
+    console.log('PASS staff Stop and disconnected force-close retain late Stop/meter audit without billing');
+
+    const availableSession=randomUUID();
+    await owner.query(`INSERT INTO charging_sessions(id,organization_id,user_id,
+      station_id,charging_device_id,evse_id,connector_id,authorization_id,
+      status,start_source,protocol_transaction_id,started_at,start_meter_wh)
+      VALUES($1,$2,$3,$4,$5,$6,$7,$8,'CHARGING','APP','99002',
+        now()-interval '10 minutes',0)`,
+      [availableSession,ids.org,ids.user,ids.station,ids.device,staffEvse,
+        staffConnector,staffAuth]);
+    await owner.query(`UPDATE charging_devices SET connection_status='CONNECTED',
+      last_connected_at=now()-interval '5 seconds',last_heartbeat_at=now()
+      WHERE id=$1`,[ids.device]);
+    await statusRepository.recordStatus(forcedIdentity,'force-available-status',
+      {connectorId:4,status:'Available',errorCode:'NoError'},
+      {connectorNumber:4,status:'AVAILABLE',errorCode:null,info:null,
+        reportedAt:new Date()});
+    process.env.OCPP_COMMAND_WORKER_ENABLED='true';
+    assert.equal((await staff.remoteStop(adminUser,availableSession,
+      'admin-remote-stop-123','Admin remote Stop request')).status,'STOP_REQUESTED');
+    process.env.OCPP_COMMAND_WORKER_ENABLED='false';
+    assert.equal((await staff.forceClose(adminUser,availableSession,
+      'Fresh current-connection Available evidence')).status,'FAILED');
+    assert.equal((await owner.query('SELECT status FROM evses WHERE id=$1',
+      [staffEvse])).rows[0].status,'AVAILABLE');
+    const device201=randomUUID(),evse201=randomUUID(),connector201=randomUUID(),
+      session201=randomUUID(),booking201=randomUUID(),transaction201='force-201';
+    await owner.query(`INSERT INTO charging_devices(id,organization_id,station_id,
+      protocol_version,charge_point_identity,connection_status,security_profile,
+      commissioned_at) VALUES($1,$2,$3,'2.0.1',$4,'DISCONNECTED',2,now())`,
+      [device201,ids.org,ids.station,`force-201-${device201}`]);
+    await owner.query(`INSERT INTO evses(id,organization_id,station_id,
+      charging_device_id,evse_uid,evse_numeric_id,status)
+      VALUES($1,$2,$3,$4,'force-201',1,'CHARGING')`,
+      [evse201,ids.org,ids.station,device201]);
+    await owner.query(`INSERT INTO connectors(id,organization_id,station_id,
+      charging_device_id,evse_id,connector_number,connector_standard,power_type,
+      current_status) VALUES($1,$2,$3,$4,$5,1,'CCS2','DC','CHARGING')`,
+      [connector201,ids.org,ids.station,device201,evse201]);
+    await owner.query(`INSERT INTO reservations(id,organization_id,user_id,
+      station_id,charging_device_id,evse_id,connector_id,reservation_code,
+      status,starts_at,ends_at,policy_snapshot,reservation_fee,currency)
+      VALUES($1,$2,$3,$4,$5,$6,$7,$8,'ACTIVE',
+        now()-interval '10 minutes',now()+interval '10 minutes','{}',0,'INR')`,
+      [booking201,ids.org,ids.user,ids.station,device201,evse201,
+        connector201,`force-${booking201.slice(0,24)}`]);
+    await owner.query(`INSERT INTO charging_sessions(id,organization_id,user_id,
+      station_id,charging_device_id,evse_id,connector_id,reservation_id,status,
+      start_source,protocol_transaction_id,started_at,start_meter_wh)
+      VALUES($1,$2,$3,$4,$5,$6,$7,$8,'CHARGING','APP',$9,
+        now()-interval '10 minutes',0)`,
+      [session201,ids.org,ids.user,ids.station,device201,evse201,
+        connector201,booking201,transaction201]);
+    assert.equal((await staff.forceClose(adminUser,session201,
+      'Disconnected 2.0.1 charger')).status,'FAILED');
+    const identity201={id:device201,organizationId:ids.org,
+      version:'2.0.1' as const,protocol:'ocpp2.0.1' as const};
+    assert.deepEqual(await lifecycle.event201(identity201,'force-late-ended-201',{
+      eventType:'Ended',timestamp:new Date().toISOString(),triggerReason:'RemoteStop',
+      seqNo:1,transactionInfo:{transactionId:transaction201},
+      evse:{id:1,connectorId:1},
+    }),{});
+    assert.deepEqual((await owner.query(`SELECT s.status AS session_status,
+      r.status AS booking_status FROM charging_sessions s JOIN reservations r
+        ON r.id=s.reservation_id WHERE s.id=$1`,[session201])).rows[0],
+      {session_status:'FAILED',booking_status:'COMPLETED'});
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM invoices
+      WHERE reservation_id=$1 OR charging_session_id=$2`,
+      [booking201,session201])).rows[0].n,0);
+    console.log('PASS force-close completes linked bookings; closure and late protocol ends stay safe');
+    console.log('PASS fresh Available status allows force-close while stale physical status is refused');
 
   } finally {
     await prisma.onApplicationShutdown();

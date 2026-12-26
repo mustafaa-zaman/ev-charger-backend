@@ -1,6 +1,8 @@
 # OCPP deferred-billing deployment and acceptance
 
-This is a **safety-gated staged rollout**, not production certification. The existing wallet, payment, invoice and settlement architecture remains unchanged. Charging consumption accrues as an unpaid invoice in the user's wallet/account; the card provider integration can be added later. No fake provider capture or wallet top-up occurs.
+Apply this guide to each country-specific VPS, backend and database independently. The same codebase uses that country's configured currency, tax, timezone and supported payment provider. The customer frontend is a Next.js PWA; no cross-country database or routing is assumed.
+
+This is a **safety-gated staged rollout**, not production certification. The existing wallet, provider checkout, invoice and settlement architecture remains unchanged. Charging consumption accrues as an unpaid invoice in the user's wallet/account; payment activation is a separate acceptance step. No fake provider capture or wallet top-up occurs.
 
 ## Deployment
 
@@ -8,11 +10,13 @@ Build with `docker build -f Dockerfile.ocpp -t ev-ocpp:deferred .`. Run on persi
 
 Required production environment:
 - `NODE_ENV=production`, `HOST=0.0.0.0`, `PORT=3000`, `DATABASE_URL`
+- `TRUSTED_PROXY_CIDRS` is optional. Set it to a comma-separated list of the reverse proxy's IP addresses or CIDRs only when the API is reached through that proxy. Leave it empty for direct connections. The proxy must replace incoming `X-Forwarded-For` with the real client address; never trust a public network range.
 - `TLS_CERT_PATH`, `TLS_KEY_PATH` pointing to readable files inside the container
 - `AUTH_SIGNING_KEY_BASE64`, `OTP_HASH_KEY_BASE64` and any auth service credentials
 - `OCPP_COMMAND_KEY_BASE64`: independently generated 32-byte random AES-GCM key encoded as base64. Rotate only with a command-reconciliation plan (old encrypted pending envelopes cannot be decrypted with a new key).
 - PostgreSQL charger connection leases fence owners across gateway replicas; worker commands route only to the node holding the local boot-accepted connection. Clients retry connections after lease expiry. The worker verifies the lease schema at startup.
-- `OCPP_COMMAND_WORKER_ENABLED=true` only after hardware and billing acceptance. Configure an active tariff, organization override or applicable platform country/currency rate before customer charging; missing pricing rejects starts. Tax charged at the current launch remains 0%.
+- `OCPP_COMMAND_WORKER_ENABLED=true` only after hardware and billing acceptance. The existing flag is validated as `true` or `false` at startup and defaults to `false`; validation does not activate the worker. Configure an active tariff, organization override or applicable platform country/currency rate before customer charging; missing pricing rejects starts. Configure and verify the effective tax rate and inclusive setting before billing; 0% requires a zero setting.
+- Worker maintenance deletes only processed Heartbeat, StatusNotification, ControllerStatus and BootNotification evidence older than 10 days in small batches. The latest accepted Boot and ControllerStatus per charger remain; pending, transaction, meter and late-start evidence remain available for reconciliation.
 - Each charger must have protocol security profile 2, a recent heartbeat, current connector status evidence received after its latest connection, active organization/station, and verified `remoteStart` and `remoteStop` capabilities. OCPP 1.6J permits the selected connector in PREPARING for cable-first remote start; controller-level faults or unavailability block new starts. OCPP 2.0.1 Occupied remains UNKNOWN and is not sufficient to authorize a start. No `freeCharging` capability is required or inferred. This is deferred paid charging, not free energy.
 
 ## Acceptance matrix (actual hardware required)

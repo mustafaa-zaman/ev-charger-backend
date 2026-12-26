@@ -12,6 +12,10 @@ export class ProviderOrderError extends Error {
   constructor(readonly definitive: boolean) { super('Payment provider order request failed'); }
 }
 
+export class ProviderTemporaryError extends Error {
+  constructor() { super('Payment provider temporarily unavailable'); }
+}
+
 export interface PaymentProvider {
   readonly key: string;
   readonly checkoutKey: string;

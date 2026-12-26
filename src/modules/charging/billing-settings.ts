@@ -62,3 +62,22 @@ export async function organizationBillingSettings(tx:Tx,organizationId:string){
     taxRate:taxRate.value,taxRateSource:taxRate.source,
     taxInclusive:taxInclusive.value===true,taxInclusiveSource:taxInclusive.source};
 }
+
+/** The effective organization billing contract used by both management APIs. */
+export function billingSettingsResponse(s:Awaited<ReturnType<typeof organizationBillingSettings>>){
+  return {countryCode:s.countryCode,currency:s.currency,
+    defaultTariffId:s.defaultTariffId,
+    chargingRatePerKwh:s.chargingRatePerKwh?.toFixed(6)??null,
+    chargingRateSource:s.chargingRateSource,
+    deferredBillingEnabled:s.deferredBillingEnabled,billingSource:s.billingSource,
+    reservationEnabled:s.reservationEnabled,
+    reservationEnabledSource:s.reservationEnabledSource,
+    reservationRequired:s.reservationRequired,
+    reservationRequiredSource:s.reservationRequiredSource,
+    reservationFee:s.reservationFee?.toFixed(6)??null,
+    reservationFeeSource:s.reservationFeeSource,
+    cancellationFee:s.cancellationFee?.toFixed(6)??null,
+    cancellationFeeSource:s.cancellationFeeSource,
+    taxRate:s.taxRate?.toFixed(4)??null,taxRateSource:s.taxRateSource,
+    taxInclusive:s.taxInclusive,taxInclusiveSource:s.taxInclusiveSource};
+}

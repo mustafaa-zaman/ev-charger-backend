@@ -1,4 +1,4 @@
-import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import { Injectable, Logger, OnModuleDestroy, OnModuleInit, Optional } from '@nestjs/common';
 import { OcppCommandOutbox } from './ocpp-command-outbox.service.js';
 import { ChargingReconciliationService } from '../charging/charging-reconciliation.service.js';
 import { ChargingInvoiceAccrualService } from '../charging/charging-invoice-accrual.service.js';
@@ -9,6 +9,7 @@ import { OcppGatewayService } from './ocpp-gateway.service.js';
 import { OcppPendingStartService } from './ocpp-pending-start.service.js';
 import { withDatabaseWorkload } from '../../database/database-admission.js';
 import { env } from '../../config/env.js';
+import { OcppEventRetentionService } from './ocpp-event-retention.service.js';
 
 // Opt-in to avoid multiple instances sending on a shared queue before
 // production-grade per-charger ownership and worker coordination is configured.
@@ -32,7 +33,8 @@ export class OcppCommandWorker implements OnModuleInit, OnModuleDestroy {
     private readonly leases: OcppConnectionLeaseService,
     private readonly gateway: OcppGatewayService,
     private readonly reservations: ReservationsService,
-    private readonly pendingStarts: OcppPendingStartService) {}
+    private readonly pendingStarts: OcppPendingStartService,
+    @Optional() private readonly eventRetention?: OcppEventRetentionService) {}
 
   async onModuleInit(): Promise<void> {
     if (process.env.OCPP_COMMAND_WORKER_ENABLED !== 'true') return;
@@ -106,47 +108,40 @@ export class OcppCommandWorker implements OnModuleInit, OnModuleDestroy {
     this.lastMaintenanceAt=Date.now();
     const started=performance.now();
     try {
-      await this.leases.reapExpired(100);
-      await this.outbox.reconcileExpired();
-      await this.sessions.reconcileRejected(40);
-      await this.sessions.recoverNeverSent(40);
-      try {
-        await this.pendingStarts.recoverTimedOut(40);
-      } catch (error) {
-        this.logger.error({message:'Pending start recovery failed',
-          errorType:error instanceof Error?error.name:'UnknownError'});
-      }
-      await this.sessions.scan(40);
-      await this.sessions.recoverMissingMeters(40);
-      await this.gateway.reconcilePending201(40);
-      // These phases do not share a transaction. An invoice/booking failure
-      // must not suppress the remaining work or the worker heartbeat.
       for (const [phase,run] of [
+        ['lease reaping',()=>this.leases.reapExpired(100)],
+        ['expired commands',()=>this.outbox.reconcileExpired()],
+        ['rejected commands',()=>this.sessions.reconcileRejected(40)],
+        ['never-sent recovery',()=>this.sessions.recoverNeverSent(40)],
+        ['pending start recovery',()=>this.pendingStarts.recoverTimedOut(40)],
+        ['session scan',()=>this.sessions.scan(40)],
+        ['missing meters',()=>this.sessions.recoverMissingMeters(40)],
+        ['pending 2.0.1',()=>this.gateway.reconcilePending201(40)],
         ['invoice recovery',()=>this.invoices.recoverMissing(30)],
-        ['reservation maintenance',async()=>{
-          await this.reservations.reconcile(40);
-          await this.reservations.remind(40);
+        ['reservation reconcile',()=>this.reservations.reconcile(40)],
+        ['reservation reminders',()=>this.reservations.remind(40)],
+        ['stop alerts',()=>this.sessions.resolveCompletedStopAlerts(40)],
+        ['metrics',async()=>{
+          if (Date.now() - this.lastMetricsAt < 60_000) return;
+          const stats = await this.operations.snapshot();
+          this.lastMetricsAt = Date.now();
+          const timings={maintenanceDurationMs:Math.round(performance.now()-started),
+            dispatchScanDurationMs:this.lastDispatchScanDurationMs};
+          if (stats.unknownCommands > 0 || stats.expiredGatewayLeases > 0 ||
+              stats.reconciliationBacklog > 0 || stats.stalledChargingSessions > 0 ||
+              stats.completedUnbilledMeterSessions > 0 ||
+              stats.completedUninvoicedSessions > 0) {
+            this.logger.warn({ message: 'OCPP operational reconciliation required', ...stats,...timings });
+          } else {
+            this.logger.log({ message: 'OCPP operational heartbeat', ...stats,...timings });
+          }
         }],
+        ['event cleanup',async()=>this.eventRetention?.cleanup(200)],
       ] as const) {
         try { await run(); }
         catch(error) {
           this.logger.error({message:'OCPP maintenance phase failed',phase,
             errorType:error instanceof Error?error.name:'UnknownError'});
-        }
-      }
-      await this.sessions.resolveCompletedStopAlerts(40);
-      if (Date.now() - this.lastMetricsAt >= 60_000) {
-        const stats = await this.operations.snapshot();
-        this.lastMetricsAt = Date.now();
-        const timings={maintenanceDurationMs:Math.round(performance.now()-started),
-          dispatchScanDurationMs:this.lastDispatchScanDurationMs};
-        if (stats.unknownCommands > 0 || stats.expiredGatewayLeases > 0 ||
-            stats.reconciliationBacklog > 0 || stats.stalledChargingSessions > 0 ||
-            stats.completedUnbilledMeterSessions > 0 ||
-            stats.completedUninvoicedSessions > 0) {
-          this.logger.warn({ message: 'OCPP operational reconciliation required', ...stats,...timings });
-        } else {
-          this.logger.log({ message: 'OCPP operational heartbeat', ...stats,...timings });
         }
       }
     } finally {

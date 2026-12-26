@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { findRelevantChargingReservations } from '../reservations/charging-reservation-lookup.js';
+import { findRelevantChargingReservations, reservationCancellationPending } from '../reservations/charging-reservation-lookup.js';
 import { effectiveReservationPolicy } from '../reservations/reservations.service.js';
 import { Inject, Injectable, Logger, type MessageEvent } from '@nestjs/common';
 import { Observable } from 'rxjs';
@@ -129,7 +129,7 @@ export class ChargingService {
               connection_status: true, last_heartbeat_at: true, protocol_version: true,
               last_connected_at:true,
               charger_capabilities: { where: {
-                capability_key: 'remoteStart', is_supported: true,
+                capability_key: { in: ['remoteStart','remoteStop'] }, is_supported: true,
                 verified_at: { not: null } }, select: { id: true } },
             },
           });
@@ -142,7 +142,7 @@ export class ChargingService {
           device.connection_status !== 'CONNECTED' || !device.last_heartbeat_at ||
           now.getTime() - device.last_heartbeat_at.getTime() >= 180_000 ||
           !['1.6J', '2.0.1'].includes(device.protocol_version) ||
-          !device.charger_capabilities.length || active) continue;
+          device.charger_capabilities.length!==2 || active) continue;
 
         // Never offer immediate start against a near-future reservation,
         // including a reservation owned by this customer before its start.
@@ -161,6 +161,11 @@ export class ChargingService {
         }
         if (booked && booked.connector_id !== port.id) {
           reasonCode = 'RESERVATION_RESOURCE_CONFLICT';
+          continue;
+        }
+        if (booked && await reservationCancellationPending(tx,
+          port.charging_device_id,booked.id)) {
+          reasonCode = 'RESERVATION_CANCELLATION_PENDING';
           continue;
         }
         if (!booked && reservationRequired) {
@@ -205,15 +210,6 @@ export class ChargingService {
       }
       return { ...base, canStart: false, reasonCode };
     });
-  }
-  start(): never {
-    throw new ApiException('CHARGING_INTEGRATION_UNAVAILABLE',
-      'Charging start is disabled until a charger target is approved', 503);
-  }
-  async stop(userId: string, id: string): Promise<never> {
-    await this.get(userId, id);
-    throw new ApiException('CHARGING_INTEGRATION_UNAVAILABLE',
-      'Charging stop is disabled until a charger target is approved', 503);
   }
   async list(userId: string, query: ChargingListQueryDto) {
     const {rows,total}=await this.prisma.withRlsContext({ userId }, async (tx) => {

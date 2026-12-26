@@ -2,7 +2,7 @@ import Razorpay from 'razorpay';
 import { validatePaymentVerification } from 'razorpay/dist/utils/razorpay-utils.js';
 import { Prisma } from '../../generated/prisma/client.js';
 import { ApiException } from '../../common/api-exception.js';
-import { ProviderOrderError, type PaymentProvider, type ProviderOrder, type ProviderPayment,
+import { ProviderOrderError, ProviderTemporaryError, type PaymentProvider, type ProviderOrder, type ProviderPayment,
   type ProviderOrderState, type ProviderRefund, type ProviderWebhookEvent } from './payment-provider.js';
 
 const idPattern = /^(?:order|pay|rfnd)_[A-Za-z0-9]+$/;
@@ -79,7 +79,16 @@ export class RazorpayAdapter implements PaymentProvider {
   }
   private async call<T>(operation: () => Promise<T>): Promise<T> {
     try { return await operation(); }
-    catch { throw new Error('Payment provider request failed'); }
+    catch (error) {
+      const details = error && typeof error === 'object' ? error : null;
+      const status = details && 'statusCode' in details ? details.statusCode : undefined;
+      const code = details && 'code' in details ? details.code : undefined;
+      if (status === undefined || status === 408 || status === 429 ||
+        typeof status === 'number' && status >= 500 && status <= 599 ||
+        typeof code === 'string' && ['ETIMEDOUT', 'ECONNABORTED', 'ECONNRESET',
+          'ENETUNREACH', 'EHOSTUNREACH'].includes(code)) throw new ProviderTemporaryError();
+      throw new Error('Payment provider request failed');
+    }
   }
   toMinor(amount: Prisma.Decimal): number {
     const value = amount.mul(100);

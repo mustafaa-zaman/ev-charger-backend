@@ -19,6 +19,20 @@ export class OcppCustomerStopService {
   async requestStop(userId: string, sessionId: string, key: string): Promise<{
     sessionId: string; commandId: string; status: 'STOP_REQUESTED';
   }> {
+    return this.stop(userId,sessionId,key);
+  }
+
+  async requestStaffStop(actor:string,organizationId:string,sessionId:string,
+    key:string,reason:string){
+    return this.stop(actor,sessionId,key,organizationId,reason);
+  }
+  async requestPlatformStop(actor:string,sessionId:string,key:string,reason:string){
+    return this.stop(actor,sessionId,key,undefined,reason,true);
+  }
+
+  private async stop(userId:string,sessionId:string,key:string,
+    organizationId?:string,reason?:string,platformStaff=false):Promise<{
+      sessionId:string;commandId:string;status:'STOP_REQUESTED'}>{
     if (process.env.OCPP_COMMAND_WORKER_ENABLED !== 'true') {
       throw new ApiException('CHARGING_INTEGRATION_UNAVAILABLE',
         'Remote stop is not enabled on a verified persistent charger gateway',503);
@@ -27,12 +41,15 @@ export class OcppCustomerStopService {
       throw new ApiException('INVALID_IDEMPOTENCY_KEY','Invalid stop request key',400);
     }
     const scope=`REMOTE_STOP:${key}`;
-    const result=await withDatabaseWorkload('stop', () => this.prisma.withPlatformTransaction(async (tx) => {
+    const work=async (tx:Prisma.TransactionClient) => {
       const [session]=await tx.$queryRaw<Array<{id:string;user_id:string;organization_id:string;
-        charging_device_id:string;status:string;protocol_transaction_id:string|null}>>`
-        SELECT id,user_id,organization_id,charging_device_id,status,protocol_transaction_id
+        charging_device_id:string;status:string;protocol_transaction_id:string|null;
+        stopped_at:Date|null;end_meter_wh:Prisma.Decimal|null}>>`
+        SELECT id,user_id,organization_id,charging_device_id,status,protocol_transaction_id,
+          stopped_at,end_meter_wh
         FROM charging_sessions WHERE id=${sessionId}::uuid FOR UPDATE`;
-      if (!session || session.user_id !== userId) {
+      if (!session || (organizationId ? session.organization_id!==organizationId :
+          !platformStaff && session.user_id !== userId)) {
         throw new ApiException('CHARGING_SESSION_NOT_FOUND','Charging session not found',404);
       }
       const previous=await tx.chargerCommand.findFirst({
@@ -48,8 +65,19 @@ export class OcppCustomerStopService {
         }
         return {sessionId:session.id,commandId:previous.id,status:'STOP_REQUESTED' as const};
       }
-      if (session.status !== 'CHARGING' || !session.protocol_transaction_id) {
+      if (!['CHARGING','STOP_REQUESTED'].includes(session.status) ||
+          !session.protocol_transaction_id || session.stopped_at || session.end_meter_wh !== null) {
         throw new ApiException('CHARGING_NOT_ACTIVE','No active physical charging transaction to stop',409);
+      }
+      if (session.status === 'STOP_REQUESTED') {
+        const latest = await tx.chargerCommand.findFirst({where:{
+          charging_session_id:session.id,command_type:'REMOTE_STOP'},
+          orderBy:[{requested_at:'desc'},{id:'desc'}],
+          select:{status:true,requested_at:true}});
+        if (!latest || ['PENDING','SENDING'].includes(latest.status) ||
+            Date.now() - latest.requested_at.getTime() < 30_000)
+          throw new ApiException('STOP_RETRY_NOT_READY',
+            'Wait for the previous Stop attempt before retrying',409);
       }
       const [device]=await tx.$queryRaw<Array<{protocol_version:string;commissioned_at:Date|null;
         security_profile:number|null;stop_supported:boolean}>>`
@@ -84,7 +112,7 @@ export class OcppCustomerStopService {
       });
       await tx.chargingSessionEvent.create({data:{
         organization_id:session.organization_id,charging_session_id:session.id,
-        event_type:'STOP_REQUESTED',previous_status:'CHARGING',new_status:'STOP_REQUESTED',
+        event_type:'STOP_REQUESTED',previous_status:session.status,new_status:'STOP_REQUESTED',
         event_data:{eventKey:`user-stop:${command.id}`,commandId:command.id},
         occurred_at:now,source:'APP',
       }});
@@ -93,8 +121,20 @@ export class OcppCustomerStopService {
         event_type:'CHARGER_COMMAND_QUEUED',payload:{commandId:command.id},
         occurred_at:now,
       }});
+      if(reason)await tx.auditLog.create({data:{
+        organization_id:session.organization_id,actor_user_id:userId,
+        action:'STAFF_REMOTE_STOP_REQUESTED',resource_type:'CHARGING_SESSION',
+        resource_id:session.id,before_data:{status:session.status},
+        after_data:{status:'STOP_REQUESTED',commandId:command.id,reason},
+        occurred_at:now,
+      }});
       return {sessionId:session.id,commandId:command.id,status:'STOP_REQUESTED' as const};
-    }));
+    };
+    const result=await withDatabaseWorkload('stop', () => organizationId?
+      this.prisma.withOrganizationTransaction(userId,organizationId,
+        'org.stations.manage',tx=>work(tx),{write:true}):platformStaff?
+      this.prisma.withVerifiedPlatformTransaction(userId,work):
+      this.prisma.withPlatformTransaction(work));
     this.worker?.notifyCommitted();
     return result;
   }

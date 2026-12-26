@@ -1,13 +1,13 @@
 # EV Charging Platform — Backend Architecture
 
-**Status:** Backend foundation, Auth/User, customer Vehicle, Station, financial read, support, review, promotion, history/SSE and platform Super Admin oversight HTTP APIs are implemented. Authenticated OCPP 1.6J/2.0.1 WebSocket transport, charger provisioning, status/transaction evidence, customer start/stop, durable command outbox and deferred billing are implemented; physical charger interoperability still requires supervised validation. Google is the only enabled social provider; Apple/Facebook, operator dashboards and OCPI remain future work. Customer Razorpay payment collection is implemented on the payment branch and requires credentialed provider validation before release.
+**Status:** Customer, Super Admin and organization/CPO APIs, OCPP 1.6J/2.0.1 transport and command/evidence processing, reservation booking, deferred billing, invoices, wallet settlement and Razorpay checkout are implemented and simulator/database tested. Physical charger interoperability, live provider validation and deployment activation require separate evidence. Google is the enabled social provider; Apple/Facebook and OCPI remain future work.
 **Related:** [Project requirements](PROJECT-DETAILS.md), [database](DATABASE.md), [rules](RULES.md), [safety](SAFETY.md).
 
 ## Product and ownership model
 
-The platform serves EV drivers globally through one React Native/Expo customer app, one Super Admin dashboard and organization dashboards. Direct charging companies, franchises and direct partners all use the same organizations model, dashboard, backend, OCPP integration and tenant boundaries. An employee can belong to several organizations, with separate access in each; station-limited employees can operate assigned stations only. Customers are global users and can charge across eligible public organizations.
+The product uses the same codebase in independent country-specific installations. Each country has its own VPS, backend instance and database; there is no cross-country routing, synchronization or shared database. The customer frontend is a Next.js installable PWA. Within each installation, direct charging companies, franchises and direct partners use the same organizations model, backend, OCPP integration and tenant boundaries. An employee can belong to several organizations, with separate access in each; station-limited employees can operate assigned stations only. Customers are users of their installation and can charge across its eligible public organizations.
 
-Independent external networks run their own backend. Their future OCPI or agreed integration is distinct from a direct organization and is not part of the initial database schema. UPI is available only in markets/providers that support it; cards and other payment methods are provider-dependent. Currency, tax, timezone and connector standards vary by location.
+Independent external networks run their own backend. Their future OCPI or agreed integration is distinct from a direct organization and is not part of the initial database schema. UPI is available only in markets/providers that support it; cards and other payment methods are provider-dependent. Each country's currency, tax, timezone and supported payment provider use existing configuration. Configuration changes affect future applicable transactions; finalized invoices and captured tax snapshots retain their original values.
 
 ## Initial architectural decisions
 
@@ -22,7 +22,7 @@ Independent external networks run their own backend. Their future OCPI or agreed
 | Realtime | Authenticated API WebSocket or SSE for live session updates |
 | Payments | Provider abstraction for region-appropriate UPI/cards, verified webhooks and reconciliation |
 | Files | External object storage through a provider-neutral interface |
-| Deployment | Stateless HTTP API, environment configuration, connection pooling and container-ready packaging; no selected cloud provider |
+| Deployment | One VPS, backend and database per country, using the same codebase and existing environment/settings; container-ready packaging and connection pooling |
 
 ## Current source layout
 
@@ -39,11 +39,11 @@ src/
     stations/           public discovery, availability, tariffs and favorites
     wallet/             owned balance and transaction reads
     payments/           provider checkout, verification, webhook reconciliation and history
-    invoices/           owned invoice reads; PDF storage unavailable
+    invoices/           owned invoice reads, PDF rendering and email outbox
     reviews/            moderated station reviews
     support/            customer tickets and messages
     promotions/         published offers and coupon checks
-    reservations/       owned history; booking unavailable
+    reservations/       booking, cancellation, slots and owned history
     admin/              explicit platform-role oversight, moderation and reports
     health/             liveness and readiness HTTP API
     charging/           protocol-neutral contract, simulator and owned history reads
@@ -52,7 +52,7 @@ src/
   main.ts
 ```
 
-Feature-specific guards, DTOs and stores remain with their owning module. Shared HTTP behavior lives in `common/`. Prisma models and migrations remain under the repository-level `prisma/` directory. Charging start/stop and reservation booking/cancellation return 503 until approved charger integration is available.
+Feature-specific guards, DTOs and stores remain with their owning module. Shared HTTP behavior lives in `common/`. Prisma models and migrations remain under the repository-level `prisma/` directory. Customer charging start/stop and reservation booking/cancellation use the implemented OCPP command and evidence flows.
 
 Auth/User, customer and admin routes use global JWT protection with explicit public discovery route metadata, stable business error codes and camelCase HTTP fields. Admin routes require an active explicit system SUPER_ADMIN platform role, verified in the same transaction as the platform RLS context. Google account linking requires both an authenticated existing session and a verified Google ID token; email equality alone never links identities. OTP consumption and account creation commit together. Public station RLS reads only eligible ACTIVE listings across organizations; organization settings and private rows stay scoped. See [customer API contract](CUSTOMER-API.md) and [Admin API](ADMIN-API.md).
 
@@ -94,7 +94,7 @@ The protocol-neutral command/evidence boundary and state transitions are defined
 
 The isolated OCPP 1.6J multi-EVSE simulator topology models separate Admin API EVSE/connector rows on one charger. OCPP 1.6J StatusNotification itself carries only a charger-wide connectorId, so real hardware must use unambiguous connector numbers; the simulator's EVSE labels do not imply that a physical 1.6J charger transmits EVSE IDs.
 
-Scan QR or select resource -> validate user, station, connector, capability, tariff, reservation and funding rule -> create authorization, pending session and durable outbox event in one DB transaction -> route version-specific command to the authenticated charger -> record command acknowledgement -> wait for charger transaction evidence -> enter CHARGING -> ingest timestamped meter values -> receive final transaction/meter evidence -> enter COMPLETED -> calculate from immutable tariff snapshot -> capture/debit once -> allocate settled funds to invoice -> notify customer.
+Scan QR or select resource -> validate user, station, connector, capability, tariff, reservation and billing configuration -> create authorization, pending session and durable outbox event in one DB transaction -> route version-specific command to the authenticated charger -> record command acknowledgement -> wait for charger transaction evidence -> enter CHARGING -> ingest timestamped meter values -> receive final transaction/meter evidence -> enter COMPLETED -> calculate from immutable tariff snapshot -> issue a deferred invoice -> let the customer settle it from the wallet or a supported gateway amount. Payment status never changes a physically completed charging session.
 
 Command acceptance never proves physical start or stop. Reconnects, timeouts, duplicate and delayed messages need idempotent processing and an explicit unresolved/reconciliation path. A completed physical session stays completed even when payment fails.
 
@@ -112,7 +112,7 @@ Provider payment intents and attempts are separate from wallet transactions. Ver
 
 PostgreSQL is authoritative for charging, reservation and financial facts. The schema uses real composite FKs for organization/station/device/EVSE/connector ownership, RLS as defense in depth, unique active-resource constraints, reservation exclusion constraints, idempotency keys and audit logs. Transactional outbox rows are committed with critical state changes; internal processing must retry and expose failures durably. Fire-and-forget in-memory tasks are not suitable for payment-critical work.
 
-Scoped Prisma work uses `PrismaService.withRlsContext`: trusted authentication resolves the user before entering an interactive transaction, and the helper checks active membership for an organization scope. It sets all RLS settings with transaction-local `set_config(..., true)` calls and passes only the transaction client to the callback. Commit or rollback clears context before the connection returns to the pool. No scoped query may use the root client or run outside that callback. Role permissions and station assignments still require action-specific checks. The helper sets platform admin to false; any future privileged path needs explicit platform-role verification. Custom settings are writable by a role with arbitrary SQL execution, so prevent SQL injection and treat RLS as defense in depth.
+Customer Prisma work uses `PrismaService.withRlsContext`; organization work uses `withOrganizationTransaction` to verify active membership and the required permission, while platform work uses `withVerifiedPlatformTransaction` to verify the Super Admin role. These interactive transactions set RLS context with transaction-local `set_config(..., true)` calls and pass only the transaction client to the callback. Commit or rollback clears context before the connection returns to the pool. Station assignments still require action-specific checks. Custom settings are writable by a role with arbitrary SQL execution, so prevent SQL injection and treat RLS as defense in depth.
 
 Meter readings, charging events and raw accepted OCPP evidence remain available according to agreed retention. High-volume tables start unpartitioned. Partitioning, read models, Redis/BullMQ, separate workers and a separate OCPP gateway are scaling decisions based on actual workload, not initial setup requirements. Backups require tested restores. Runtime DB credentials must not own tables or bypass RLS.
 

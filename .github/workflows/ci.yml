@@ -60,6 +60,8 @@ jobs:
       - run: npm run typecheck
       - run: npm run lint
       - run: npm run build
+      - run: node scripts/verify-test-registration.mjs
+      - run: node --import tsx --test tests/absolute-time-dto.test.ts tests/station-hour-response.test.ts tests/worker-env.test.ts tests/http-exception-filter.test.ts tests/trusted-proxy.test.ts
       - run: node --import tsx --test tests/razorpay-payment-adapter.test.ts tests/payment-checkout-core.test.ts
       - run: node --test tests/openapi-parameters.test.mjs
       - run: node scripts/verify-dev-startup.mjs
@@ -117,7 +119,7 @@ jobs:
           DATABASE_URL: postgresql://ev_charger_app:ci_app@127.0.0.1:5432/ev_payment_test
           MIGRATION_DATABASE_URL: postgresql://postgres:ci_owner@127.0.0.1:5432/ev_payment_test
           PAYMENT_VERIFY_DATABASE_URL: postgresql://postgres:ci_owner@127.0.0.1:5432/ev_payment_test
-        run: node --import tsx --test tests/payment-isolated-db.test.ts tests/payment-webhook-http.test.ts tests/payment-routes-http.test.ts
+        run: node --import tsx --test tests/payment-isolated-db.test.ts tests/payment-webhook-http.test.ts tests/payment-routes-http.test.ts tests/ocpp-event-retention-isolated-db.test.ts
       - name: Verify invoice email outbox on isolated PostgreSQL
         env:
           DATABASE_URL: postgresql://ev_charger_app:ci_app@127.0.0.1:5432/ev_invoice_email_test
@@ -129,7 +131,7 @@ jobs:
           MIGRATION_DATABASE_URL: postgresql://postgres:ci_owner@127.0.0.1:5432/ev_organization_test
           AUTH_SIGNING_KEY_BASE64: MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=
           OTP_HASH_KEY_BASE64: MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=
-        run: node --import tsx --test --test-concurrency=1 tests/organization-isolated-db.test.ts tests/organization-management-isolated-db.test.ts
+        run: node --import tsx --test --test-concurrency=1 tests/organization-isolated-db.test.ts tests/organization-management-isolated-db.test.ts tests/tax-isolated-db.test.ts
       - run: DB_VERIFY_DATABASE=ev_charger_auth_http_verify npx tsx scripts/verify-auth-http.ts
       - run: DB_VERIFY_DATABASE=ev_charger_sms_auth_verify npx tsx scripts/verify-sms-auth-http.ts
       - run: DB_VERIFY_DATABASE=ev_charger_sms_budget_verify SMS_DAILY_REQUEST_LIMIT=2 SMS_MONTHLY_REQUEST_LIMIT=10 npx tsx scripts/verify-sms-budget.ts daily

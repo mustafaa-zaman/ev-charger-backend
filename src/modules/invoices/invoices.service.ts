@@ -7,7 +7,7 @@ import { PrismaService } from '../../database/prisma.service.js';
 import { Prisma } from '../../generated/prisma/client.js';
 import type { InvoiceListQueryDto } from './invoices.dto.js';
 
-const select = { id: true, invoice_number: true, currency: true, status: true,
+export const invoiceDetailSelect = { id: true, invoice_number: true, currency: true, status: true,
   subtotal: true, tax_total: true, discount_total: true, grand_total: true,
   charging_session_id: true, reservation_id: true, issued_at: true, pdf_storage_key: true,
   invoice_items: { select: { id: true, description: true, item_type: true,
@@ -27,7 +27,7 @@ type Row = {
   invoice_settlements: Array<{ id: string; amount_applied: { toString(): string }; applied_at: Date }>;
   credit_notes: Array<{ amount: { toString(): string } }>;
 };
-function response(row: Row, detail: boolean) {
+export function invoiceResponse(row: Row, detail: boolean) {
   let outstanding = row.grand_total;
   for (const s of row.invoice_settlements) outstanding = outstanding.minus(s.amount_applied);
   for (const c of row.credit_notes) outstanding = outstanding.minus(c.amount);
@@ -57,17 +57,17 @@ export class InvoicesService {
     return this.prisma.withRlsContext({ userId }, async (tx) => {
       const where = { user_id: userId };
       const total = await tx.invoice.count({ where });
-      const rows = await tx.invoice.findMany({ where, select,
+      const rows = await tx.invoice.findMany({ where, select:invoiceDetailSelect,
         orderBy: [{ created_at: query.sortOrder }, { id: 'asc' }],
         skip: (query.page-1)*query.limit, take: query.limit });
-      return paginated(rows.map((r) => response(r, false)), query.page, query.limit, total);
+      return paginated(rows.map((r) => invoiceResponse(r, false)), query.page, query.limit, total);
     });
   }
   async get(userId: string, id: string) {
     const row = await this.prisma.withRlsContext({ userId }, (tx) => tx.invoice.findFirst({
-      where: { id, user_id: userId }, select }));
+      where: { id, user_id: userId }, select:invoiceDetailSelect }));
     if (!row) throw new ApiException('INVOICE_NOT_FOUND', 'Invoice not found', 404);
-    return response(row, true);
+    return invoiceResponse(row, true);
   }
   async download(userId: string, id: string): Promise<StreamableFile> {
     // No new storage tables or external provider are needed for an owned,

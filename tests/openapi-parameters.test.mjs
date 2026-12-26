@@ -34,6 +34,7 @@ test('Swagger serves executable numeric query parameters across the API', async 
       'GET /api/v1/chargers/{id}/status',
       'GET /api/v1/stations/{stationId}/reviews', 'GET /api/v1/promotions',
       'GET /api/v1/stations/{stationId}/reservation-slots',
+      'POST /api/v1/payments/webhooks/razorpay',
     ]);
     let numericParameters = 0;
     let operationCount = 0;
@@ -65,7 +66,207 @@ test('Swagger serves executable numeric query parameters across the API', async 
       }
     }
     assert.ok(operationCount >= 120, 'Expected all implemented API operations');
+    const webhook=served.paths['/api/v1/payments/webhooks/razorpay']?.post;
+    assert.deepEqual(webhook?.security, [], 'Provider webhook must not require Bearer authentication');
+    for(const name of ['x-razorpay-signature','x-razorpay-event-id']){
+      assert.ok(webhook?.parameters?.some(parameter=>parameter.in==='header'&&
+        parameter.name===name&&parameter.required===true),
+      `Webhook must document required ${name} header`);
+    }
+    for(const path of ['/api/v1/payments/intents','/api/v1/payments/confirm',
+      '/api/v1/payments/webhooks/razorpay','/api/v1/invoices/{id}/settle']){
+      const response=served.paths[path]?.post?.responses;
+      assert.ok(response?.['201']?.content?.['application/json']?.schema,
+        `POST ${path} must document the observed 201 response`);
+      assert.equal(response?.['200'],undefined,
+        `POST ${path} must not document an unobserved 200 response`);
+    }
+    for(const [path,model,fields] of [
+      ['/api/v1/admin/charging/sessions/{id}/stop','StaffStopResponseDto',
+        ['sessionId','commandId','status']],
+      ['/api/v1/admin/reservations/{id}/cancel','StaffCancelResponseDto',
+        ['reservationId','status']],
+      ['/api/v1/admin/charging/sessions/{id}/force-close','StaffForceCloseResponseDto',
+        ['sessionId','status','failureCode']],
+      ['/api/v1/organizations/{organizationId}/charging/sessions/{sessionId}/stop',
+        'StaffStopResponseDto',['sessionId','commandId','status']],
+      ['/api/v1/organizations/{organizationId}/reservations/{reservationId}/cancel',
+        'StaffCancelResponseDto',['reservationId','status']],
+      ['/api/v1/organizations/{organizationId}/charging/sessions/{sessionId}/force-close',
+        'StaffForceCloseResponseDto',['sessionId','status','failureCode']],
+    ]){
+      const responses=served.paths[path]?.post?.responses;
+      assert.equal(responses?.['201']?.content?.['application/json']?.schema?.allOf?.[1]
+        ?.properties?.data?.$ref,`#/components/schemas/${model}`,
+      `POST ${path} must document its 201 data envelope`);
+      for(const field of fields)assert.ok(served.components.schemas[model]?.properties?.[field],
+        `${model}.${field} missing from Swagger`);
+    }
+    for(const [path,status,model,fields] of [
+      ['/api/v1/reservations','201','ReservationResponseDto',
+        ['id','stationId','evseId','status','startsAt','endsAt','reservationFee',
+          'taxRate','taxInclusive','totalPayable','currency','createdAt']],
+      ['/api/v1/reservations/{id}/cancel','200','ReservationCancelResponseDto',
+        ['reservationId','status','commandId']],
+      ['/api/v1/charging/sessions/start','201','ChargingStartResponseDto',
+        ['sessionId','commandId','status']],
+      ['/api/v1/charging/sessions/{id}/stop','201','ChargingStopResponseDto',
+        ['sessionId','commandId','status']],
+    ]){
+      const response=served.paths[path]?.post?.responses?.[status];
+      assert.equal(response?.content?.['application/json']?.schema?.allOf?.[1]
+        ?.properties?.data?.$ref,`#/components/schemas/${model}`,
+      `POST ${path} must document its ${status} data envelope`);
+      const properties=served.components.schemas[model]?.properties;
+      for(const field of fields)assert.ok(properties?.[field],
+        `${model}.${field} missing from Swagger`);
+    }
+    assert.equal(served.components.schemas.ReservationCancelResponseDto.required
+      ?.includes('commandId')??false,false,
+    'Cancellation commandId is absent when an unsent booking is cancelled');
+    for(const field of ['taxRate','taxInclusive','totalPayable']){
+      assert.ok(served.components.schemas.ReservationSlotResponseDto?.properties?.[field]);
+      assert.equal(served.components.schemas.ReservationResponseDto?.properties?.[field]
+        ?.nullable??false,false,`Legacy reservation ${field} has a non-null fallback`);
+    }
+    for(const field of ['pricePerUnit','taxRate','taxInclusive'])
+      assert.ok(served.components.schemas.PublicTariffComponentDto?.properties?.[field]);
+    assert.equal(served.components.schemas.AdminOrganizationVerificationDto.required
+      ?.includes('registrationNumber')??false,false);
+    assert.ok(served.components.schemas.AdminClosureDeleteResponseDto.properties.ended);
     assert.ok(numericParameters >= 40, 'Expected pagination and radius parameters');
+    for(const [method,path] of [
+      ['patch','/api/v1/admin/chargers/{id}'],
+      ['patch','/api/v1/admin/chargers/{id}/connectors/{connectorId}'],
+      ['get','/api/v1/admin/chargers/{id}/capabilities'],
+      ['get','/api/v1/admin/qr'],['get','/api/v1/admin/qr/{id}'],
+      ['get','/api/v1/admin/stations/{id}/closures'],
+      ['patch','/api/v1/admin/stations/{id}/closures/{closureId}'],
+      ['delete','/api/v1/admin/stations/{id}/closures/{closureId}'],
+      ['get','/api/v1/admin/invoices/{id}'],['get','/api/v1/admin/payments/{id}'],
+      ['get','/api/v1/organizations/{organizationId}/stations/{stationId}/closures'],
+      ['patch','/api/v1/organizations/{organizationId}/stations/{stationId}/closures/{closureId}'],
+      ['delete','/api/v1/organizations/{organizationId}/stations/{stationId}/closures/{closureId}'],
+    ]){
+      const operation=served.paths[path]?.[method];
+      assert.ok(operation,`${method.toUpperCase()} ${path} missing from Swagger`);
+      assert.ok(operation.responses['200']?.content?.['application/json']?.schema,
+        `${method.toUpperCase()} ${path} missing success response schema`);
+      assert.ok(operation.responses['403'] && operation.responses['404'] &&
+        operation.responses['409'],`${method.toUpperCase()} ${path} missing error statuses`);
+    }
+    for(const [method,path] of [
+      ['post','/api/v1/admin/chargers/{id}/connectors'],
+      ['patch','/api/v1/admin/chargers/{id}'],
+      ['patch','/api/v1/admin/chargers/{id}/connectors/{connectorId}'],
+      ['patch','/api/v1/admin/stations/{id}/closures/{closureId}'],
+      ['patch','/api/v1/organizations/{organizationId}/stations/{stationId}/closures/{closureId}'],
+    ])assert.ok(served.paths[path]?.[method]?.requestBody?.content?.['application/json']?.schema,
+      `${method.toUpperCase()} ${path} missing request schema`);
+    for(const [model,field] of [
+      ['AdminInvoiceDetailResponseDto','items'],
+      ['AdminInvoiceDetailResponseDto','settlements'],
+      ['AdminInvoiceDetailResponseDto','creditNotes'],
+      ['AdminPaymentDetailResponseDto','refunds'],
+      ['ManagementStationDetailResponseDto','hours'],
+      ['ManagementStationDetailResponseDto','closures'],
+      ['ManagementStationDetailResponseDto','chargers'],
+      ['OrganizationStationDetailResponseDto','hours'],
+      ['OrganizationStationDetailResponseDto','closures'],
+      ['ManagementChargerResponseDto','evses'],
+      ['ManagementEvseResponseDto','connectors'],
+    ])assert.ok(served.components.schemas[model]?.properties?.[field]?.items?.$ref,
+      `${model}.${field} missing nested response schema`);
+    for(const path of ['/api/v1/admin/stations/{id}/closures',
+      '/api/v1/organizations/{organizationId}/stations/{stationId}/closures']){
+      const operation=served.paths[path].get;
+      const query=operation.parameters.filter(p=>p.in==='query');
+      assert.deepEqual(query.map(p=>p.name).sort(),['limit','page']);
+      assert.equal(query.find(p=>p.name==='page').schema.default,1);
+      assert.equal(query.find(p=>p.name==='limit').schema.maximum,100);
+      assert.ok(operation.responses['200'].content['application/json'].schema
+        .allOf[1].properties.meta.$ref);
+    }
+    for(const [path,expected] of [
+      ['/api/v1/admin/platform-settings',['page','limit','sortOrder']],
+      ['/api/v1/admin/tariffs/assignments',['page','limit','sortOrder','organizationId']],
+      ['/api/v1/admin/chargers',['page','limit','sortOrder','organizationId']],
+      ['/api/v1/admin/organizations',['page','limit','sortOrder','status']],
+      ['/api/v1/admin/payments',['page','limit','sortOrder','status']],
+      ['/api/v1/admin/audit-logs',['page','limit','sortOrder','organizationId']],
+    ]){
+      const actual=served.paths[path].get.parameters.filter(p=>p.in==='query')
+        .map(p=>p.name).sort();
+      assert.deepEqual(actual,expected.sort(),path);
+    }
+    for(const [model,legacy,current] of [
+      ['ManagementStationHourResponseDto','day_of_week','dayOfWeek'],
+      ['ManagementStationClosureResponseDto','starts_at','startsAt'],
+    ]){
+      const properties=served.components.schemas[model].properties;
+      assert.equal(legacy in properties,false);
+      assert.ok(current in properties);
+    }
+    for(const [model,legacy] of [
+      ['OrganizationStationHourResponseDto','day_of_week'],
+      ['OrganizationStationClosureResponseDto','starts_at'],
+    ])assert.equal(served.components.schemas[model].properties[legacy].deprecated,true);
+    for(const model of ['ManagementStationHourResponseDto',
+      'ManagementStationClosureResponseDto','ManagementChargerResponseDto',
+      'ManagementEvseResponseDto','ManagementConnectorResponseDto',
+      'BillingSettingsResponseDto']){
+      for(const key of Object.keys(served.components.schemas[model].properties))
+        assert.match(key,/^[a-z][A-Za-z0-9]*$/,`${model}.${key} must be camelCase`);
+    }
+    const hourSchema=served.components.schemas.ManagementStationHourResponseDto;
+    for(const key of ['opensAt','closesAt']){
+      assert.equal(hourSchema.properties[key].nullable,true);
+      assert.ok(hourSchema.required.includes(key));
+    }
+    for(const key of ['validFrom','validUntil']){
+      assert.equal(hourSchema.properties[key].format,'date');
+      assert.equal(hourSchema.properties[key].nullable,true);
+    }
+    const billingSchema=served.components.schemas.BillingSettingsResponseDto;
+    assert.ok(billingSchema.required.includes('reservationRequiredSource'));
+    for(const key of ['defaultTariffId','chargingRatePerKwh','reservationFee',
+      'cancellationFee','taxRate']){
+      assert.ok(billingSchema.required.includes(key));
+      assert.equal(billingSchema.properties[key].nullable,true);
+      assert.equal(billingSchema.properties[key].type,'string');
+    }
+    const envelopeData=served.components.schemas.ApiSuccessResponseDto.properties.data;
+    assert.equal(envelopeData.type,undefined);
+    assert.ok(envelopeData.anyOf.some(schema=>schema.type==='array'));
+    for(const [model,fields] of [
+      ['ManagementStationHourResponseDto',{opensAt:'string',closesAt:'string',
+        validFrom:'string',validUntil:'string'}],
+      ['ManagementStationClosureResponseDto',{reason:'string'}],
+      ['ManagementEvseResponseDto',{evseNumericId:'number'}],
+      ['AdminInvoiceDetailResponseDto',{issuedAt:'string',dueAt:'string'}],
+    ]){
+      const component=served.components.schemas[model];
+      for(const [field,type] of Object.entries(fields)){
+        assert.equal(component.properties[field].type,type,`${model}.${field}`);
+        assert.equal(component.properties[field].nullable,true,`${model}.${field}`);
+        assert.ok(component.required.includes(field),`${model}.${field} is nullable, not optional`);
+      }
+    }
+    for(const [method,path] of [
+      ['get','/api/v1/admin/organizations/{id}/billing-settings'],
+      ['patch','/api/v1/admin/organizations/{id}/billing-settings'],
+      ['get','/api/v1/organizations/{organizationId}/billing-settings'],
+      ['patch','/api/v1/organizations/{organizationId}/billing-settings'],
+    ])assert.ok(served.paths[path]?.[method]?.responses['200']?.content?.['application/json']
+      ?.schema,`${method.toUpperCase()} ${path} missing billing response schema`);
+    for(const path of ['/api/v1/admin/stations',
+      '/api/v1/admin/stations/{id}/closures',
+      '/api/v1/organizations/{organizationId}/stations',
+      '/api/v1/organizations/{organizationId}/stations/{stationId}/closures'])
+      assert.ok(served.paths[path]?.post?.responses['201'],
+        `POST ${path} must document its actual HTTP 201 status`);
+    assert.equal(served.paths['/api/v1/admin/qr'].get.parameters.find(
+      p=>p.name==='connectorId').schema.format,'uuid');
     const nearby = served.paths['/api/v1/stations/nearby'].get.parameters;
     assert.equal(nearby.find((p) => p.name === 'latitude').schema.type, 'number');
     assert.equal(nearby.find((p) => p.name === 'longitude').schema.type, 'number');

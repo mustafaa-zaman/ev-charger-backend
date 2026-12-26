@@ -11,7 +11,7 @@ The customer deferred-charging path requires the durable
 `OCPP_COMMAND_WORKER_ENABLED` gate and effective organization billing policy. The customer-owned session authorization,
 ephemeral charger token, immutable tariff snapshot, encrypted command, and
 outbox event are committed atomically. Assigned tariff is used where possible;
-organization or applicable country/currency platform rate is used after resource tariffs; absent pricing fails closed. Launch tax remains **0%**.
+organization or applicable country/currency platform rate is used after resource tariffs; absent pricing fails closed. The effective organization/platform tax rate and inclusive setting are captured with the session price.
 Tax calculation and TaxRule data model remain for future admin configuration.
 
 On verified physical start/meter/end, energy and elapsed time are persisted.

@@ -3,7 +3,7 @@ import { ApiBearerAuth, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagg
 import { ApiDataResponse, ApiErrorResponseDto, ResponseMessage } from '../../common/api-response.js';
 import { Public } from '../../common/public.decorator.js';
 import type { AuthenticatedRequest } from '../auth/access.guard.js';
-import { CreateReservationDto, ReservationListQueryDto, ReservationResponseDto,
+import { CreateReservationDto, ReservationCancelResponseDto, ReservationListQueryDto, ReservationResponseDto,
   ReservationSlotsQueryDto, ReservationSlotsResponseDto } from './reservations.dto.js';
 import { ReservationsService } from './reservations.service.js';
 
@@ -20,6 +20,7 @@ export class ReservationSlotsController {
 export class ReservationsController {
   constructor(@Inject(ReservationsService) private readonly reservations: ReservationsService) {}
   @Post() @ApiOperation({ summary: 'Request hardware-backed reservation; PENDING until ReserveNow accepted' })
+  @ApiDataResponse(ReservationResponseDto, { status: 201 })
   @ApiResponse({ status: 503, type: ApiErrorResponseDto })
   create(@Req() request: AuthenticatedRequest, @Body() body: CreateReservationDto) {
     return this.reservations.create(request.auth!.userId,body);
@@ -46,6 +47,7 @@ export class ReservationsController {
   }
   @Post(':id/cancel') @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Cancel owned reservation through durable OCPP CancelReservation' })
+  @ApiDataResponse(ReservationCancelResponseDto)
   @ApiResponse({ status: 503, type: ApiErrorResponseDto })
   cancel(@Req() request: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) {
     return this.reservations.cancel(request.auth!.userId, id);
