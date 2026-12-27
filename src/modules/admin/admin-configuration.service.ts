@@ -75,6 +75,7 @@ export class AdminConfigurationService extends AdminConfigAccess {
       const locked=await tx.$queryRaw<Array<{id:string}>>`
         SELECT id FROM organizations WHERE id=${id}::uuid FOR UPDATE`;
       if(!locked.length)throw new ApiException('ORGANIZATION_NOT_FOUND','Organization missing',404);
+      await tx.$queryRaw`SELECT id FROM users WHERE id=${userId}::uuid FOR SHARE`;
       const user=await tx.user.findUnique({where:{id:userId},select:{id:true,status:true,
         email_verified_at:true,phone_verified_at:true}});
       if(!user || user.status!=='ACTIVE' ||

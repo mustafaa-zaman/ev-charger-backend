@@ -1159,6 +1159,42 @@ test('CPO management uses non-owner RLS, scoped roles, audit and existing workfl
         JOIN users u ON u.id=m.user_id JOIN roles r ON r.id=m.role_id
         WHERE m.organization_id=$1 AND m.status='ACTIVE' AND u.status='ACTIVE'
           AND r.key='OWNER'`,[raceOrg])).rows[0].n,1);
+      const firstOwnerOrg=id(),closingUser=id();
+      await owner.query(`INSERT INTO users(id,first_name,email,status,email_verified_at)
+        VALUES($1,'Closing','closing-'||$2||'@example.test','ACTIVE',now())`,
+      [closingUser,tag]);
+      await owner.query(`INSERT INTO organizations(id,name,slug,country_code,
+        default_currency,default_timezone,status)
+        VALUES($1,'First owner race','first-owner-race-'||$2,
+          'PK','PKR','Asia/Karachi','ACTIVE')`,[firstOwnerOrg,tag]);
+      const closing=new pg.Client({connectionString:ownerUrl});
+      await closing.connect();
+      try{
+        await closing.query('BEGIN');
+        await closing.query(`SELECT id FROM users WHERE id=$1 FOR NO KEY UPDATE`,
+          [closingUser]);
+        await closing.query(`UPDATE users SET status='CLOSED' WHERE id=$1`,
+          [closingUser]);
+        const assignment=admin.assignFirstOwner(adminId,firstOwnerOrg,closingUser);
+        let waiting=false;
+        for(let attempt=0;attempt<50&&!waiting;attempt++){
+          const pending=await owner.query(`SELECT count(*)::int AS n
+            FROM pg_stat_activity a JOIN pg_locks l ON l.pid=a.pid
+            WHERE a.datname=current_database() AND a.wait_event_type='Lock'
+              AND NOT l.granted AND a.query LIKE '%FOR SHARE%'`);
+          waiting=pending.rows[0].n>=1;
+          if(!waiting)await new Promise(resolve=>setTimeout(resolve,100));
+        }
+        assert.ok(waiting,
+          'first-owner assignment must wait for the account closure user lock');
+        await closing.query('COMMIT');
+        await assert.rejects(assignment,{code:'VERIFIED_USER_REQUIRED'});
+      }finally{
+        await closing.query('ROLLBACK');
+        await closing.end();
+      }
+      assert.equal((await owner.query(`SELECT count(*)::int AS n
+        FROM organization_members WHERE organization_id=$1`,[firstOwnerOrg])).rows[0].n,0);
       console.log('PASS account closure protects sole, suspended-replacement and concurrent owners');
     }finally{await app.close();}
   }finally{await prisma.onApplicationShutdown();await owner.end();}

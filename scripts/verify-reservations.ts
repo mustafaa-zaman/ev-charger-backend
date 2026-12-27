@@ -1881,6 +1881,41 @@ try{
         WHERE reservation_id=$1 AND direction='CREDIT'`,[bookingId])).rows[0].n,
       effects.refunds);
     }
+    const blockedStarts=new Date(Date.now()-100*24*60*60_000);
+    for(let index=0;index<50;index++){
+      const bookingId=randomUUID(),commandId=randomUUID(),
+        startsAt=new Date(blockedStarts.getTime()+index*60*60_000),
+        endsAt=new Date(startsAt.getTime()+30*60_000);
+      await owner.query(`INSERT INTO reservations(id,organization_id,user_id,
+        station_id,charging_device_id,evse_id,connector_id,reservation_code,
+        status,starts_at,ends_at,policy_snapshot,reservation_fee,currency)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8,'CONFIRMED',$9,$10,$11::jsonb,0,'INR')`,
+      [bookingId,org,evidenceUser,stations[1],devices[1],evses[1],connectors[1],
+        'blocked-sweep-'+bookingId.slice(0,24),startsAt,endsAt,
+        JSON.stringify({gracePeriodMinutes:15,noShowBehavior:'RETAIN_FEE'})]);
+      await owner.query(`INSERT INTO charger_commands(id,organization_id,
+        charging_device_id,command_type,protocol_version,command_payload,status,
+        idempotency_key,requested_at,expires_at)
+        VALUES($1,$2,$3,'CANCEL_RESERVATION','2.0.1','{}','UNKNOWN',$4,$5,$6)`,
+      [commandId,org,devices[1],`CANCEL_RES:${bookingId}`,startsAt,
+        new Date(Date.now()+60*60_000)]);
+    }
+    const eligibleId=randomUUID(),eligibleStart=new Date(blockedStarts.getTime()+
+      51*60*60_000);
+    await owner.query(`INSERT INTO reservations(id,organization_id,user_id,
+      station_id,charging_device_id,evse_id,connector_id,reservation_code,
+      status,starts_at,ends_at,policy_snapshot,reservation_fee,currency)
+      VALUES($1,$2,$3,$4,$5,$6,$7,'eligible-sweep-'||$8,'PENDING',$9,$10,
+        '{"gracePeriodMinutes":15}',0,'INR')`,
+    [eligibleId,org,evidenceUser,stations[1],devices[1],evses[1],connectors[1],
+      eligibleId.slice(0,24),eligibleStart,new Date(eligibleStart.getTime()+30*60_000)]);
+    await reservations.reconcile(50);
+    await reservations.reconcile(50);
+    assert.equal(await currentBookingStatus(eligibleId),'EXPIRED',
+      '50 unresolved cancellations must not starve later eligible bookings');
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM reservations
+      WHERE reservation_code LIKE 'blocked-sweep-%' AND status='CONFIRMED'`)).rows[0].n,50);
+    console.log('PASS unresolved cancellation batch does not starve eligible reservations');
     console.log('PASS cancellation sweep waits for pending outcomes, applies accepted request time and deduplicates refunds');
     console.log('PASS concurrent reservation start/cancel has one serialized winner');
     console.log('PASS FREE/PAID station reservations, 1.6/2.0.1 ReserveNow, fees, cancellation credit and concurrency');

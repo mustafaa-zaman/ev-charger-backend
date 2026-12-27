@@ -138,6 +138,7 @@ function operating(openingType:string,hours:Array<{
 export class ReservationsService {
   constructor(@Inject(PrismaService) private readonly prisma: PrismaService,
     private readonly admission:OcppAdmissionState) {}
+  private reconcileCursor:{startsAt:Date;id:string}|null=null;
   private async noShowAvailabilityReason(tx:Prisma.TransactionClient, row:{
     station_id:string;charging_device_id:string;evse_id:string;connector_id:string|null;
     starts_at:Date}, graceEnd:Date):Promise<string|null>{
@@ -606,13 +607,21 @@ export class ReservationsService {
    */
   async reconcile(limit=50):Promise<number>{
     const now=new Date();
+    const cursor=this.reconcileCursor;
     const due=await this.prisma.withPlatformTransaction(tx=>
       tx.reservation.findMany({where:{
         status:{in:['PENDING','CONFIRMED']},
-        OR:[{ends_at:{lt:now}},{starts_at:{lt:new Date(now.getTime()-60000)}}],
+        AND:[
+          {OR:[{ends_at:{lt:now}},{starts_at:{lt:new Date(now.getTime()-60000)}}]},
+          ...(cursor?[{OR:[{starts_at:{gt:cursor.startsAt}},
+            {starts_at:cursor.startsAt,id:{gt:cursor.id}}]}]:[]),
+        ],
         charging_sessions:{none:{status:{in:['PENDING','START_REQUESTED',
           'CHARGING','STOP_REQUESTED','COMPLETED']}}},
-      },select:{id:true},orderBy:[{starts_at:'asc'},{id:'asc'}],take:limit}));
+      },select:{id:true,starts_at:true},orderBy:[{starts_at:'asc'},{id:'asc'}],take:limit}));
+    const last=due.at(-1);
+    this.reconcileCursor=due.length===limit && last?
+      {startsAt:last.starts_at,id:last.id}:null;
     let completed=0;
     for(const {id} of due){
       const changed=await this.prisma.withPaymentTransaction(async tx=>{
