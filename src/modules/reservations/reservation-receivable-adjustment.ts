@@ -71,6 +71,21 @@ export async function adjustReservationInvoice(tx: Prisma.TransactionClient, inp
 }
 
 /** Preserve the first customer request time even when hardware answers later. */
+export async function firstReservationCancellationRequestAt(tx:Prisma.TransactionClient,
+  reservationId:string):Promise<Date|null>{
+  const original=await tx.reservationEvent.findFirst({where:{
+    reservation_id:reservationId,event_type:'CANCELLATION_REQUESTED'},
+    select:{occurred_at:true},orderBy:[{occurred_at:'asc'},{id:'asc'}]});
+  return original?.occurred_at??null;
+}
+
+export function reservationCancellationRequestedOnTime(requestedAt:Date,
+  policy:{cancellationCutoffMinutes?:number;startsAt?:string}):boolean{
+  const cutoff=Number(policy.cancellationCutoffMinutes??0);
+  return !policy.startsAt || requestedAt.getTime()<=
+    new Date(policy.startsAt).getTime()-cutoff*60_000;
+}
+
 export async function adjustAcceptedReservationCancellation(tx:Prisma.TransactionClient,
   input:{reservationId:string;policy:{lateCancellationFee?:string;
     cancellationCutoffMinutes?:number;startsAt?:string};fallbackRequestedAt:Date;
@@ -78,13 +93,9 @@ export async function adjustAcceptedReservationCancellation(tx:Prisma.Transactio
   const invoice=await tx.invoice.findFirst({where:{reservation_id:input.reservationId},
     select:{grand_total:true}});
   if(!invoice)return;
-  const original=await tx.reservationEvent.findFirst({where:{
-    reservation_id:input.reservationId,event_type:'CANCELLATION_REQUESTED'},
-    select:{occurred_at:true},orderBy:[{occurred_at:'asc'},{id:'asc'}]});
-  const requestedAt=original?.occurred_at??input.fallbackRequestedAt;
-  const cutoff=Number(input.policy.cancellationCutoffMinutes??0);
-  const onTime=!input.policy.startsAt ||
-    requestedAt.getTime()<=new Date(input.policy.startsAt).getTime()-cutoff*60_000;
+  const requestedAt=(await firstReservationCancellationRequestAt(tx,input.reservationId))??
+    input.fallbackRequestedAt;
+  const onTime=reservationCancellationRequestedOnTime(requestedAt,input.policy);
   const retained=onTime?new Prisma.Decimal(0):
     Prisma.Decimal.min(invoice.grand_total,
       new Prisma.Decimal(input.policy.lateCancellationFee??'0'));

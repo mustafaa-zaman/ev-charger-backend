@@ -84,6 +84,10 @@ An unresolved customer cancellation keeps a confirmed booking from being finaliz
 as a no-show while its command can still complete. Once the command expires,
 an uncertain or unsent outcome waives the fee and retains the command evidence
 for review; an accepted cancellation uses the first request time for its fee.
+If the charger explicitly rejects cancellation, a first customer request at or
+before the reservation's snapped cutoff still waives the full no-show fee.
+Unpaid amounts receive a credit note; collected refundable amounts return to
+the in-app wallet. Late or locally rejected requests follow the existing policy.
 | GET | `/wallet`, `/wallet/transactions`, `/wallet/transactions/:id` | Owned balances and recorded transaction history; amounts are decimal strings |
 | GET | `/payment-methods`, `/payments/history`, `/payments/:id` | Masked methods, owned attempts, receipts, refunds and payment intent status; reads do not capture or credit funds |
 | GET | `/payments/providers` | Available provider and public Checkout key; secret credentials are never returned |

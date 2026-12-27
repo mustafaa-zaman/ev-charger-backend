@@ -14,7 +14,9 @@ import { vehicleConnectorMatches } from '../vehicles/vehicle-compatibility.js';
 import { organizationBillingSettings } from '../charging/billing-settings.js';
 import { lockStationClosure } from '../stations/station-closure-lock.js';
 import { quoteChargingSession } from '../charging/charging-billing.js';
-import { adjustAcceptedReservationCancellation, adjustReservationInvoice } from './reservation-receivable-adjustment.js';
+import { adjustAcceptedReservationCancellation, adjustReservationInvoice,
+  firstReservationCancellationRequestAt, reservationCancellationRequestedOnTime }
+  from './reservation-receivable-adjustment.js';
 import { queueCancelReservationCommand } from './cancel-reservation-command.js';
 
 // Physical charge duration has no guaranteed end. Future requests can
@@ -673,7 +675,13 @@ export class ReservationsService {
         if(cancellation?.status==='PENDING')await tx.chargerCommand.updateMany({
           where:{id:cancellation.id,status:'PENDING'},
           data:{status:'REJECTED',error_code:'EXPIRED_BEFORE_SEND'}});
-        const cancellationWaiver=cancellation?.status==='UNKNOWN'||
+        const firstRequest=cancellation?.status==='REJECTED'&&
+          cancellation.error_code==='CHARGER_REJECTED'&&p.startsAt?
+          await firstReservationCancellationRequestAt(tx,id):null;
+        const timelyChargerRejection=firstRequest!==null&&
+          reservationCancellationRequestedOnTime(firstRequest,p);
+        const cancellationWaiver=timelyChargerRejection?
+          'TIMELY_CANCELLATION_REJECTED':cancellation?.status==='UNKNOWN'||
           cancellation?.status==='SENDING'?'CANCELLATION_OUTCOME_UNKNOWN':
           cancellation?.status==='PENDING'||cancellation?.status==='EXPIRED'||
           cancellation?.error_code==='EXPIRED_BEFORE_SEND'?

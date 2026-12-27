@@ -1881,6 +1881,118 @@ try{
         WHERE reservation_id=$1 AND direction='CREDIT'`,[bookingId])).rows[0].n,
       effects.refunds);
     }
+    for(const scenario of [
+      {name:'timely-retain',behavior:'RETAIN_FEE',minutesBefore:6,
+        errorCode:'CHARGER_REJECTED',waive:true},
+      {name:'cutoff-expire',behavior:'EXPIRE',minutesBefore:5,
+        errorCode:'CHARGER_REJECTED',waive:true},
+      {name:'late-rejected',behavior:'RETAIN_FEE',minutesBefore:4,
+        errorCode:'CHARGER_REJECTED',waive:false},
+      {name:'local-rejected',behavior:'RETAIN_FEE',minutesBefore:6,
+        errorCode:'CANCELLED_BEFORE_SEND',waive:false},
+      {name:'missing-request',behavior:'RETAIN_FEE',minutesBefore:0,
+        errorCode:'CHARGER_REJECTED',waive:false},
+    ] as const){
+      const bookingId=randomUUID(),invoiceId=randomUUID(),commandId=randomUUID(),
+        startAt=new Date(Date.now()-16*60_000),
+        graceEnd=new Date(startAt.getTime()+15*60_000),
+        beforeStart=new Date(startAt.getTime()-60_000);
+      await owner.query(`UPDATE stations SET status='ACTIVE',updated_at=$2 WHERE id=$1`,
+        [stations[1],beforeStart]);
+      await owner.query(`UPDATE charging_devices SET connection_status='CONNECTED',
+        last_connected_at=$2,last_heartbeat_at=$3 WHERE id=$1`,
+        [devices[1],beforeStart,new Date(graceEnd.getTime()-30_000)]);
+      await owner.query(`UPDATE evses SET status='AVAILABLE',updated_at=$2 WHERE id=$1`,
+        [evses[1],beforeStart]);
+      await owner.query(`UPDATE connectors SET current_status='AVAILABLE',
+        last_status_at=$2 WHERE id=$1`,[connectors[1],
+        new Date(graceEnd.getTime()-30_000)]);
+      await owner.query(`INSERT INTO connector_status_history(id,organization_id,
+        connector_id,status,source,recorded_at,created_at)
+        VALUES($1,$2,$3,'AVAILABLE','OCPP',$4,$4)`,
+        [randomUUID(),org,connectors[1],new Date(startAt.getTime()-30_000)]);
+      for(let minute=0;minute<16;minute++)
+        await owner.query(`INSERT INTO charger_events(id,organization_id,
+          charging_device_id,protocol_version,action,direction,payload,
+          received_at,processing_status) VALUES($1,$2,$3,'2.0.1','Heartbeat',
+            'IN','{}',$4,'PROCESSED')`,[randomUUID(),org,devices[1],
+          new Date(startAt.getTime()-30_000+minute*60_000)]);
+      await owner.query(`INSERT INTO reservations(id,organization_id,user_id,
+        station_id,charging_device_id,evse_id,connector_id,reservation_code,
+        status,starts_at,ends_at,policy_snapshot,reservation_fee,currency)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8,'CONFIRMED',$9,$10,$11::jsonb,20,'INR')`,
+        [bookingId,org,evidenceUser,stations[1],devices[1],evses[1],connectors[1],
+          'rejected-sweep-'+bookingId.slice(0,24),startAt,
+          new Date(Date.now()+10*60_000),JSON.stringify({startsAt:startAt.toISOString(),
+            gracePeriodMinutes:15,cancellationCutoffMinutes:5,
+            noShowBehavior:scenario.behavior,noShowFee:'20'})]);
+      await owner.query(`INSERT INTO invoices(id,organization_id,user_id,
+        reservation_id,invoice_number,currency,subtotal,tax_total,grand_total,
+        status,billing_snapshot,issued_at)
+        VALUES($1,$2,$3,$4,$5,'INR',20,0,20,'ISSUED','{}',now())`,
+        [invoiceId,org,evidenceUser,bookingId,
+          'REJECTED-SWEEP-'+bookingId.slice(0,24)]);
+      await seedCollectedReservationFee(bookingId);
+      await owner.query(`INSERT INTO charger_commands(id,organization_id,
+        charging_device_id,command_type,protocol_version,command_payload,status,
+        idempotency_key,error_code,requested_at,expires_at)
+        VALUES($1,$2,$3,'CANCEL_RESERVATION','2.0.1','{}','REJECTED',
+          $4,$5,$6,$7)`,[commandId,org,devices[1],`CANCEL_RES:${bookingId}`,
+          scenario.errorCode,new Date(startAt.getTime()-4*60_000),
+          new Date(Date.now()+60_000)]);
+      if(scenario.minutesBefore){
+        await owner.query(`INSERT INTO reservation_events(id,reservation_id,event_type,
+          previous_status,new_status,event_data,occurred_at)
+          VALUES($1,$2,'CANCELLATION_REQUESTED','CONFIRMED','CONFIRMED','{}',$3)`,
+          [randomUUID(),bookingId,new Date(startAt.getTime()-
+            scenario.minutesBefore*60_000)]);
+        if(scenario.waive)await owner.query(`INSERT INTO reservation_events(id,
+          reservation_id,event_type,previous_status,new_status,event_data,occurred_at)
+          VALUES($1,$2,'CANCELLATION_REQUESTED','CONFIRMED','CONFIRMED','{}',$3)`,
+          [randomUUID(),bookingId,new Date(startAt.getTime()-4*60_000)]);
+      }
+      const walletBefore=(await owner.query(`SELECT balance_cached::text AS balance
+        FROM wallets WHERE user_id=$1 AND currency='INR'`,[evidenceUser])).rows[0]?.balance??'0';
+      await reservations.reconcile();
+      const effects=(await owner.query(`SELECT r.status,i.grand_total::text AS total,
+        e.event_data->>'reason' AS reason,
+        (SELECT COALESCE(sum(amount),0)::text FROM credit_notes
+          WHERE invoice_id=$2) AS credited,
+        (SELECT count(*)::int FROM credit_notes
+          WHERE invoice_id=$2) AS notes,
+        (SELECT COALESCE(sum(amount),0)::text FROM wallet_transactions
+          WHERE reservation_id=$1 AND direction='CREDIT') AS refunded,
+        (SELECT count(*)::int FROM wallet_transactions
+          WHERE reservation_id=$1 AND direction='CREDIT') AS refunds
+        FROM reservations r JOIN invoices i ON i.reservation_id=r.id
+        JOIN reservation_events e ON e.reservation_id=r.id AND e.event_type='NO_SHOW'
+        WHERE r.id=$1`,[bookingId,invoiceId])).rows[0];
+      assert.equal(effects.status,'NO_SHOW',scenario.name);
+      assert.equal(effects.total,'20.000000',scenario.name);
+      assert.equal(new Prisma.Decimal(effects.credited).toFixed(6),
+        scenario.waive?'10.000000':'0.000000',scenario.name);
+      assert.equal(new Prisma.Decimal(effects.refunded).toFixed(6),
+        scenario.waive?'10.000000':'0.000000',scenario.name);
+      assert.equal(effects.notes,scenario.waive?1:0,scenario.name);
+      assert.equal(effects.refunds,scenario.waive?1:0,scenario.name);
+      const walletAfter=(await owner.query(`SELECT balance_cached::text AS balance
+        FROM wallets WHERE user_id=$1 AND currency='INR'`,[evidenceUser])).rows[0]?.balance??'0';
+      assert.equal(new Prisma.Decimal(walletAfter).minus(walletBefore).toFixed(6),
+        scenario.waive?'10.000000':'0.000000',scenario.name);
+      if(scenario.waive)assert.equal(effects.reason,'TIMELY_CANCELLATION_REJECTED',
+        scenario.name);
+      else assert.equal(effects.reason,'NO_CHARGING_DURING_GRACE',scenario.name);
+      await reservations.reconcile();
+      assert.equal((await owner.query(`SELECT count(*)::int AS n FROM credit_notes
+        WHERE invoice_id=$1`,[invoiceId])).rows[0].n,effects.notes,scenario.name);
+      assert.equal((await owner.query(`SELECT count(*)::int AS n FROM
+        wallet_transactions WHERE reservation_id=$1 AND direction='CREDIT'`,
+        [bookingId])).rows[0].n,effects.refunds,scenario.name);
+      assert.equal((await owner.query(`SELECT balance_cached::text AS balance
+        FROM wallets WHERE user_id=$1 AND currency='INR'`,[evidenceUser])).rows[0]?.balance??'0',
+      walletAfter,scenario.name);
+    }
+    console.log('PASS timely charger-rejected cancellation waives fee without duplicating wallet credit');
     const blockedStarts=new Date(Date.now()-100*24*60*60_000);
     for(let index=0;index<50;index++){
       const bookingId=randomUUID(),commandId=randomUUID(),
