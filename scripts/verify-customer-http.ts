@@ -1009,6 +1009,12 @@ try {
   const configuredEvseId=configuredEvse.json().data.id as string;
   await markAdminMutation('POST /api/v1/admin/chargers/{id}/evses',
     'ADMIN_EVSE_PROVISIONED',configuredEvseId);
+  // OCPP 1.6J: one internal EVSE per independent output, never the same number twice.
+  for(const [numericId,statusCode] of [[2,201],[3,201],[3,409]] as const){
+    const output=await call('POST',`/admin/chargers/${configuredChargerId}/evses`,
+      {evseUid:`sqa-evse-${id()}`,numericId},adminToken);
+    assert.equal(output.statusCode,statusCode,output.body);
+  }
   await deniedWithoutEffects('POST',`/admin/chargers/${configuredChargerId}/connectors`,
     {evseId:e1,connectorNumber:1,standard:'CCS2',powerType:'DC'},adminToken,404,
     'SELECT id FROM connectors WHERE charging_device_id=$1',[configuredChargerId],
