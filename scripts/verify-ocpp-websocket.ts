@@ -2750,7 +2750,7 @@ try {
       /** The connector's stored state, then what customers see on the station and in the search. */
       const shown=async()=>{
         const query=new StationListQueryDto();
-        Object.assign(query,{availability:'AVAILABLE',connectorStandard:'CHADEMO'});
+        Object.assign(query,{availability:'AVAILABLE',connectorStandard:'CHAdeMO'});
         const stations=app.get(StationsService);
         return [(await owner.query('SELECT current_status FROM connectors WHERE id=$1',
           [connector.id])).rows[0].current_status,

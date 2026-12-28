@@ -1,10 +1,16 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
 import { IsArray, IsBoolean, IsIn, IsInt, IsOptional, IsString, IsUrl, Length, Matches, Max, MaxLength, Min, ValidateIf, ValidateNested } from 'class-validator';
+import { CONNECTOR_STANDARD_SCHEMA, IsConnectorStandard } from '../../common/connector-standard.js';
 
 export class VehicleConnectorDto {
-  @ApiProperty() @IsString() @Length(1, 40) connectorStandard!: string;
+  @ApiProperty(CONNECTOR_STANDARD_SCHEMA) @IsConnectorStandard() connectorStandard!: string;
   @ApiProperty({ enum: ['AC', 'DC'] }) @IsIn(['AC', 'DC']) chargingType!: 'AC' | 'DC';
+}
+export class VehicleConnectorResponseDto {
+  @ApiProperty({ description: 'Standard identifier; older records may return a legacy value' })
+  connectorStandard!: string;
+  @ApiProperty({ enum: ['AC', 'DC'] }) chargingType!: 'AC' | 'DC';
 }
 export class CreateVehicleDto {
   @ApiProperty() @IsString() @Length(1, 120) brand!: string;
@@ -56,6 +62,6 @@ export class VehicleResponseDto {
   @ApiPropertyOptional({ nullable: true }) batteryCapacityKwh!: string | null;
   @ApiPropertyOptional({ nullable: true }) vehicleImageUrl!: string | null;
   @ApiProperty() isDefault!: boolean;
-  @ApiProperty({ type: [VehicleConnectorDto] }) connectors!: VehicleConnectorDto[];
+  @ApiProperty({ type: [VehicleConnectorResponseDto] }) connectors!: VehicleConnectorResponseDto[];
   @ApiProperty() createdAt!: Date;
 }

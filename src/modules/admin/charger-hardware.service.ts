@@ -1,5 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { ApiException } from '../../common/api-exception.js';
+import { sameConnectorStandard } from '../../common/connector-standard.js';
 import { PrismaService } from '../../database/prisma.service.js';
 import { lockDeviceLifecycle } from '../ocpp/device-lifecycle-lock.js';
 import type { AdminEvseCreateDto,AdminConnectorCreateDto,
@@ -67,7 +68,7 @@ export class ChargerHardwareService extends AdminConfigAccess {
           power_type:true,max_power_kw:true}});
       if(!current)throw new ApiException('CONNECTOR_NOT_FOUND','Connector missing',404);
       const changesCompatibility=
-        (b.standard!==undefined&&b.standard!==current.connector_standard)||
+        (b.standard!==undefined&&!sameConnectorStandard(b.standard,current.connector_standard))||
         (b.powerType!==undefined&&b.powerType!==current.power_type);
       if(changesCompatibility){
         if(await tx.chargingSession.count({where:{connector_id:id,

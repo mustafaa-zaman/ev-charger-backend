@@ -421,6 +421,11 @@ try {
   negativeProof.set('GET /api/v1/stations/nearby',
     'Out-of-range latitude rejected before spatial query');
   assert.equal((await call('GET','/stations?q=Delhi&connectorStandard=CCS2&minPowerKw=40')).json().meta.total,1);
+  // The stored connectors keep the legacy value CCS2; every known spelling finds them.
+  for(const [standard,total] of [['IEC_62196_T2_COMBO',1],['ccs2',1],['Type%202',0]] as const)
+    assert.equal((await call('GET',`/stations?q=Delhi&connectorStandard=${standard}`))
+      .json().meta.total,total,standard);
+  assert.equal((await call('GET','/stations?connectorStandard=CCS')).statusCode,400);
   assert.equal((await call('GET','/stations?availability=AVAILABLE')).json().meta.total,0);
   assert.equal((await call('GET','/stations?availability=INVALID')).statusCode,400);
   const injectionSearch = await call('GET',`/stations?q=${encodeURIComponent("' OR 1=1 --")}`);
@@ -1019,6 +1024,8 @@ try {
     {evseId:e1,connectorNumber:1,standard:'CCS2',powerType:'DC'},adminToken,404,
     'SELECT id FROM connectors WHERE charging_device_id=$1',[configuredChargerId],
     '/admin/chargers/{id}/connectors','Connector cannot link EVSE from another charger');
+  assert.equal((await call('POST',`/admin/chargers/${configuredChargerId}/connectors`,
+    {evseId:configuredEvseId,connectorNumber:1,standard:'CCS',powerType:'DC'},adminToken)).statusCode,400);
   const configuredConnector=await call('POST',`/admin/chargers/${configuredChargerId}/connectors`,
     {evseId:configuredEvseId,connectorNumber:1,standard:'CCS2',powerType:'DC'},adminToken);
   assert.equal(configuredConnector.statusCode,201,configuredConnector.body);
@@ -1274,7 +1281,10 @@ try {
     'SELECT user_id,brand,status FROM vehicles WHERE id=$1',[vehicleId],
     '/vehicles/{id}','Vehicle update rejects userId mass assignment');
   assert.equal(created.json().data.batteryCapacityKwh,'50.125');
-  assert.equal(created.json().data.connectors[0].connectorStandard,'CCS2');
+  assert.equal(created.json().data.connectors[0].connectorStandard,'IEC_62196_T2_COMBO');
+  for(const connectors of [[{connectorStandard:'CCS',chargingType:'DC'}],
+    [{connectorStandard:'Type 2',chargingType:'AC'},{connectorStandard:'IEC_62196_T2',chargingType:'AC'}]])
+    assert.equal((await call('POST','/vehicles',{brand:'Fixture',model:'Car',connectors},t1)).statusCode,400);
   const match = await call('GET',`/stations/${near}/compatibility?vehicleId=${vehicleId}`,undefined,t1);
   assert.equal(match.json().data.basis,'USER_DECLARED');
   assert.equal(match.json().data.verified,false);

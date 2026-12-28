@@ -1004,7 +1004,7 @@ try {
       [compatibleVehicle,incompatibleVehicle,ids.user]);
     await owner.query(`INSERT INTO vehicle_connectors(
       vehicle_id,connector_standard,charging_type) VALUES
-      ($1,'IEC_62196_T2','AC'),($2,'CCS2','DC')`,
+      ($1,'Type 2','AC'),($2,'CCS2','DC')`,
       [compatibleVehicle,incompatibleVehicle]);
     const [{AppModule},{OcppCommandWorker},{SessionTokenService},
       {HttpExceptionFilter},{RejectNulPipe},{OTP_DELIVERY}]=await Promise.all([
