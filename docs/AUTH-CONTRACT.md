@@ -34,7 +34,7 @@ Success: `{ "success": true, "message": "Operation successful", "data": { ... } 
 | POST | `/auth/refresh` | Public; valid refresh token needed | 200 |
 | POST | `/auth/logout` | JWT | 200 |
 | GET, PATCH | `/users/me` | JWT; own profile | 200 |
-| DELETE | `/users/me` | JWT; closure request | 202 |
+| DELETE | `/users/me` | JWT; closure request. Returns 409 while charging is active or an issued invoice has an outstanding balance. Wallet balance does not block closure. | 202 |
 | GET | `/users/me/sessions` | JWT; own sessions | 200 |
 | DELETE | `/users/me/sessions/:id` | JWT; own session | 200 |
 

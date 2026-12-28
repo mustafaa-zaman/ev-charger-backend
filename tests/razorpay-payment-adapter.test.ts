@@ -6,6 +6,7 @@ import { test } from 'node:test';
 import Razorpay from 'razorpay';
 import { Prisma } from '../src/generated/prisma/client.js';
 import { RazorpayAdapter } from '../src/modules/payments/razorpay.adapter.js';
+import { ProviderTemporaryError } from '../src/modules/payments/payment-provider.js';
 
 const key = 'rzp_test_public';
 const secret = 'test-api-secret';
@@ -62,6 +63,18 @@ test('uses official SDK payment and refund methods and maps provider statuses', 
   assert.equal((await gateway.fetchPayment('pay_success')).status, 'CAPTURED');
   assert.equal((await gateway.capturePayment('pay_success', 50000, 'INR')).status, 'CAPTURED');
   assert.equal((await gateway.fetchRefund('rfnd_123')).status, 'SUCCEEDED');
+});
+
+test('classifies provider outages without treating definitive client errors as temporary', async () => {
+  for (const failure of [{ statusCode: 503 }, { statusCode: 429 },
+    { code: 'ETIMEDOUT' }, new TypeError('SDK transport response unavailable')]) {
+    const gateway = adapter(client({ payments: { fetch: async () => { throw failure; } } }));
+    await assert.rejects(gateway.fetchPayment('pay_success'), ProviderTemporaryError);
+  }
+  const rejected = adapter(client({ payments: { fetch: async () => {
+    throw { statusCode: 400 };
+  } } }));
+  await assert.rejects(rejected.fetchPayment('pay_success'), /Payment provider request failed/);
 });
 
 test('distinguishes uncaptured refunds from full and partial captured refunds', async () => {

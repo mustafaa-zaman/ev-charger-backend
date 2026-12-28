@@ -32,8 +32,16 @@ test('2.0.1 keeps EVSE identity and does not treat Occupied as charging', () => 
     connectorStatus: 'Available', timestamp: '2026-01-01T00:00:00Z' }), InvalidStatusEvidenceError);
 });
 
+test('both versions keep the raw time of a charger clock up to five minutes ahead', () => {
+  const timestamp = new Date(Date.now() + 4 * 60_000).toISOString();
+  assert.equal(normalizeStatus16({ connectorId: 1, status: 'Faulted',
+    errorCode: 'GroundFailure', timestamp }).reportedAt.toISOString(), timestamp);
+  assert.equal(normalizeStatus201({ evseId: 1, connectorId: 1,
+    connectorStatus: 'Faulted', timestamp }).reportedAt.toISOString(), timestamp);
+});
+
 test('both versions reject future status evidence', () => {
-  const future = new Date(Date.now() + 120_000).toISOString();
+  const future = new Date(Date.now() + 6 * 60_000).toISOString();
   assert.throws(() => normalizeStatus16({ connectorId: 1, status: 'Available',
     errorCode: 'NoError', timestamp: future }), InvalidStatusEvidenceError);
   assert.throws(() => normalizeStatus201({ evseId: 1, connectorId: 1,

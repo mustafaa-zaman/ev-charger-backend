@@ -3,16 +3,19 @@ import { Prisma } from '../../generated/prisma/client.js';
 import type { Prisma as PrismaType } from '../../generated/prisma/client.js';
 import { ApiException } from '../../common/api-exception.js';
 import { paginated } from '../../common/api-response.js';
+import { paginationOffset } from '../../common/pagination.js';
 import { PrismaService } from '../../database/prisma.service.js';
 import type { OrganizationAccess, OrganizationPermission } from '../../database/organization-permissions.js';
-import { organizationBillingSettings } from '../charging/billing-settings.js';
-import { effectiveReservationPolicy } from '../reservations/reservations.service.js';
-import { connectorStatus, deviceStatus } from '../admin/admin-read.service.js';
+import { billingSettingsResponse, organizationBillingSettings } from '../charging/billing-settings.js';
+import { effectiveReservationPolicy, reservationPrice } from '../reservations/reservations.service.js';
+import { connectorStatus, deviceStatus, stationChargerSelect,
+  stationChargerSummaries } from '../stations/station-charger-summary.js';
+import { calendarDate, operatingTime } from '../stations/station-hour-response.js';
 import type { OrganizationListQueryDto, OrganizationReportQueryDto } from './organizations.dto.js';
 
 type Tx = PrismaType.TransactionClient;
 const missing = () => new ApiException('ORGANIZATION_RESOURCE_NOT_FOUND', 'Record not found', 404);
-const page = (q: OrganizationListQueryDto) => ({ skip: (q.page - 1) * q.limit, take: q.limit });
+const page = paginationOffset;
 const order = [{ created_at: 'desc' as const }, { id: 'asc' as const }];
 const stationFilter = (access: OrganizationAccess) => access.stationIds
   ? { station_id: { in: access.stationIds } } : {};
@@ -61,24 +64,7 @@ export class OrganizationsReadService {
   billing(actor: string, org: string) {
     return this.run(actor, org, 'org.billing.read', async tx => {
       const value = await organizationBillingSettings(tx, org);
-      return { organizationId: org, countryCode: value.countryCode, currency: value.currency,
-        defaultTariffId: value.defaultTariffId,
-        chargingRatePerKwh: value.chargingRatePerKwh?.toFixed(6) ?? null,
-        chargingRateSource: value.chargingRateSource,
-        deferredBillingEnabled: value.deferredBillingEnabled,
-        billingSource: value.billingSource,
-        reservationEnabled: value.reservationEnabled,
-        reservationEnabledSource: value.reservationEnabledSource,
-        reservationRequired: value.reservationRequired,
-        reservationRequiredSource: value.reservationRequiredSource,
-        reservationFee: value.reservationFee?.toFixed(6) ?? null,
-        reservationFeeSource: value.reservationFeeSource,
-        cancellationFee: value.cancellationFee?.toFixed(6) ?? null,
-        cancellationFeeSource: value.cancellationFeeSource,
-        taxRate: value.taxRate?.toFixed(4) ?? null,
-        taxRateSource: value.taxRateSource,
-        taxInclusive: value.taxInclusive,
-        taxInclusiveSource: value.taxInclusiveSource };
+      return { organizationId: org, ...billingSettingsResponse(value) };
     });
   }
   dashboard(actor: string, org: string) {
@@ -150,25 +136,41 @@ export class OrganizationsReadService {
     return this.run(actor, org, 'org.stations.read', async (tx, access) => {
       scopedStation(access, id);
       const row = await tx.station.findFirst({ where: { id, organization_id: org },
-        select: { id: true, name: true, description: true, address_line_1: true,
-          city: true, country_code: true, timezone: true, status: true,
+        select: { id: true, organization_id:true,name: true, description: true, address_line_1: true,
+          city: true, country_code: true,latitude:true,longitude:true,timezone: true, status: true,
           opening_type: true, is_public: true,
           station_operating_hours: { orderBy: { day_of_week: 'asc' },
-            select: { day_of_week: true, opens_at: true, closes_at: true,
+            select: { id:true,day_of_week: true, opens_at: true, closes_at: true,
               is_closed: true, valid_from: true, valid_until: true } },
           station_closures: { orderBy: { starts_at: 'desc' }, take: 100,
-            select: { id: true, starts_at: true, ends_at: true, reason: true } } } });
+            select: { id: true, starts_at: true, ends_at: true, reason: true,
+              created_at:true,updated_at:true } },
+          charging_devices:{select:stationChargerSelect},
+        } });
       if (!row) throw missing();
-      const policy = await effectiveReservationPolicy(tx, org, id);
-      return { id: row.id, name: row.name, description: row.description,
+      const billing=await organizationBillingSettings(tx,org);
+      const policy = await effectiveReservationPolicy(tx, org, id,billing);
+      return { id: row.id,organizationId:row.organization_id,name: row.name, description: row.description,
         addressLine1: row.address_line_1, city: row.city, countryCode: row.country_code,
+        latitude:row.latitude,longitude:row.longitude,
         timezone: row.timezone, status: row.status, openingType: row.opening_type,
-        isPublic: row.is_public, hours: row.station_operating_hours,
-        closures: row.station_closures,
-        reservationPolicy: policy ? { enabled: policy.enabled,
+        isPublic: row.is_public,
+        hours:row.station_operating_hours.map(h=>({...h,
+          dayOfWeek:h.day_of_week,opensAt:operatingTime(h.opens_at),
+          closesAt:operatingTime(h.closes_at),isClosed:h.is_closed,
+          validFrom:calendarDate(h.valid_from),validUntil:calendarDate(h.valid_until)})),
+        closures:row.station_closures.map(c=>({...c,startsAt:c.starts_at,
+          endsAt:c.ends_at,createdAt:c.created_at,updatedAt:c.updated_at})),
+        chargers:stationChargerSummaries(row.charging_devices),
+        reservationPolicy: policy && billing ? { enabled: policy.enabled,
           reservationRequired: policy.reservation_required,
           slotMinutes: policy.slot_minutes, currency: policy.currency,
-          reservationFee: policy.reservation_fee.toFixed(6) } : null };
+          reservationFee: policy.reservation_fee.toFixed(6),
+          taxRate:billing.taxRate?.toFixed(4)??'0.0000',
+          taxInclusive:billing.taxInclusive,
+          totalPayable:reservationPrice(policy.reservation_fee.toFixed(6),
+            policy.currency,billing.taxRate?.toFixed(4)??'0.0000',
+            billing.taxInclusive) } : null };
     });
   }
   chargers(actor: string, org: string, q: OrganizationListQueryDto) {

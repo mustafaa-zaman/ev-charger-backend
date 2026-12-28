@@ -5,6 +5,7 @@ import { PrismaService } from '../../database/prisma.service.js';
 import type { ChargerIdentity } from './ocpp.types.js';
 import type { StatusEvidence } from './status-evidence.js';
 import { InvalidStatusEvidenceError } from './status-evidence.js';
+import { MAX_METER_CLOCK_SKEW_MS } from './transaction-evidence.js';
 import { canonicalOcppFingerprint, sanitizedOcppAudit } from './ocpp-audit.js';
 import { MAX_ACTIVE_CHARGER_CREDENTIALS } from './charger-password.js';
 import { fenceOcppEvidence, lockDeviceLifecycle } from './device-lifecycle-lock.js';
@@ -29,6 +30,17 @@ function conflictingSamples(stored:unknown,incoming:unknown):boolean{
   return !!a!.meterValue?.some(old=>b!.meterValue?.some(next=>
     Date.parse(old.timestamp)===Date.parse(next.timestamp)&&
     canonicalOcppFingerprint(old.sampledValue)!==canonicalOcppFingerprint(next.sampledValue)));
+}
+
+const OUT_OF_SERVICE=['FAULTED','UNAVAILABLE'];
+/** How far this charger's clock must advance to pass a stored status whose time is still ahead
+ * of the server; null when the stored time is not ahead, or this frame is not behind it or is
+ * too old to come from a corrected clock. */
+function behindFastClock(storedAt:Date|null|undefined,reportedAt:Date):number|null{
+  const now=Date.now();
+  return storedAt && storedAt.getTime()>now && reportedAt<storedAt &&
+    reportedAt.getTime()>=now-MAX_METER_CLOCK_SKEW_MS?
+    storedAt.getTime()-reportedAt.getTime():null;
 }
 
 @Injectable()
@@ -423,9 +435,13 @@ export class OcppDeviceRepository {
     });
   }
 
+  /** Status is ordered by charger time, so a late Available never clears a newer fault. While
+   * the stored time is ahead of the server, a lower-time fault still applies but keeps the
+   * stored time. Returns nothing for a newer frame; otherwise `behindMs` tells the caller when
+   * to ask for the current status again. */
   async recordStatus(identity: ChargerIdentity, messageId: string, raw: unknown,
-    evidence: StatusEvidence): Promise<void> {
-    await this.prisma.withPlatformTransaction(async (tx) => {
+    evidence: StatusEvidence): Promise<{behindMs:number|null}|undefined> {
+    return this.prisma.withPlatformTransaction(async (tx) => {
       await lockDeviceLifecycle(tx,identity.id);
       await fenceOcppEvidence(tx,identity.id,identity.connectionEpoch);
       if (evidence.connectorNumber === 0) {
@@ -433,14 +449,29 @@ export class OcppDeviceRepository {
             !['AVAILABLE','UNAVAILABLE','FAULTED'].includes(evidence.status))
           throw new InvalidStatusEvidenceError('Invalid controller status');
         const controllerRaw=raw as {info?:string;vendorErrorCode?:string};
+        // Every reader of this evidence lets a fault win over Available at an equal time.
+        const [latest]=await tx.$queryRaw<Array<{reported_at:Date;status:string}>>`
+          SELECT (payload->>'reportedAt')::timestamptz AS reported_at,payload->>'status' AS status
+          FROM charger_events
+          WHERE charging_device_id=${identity.id}::uuid
+            AND action='ControllerStatus' AND direction='IN'
+          ORDER BY (payload->>'reportedAt')::timestamptz DESC,
+            (payload->>'status'='AVAILABLE'), received_at DESC LIMIT 1`;
+        const tiedWithFault=!!latest && evidence.status==='AVAILABLE' &&
+          latest.status!=='AVAILABLE' &&
+          evidence.reportedAt.getTime()===latest.reported_at.getTime();
+        const behindMs=tiedWithFault?0:behindFastClock(latest?.reported_at,evidence.reportedAt);
+        const fault=behindMs!==null && OUT_OF_SERVICE.includes(evidence.status);
         await tx.chargerEvent.create({data:this.event(identity,'ControllerStatus',messageId,{
           connectorId:0,status:evidence.status,errorCode:evidence.errorCode,
-          reportedAt:evidence.reportedAt.toISOString(),
+          reportedAt:(fault?latest!.reported_at:evidence.reportedAt).toISOString(),
+          ...(fault?{chargerReportedAt:evidence.reportedAt.toISOString()}:{}),
           ...(controllerRaw.vendorErrorCode?{
             vendorErrorFingerprint:diagnosticId(controllerRaw.vendorErrorCode)}:{}),
           ...(controllerRaw.info?{infoFingerprint:diagnosticId(controllerRaw.info)}:{}),
         })});
-        return;
+        return !latest || evidence.reportedAt>=latest.reported_at && !tiedWithFault?
+          undefined:{behindMs};
       }
       const matching = await tx.connector.findMany({ where: {
         charging_device_id: identity.id, connector_number: evidence.connectorNumber,
@@ -461,6 +492,13 @@ export class OcppDeviceRepository {
         current.current_status==='FINISHING' && evidence.status==='AVAILABLE' && !later;
       const newer=!current?.last_status_at || evidence.reportedAt>current.last_status_at ||
         sameTimeFinish;
+      // At an equal time a fault wins over any other status, whichever arrived first.
+      const tied=current?.last_status_at?.getTime()===evidence.reportedAt.getTime();
+      const wasFault=!!current && OUT_OF_SERVICE.includes(current.current_status);
+      const isFault=OUT_OF_SERVICE.includes(evidence.status);
+      const behindMs=tied && wasFault && !isFault?0:
+        behindFastClock(current?.last_status_at,evidence.reportedAt);
+      const applied=newer || isFault && (behindMs!==null || tied && !wasFault);
       const reported=raw as {status?:string;connectorStatus?:string};
       await tx.chargerEvent.create({ data: this.event(identity, 'StatusNotification', messageId,{
         connectorId:evidence.connectorNumber,
@@ -474,14 +512,16 @@ export class OcppDeviceRepository {
         INSERT INTO connector_status_history
           (id,organization_id,connector_id,status,error_code,info,source,recorded_at,created_at)
         VALUES (gen_random_uuid(),${connector.organization_id}::uuid,${connector.id}::uuid,
-          ${evidence.status},${evidence.errorCode},${info},${newer?'OCPP':'OCPP_STALE'},
+          ${evidence.status},${evidence.errorCode},${info},${applied?'OCPP':'OCPP_STALE'},
           ${evidence.reportedAt},clock_timestamp())`;
-      if (newer) {
+      if (applied) {
         await tx.connector.update({ where: { id: connector.id },
-          data: { current_status: evidence.status, last_status_at: evidence.reportedAt } });
+          data: { current_status: evidence.status,
+            ...(newer?{last_status_at:evidence.reportedAt}:{}) } });
         const projected=await projectedEvseStatus(tx,connector.evse_id);
         await tx.evse.update({where:{id:connector.evse_id},data:{status:projected}});
       }
+      return newer?undefined:{behindMs};
     });
   }
 

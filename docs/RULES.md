@@ -1,6 +1,6 @@
 # EV Charging Platform — Project and Engineering Rules
 
-**Status:** Product and engineering rules. Database, Auth/User and customer Vehicle/Station, finance read, review, support, promotion and history APIs are implemented; hardware control, money collection and dashboards remain future work.
+**Status:** Product and engineering rules. Customer, Super Admin and organization/CPO APIs, reservation booking, payment collection, invoice issuance and OCPP command/evidence paths are implemented and tested with isolated databases/simulators. Production activation and physical interoperability require separate evidence.
 **Related:** [Project requirements](PROJECT-DETAILS.md), [architecture](ARCHITECTURE.md), [database](DATABASE.md), [safety](SAFETY.md).
 
 ## Scope and architecture
@@ -10,7 +10,7 @@
 3. OCPP-connected direct chargers are initial scope. Separate OCPP 1.6J and 2.0.1 adapters normalize events. OCPI external-network integration is a future stage tied to actual agreements.
 4. Use PostgreSQL/PostGIS with Prisma and reviewed native SQL for unsupported database features. No second ORM. Remain cloud-agnostic; no initially mandatory independent gateway, worker, Redis, BullMQ or Kubernetes.
 5. Confirmed customer features include map discovery, vehicle profiles, QR/app charging, live status, tariffs, reservations, wallet, supported provider payments, invoices, history, notifications, favorites, reviews, coupons and support. Do not add fleet, subscriptions, franchise commissions, Plug & Charge certificates, V2G or advanced load management without a new approved requirement.
-6. The React Native/Expo customer app is separate from the backend. Implemented Auth/User and customer Vehicle/Station discovery HTTP routes use `/api/v1`; future API contracts should be versioned before implementation.
+6. The Next.js PWA customer app is separate from the backend. Implemented HTTP routes use `/api/v1`; future API contracts should be versioned before implementation.
 
 ## Database and ownership
 

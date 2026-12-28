@@ -6,7 +6,7 @@ import { PrismaService } from '../../database/prisma.service.js';
 import { prepareDeferredBillingStartCommand, decryptToken } from './ocpp-command-outbox.service.js';
 import { ChargingTariffSnapshotService } from '../charging/charging-tariff-snapshot.service.js';
 import { decideChargingTransition } from '../charging/lifecycle.js';
-import { findRelevantChargingReservations } from '../reservations/charging-reservation-lookup.js';
+import { findRelevantChargingReservations, reservationCancellationPending } from '../reservations/charging-reservation-lookup.js';
 import { effectiveReservationPolicy } from '../reservations/reservations.service.js';
 import { vehicleConnectorMatches } from '../vehicles/vehicle-compatibility.js';
 import { lockDeviceLifecycle } from './device-lifecycle-lock.js';
@@ -14,6 +14,7 @@ import { OcppAdmissionState } from './ocpp-admission-state.js';
 import { connectorStartEligible } from './connector-start-eligibility.js';
 import { connectionTimeoutEvidence } from './pending-start-timeout.js';
 import { OcppCommandWorker } from './ocpp-command-worker.service.js';
+import { countUnpaidInvoices } from '../invoices/unpaid-invoice-balance.js';
 
 /**
  * Deferred charging: capture an immutable tariff when creating the session,
@@ -40,7 +41,8 @@ export class OcppCustomerStartService {
     const now = new Date(), scopedKey = `REMOTE_START:${input.idempotencyKey}`;
     try {
     const result=await this.prisma.withPlatformTransaction(async (tx) => {
-      const user = await tx.user.findUnique({where:{id:userId},select:{status:true}});
+      const [user] = await tx.$queryRaw<Array<{status:string}>>`
+        SELECT status FROM users WHERE id=${userId}::uuid FOR NO KEY UPDATE`;
       if (user?.status !== 'ACTIVE') {
         throw new ApiException('USER_INACTIVE','User not eligible to start charging',403);
       }
@@ -89,17 +91,22 @@ export class OcppCustomerStartService {
         protocol_version:string;commissioned_at:Date|null;security_profile:number|null;
         connection_status:string;last_heartbeat_at:Date|null;last_connected_at:Date|null;
         vendor_configuration:Prisma.JsonValue;station_status:string;organization_status:string;
-        public_visible:boolean;closed:boolean;start_supported:boolean;evse_busy:boolean;
+        country_code:string;default_currency:string;public_visible:boolean;closed:boolean;
+        start_supported:boolean;stop_supported:boolean;evse_busy:boolean;
       }>>`
         SELECT d.protocol_version,d.commissioned_at,d.security_profile,d.connection_status,
           d.last_heartbeat_at,d.last_connected_at,d.vendor_configuration,
           s.status AS station_status,o.status AS organization_status,
+          o.country_code,o.default_currency,
           ev_public_station_visible(s.id) AS public_visible,
           EXISTS (SELECT 1 FROM station_closures sc WHERE sc.station_id=s.id
             AND sc.starts_at<=${now} AND sc.ends_at>${now}) AS closed,
           EXISTS (SELECT 1 FROM charger_capabilities cp WHERE cp.charging_device_id=d.id
             AND cp.capability_key='remoteStart' AND cp.is_supported AND cp.verified_at IS NOT NULL)
             AS start_supported,
+          EXISTS (SELECT 1 FROM charger_capabilities cp WHERE cp.charging_device_id=d.id
+            AND cp.capability_key='remoteStop' AND cp.is_supported AND cp.verified_at IS NOT NULL)
+            AS stop_supported,
           EXISTS (SELECT 1 FROM charging_sessions cs WHERE cs.evse_id=${connector.evse_id}::uuid
             AND cs.status IN ('PENDING','START_REQUESTED','CHARGING','STOP_REQUESTED')) AS evse_busy
         FROM charging_devices d
@@ -131,6 +138,8 @@ export class OcppCustomerStartService {
         throw new ApiException('REMOTE_START_UNAVAILABLE',
           'Remote start requires verified charger capability',503);
       }
+      if (!device.stop_supported) throw new ApiException('STOP_UNSUPPORTED',
+        'Remote stop must be verified before charging starts',503);
       if (device.evse_busy) throw new ApiException('EVSE_BUSY','EVSE is already reserved for active charging',409);
       if (input.vehicleId) {
         // vehicles and vehicle_connectors use owner-only RLS even in the
@@ -160,11 +169,8 @@ export class OcppCustomerStartService {
         if(!current||current.status!==reserved[0]!.status||current.ends_at<=now)
           throw new ApiException('RESERVATION_RESOURCE_CONFLICT',
             'Reservation changed or expired while starting charging',409);
-        const cancelling=await tx.chargerCommand.findFirst({where:{
-          charging_device_id:connector.charging_device_id,
-          idempotency_key:{startsWith:'CANCEL_RES:'+reserved[0]!.id},
-          status:{in:['PENDING','SENDING','ACKNOWLEDGED','UNKNOWN']},
-        },select:{id:true}});
+        const cancelling=await reservationCancellationPending(tx,
+          connector.charging_device_id,reserved[0]!.id);
         if(cancelling)throw new ApiException('RESERVATION_CANCELLATION_PENDING',
           'Reservation cancellation must be resolved before charging',409);
       }
@@ -199,6 +205,17 @@ export class OcppCustomerStartService {
         throw new ApiException('EVSE_NOT_CONFIGURED','OCPP 2.0.1 EVSE ID missing',409);
       }
       await this.admission.assertActiveForNewWork(tx,connector.charging_device_id);
+      const setting = await tx.platformSetting.findUnique({where:{country_code_currency:{
+        country_code:device.country_code,currency:device.default_currency}},
+        select:{max_unpaid_charging_sessions:true}});
+      if (!setting) throw new ApiException('PLATFORM_SETTINGS_MISSING',
+        'Charging limit settings are unavailable',503);
+      const activeCount = await tx.chargingSession.count({where:{user_id:userId,
+        status:{in:['PENDING','START_REQUESTED','CHARGING','STOP_REQUESTED']}}});
+      const unpaidCount=await countUnpaidInvoices(tx,userId,true);
+      if (activeCount + unpaidCount >= setting.max_unpaid_charging_sessions)
+        throw new ApiException('UNPAID_CHARGING_LIMIT_REACHED',
+          'Settle an unpaid charging invoice before starting another session',409);
       const sessionId=randomUUID(), commandId=randomUUID();
       const authorizationId=randomUUID();
       let tokenId:string=randomUUID(),token=randomBytes(10).toString('hex');

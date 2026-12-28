@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
+import { Logger } from '@nestjs/common';
 import { connectionTimeoutEvidence, connectionTimeoutMatches, pendingStartDeadline,
   reportedConnectionTimeout } from '../src/modules/ocpp/pending-start-timeout.js';
 import { OcppCommandWorker } from '../src/modules/ocpp/ocpp-command-worker.service.js';
@@ -81,17 +82,32 @@ test('independent recovery failures leave subsequent work and heartbeat running'
     {snapshot:async()=>{called.push('worker.heartbeat');return {unknownCommands:0,expiredGatewayLeases:0,
       reconciliationBacklog:0,stalledChargingSessions:0,
       completedUnbilledMeterSessions:0,completedUninvoicedSessions:0};}} as never,
-    {reapExpired:step('leases.reap')} as never,
+    {reapExpired:async()=>{called.push('leases.reap');throw new Error('lease fixture');}} as never,
     {reconcilePending201:step('gateway.reconcile')} as never,
     {reconcile:async()=>{called.push('reservations.reconcile');throw new Error('reservation fixture');},
       remind:step('reservations.remind')} as never,
     {recoverTimedOut:async()=>{called.push('pending.recover');
-      throw new Error('fixture failure');}} as never);
-  await worker.tick();
+      throw new Error('fixture failure');}} as never,
+    {cleanup:step('events.cleanup')} as never);
+  const errors: unknown[]=[];
+  const originalError=Logger.prototype.error;
+  Logger.prototype.error=function(message:unknown){errors.push(message);};
+  try { await worker.tick(); }
+  finally { Logger.prototype.error=originalError; }
   assert.deepEqual(called,['commands.dispatch','leases.reap','commands.reconcile','sessions.rejected',
     'sessions.unsent','pending.recover','sessions.scan',
     'meters.reconcile','gateway.reconcile','invoices.recover',
-    'reservations.reconcile','stops.resolveAlerts','worker.heartbeat']);
+    'reservations.reconcile','reservations.remind','stops.resolveAlerts',
+    'worker.heartbeat','events.cleanup']);
+  assert.deepEqual(errors.map(error=>{
+    assert.ok(error && typeof error==='object');
+    return {phase:Reflect.get(error,'phase'),errorType:Reflect.get(error,'errorType')};
+  }),[
+    {phase:'lease reaping',errorType:'Error'},
+    {phase:'pending start recovery',errorType:'Error'},
+    {phase:'invoice recovery',errorType:'Error'},
+    {phase:'reservation reconcile',errorType:'Error'},
+  ]);
   await worker.onModuleDestroy();
 });
 
@@ -99,13 +115,21 @@ test('an active maintenance pass cannot block the next dispatch scan',async()=>{
   let release!:()=>void;
   const hold=new Promise<void>(resolve=>{release=resolve;});
   let scans=0;
+  const noOp=async()=>0;
   const worker=new OcppCommandWorker({
     drainLocalPending:async(_limit:number,wait:boolean)=>{assert.equal(wait,false);scans++;},
-  } as never,{} as never,{} as never,{} as never,{
+    reconcileExpired:noOp,
+  } as never,{reconcileRejected:noOp,recoverNeverSent:noOp,scan:noOp,
+    recoverMissingMeters:noOp,resolveCompletedStopAlerts:noOp} as never,
+  {recoverMissing:noOp} as never,
+  {snapshot:async()=>({unknownCommands:0,expiredGatewayLeases:0,reconciliationBacklog:0,
+    stalledChargingSessions:0,completedUnbilledMeterSessions:0,
+    completedUninvoicedSessions:0})} as never,{
     reapExpired:async()=>{await hold;throw new Error('fixture maintenance failure');},
-  } as never,{} as never,{} as never,{} as never);
+  } as never,{reconcilePending201:noOp} as never,
+  {reconcile:noOp,remind:noOp} as never,{recoverTimedOut:noOp} as never);
   try{
-    const active=assert.rejects(worker.tick(),/fixture maintenance failure/);
+    const active=worker.tick();
     await new Promise(resolve=>setImmediate(resolve));
     await worker.tick();
     assert.equal(scans,2);

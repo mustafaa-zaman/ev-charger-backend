@@ -1,6 +1,7 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
 import { IsDateString, IsInt, IsString, IsUUID, Length, Max, Min, ValidateIf } from 'class-validator';
+import { IsAbsoluteDateTime } from '../../common/absolute-datetime.js';
 
 export class ReservationSlotsQueryDto {
   @ApiProperty() @IsDateString() date!: string;
@@ -8,19 +9,33 @@ export class ReservationSlotsQueryDto {
 export class CreateReservationDto {
   @ApiProperty({minLength:8,maxLength:120}) @IsString() @Length(8,120) idempotencyKey!:string;
   @ApiProperty({ format: 'uuid' }) @IsUUID() evseId!: string;
-  @ApiProperty() @IsDateString() startsAt!: string;
-  @ApiProperty() @IsDateString() endsAt!: string;
+  @ApiProperty({format:'date-time'}) @IsAbsoluteDateTime() startsAt!: string;
+  @ApiProperty({format:'date-time'}) @IsAbsoluteDateTime() endsAt!: string;
   @ApiPropertyOptional({ format: 'uuid' }) @ValidateIf((_object, value) => value !== undefined) @IsUUID() vehicleId?: string;
 }
 export class ReservationListQueryDto {
   @ApiPropertyOptional({ type: 'integer', default: 1 }) @Type(() => Number) @IsInt() @Min(1) @Max(1000000) page = 1;
   @ApiPropertyOptional({ type: 'integer', default: 20 }) @Type(() => Number) @IsInt() @Min(1) @Max(100) limit = 20;
 }
+export class ReservationSlotResponseDto {
+  @ApiProperty({format:'uuid'}) evseId!:string;
+  @ApiProperty({format:'uuid'}) connectorId!:string;
+  @ApiProperty({format:'date-time'}) startsAt!:string;
+  @ApiProperty({format:'date-time'}) endsAt!:string;
+  @ApiProperty() reservationFee!:string;
+  @ApiProperty() taxRate!:string;
+  @ApiProperty() taxInclusive!:boolean;
+  @ApiProperty() totalPayable!:string;
+  @ApiProperty() currency!:string;
+  @ApiProperty() provisional!:boolean;
+  @ApiProperty() physicalEndUnverified!:boolean;
+  @ApiProperty({type:String,nullable:true}) reasonCode!:string|null;
+}
 export class ReservationSlotsResponseDto {
   @ApiProperty() stationId!: string;
   @ApiProperty() reservable!: boolean;
-  @ApiProperty() reasonCode!: string;
-  @ApiProperty({ type: 'array', items: { type: 'object' } }) slots!: object[];
+  @ApiProperty({type:String,nullable:true}) reasonCode!: string|null;
+  @ApiProperty({type:ReservationSlotResponseDto,isArray:true}) slots!:ReservationSlotResponseDto[];
 }
 export class ReservationResponseDto {
   @ApiProperty() id!: string;
@@ -30,6 +45,15 @@ export class ReservationResponseDto {
   @ApiProperty() startsAt!: Date;
   @ApiProperty() endsAt!: Date;
   @ApiProperty() reservationFee!: string;
+  @ApiProperty({type:String}) taxRate!:string;
+  @ApiProperty({type:Boolean}) taxInclusive!:boolean;
+  @ApiProperty({type:String}) totalPayable!:string;
   @ApiProperty() currency!: string;
   @ApiProperty() createdAt!: Date;
+}
+export class ReservationCancelResponseDto {
+  @ApiProperty({ format: 'uuid' }) reservationId!: string;
+  @ApiProperty({ enum: ['CANCELLED', 'CANCEL_REQUESTED'] })
+  status!: 'CANCELLED' | 'CANCEL_REQUESTED';
+  @ApiPropertyOptional({ format: 'uuid' }) commandId?: string;
 }

@@ -4,6 +4,7 @@ import { Prisma, type Prisma as PrismaType } from '../../generated/prisma/client
 import { PrismaService } from '../../database/prisma.service.js';
 import type { OrganizationPermission } from '../../database/organization-permissions.js';
 import { organizationBillingSettings } from '../charging/billing-settings.js';
+import { reservationPrice } from '../reservations/reservations.service.js';
 
 type Tx = PrismaType.TransactionClient;
 import type { AdminReservationPolicyDto } from './admin.dto.js';
@@ -63,9 +64,9 @@ export class AdminActionsService {
       if(!station)throw notFound('STATION');
       this.assertScope(scope,station.organization_id);
       if(station.organization.status!=='ACTIVE')throw conflict('ORGANIZATION');
+      const billing=await organizationBillingSettings(tx,station.organization_id);
       if(scope){
-        const settings=await organizationBillingSettings(tx,station.organization_id);
-        if(body.enabled && body.reservationRequired && !settings.reservationEnabled)
+        if(body.enabled && body.reservationRequired && !billing.reservationEnabled)
           throw new ApiException('INVALID_RESERVATION_SETTINGS',
             'Required reservations must have booking enabled',400);
       }
@@ -88,9 +89,13 @@ export class AdminActionsService {
       await tx.outboxEvent.create({data:{aggregate_type:'RESERVATION_POLICY',
         aggregate_id:policy.id,event_type:'RESERVATION_POLICY_UPDATED',
         payload:{policyId:policy.id,stationId},occurred_at:new Date()}});
+      const taxRate=billing.taxRate?.toFixed(4)??'0.0000';
       return {id:policy.id,stationId,organizationId:station.organization_id,
         enabled:policy.enabled,feeMode:policy.reservation_fee.isZero()?'FREE':'PAID',
         reservationFee:policy.reservation_fee.toFixed(6),currency:policy.currency,
+        taxRate,taxInclusive:billing.taxInclusive,
+        totalPayable:reservationPrice(policy.reservation_fee.toFixed(6),
+          policy.currency,taxRate,billing.taxInclusive),
         slotMinutes:policy.slot_minutes,maxDurationMinutes:policy.max_duration_minutes,
         maxAdvanceDays:policy.max_advance_days};
     });
@@ -122,8 +127,12 @@ export class AdminActionsService {
       await tx.outboxEvent.create({data:{aggregate_type:'RESERVATION_POLICY',
         aggregate_id:policy.id,event_type:'RESERVATION_POLICY_UPDATED',
         payload:{policyId:policy.id,organizationId},occurred_at:new Date()}});
+      const taxRate=settings.taxRate?.toFixed(4)??'0.0000';
       return {id:policy.id,organizationId,enabled:policy.enabled,
-        currency:policy.currency,reservationFee:policy.reservation_fee.toFixed(6)};
+        currency:policy.currency,reservationFee:policy.reservation_fee.toFixed(6),
+        taxRate,taxInclusive:settings.taxInclusive,
+        totalPayable:reservationPrice(policy.reservation_fee.toFixed(6),
+          policy.currency,taxRate,settings.taxInclusive)};
     });
   }
 
@@ -150,16 +159,16 @@ export class AdminActionsService {
   organizationStatus(actor: string, id: string, status: 'ACTIVE' | 'SUSPENDED') {
     return this.prisma.withVerifiedPlatformTransaction(actor, async (tx) => {
       const current = await tx.organization.findUnique({ where: { id },
-        select: { id: true, status: true, legal_name:true,registration_number:true } });
+        select: { id: true, status: true, legal_name:true } });
       if (!current) throw notFound('ORGANIZATION');
       if (current.status === status) return { id, status };
       // New organizations must be verified before first activation.
       // Preserve legacy ACTIVE -> SUSPENDED -> ACTIVE behavior for already
       // commissioned organizations that predate identity verification.
       if (current.status==='PENDING' && status==='ACTIVE' &&
-          (!current.legal_name?.trim() || !current.registration_number?.trim())) {
+          !current.legal_name?.trim()) {
         throw new ApiException('ORGANIZATION_VERIFICATION_REQUIRED',
-          'Verify legal name and registration before activation',409);
+          'Verify legal name before activation',409);
       }
       if (!['PENDING','ACTIVE','SUSPENDED'].includes(current.status) ||
           (current.status==='PENDING' && status!=='ACTIVE')) throw conflict('ORGANIZATION');

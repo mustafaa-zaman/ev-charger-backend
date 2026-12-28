@@ -17,7 +17,10 @@ export class PageMetaDto {
 export class ApiSuccessResponseDto {
   @ApiProperty({ example: true }) success!: true;
   @ApiProperty({ example: 'Operation successful' }) message!: string;
-  @ApiProperty({ nullable: true, type: 'object', additionalProperties: true }) data!: unknown;
+  @ApiProperty({ anyOf: [
+    { type: 'object', additionalProperties: true, nullable: true },
+    { type: 'array', items: {}, nullable: true },
+  ] }) data!: unknown;
   @ApiPropertyOptional({ type: PageMetaDto }) meta?: PageMetaDto;
 }
 

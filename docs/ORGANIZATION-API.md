@@ -22,6 +22,25 @@ OWNER and MANAGER require `ALL_STATIONS`. OPERATOR requires
 existing ACTIVE user with a verified email or phone. It does not grant a
 platform role. The first owner action is rejected if an active owner exists.
 
+OWNER and MANAGER may use these `POST /api/v1/organizations/:organizationId`
+staff controls with `org.stations.manage` for their own organization. OPERATOR
+cannot mutate them. Each requires a nonblank `reason` (3–500 characters),
+records the actor in the audit log, and uses the normal response envelope:
+
+| Route | Body | Data on success (201) |
+| --- | --- | --- |
+| `/charging/sessions/:sessionId/stop` | `{idempotencyKey,reason}` | `{sessionId,commandId,status:"STOP_REQUESTED"}` |
+| `/charging/sessions/:sessionId/force-close` | `{reason}` | `{sessionId,status:"FAILED",failureCode:"OPERATOR_FORCE_CLOSED"}` |
+| `/reservations/:reservationId/cancel` | `{reason}` | `{reservationId,status:"CANCELLED",commandId?}` |
+
+Remote Stop follows the customer retry and physical-evidence rules. Force-close
+requires disconnection or fresh Available evidence on the current connection;
+it leaves meter and invoice fields untouched. Reservation cancellation revokes
+the booking token, queues CancelReservation when needed on an online charger,
+and waives the fee. Offline cancellation updates the booking immediately;
+any later ReserveNow acceptance cannot reconfirm or invoice it. Refundable
+collected fees are credited once to the customer's wallet.
+
 ## Read routes
 
 All routes below are `GET /api/v1/organizations/:organizationId/...`.
@@ -39,6 +58,7 @@ All routes below are `GET /api/v1/organizations/:organizationId/...`.
 List routes use `page` and `limit` (maximum 100). Report filters `from` and
 `to` must be supplied together as an ISO time range of at most 366
 days where time filtering applies. Omitting both returns the approved all-time report.
+Report `from` and `to` filters require absolute datetimes with `Z` or an explicit UTC offset. Tariff assignment `validFrom` and `validTo` use the same rule; update still accepts `null` to clear a boundary. Returned absolute instants are UTC. Calendar dates and local operating hours keep their existing formats.
 Every query filters on the route organization; station resources also filter
 on assigned stations. Cross-organization access returns 403. An inaccessible
 resource ID returns 404. Charger credentials, raw QR payloads, payment provider
@@ -77,7 +97,10 @@ OPERATOR retains assigned-station reads only. Invoices and finance remain OWNER-
 | `POST /stations` | Admin station-create fields except organization and country | Own-organization DRAFT station |
 | `PATCH /stations/:stationId` | Admin station-update fields | Updated own station |
 | `POST /stations/:stationId/hours` | `dayOfWeek`, `opensAt`, `closesAt`, `isClosed` | Weekly hours row |
-| `POST /stations/:stationId/closures` | `startsAt`, `endsAt`, optional `reason` | Closure row; confirmed booking overlap is rejected |
+| `POST /stations/:stationId/closures` | `startsAt`, `endsAt`, optional `reason` | PENDING, CONFIRMED or ACTIVE booking overlap is rejected |
+| `GET /stations/:stationId/closures` | `page` (default 1), `limit` (default 20, max 100) | Closure metadata in `data` and pagination `meta`, ordered by start descending then ID ascending |
+| `PATCH /stations/:stationId/closures/:closureId` | Optional `startsAt`, `endsAt`, `reason`; at least one required | Future closure updated; active closure may change reason or end later than now, but its start is fixed |
+| `DELETE /stations/:stationId/closures/:closureId` | None | Future: `{id,stationId,deleted:true}`; active: row retained and `{id,stationId,ended:true}` |
 | `POST /tariffs` | `name`, `pricePerKwh` | ENERGY tariff in organization currency |
 | `PATCH /tariffs/:tariffId` | Optional `name`, `pricePerKwh` | New successor tariff for rate changes; old tariff remains historical |
 | `PATCH /tariffs/:tariffId/status` | `status`: ACTIVE or INACTIVE | Tariff status |
@@ -128,7 +151,8 @@ contact records. UUID path parameters are validated before service execution.
   `maxDurationMinutes`, `maxAdvanceDays`, `cancellationCutoffMinutes`,
   `gracePeriodMinutes`, `noShowBehavior`, `lateCancellationFee`, `noShowFee`,
   and optional `reservationRequired`. Monetary fields are decimal strings with
-  at most six fractional digits. GET responses include `source` and `policy`;
+  at most six fractional digits. `maxAdvanceDays` is 1–365. Policy responses add effective `taxRate`,
+  `taxInclusive` and `totalPayable`. GET responses include `source` and `policy`;
   an absent organization override returns `source: INHERITED` and `policy: null`.
   An enabled policy cannot require booking while the effective organization
   setting disables booking (400 `INVALID_RESERVATION_SETTINGS`). A disabled
@@ -165,3 +189,7 @@ charger provisioning and credentials, commissioning, capabilities, QR credential
 operations and platform settings remain Super Admin-only. The CPO station-create
 route creates DRAFT stations; Super Admin activation remains required. Customer
 charging, reservation execution and invoice generation contracts are unchanged.
+
+## Station management detail
+
+`GET /api/v1/organizations/:organizationId/stations/:stationId` retains its existing fields and adds `organizationId`, `latitude`, `longitude`, IDs for operating hours, closure timestamps, and nested charger/EVSE/connector summaries. Each hour keeps legacy `day_of_week`, `opens_at`, `closes_at`, `is_closed`, `valid_from`, `valid_until` with their existing wire values; normalized `dayOfWeek`, `opensAt`, `closesAt`, `isClosed`, `validFrom`, `validUntil` use nullable local `HH:mm:ss` times and nullable `YYYY-MM-DD` calendar dates. Each closure keeps legacy `starts_at`, `ends_at`, `created_at`, `updated_at` alongside the same ISO instants under camelCase keys. The snake_case fields are deprecated but remain in the response. Charger and connector availability is adjusted for stale heartbeat/status evidence. The closure list and mutation routes above require `org.stations.manage` (OWNER or MANAGER, own organization). OPERATOR remains read-only and cannot use these routes. Foreign station and closure IDs return 404; invalid UUID/ISO timestamps, absolute timestamps lacking `Z` or an explicit UTC offset, or empty PATCH bodies return 400. A POST or changed PATCH interval conflicting with PENDING, CONFIRMED or ACTIVE reservations, or an attempt to alter/delete an ended closure, returns 409. Active closures may be shortened or ended immediately; closure writes and reservation booking serialize on a station transaction lock. No reservation is cancelled automatically. List and detail responses never expose QR secrets.

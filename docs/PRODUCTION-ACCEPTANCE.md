@@ -1,5 +1,7 @@
 # EV charging production acceptance — locked architecture (2026-11-23)
 
+Apply acceptance checks to each country-specific VPS, backend and database independently. The same codebase uses that country's configured currency, tax, timezone and supported payment provider. The customer frontend is a Next.js PWA. Historical invoices and captured tax snapshots stay unchanged when settings change.
+
 ## Release decision: NOT PRODUCTION READY
 
 This document is an executable acceptance checklist, **not** a claim that
@@ -23,9 +25,9 @@ must be reviewed/merged manually, and must not be deployed automatically.
   include `completedUnbilledMeterSessions`.
 - [x] Wallet `outstandingBills` lists payable customer invoice debt while
   `balance_cached` remains an independent spendable monetary balance.
-- [x] Temporary tax fraction 0; tariff assignment or configurable fallback
-  rate in organization's existing currency. Admin tax setting/provider card
-  capture remain future integrations; existing schema is retained.
+- [x] Effective organization/platform tax rate and inclusive setting are captured
+  for billing; tariff assignment or configurable fallback rate remains in the
+  organization's currency. Zero tax is an explicit configuration value.
 
 ## Software acceptance — gated by latest CI
 - [x] Local disposable PostGIS regression: 1.6J/2.0.1 replay, UNKNOWN start,
@@ -82,8 +84,8 @@ must be reviewed/merged manually, and must not be deployed automatically.
   delivery confirmation, jurisdictional tax invoice fields and retries before
   claiming certified invoice PDF/document fulfillment. On-demand download is
   not proof of archival, email receipt or an externally delivered document.
-- [ ] Define invoice legal/jurisdictional tax compliance and admin tax formula,
-  before live regulated invoicing; temporary 0% is a placeholder.
+- [ ] Confirm invoice legal/jurisdictional tax compliance and configured tax
+  treatment before live regulated invoicing.
 - [ ] Export structured OCPP logs/metrics, wire a monitoring service and
   on-call paging for `completedUnbilledMeterSessions > 0`, sequence gaps,
   UNKNOWN commands, expired leases, expired WSS certificate and invoice retry

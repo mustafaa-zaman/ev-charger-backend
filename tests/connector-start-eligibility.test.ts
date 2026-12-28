@@ -73,7 +73,9 @@ test('server receipt proves current connection despite charger clock lag',async(
   assert.equal(await connectorStartEligible(tx('AVAILABLE',now,false),
     skewed,'2.0.1',false,connected),false);
   assert.equal(await connectorStartEligible(tx(),{...port,
-    last_status_at:new Date(now.getTime()+120_000)},'2.0.1',false,connected),false);
+    last_status_at:new Date(now.getTime()+4*60_000)},'2.0.1',false,connected),true);
+  assert.equal(await connectorStartEligible(tx(),{...port,
+    last_status_at:new Date(now.getTime()+6*60_000)},'2.0.1',false,connected),false);
 });
 
 test('one controller query serves multiple ports on the same charger',async()=>{

@@ -52,7 +52,8 @@ is not blocked unnecessarily early.
 Only an explicit charger `Accepted` response makes a reservation
 `CONFIRMED`. A rejected/unknown/time-out outcome is not falsely confirmed.
 A paid booking fee is added exactly once to existing `invoices` and
-`invoice_items` after confirmation with tax 0%. Free reservation fees
+`invoice_items` after confirmation using the effective organization or platform
+tax setting. Configure the launch setting to 0% where applicable. Free reservation fees
 are 0 with no positive invoice. Existing wallet `outstandingBills`
 calculates unpaid invoices less legitimate settlement/credit-note effects;
 spendable wallet principal is unchanged.

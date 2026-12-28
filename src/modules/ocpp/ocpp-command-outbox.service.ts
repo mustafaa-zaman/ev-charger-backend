@@ -7,9 +7,12 @@ import { OcppCommandNotSentError, OcppCommandPreconditionError } from './ocpp-co
 import type { OcppVersion } from './schema-validator.js';
 import { validOcpp16TransactionId } from './ocpp16-transaction-id.js';
 import { organizationBillingSettings } from '../charging/billing-settings.js';
+import { quoteChargingSession } from '../charging/charging-billing.js';
 import { connectorStartEligible } from './connector-start-eligibility.js';
 import { env } from '../../config/env.js';
 import { withDatabaseWorkload } from '../../database/database-admission.js';
+import { adjustAcceptedReservationCancellation } from '../reservations/reservation-receivable-adjustment.js';
+import { queueCancelReservationCommand } from '../reservations/cancel-reservation-command.js';
 
 export class UnsafeOcppCommandError extends Error {}
 
@@ -80,6 +83,8 @@ export function decryptToken(envelope: EncryptionEnvelope, aad: string): string 
     decipher.final()]).toString('utf8');
 }
 
+const UNSENT_CANCEL_RETRY_MS = 5_000;
+
 @Injectable()
 export class OcppCommandOutbox {
   private readonly logger = new Logger(OcppCommandOutbox.name);
@@ -104,6 +109,18 @@ export class OcppCommandOutbox {
   }
   constructor(private readonly prisma: PrismaService,
     private readonly gateway: OcppGatewayService) {}
+
+  private async expirePendingReservation(tx:Prisma.TransactionClient,
+    reservationId:string,policySnapshot:Prisma.JsonValue,reason:string,
+    commandId?:string):Promise<void>{
+    await tx.reservation.update({where:{id:reservationId},data:{status:'EXPIRED'}});
+    const tokenId=(policySnapshot as {chargingTokenId?:string}).chargingTokenId;
+    if(tokenId)await tx.chargingToken.updateMany({where:{id:tokenId,status:'ACTIVE'},
+      data:{status:'REVOKED'}});
+    await tx.reservationEvent.create({data:{reservation_id:reservationId,
+      event_type:'EXPIRED',previous_status:'PENDING',new_status:'EXPIRED',
+      event_data:{reason,...(commandId?{commandId}:{})},occurred_at:new Date()}});
+  }
 
   // Internal orchestration only. A public caller must never be permitted to
   // send arbitrary commands or supply arbitrary charger IDs.
@@ -317,7 +334,7 @@ export class OcppCommandOutbox {
               AND s.protocol_transaction_id=c.command_payload->>'protocolTransactionId')
             OR (c.command_type='RESERVE' AND r.status='PENDING' AND r.ends_at>statement_timestamp()
               AND st.status='ACTIVE' AND org.status='ACTIVE')
-            OR (c.command_type='CANCEL_RESERVATION' AND r.status IN ('CONFIRMED','NO_SHOW'))
+            OR (c.command_type='CANCEL_RESERVATION' AND r.status IN ('CONFIRMED','NO_SHOW','EXPIRED','CANCELLED'))
           )
       ), last_work AS (
         SELECT charging_device_id,max(updated_at) AS processed_at
@@ -605,7 +622,8 @@ export class OcppCommandOutbox {
       const current=await tx.chargerCommand.findUnique({where:{id:commandId},
         select:{status:true}});
       const reservation=await tx.reservation.findUnique({
-        where:{id:payload.reservationId},select:{status:true,ends_at:true}});
+        where:{id:payload.reservationId},select:{status:true,starts_at:true,
+          ends_at:true,policy_snapshot:true}});
       if(row.command_type==='RESERVE'){
         const device=await tx.chargingDevice.findUnique({where:{id:row.charging_device_id},
           select:{station:{select:{status:true,organization:{select:{status:true}}}}}});
@@ -618,7 +636,18 @@ export class OcppCommandOutbox {
       }
       if(current?.status!=='PENDING' || !reservation ||
           (row.command_type==='RESERVE' ? reservation.status!=='PENDING' ||
-            reservation.ends_at<=new Date() : !['CONFIRMED','NO_SHOW'].includes(reservation.status)))return false;
+            reservation.ends_at<=new Date() :
+            !['CONFIRMED','NO_SHOW','EXPIRED','CANCELLED'].includes(reservation.status)))return false;
+      const grace=(reservation.policy_snapshot as {gracePeriodMinutes?:number})
+        .gracePeriodMinutes??0;
+      if(row.command_type==='RESERVE' &&
+          Date.now()>=reservation.starts_at.getTime()+grace*60_000){
+        await tx.chargerCommand.update({where:{id:commandId},data:{
+          status:'REJECTED',error_code:'RESERVATION_GRACE_EXPIRED'}});
+        await this.expirePendingReservation(tx,payload.reservationId,
+          reservation.policy_snapshot,'RESERVATION_GRACE_EXPIRED');
+        return false;
+      }
       await tx.chargerCommand.update({where:{id:commandId},data:{
         status:'SENDING',sent_at:row.command_type==='RESERVE'?null:new Date(),
       }});
@@ -651,12 +680,13 @@ export class OcppCommandOutbox {
         payload.action,wire,dispatchTimeout,{commandId});
       responseReceived?.();
       const accepted=result.status==='Accepted';
-      await this.prisma.withPlatformTransaction(async tx=>{
-        await tx.$queryRaw`SELECT id FROM reservations WHERE id=${payload.reservationId}::uuid FOR UPDATE`;
+      await this.prisma.withPaymentTransaction(async tx=>{
+        await tx.$queryRaw`SELECT id FROM reservations WHERE id=${payload.reservationId}::uuid FOR NO KEY UPDATE`;
         const reservation=await tx.reservation.findUnique({
           where:{id:payload.reservationId},
-          select:{id:true,user_id:true,organization_id:true,status:true,
-            reservation_fee:true,currency:true,policy_snapshot:true},
+          select:{id:true,user_id:true,organization_id:true,charging_device_id:true,
+            status:true,starts_at:true,ends_at:true,reservation_fee:true,currency:true,
+            policy_snapshot:true},
         });
         const updated=await tx.chargerCommand.updateMany({
           where:{id:commandId,status:'SENDING'},data:{
@@ -666,9 +696,40 @@ export class OcppCommandOutbox {
         });
         if(!updated.count || !reservation)return;
         const booking=row.command_type==='RESERVE';
+        const grace=(reservation.policy_snapshot as {gracePeriodMinutes?:number})
+          .gracePeriodMinutes??0;
+        const lateAcceptance=booking && accepted &&
+          (reservation.status==='CANCELLED'||
+            Date.now()>=reservation.starts_at.getTime()+grace*60_000);
+        if(lateAcceptance){
+          if(reservation.status==='PENDING'){
+            await this.expirePendingReservation(tx,reservation.id,
+              reservation.policy_snapshot,'LATE_RESERVE_ACCEPTANCE',commandId);
+          }
+          if(['PENDING','EXPIRED','CANCELLED'].includes(reservation.status)){
+            const cancelKey='CANCEL_RES:'+reservation.id;
+            const existing=await tx.chargerCommand.findFirst({where:{
+              charging_device_id:reservation.charging_device_id,
+              idempotency_key:{startsWith:cancelKey}},
+              orderBy:[{requested_at:'desc'},{id:'desc'}],
+              select:{id:true,status:true}});
+            if(!existing||existing.status==='REJECTED'){
+              await queueCancelReservationCommand(tx,{
+                organizationId:reservation.organization_id,
+                deviceId:reservation.charging_device_id,
+                protocolVersion:row.protocol_version,reservationId:reservation.id,
+                ocppReservationId:payload.ocppReservationId,
+                endsAt:reservation.ends_at,idempotencyKey:cancelKey+
+                  (existing?':retry:'+existing.id:''),requestedAt:new Date(),
+                expiresAt:new Date(Date.now()+30_000),outboxAt:new Date()});
+            }
+          }
+          return;
+        }
         const expected=booking?'PENDING':reservation.status;
         const next=booking?(accepted?'CONFIRMED':'EXPIRED'):
-          (reservation.status==='NO_SHOW'?'NO_SHOW':accepted?'CANCELLED':'CONFIRMED');
+          (['NO_SHOW','EXPIRED','CANCELLED'].includes(reservation.status)?reservation.status:
+            accepted?'CANCELLED':'CONFIRMED');
         if(reservation.status!==expected)return;
         await tx.reservation.update({where:{id:reservation.id},data:{
           status:next,...(!booking && accepted && expected==='CONFIRMED'?
@@ -695,6 +756,18 @@ export class OcppCommandOutbox {
           const existing=await tx.invoice.findFirst({
             where:{reservation_id:reservation.id},select:{id:true}});
           if(!existing){
+            const priceSnapshot=reservation.policy_snapshot &&
+              typeof reservation.policy_snapshot==='object' &&
+              !Array.isArray(reservation.policy_snapshot)?reservation.policy_snapshot:{};
+            const taxRateFraction=typeof priceSnapshot.taxRate==='string'?
+              priceSnapshot.taxRate:'0.0000';
+            const taxInclusive=typeof priceSnapshot.taxInclusive==='boolean'?
+              priceSnapshot.taxInclusive:false;
+            const quote=quoteChargingSession({currency:reservation.currency,
+              energyWh:0n,durationSeconds:0n,components:[{type:'FLAT',unit:'SESSION',
+                pricePerUnit:reservation.reservation_fee.toFixed(6),
+                taxRateFraction,taxInclusive}]});
+            const line=quote.lines[0]!;
             const supplier=await tx.organization.findUnique({
               where:{id:reservation.organization_id},
               select:{name:true,legal_name:true}});
@@ -704,17 +777,19 @@ export class OcppCommandOutbox {
               reservation_id:reservation.id,
               invoice_number:`RES-${reservation.id}`,
               currency:reservation.currency,
-              subtotal:reservation.reservation_fee,tax_total:0,
-              grand_total:reservation.reservation_fee,status:'DRAFT',
+              subtotal:quote.subtotal,tax_total:quote.taxTotal,
+              grand_total:quote.grandTotal,status:'DRAFT',
               billing_snapshot:{
                 source:'RESERVATION',
                 legal:{supplierName:supplier.legal_name??supplier.name},
-                policy:reservation.policy_snapshot,taxRatePercent:0},
+                policy:reservation.policy_snapshot,
+                taxRatePercent:Number(new Prisma.Decimal(taxRateFraction).mul(100)),
+                taxInclusive},
             }});
             await tx.invoiceItem.create({data:{
               invoice_id:invoice.id,description:'Reservation fee',item_type:'RESERVATION',
-              quantity:1,unit_price:reservation.reservation_fee,tax_rate:0,
-              tax_amount:0,line_total:reservation.reservation_fee,
+              quantity:1,unit_price:reservation.reservation_fee,
+              tax_rate:taxRateFraction,tax_amount:line.tax,line_total:line.total,
             }});
             // Existing RLS permits invoice_items insertion ONLY while the
             // parent invoice is DRAFT. Issue atomically after lines exist.
@@ -732,33 +807,8 @@ export class OcppCommandOutbox {
         if(!booking && accepted && reservation.status==='CONFIRMED'){
           const policy=reservation.policy_snapshot as {lateCancellationFee?:string;
             cancellationCutoffMinutes?:number;startsAt?:string};
-          const invoice=await tx.invoice.findFirst({
-            where:{reservation_id:reservation.id,status:{in:['ISSUED','PARTIALLY_PAID']}},
-            select:{id:true,grand_total:true,currency:true}});
-          if(invoice){
-            const now=new Date(),cutoff=Number(policy.cancellationCutoffMinutes??0);
-            // The policy depends on the customer's FIRST durable cancellation
-            // request, not the charger's eventual response (or a later retry).
-            const originalRequest=await tx.reservationEvent.findFirst({where:{
-              reservation_id:reservation.id,event_type:'CANCELLATION_REQUESTED',
-            },select:{occurred_at:true},orderBy:[{occurred_at:'asc'},{id:'asc'}]});
-            const requestedAt=originalRequest?.occurred_at??row.requested_at;
-            const onTime=!policy.startsAt ||
-              requestedAt.getTime()<=new Date(policy.startsAt).getTime()-cutoff*60_000;
-            const retained=onTime?new Prisma.Decimal(0):
-              Prisma.Decimal.min(invoice.grand_total,
-                new Prisma.Decimal(policy.lateCancellationFee??'0'));
-            const credit=invoice.grand_total.minus(retained);
-            if(credit.gt(0)&&!(await tx.creditNote.findFirst({
-              where:{invoice_id:invoice.id},select:{id:true}}))){
-              await tx.creditNote.create({data:{
-                invoice_id:invoice.id,credit_note_number:`RES-CN-${reservation.id}`,
-                amount:credit,currency:invoice.currency,
-                reason:onTime?'Timely reservation cancellation':'Late cancellation adjustment',
-                issued_at:now,
-              }});
-            }
-          }
+          await adjustAcceptedReservationCancellation(tx,{reservationId:reservation.id,
+            policy,fallbackRequestedAt:row.requested_at,at:new Date()});
         }
         await tx.outboxEvent.create({data:{
           aggregate_type:'RESERVATION',aggregate_id:reservation.id,
@@ -769,11 +819,27 @@ export class OcppCommandOutbox {
       });
     }catch(error){
       const neverSent=!gatewayInvoked || error instanceof OcppCommandNotSentError;
+      const now=new Date();
+      // Only a proven-unsent cancellation returns to the queue. A frame that
+      // may have reached the charger is never resent automatically.
+      const retryAt=neverSent && row.command_type==='CANCEL_RESERVATION' &&
+        row.expires_at && row.expires_at>now?
+        new Date(now.getTime()+UNSENT_CANCEL_RETRY_MS).toISOString():null;
       this.logger.warn({message:neverSent?'Reservation command was not sent':
         'Reservation command outcome uncertain',
         chargerId:row.charging_device_id,commandId,action:payload.action,
-        errorCode:neverSent?'EXPIRED_BEFORE_SEND':'COMMAND_OUTCOME_UNKNOWN',
+        errorCode:retryAt?'NOT_SENT':
+          neverSent?'EXPIRED_BEFORE_SEND':'COMMAND_OUTCOME_UNKNOWN',
         errorType:error instanceof Error?error.name:'UnknownError'});
+      if(retryAt){
+        const requeued=await this.prisma.withPlatformTransaction(tx=>
+          tx.chargerCommand.updateMany({where:{id:commandId,status:'SENDING'},
+            data:{status:'PENDING',sent_at:null,error_code:null,command_payload:{
+              ...(row.command_payload as Prisma.JsonObject),sendNotBefore:retryAt}}}));
+        if(requeued.count)this.logger.log({message:'Unsent reservation cancellation requeued',
+          chargerId:row.charging_device_id,commandId,sendNotBefore:retryAt});
+        return true;
+      }
       await this.prisma.withPlatformTransaction(async tx=>{
         const updated=await tx.chargerCommand.updateMany({
           where:{id:commandId,status:'SENDING'},

@@ -63,6 +63,11 @@ function timestamp(raw: string): Date {
     throw new InvalidMeterEvidenceError('Transaction timestamp is in the future');
   return date;
 }
+/** Server times are lower bounds for charger times, so allow for a charger clock that
+ * is behind. Never use this for an expiry. */
+function begunBy(from: Date, at: Date, toleranceMs = MAX_METER_CLOCK_SKEW_MS): boolean {
+  return from.getTime() <= at.getTime() + toleranceMs;
+}
 function portOf(session: SessionMatch): ChargingPort {
   return {
     organizationId: session.organization_id, stationId: session.station_id,
@@ -140,11 +145,11 @@ export class OcppLifecycleService {
     const hash = createHash('sha256').update(token.value).digest('hex');
     return session.charging_token.token_uid_hash === hash &&
       session.charging_token.status === 'ACTIVE' &&
-      (!session.charging_token.valid_from || session.charging_token.valid_from <= at) &&
+      (!session.charging_token.valid_from || begunBy(session.charging_token.valid_from, at)) &&
       (!session.charging_token.valid_until || session.charging_token.valid_until > at) &&
       session.authorization.status === 'AUTHORIZED' &&
       session.authorization.authorized_at !== null &&
-      session.authorization.authorized_at <= at &&
+      begunBy(session.authorization.authorized_at, at) &&
       session.authorization.expires_at > at;
   }
 
@@ -153,11 +158,11 @@ export class OcppLifecycleService {
       session.charging_token.token_uid_hash===tokenHash &&
       (session.charging_token.status==='REVOKED' ||
         (session.reservation_id!==null && session.charging_token.status==='ACTIVE')) &&
-      (!session.charging_token.valid_from || session.charging_token.valid_from<=at) &&
+      (!session.charging_token.valid_from || begunBy(session.charging_token.valid_from,at)) &&
       (!session.charging_token.valid_until || session.charging_token.valid_until>at) &&
       !!session.authorization && session.authorization.status==='EXPIRED' &&
       !!session.authorization.authorized_at &&
-      session.authorization.authorized_at<=at && session.authorization.expires_at>at;
+      begunBy(session.authorization.authorized_at,at) && session.authorization.expires_at>at;
   }
 
   private authorizedDigest(session:SessionMatch,tokenHash:string,tokenType:string,at:Date):boolean{
@@ -165,10 +170,11 @@ export class OcppLifecycleService {
         !session.charging_token || !session.authorization)return false;
     return session.charging_token.token_uid_hash===tokenHash &&
       session.charging_token.status==='ACTIVE' &&
-      (!session.charging_token.valid_from || session.charging_token.valid_from<=at) &&
+      (!session.charging_token.valid_from || begunBy(session.charging_token.valid_from,at)) &&
       (!session.charging_token.valid_until || session.charging_token.valid_until>at) &&
       session.authorization.status==='AUTHORIZED' &&
-      !!session.authorization.authorized_at && session.authorization.authorized_at<=at &&
+      !!session.authorization.authorized_at &&
+      begunBy(session.authorization.authorized_at,at) &&
       session.authorization.expires_at>at;
   }
 
@@ -386,6 +392,10 @@ export class OcppLifecycleService {
     if (!Number.isSafeInteger(payload.transactionId) || payload.transactionId < 1) {
       throw new OcppLifecycleRejectedError('Invalid transaction ID');
     }
+    if(await this.transactions.forcedClosed(identity,String(payload.transactionId))){
+      await this.devices?.recordTransaction(identity,'StopTransaction',messageId,payload);
+      return {};
+    }
     const session = this.one(await this.matches(identity, {
       states: ['CHARGING', 'STOP_REQUESTED', 'COMPLETED'],
       protocolTransactionId: String(payload.transactionId),
@@ -566,6 +576,12 @@ export class OcppLifecycleService {
     if (normalized.eventType === 'Updated') {
       throw new OcppLifecycleRejectedError('Updated handled by metering ingestion');
     }
+    if(normalized.eventType==='Ended'&&await this.transactions.forcedClosed(identity,
+      normalized.transactionId,normalized.connectorNumber,normalized.evseNumericId)){
+      await this.devices?.recordTransaction(identity,'TransactionEvent',messageId,payload,
+        fromPending);
+      return {};
+    }
     // The official OCPP 2.0.1 schema does not require EVSE, connector,
     // idToken or a meterValue on every Started/Ended event. Resolve only an
     // unambiguous pre-authorized persisted session; never create an orphan.
@@ -625,10 +641,15 @@ export class OcppLifecycleService {
         throw new OcppLifecycleRejectedError('Start not eligible for recovery');
       }
       const auth=session.authorization, credential=session.charging_token;
+      // A start that names neither its token nor our command must not predate the request.
+      const toleranceMs=payload.idToken||normalized.remoteStartId!==undefined?
+        MAX_METER_CLOCK_SKEW_MS:0;
       const approved=!!auth && auth.status === 'AUTHORIZED' && !!auth.authorized_at &&
-          auth.authorized_at <= startedOrEndedAt && auth.expires_at > startedOrEndedAt &&
+          begunBy(auth.authorized_at,startedOrEndedAt,toleranceMs) &&
+          auth.expires_at > startedOrEndedAt &&
           !!credential && credential.status === 'ACTIVE' &&
-          (!credential.valid_from || credential.valid_from <= startedOrEndedAt) &&
+          (!credential.valid_from ||
+            begunBy(credential.valid_from,startedOrEndedAt,toleranceMs)) &&
           (!credential.valid_until || credential.valid_until > startedOrEndedAt);
       const matchingToken=!payload.idToken || this.authorized(session,
         {value:payload.idToken.idToken,type:payload.idToken.type},startedOrEndedAt);
@@ -638,12 +659,7 @@ export class OcppLifecycleService {
           fromPending,response,'REJECTED');
         return response;
       }
-      if (!auth || auth.status!=='AUTHORIZED' ||
-          !auth.authorized_at ||
-          auth.authorized_at > startedOrEndedAt || auth.expires_at <= startedOrEndedAt ||
-          !credential || credential.status!=='ACTIVE' ||
-          (credential.valid_from && credential.valid_from > startedOrEndedAt) ||
-          (credential.valid_until && credential.valid_until <= startedOrEndedAt)) {
+      if (!approved) {
         throw new OcppLifecycleRejectedError('Transaction start is not authorized');
       }
       // If the port is omitted, a unique device-wide session or matching

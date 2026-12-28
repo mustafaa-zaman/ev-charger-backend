@@ -7,10 +7,11 @@ import { Test } from '@nestjs/testing';
 import { ValidationPipe, VersioningType } from '@nestjs/common';
 import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
 import { SessionTokenService } from '../src/modules/auth/session-tokens.js';
-import { HttpExceptionFilter } from '../src/common/http-exception.filter.js';
 import { RejectNulPipe } from '../src/common/reject-nul.pipe.js';
 import { PrismaService } from '../src/database/prisma.service.js';
 import { AdminConfigurationService } from '../src/modules/admin/admin-configuration.service.js';
+import { StationClosureService } from '../src/modules/admin/station-closure.service.js';
+import { ChargerHardwareService } from '../src/modules/admin/charger-hardware.service.js';
 import { OrganizationsReadService } from '../src/modules/organizations/organizations-read.service.js';
 
 const ownerUrl = process.env.MIGRATION_DATABASE_URL;
@@ -26,7 +27,8 @@ test('organization roles, RLS, station scope, finance and concurrent revocation'
   const owner = new pg.Client({ connectionString: ownerUrl });
   await owner.connect();
   const prisma = new PrismaService();
-  const adminService = new AdminConfigurationService(prisma);
+  const adminService = new AdminConfigurationService(prisma,
+    new StationClosureService(prisma),new ChargerHardwareService(prisma));
   const reads = new OrganizationsReadService(prisma);
   const admin = id(), userA = id(), userB = id(), manager = id(), operator = id(), customer = id();
   const platformRole = id(), orgA = id(), orgB = id(), orgC = id(), stationA = id(), stationA2 = id();
@@ -54,7 +56,10 @@ test('organization roles, RLS, station scope, finance and concurrent revocation'
     await owner.query(`INSERT INTO organization_settings(id,organization_id,
       public_station_listing) VALUES($1,$2,false)`, [id(), orgA]);
     await owner.query(`INSERT INTO platform_settings(id,country_code,currency,
-      charging_rate_per_kwh,tax_rate) VALUES($1,'PK','PKR',25.000000,0.1500)`, [id()]);
+      charging_rate_per_kwh,tax_rate) VALUES($1,'PK','PKR',25.000000,0.1500)
+      ON CONFLICT (country_code,currency) DO UPDATE SET
+        charging_rate_per_kwh=EXCLUDED.charging_rate_per_kwh,
+        tax_rate=EXCLUDED.tax_rate`, [id()]);
     const firstA = await adminService.assignFirstOwner(admin, orgA, userA);
     await adminService.assignFirstOwner(admin, orgB, userB);
     assert.equal(firstA.role, 'OWNER');
@@ -120,6 +125,9 @@ test('organization roles, RLS, station scope, finance and concurrent revocation'
       invoice_number,currency,subtotal,tax_total,grand_total,status,issued_at,billing_snapshot)
       VALUES($1,$2,$3,$4,'ORG-PHASE1-INV','PKR',100,15,115,'ISSUED',now(),'{}')`,
     [invoiceA,orgA,customer,sessionA]);
+    await owner.query(`INSERT INTO invoice_items(id,invoice_id,description,item_type,
+      quantity,unit_price,tax_rate,tax_amount,line_total)
+      VALUES($1,$2,'Energy','ENERGY',1,100,0.1500,15,115)`,[id(),invoiceA]);
     const intent = id(), payment = id();
     await owner.query(`INSERT INTO payment_intents(id,user_id,organization_id,purpose,
       charging_session_id,amount,currency,status,idempotency_key)
@@ -205,6 +213,7 @@ test('organization roles, RLS, station scope, finance and concurrent revocation'
 
     // Exercise the actual HTTP authentication guard, DTO validation and route scope.
     const { AppModule } = await import('../dist/app.module.js');
+    const { HttpExceptionFilter } = await import('../dist/common/http-exception.filter.js');
     const module = await Test.createTestingModule({ imports: [AppModule] }).compile();
     const app = module.createNestApplication<NestFastifyApplication>(new FastifyAdapter());
     app.setGlobalPrefix('api');
@@ -277,6 +286,107 @@ test('organization roles, RLS, station scope, finance and concurrent revocation'
           `Cross-organization ${route}`);
       }
       const adminToken = (await sessions.issue(admin)).accessToken;
+      const reservationWindow=(await owner.query(`SELECT starts_at,ends_at
+        FROM reservations WHERE id=$1`,[reservationA])).rows[0] as
+        {starts_at:Date;ends_at:Date};
+      // Use millisecond precision so HTTP ISO timestamps touch the stored boundary exactly.
+      await owner.query('UPDATE reservations SET starts_at=$2,ends_at=$3 WHERE id=$1',
+        [reservationA,reservationWindow.starts_at,reservationWindow.ends_at]);
+      const closureRoutes=[
+        {url:`/api/v1/organizations/${orgA}/stations/${stationA}/closures`,
+          token:managerToken},
+        {url:`/api/v1/admin/stations/${stationA}/closures`,token:adminToken},
+      ];
+      const postClosure=(url:string,token:string,startsAt:Date,endsAt:Date)=>
+        app.inject({method:'POST',url,headers:{authorization:`Bearer ${token}`},
+          payload:{startsAt:startsAt.toISOString(),endsAt:endsAt.toISOString()}});
+      const closureCount=async()=>(await owner.query(`SELECT count(*)::int AS n
+        FROM station_closures WHERE station_id=$1`,[stationA])).rows[0].n as number;
+      for(const {url,token} of closureRoutes){
+        for(const status of ['PENDING','CONFIRMED','ACTIVE']){
+          await owner.query('UPDATE reservations SET status=$2 WHERE id=$1',
+            [reservationA,status]);
+          const before=await closureCount();
+          const conflict=await postClosure(url,token,reservationWindow.starts_at,
+            reservationWindow.ends_at);
+          assert.equal(conflict.statusCode,409,`${status}: ${conflict.body}`);
+          assert.equal(conflict.json().error.code,'CLOSURE_BOOKING_CONFLICT');
+          assert.equal(conflict.json().message,
+            'Resolve existing reservations before closing');
+          assert.equal(await closureCount(),before,`${status} created a closure`);
+        }
+        for(const status of ['CANCELLED','EXPIRED','NO_SHOW']){
+          await owner.query('UPDATE reservations SET status=$2 WHERE id=$1',
+            [reservationA,status]);
+          const allowed=await postClosure(url,token,reservationWindow.starts_at,
+            reservationWindow.ends_at);
+          assert.equal(allowed.statusCode,201,`${status}: ${allowed.body}`);
+          if(status==='CANCELLED'){
+            await owner.query('UPDATE reservations SET status=$2 WHERE id=$1',
+              [reservationA,'PENDING']);
+            const replay=await postClosure(url,token,reservationWindow.starts_at,
+              reservationWindow.ends_at);
+            assert.equal(replay.statusCode,409,replay.body);
+            assert.equal(replay.json().error.code,'CLOSURE_BOOKING_CONFLICT');
+            await owner.query('UPDATE reservations SET status=$2 WHERE id=$1',
+              [reservationA,status]);
+          }
+          await owner.query('DELETE FROM station_closures WHERE id=$1',
+            [allowed.json().data.id]);
+        }
+        await owner.query('UPDATE reservations SET status=$2 WHERE id=$1',
+          [reservationA,'PENDING']);
+        for(const [start,end] of [
+          [new Date(reservationWindow.starts_at.getTime()-3600000),
+            reservationWindow.starts_at],
+          [reservationWindow.ends_at,
+            new Date(reservationWindow.ends_at.getTime()+3600000)],
+        ]){
+          const boundary=await postClosure(url,token,start,end);
+          assert.equal(boundary.statusCode,201,boundary.body);
+          await owner.query('DELETE FROM station_closures WHERE id=$1',
+            [boundary.json().data.id]);
+        }
+        const now=new Date();
+        const immediate=await postClosure(url,token,now,
+          new Date(now.getTime()+1800000));
+        assert.equal(immediate.statusCode,201,immediate.body);
+        await owner.query('DELETE FROM station_closures WHERE id=$1',
+          [immediate.json().data.id]);
+      }
+      await owner.query('UPDATE reservations SET status=$2 WHERE id=$1',
+        [reservationA,'CONFIRMED']);
+      const financeBefore=(await owner.query(`SELECT
+        (SELECT count(*)::int FROM invoice_settlements WHERE invoice_id=$1) AS settlements,
+        (SELECT count(*)::int FROM wallet_transactions WHERE user_id=$2) AS wallet_tx,
+        (SELECT count(*)::int FROM refunds WHERE payment_id=$3) AS refunds`,
+      [invoiceA,customer,payment])).rows[0];
+      const adminGet=(path:string,token:string)=>app.inject({method:'GET',
+        url:`/api/v1/admin${path}`,headers:{authorization:`Bearer ${token}`}});
+      const invoiceDetail=await adminGet(`/invoices/${invoiceA}`,adminToken);
+      assert.equal(invoiceDetail.statusCode,200,invoiceDetail.body);
+      assert.equal(invoiceDetail.json().data.organizationId,orgA);
+      assert.equal(invoiceDetail.json().data.subtotal,'100.000000');
+      assert.equal(invoiceDetail.json().data.taxTotal,'15.000000');
+      assert.equal(invoiceDetail.json().data.outstandingAmount,'85.000000');
+      assert.equal(invoiceDetail.json().data.items.length,1);
+      assert.equal(invoiceDetail.json().data.settlements[0].paymentId,payment);
+      assert.equal(invoiceDetail.json().data.creditNotes.length,1);
+      const paymentDetail=await adminGet(`/payments/${payment}`,adminToken);
+      assert.equal(paymentDetail.statusCode,200,paymentDetail.body);
+      assert.equal(paymentDetail.json().data.paymentIntentId,intent);
+      assert.equal(paymentDetail.json().data.amountCaptured,'20.000000');
+      assert.deepEqual(paymentDetail.json().data.invoiceIds,[invoiceA]);
+      assert.ok(!paymentDetail.body.includes('signature'));
+      assert.equal((await adminGet(`/invoices/${invoiceA}`,managerToken)).statusCode,403);
+      assert.equal((await adminGet(`/payments/${payment}`,operatorToken)).statusCode,403);
+      assert.equal((await adminGet(`/invoices/${id()}`,adminToken)).statusCode,404);
+      const financeAfter=(await owner.query(`SELECT
+        (SELECT count(*)::int FROM invoice_settlements WHERE invoice_id=$1) AS settlements,
+        (SELECT count(*)::int FROM wallet_transactions WHERE user_id=$2) AS wallet_tx,
+        (SELECT count(*)::int FROM refunds WHERE payment_id=$3) AS refunds`,
+      [invoiceA,customer,payment])).rows[0];
+      assert.deepEqual(financeAfter,financeBefore);
       const firstOwner = await app.inject({ method: 'POST',
         url: `/api/v1/admin/organizations/${orgC}/owner`,
         headers: { authorization: `Bearer ${adminToken}` },

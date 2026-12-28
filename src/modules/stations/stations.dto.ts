@@ -86,12 +86,35 @@ export class AvailabilityResponseDto {
   @ApiProperty() charging!: number;
   @ApiProperty() faulted!: number;
 }
+export class PublicTariffComponentDto {
+  @ApiProperty() componentType!:string;
+  @ApiProperty() pricePerUnit!:string;
+  @ApiProperty() stepSize!:number;
+  @ApiProperty() taxRate!:string;
+  @ApiProperty() taxInclusive!:boolean;
+  @ApiProperty() unit!:string;
+}
+export class PublicTariffElementDto {
+  @ApiProperty() sequence!:number;
+  @ApiProperty({type:'object',additionalProperties:true}) restrictions!:object;
+  @ApiProperty({type:PublicTariffComponentDto,isArray:true}) components!:PublicTariffComponentDto[];
+}
+export class PublicTariffDto {
+  @ApiProperty({type:String,nullable:true}) id!:string|null;
+  @ApiProperty() name!:string;
+  @ApiProperty({type:String,nullable:true}) description!:string|null;
+  @ApiProperty() currency!:string;
+  @ApiProperty() tariffType!:string;
+  @ApiProperty() priceKind!:string;
+  @ApiProperty() estimate!:boolean;
+  @ApiProperty({type:PublicTariffElementDto,isArray:true}) elements!:PublicTariffElementDto[];
+}
 export class TariffReadResponseDto {
   @ApiProperty({ nullable: true }) assignmentId!: string | null;
   @ApiProperty() priority!: number;
   @ApiProperty() scope!: string;
   @ApiPropertyOptional({ nullable: true }) scopeId!: string | null;
-  @ApiProperty({ type: 'object', additionalProperties: true }) tariff!: object;
+  @ApiProperty({type:PublicTariffDto}) tariff!:PublicTariffDto;
 }
 export class StationTariffQueryDto {
   @ApiPropertyOptional({ format: 'uuid', description: 'Resolve the exact currently effective price for this connector' })

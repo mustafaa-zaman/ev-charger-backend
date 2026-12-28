@@ -2,10 +2,11 @@ import { Body, Controller, Param, ParseUUIDPipe, Post, Req, SetMetadata } from '
 import { ApiBearerAuth, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { AUTHENTICATE_CHARGING_STOP, type AuthenticatedRequest } from '../auth/access.guard.js';
 import { ChargingStopDto, ChargingStartDto,
+  ChargingStartResponseDto, ChargingStopResponseDto,
   PendingStartCancellationResponseDto } from '../charging/charging.dto.js';
 import { OcppCustomerStartService } from './ocpp-customer-start.service.js';
 import { OcppCustomerStopService } from './ocpp-customer-stop.service.js';
-import { ApiErrorResponseDto } from '../../common/api-response.js';
+import { ApiDataResponse, ApiErrorResponseDto } from '../../common/api-response.js';
 import { OcppPendingStartService } from './ocpp-pending-start.service.js';
 
 @ApiTags('charging')
@@ -18,6 +19,7 @@ export class OcppCustomerStopController {
 
   @Post('sessions/start')
   @ApiOperation({summary:'Start tariff-backed deferred charging (no immediate card capture)'})
+  @ApiDataResponse(ChargingStartResponseDto, { status: 201 })
   @ApiResponse({status:503,type:ApiErrorResponseDto})
   start(@Req() request:AuthenticatedRequest,@Body() body:ChargingStartDto) {
     return this.starts.requestStart(request.auth!.userId,body);
@@ -27,6 +29,7 @@ export class OcppCustomerStopController {
   @Post('sessions/:id/stop')
   @SetMetadata(AUTHENTICATE_CHARGING_STOP, true)
   @ApiOperation({summary:'Durably request remote stop for owned physical session (disabled until certified host enabled)'})
+  @ApiDataResponse(ChargingStopResponseDto, { status: 201 })
   @ApiResponse({status:503,type:ApiErrorResponseDto})
   stop(@Req() request:AuthenticatedRequest,
     @Param('id',ParseUUIDPipe) id:string,

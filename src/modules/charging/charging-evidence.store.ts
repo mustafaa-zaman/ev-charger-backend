@@ -5,6 +5,7 @@ import type { ChargerEvidence } from './contract.js';
 import { decideChargingTransition, type LifecycleInput, type ChargingStatus } from './lifecycle.js';
 import { projectedEvseStatus } from '../ocpp/evse-status-projection.js';
 import { fenceOcppEvidence, lockDeviceLifecycle } from '../ocpp/device-lifecycle-lock.js';
+import { MAX_METER_CLOCK_SKEW_MS } from '../ocpp/transaction-evidence.js';
 import { meterRegisterLocations } from './persisted-boundary.js';
 
 export class UnmatchedChargingEvidenceError extends Error {
@@ -92,7 +93,8 @@ export class ChargingEvidenceStore {
           const token=await tx.chargingToken.findUnique({where:{id:session.charging_token_id},
             select:{status:true,valid_from:true,valid_until:true}});
           if(!token||token.status!=='ACTIVE'||
-             (token.valid_from!==null&&token.valid_from>evidence.occurredAt)||
+             (token.valid_from!==null&&token.valid_from.getTime()>
+               evidence.occurredAt.getTime()+MAX_METER_CLOCK_SKEW_MS)||
              (token.valid_until!==null&&token.valid_until<=evidence.occurredAt))
             throw new UnmatchedChargingEvidenceError('Charging credential is revoked or expired');
         }

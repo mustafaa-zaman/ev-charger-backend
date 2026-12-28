@@ -1,15 +1,20 @@
 import { Injectable } from '@nestjs/common';
 import { ApiException } from '../../common/api-exception.js';
 import { paginated } from '../../common/api-response.js';
-import type { Prisma } from '../../generated/prisma/client.js';
+import { paginationOffset } from '../../common/pagination.js';
+import { Prisma } from '../../generated/prisma/client.js';
 import { PrismaService } from '../../database/prisma.service.js';
-import type { AdminListQueryDto } from './admin.dto.js';
-import { organizationBillingSettings } from '../charging/billing-settings.js';
-import { effectiveReservationPolicy } from '../reservations/reservations.service.js';
+import type { AdminListQueryDto, AdminQrListQueryDto } from './admin.dto.js';
+import { invoiceDetailSelect, invoiceResponse } from '../invoices/invoices.service.js';
+import { billingSettingsResponse, organizationBillingSettings } from '../charging/billing-settings.js';
+import { effectiveReservationPolicy, reservationPrice } from '../reservations/reservations.service.js';
 import { countOpenOcppCommands } from '../ocpp/ocpp-operations.service.js';
+import { connectorStatus, deviceStatus, stationChargerSelect,
+  stationChargerSummaries } from '../stations/station-charger-summary.js';
+import { calendarDate, operatingTime } from '../stations/station-hour-response.js';
 
 type Tx = Prisma.TransactionClient;
-const page = (q: AdminListQueryDto) => ({ skip: (q.page - 1) * q.limit, take: q.limit });
+const page = paginationOffset;
 const order = (q: AdminListQueryDto): [{ created_at: 'asc' | 'desc' }, { id: 'asc' }] =>
   [{ created_at: q.sortOrder }, { id: 'asc' }];
 function validateFilters(q: AdminListQueryDto, statuses: readonly string[] = [], allowOrganization = false) {
@@ -21,13 +26,6 @@ function missing<T>(row: T | null, code: string): T {
   if (!row) throw new ApiException(code, 'Record not found', 404);
   return row;
 }
-export const deviceStatus = (row: { connection_status: string; last_heartbeat_at: Date | null }) =>
-  row.connection_status === 'CONNECTED' && row.last_heartbeat_at &&
-  Date.now() - row.last_heartbeat_at.getTime() <= 5 * 60_000 ? 'CONNECTED' : 'UNKNOWN';
-export const connectorStatus = (row: { current_status: string; last_status_at: Date | null }, fresh: boolean) =>
-  fresh && row.last_status_at && Date.now() - row.last_status_at.getTime() <= 5 * 60_000
-    ? row.current_status : 'UNKNOWN';
-
 @Injectable()
 export class AdminReadService {
   constructor(private readonly prisma: PrismaService) {}
@@ -81,23 +79,7 @@ export class AdminReadService {
       const org=await tx.organization.findUnique({where:{id},select:{id:true}});
       if(!org)throw new ApiException('ORGANIZATION_NOT_FOUND','Organization missing',404);
       const settings=await organizationBillingSettings(tx,id);
-      return {organizationId:id,countryCode:settings.countryCode,currency:settings.currency,
-        defaultTariffId:settings.defaultTariffId,
-        chargingRatePerKwh:settings.chargingRatePerKwh?.toFixed(6)??null,
-        chargingRateSource:settings.chargingRateSource,
-        deferredBillingEnabled:settings.deferredBillingEnabled,
-        billingSource:settings.billingSource,
-        reservationEnabled:settings.reservationEnabled,
-        reservationEnabledSource:settings.reservationEnabledSource,
-        reservationRequired:settings.reservationRequired,
-        reservationFee:settings.reservationFee?.toFixed(6)??null,
-        reservationFeeSource:settings.reservationFeeSource,
-        cancellationFee:settings.cancellationFee?.toFixed(6)??null,
-        cancellationFeeSource:settings.cancellationFeeSource,
-        taxRate:settings.taxRate?.toFixed(4)??null,
-        taxRateSource:settings.taxRateSource,
-        taxInclusive:settings.taxInclusive,
-        taxInclusiveSource:settings.taxInclusiveSource};
+      return {organizationId:id,...billingSettingsResponse(settings)};
     });
   }
   platformSettings(actor:string,q:AdminListQueryDto){
@@ -106,7 +88,8 @@ export class AdminReadService {
       const [total,rows]=await Promise.all([tx.platformSetting.count(),
         tx.platformSetting.findMany({orderBy:order(q),...page(q)})]);
       return paginated(rows.map(r=>({id:r.id,countryCode:r.country_code,
-        currency:r.currency,chargingRatePerKwh:r.charging_rate_per_kwh?.toFixed(6)??null,
+        currency:r.currency,maxUnpaidChargingSessions:r.max_unpaid_charging_sessions,
+        chargingRatePerKwh:r.charging_rate_per_kwh?.toFixed(6)??null,
         deferredBillingEnabled:r.deferred_billing_enabled,
         reservationEnabled:r.reservation_enabled,reservationRequired:r.reservation_required,
         slotMinutes:r.slot_minutes,maxDurationMinutes:r.max_duration_minutes,
@@ -124,6 +107,7 @@ export class AdminReadService {
       const r=await tx.platformSetting.findUnique({where:{id}});
       if(!r)throw new ApiException('PLATFORM_SETTINGS_NOT_FOUND','Settings missing',404);
       return {id:r.id,countryCode:r.country_code,currency:r.currency,
+        maxUnpaidChargingSessions:r.max_unpaid_charging_sessions,
         chargingRatePerKwh:r.charging_rate_per_kwh?.toFixed(6)??null,
         deferredBillingEnabled:r.deferred_billing_enabled,
         reservationEnabled:r.reservation_enabled,reservationRequired:r.reservation_required,
@@ -152,13 +136,19 @@ export class AdminReadService {
         where:{organization_id:station.organization_id,station_id:stationId}});
       const organizationDefault=override?null:await tx.reservationPolicy.findFirst({
         where:{organization_id:station.organization_id,station_id:null}});
-      const effective=await effectiveReservationPolicy(tx,station.organization_id,stationId);
+      const billing=await organizationBillingSettings(tx,station.organization_id);
+      const effective=await effectiveReservationPolicy(tx,station.organization_id,
+        stationId,billing);
       if(!effective)return {stationId,configured:false,policy:null};
+      const taxRate=billing.taxRate?.toFixed(4)??'0.0000';
       return {stationId,configured:true,
         source:override?'STATION':organizationDefault?'ORGANIZATION':'PLATFORM',
         policy:{id:effective.id,enabled:effective.enabled,
           feeMode:effective.reservation_fee.isZero()?'FREE':'PAID',
           reservationFee:effective.reservation_fee.toFixed(6),
+          taxRate,taxInclusive:billing.taxInclusive,
+          totalPayable:reservationPrice(effective.reservation_fee.toFixed(6),
+            effective.currency,taxRate,billing.taxInclusive),
           currency:effective.currency,
           slotMinutes:effective.slot_minutes,
           reservationRequired:effective.reservation_required,
@@ -325,12 +315,28 @@ export class AdminReadService {
       const r = missing(await tx.station.findUnique({ where: { id }, select: {
         id: true, organization_id: true, name: true, address_line_1: true,
         city: true, country_code: true, latitude: true, longitude: true,
-        timezone: true, status: true, is_public: true, created_at: true,
+        timezone: true, status: true, is_public: true, opening_type:true,
+        created_at: true,
+        station_operating_hours:{orderBy:{day_of_week:'asc'},select:{
+          id:true,day_of_week:true,opens_at:true,closes_at:true,is_closed:true,
+          valid_from:true,valid_until:true}},
+        station_closures:{orderBy:{starts_at:'desc'},take:100,select:{
+          id:true,starts_at:true,ends_at:true,reason:true,created_at:true,updated_at:true}},
+        charging_devices:{select:stationChargerSelect},
       } }), 'STATION_NOT_FOUND');
       return { id: r.id, organizationId: r.organization_id, name: r.name,
         addressLine1: r.address_line_1, city: r.city, countryCode: r.country_code,
         latitude: r.latitude, longitude: r.longitude, timezone: r.timezone,
-        status: r.status, isPublic: r.is_public, createdAt: r.created_at };
+        status: r.status, isPublic: r.is_public, openingType:r.opening_type,
+        hours:r.station_operating_hours.map(h=>({id:h.id,dayOfWeek:h.day_of_week,
+          opensAt:operatingTime(h.opens_at),closesAt:operatingTime(h.closes_at),
+          isClosed:h.is_closed,validFrom:calendarDate(h.valid_from),
+          validUntil:calendarDate(h.valid_until)})),
+        closures:r.station_closures.map(c=>({id:c.id,startsAt:c.starts_at,
+          endsAt:c.ends_at,reason:c.reason,createdAt:c.created_at,
+          updatedAt:c.updated_at})),
+        chargers:stationChargerSummaries(r.charging_devices),
+        createdAt: r.created_at };
     });
   }
 
@@ -378,6 +384,46 @@ export class AdminReadService {
         evses: r.evses.map((e) => ({ id: e.id, evseNumericId: e.evse_numeric_id,
           connectors: e.connectors.map((c) => ({ id: c.id, connectorNumber: c.connector_number,
             status: connectorStatus(c, fresh), lastStatusAt: c.last_status_at })) })) };
+    });
+  }
+  chargerCapabilities(actor:string,id:string){
+    return this.run(actor,async tx=>{
+      if(!await tx.chargingDevice.findUnique({where:{id},select:{id:true}}))
+        throw new ApiException('CHARGER_NOT_FOUND','Charger missing',404);
+      const rows=await tx.chargerCapability.findMany({where:{charging_device_id:id},
+        select:{capability_key:true,is_supported:true,verified_at:true},
+        orderBy:{capability_key:'asc'}});
+      return {chargerId:id,capabilities:rows.map(r=>({capabilityKey:r.capability_key,
+        isSupported:r.is_supported,verifiedAt:r.verified_at}))};
+    });
+  }
+  qrCodes(actor:string,q:AdminQrListQueryDto){
+    return this.run(actor,async tx=>{
+      validateFilters(q,['ACTIVE','REVOKED'],true);
+      const where={...(q.organizationId?{organization_id:q.organizationId}:{}),
+        ...(q.stationId?{station_id:q.stationId}:{}),
+        ...(q.evseId?{evse_id:q.evseId}:{}),
+        ...(q.connectorId?{connector_id:q.connectorId}:{}),
+        ...(q.status?{status:q.status}:{})};
+      const [total,rows]=await Promise.all([tx.qrCode.count({where}),
+        tx.qrCode.findMany({where,select:{id:true,organization_id:true,
+          station_id:true,evse_id:true,connector_id:true,status:true,
+          issued_at:true,updated_at:true,revoked_at:true},
+          orderBy:[{created_at:q.sortOrder},{id:'asc'}],...page(q)})]);
+      return paginated(rows.map(r=>({id:r.id,organizationId:r.organization_id,
+        stationId:r.station_id,evseId:r.evse_id,connectorId:r.connector_id,
+        status:r.status,issuedAt:r.issued_at,updatedAt:r.updated_at,
+        revokedAt:r.revoked_at})),q.page,q.limit,total);
+    });
+  }
+  qrCode(actor:string,id:string){
+    return this.run(actor,async tx=>{
+      const r=missing(await tx.qrCode.findUnique({where:{id},select:{
+        id:true,organization_id:true,station_id:true,evse_id:true,connector_id:true,
+        status:true,issued_at:true,updated_at:true,revoked_at:true}}),'QR_NOT_FOUND');
+      return {id:r.id,organizationId:r.organization_id,stationId:r.station_id,
+        evseId:r.evse_id,connectorId:r.connector_id,status:r.status,
+        issuedAt:r.issued_at,updatedAt:r.updated_at,revokedAt:r.revoked_at};
     });
   }
 
@@ -429,6 +475,37 @@ export class AdminReadService {
         status: r.status, createdAt: r.created_at })), q.page, q.limit, total);
     });
   }
+  payment(actor:string,id:string){
+    return this.run(actor,async tx=>{
+      const r=missing(await tx.payment.findUnique({where:{id},select:{
+        id:true,user_id:true,payment_intent_id:true,provider:true,
+        provider_order_id:true,provider_payment_id:true,amount_authorized:true,
+        amount_captured:true,currency:true,status:true,authorized_at:true,
+        captured_at:true,created_at:true,updated_at:true,
+        payment_intent:{select:{organization_id:true,purpose:true,amount:true,status:true,
+          charging_session_id:true,reservation_id:true,wallet_id:true}},
+        invoice_settlements:{select:{invoice_id:true}},
+        refunds:{select:{id:true,provider_refund_id:true,amount:true,currency:true,
+          status:true,created_at:true,processed_at:true}}}}),'PAYMENT_NOT_FOUND');
+      return {id:r.id,paymentIntentId:r.payment_intent_id,userId:r.user_id,
+        organizationId:r.payment_intent.organization_id,provider:r.provider,
+        providerOrderId:r.provider_order_id,providerPaymentId:r.provider_payment_id,
+        purpose:r.payment_intent.purpose,
+        amount:r.payment_intent.amount.toFixed(6),
+        paymentIntentStatus:r.payment_intent.status,
+        chargingSessionId:r.payment_intent.charging_session_id,
+        reservationId:r.payment_intent.reservation_id,walletId:r.payment_intent.wallet_id,
+        invoiceIds:r.invoice_settlements.map(s=>s.invoice_id),
+        status:r.status,amountAuthorized:r.amount_authorized?.toFixed(6)??null,
+        amountCaptured:r.amount_captured.toFixed(6),currency:r.currency,
+        authorizedAt:r.authorized_at,capturedAt:r.captured_at,
+        createdAt:r.created_at,updatedAt:r.updated_at,
+        refunds:r.refunds.map(f=>({id:f.id,providerRefundId:f.provider_refund_id,
+          amount:f.amount.toFixed(6),
+          currency:f.currency,status:f.status,createdAt:f.created_at,
+          processedAt:f.processed_at}))};
+    });
+  }
   walletTransactions(actor: string, q: AdminListQueryDto) {
     return this.run(actor, async (tx) => {
       validateFilters(q, ['PENDING','POSTED','REVERSED','FAILED']);
@@ -456,6 +533,39 @@ export class AdminReadService {
         userId: r.user_id, invoiceNumber: r.invoice_number,
         grandTotal: r.grand_total.toString(), currency: r.currency,
         status: r.status, issuedAt: r.issued_at, createdAt: r.created_at })), q.page, q.limit, total);
+    });
+  }
+  invoice(actor:string,id:string){
+    return this.run(actor,async tx=>{
+      const r=missing(await tx.invoice.findUnique({where:{id},select:{
+        ...invoiceDetailSelect,organization_id:true,user_id:true,due_at:true,
+        created_at:true,updated_at:true,
+        credit_notes:{select:{id:true,amount:true,currency:true,
+          credit_note_number:true,issued_at:true,reason:true}},
+        invoice_settlements:{select:{id:true,amount_applied:true,applied_at:true,
+          payment_id:true,wallet_transaction_id:true}}}}),'INVOICE_NOT_FOUND');
+      const detail=invoiceResponse(r,true);
+      const sixPlaces=(value:string)=>new Prisma.Decimal(value).toFixed(6);
+      return {...detail,subtotal:sixPlaces(detail.subtotal),
+        taxTotal:sixPlaces(detail.taxTotal),
+        discountTotal:sixPlaces(detail.discountTotal),
+        grandTotal:sixPlaces(detail.grandTotal),
+        settledAmount:sixPlaces(detail.settledAmount),
+        creditAmount:sixPlaces(detail.creditAmount),
+        outstandingAmount:sixPlaces(detail.outstandingAmount),
+        items:r.invoice_items.map(i=>({id:i.id,description:i.description,
+          itemType:i.item_type,quantity:i.quantity.toString(),
+          unitPrice:i.unit_price.toFixed(6),taxRate:i.tax_rate.toString(),
+          taxAmount:i.tax_amount.toFixed(6),lineTotal:i.line_total.toFixed(6)})),
+        organizationId:r.organization_id,
+        userId:r.user_id,dueAt:r.due_at,createdAt:r.created_at,
+        updatedAt:r.updated_at,
+        settlements:r.invoice_settlements.map(s=>({id:s.id,
+          amountApplied:s.amount_applied.toFixed(6),appliedAt:s.applied_at,
+          paymentId:s.payment_id,walletTransactionId:s.wallet_transaction_id})),
+        creditNotes:r.credit_notes.map(c=>({id:c.id,number:c.credit_note_number,
+          amount:c.amount.toFixed(6),currency:c.currency,reason:c.reason,
+          issuedAt:c.issued_at}))};
     });
   }
 

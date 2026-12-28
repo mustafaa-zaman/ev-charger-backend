@@ -13,6 +13,16 @@ export class ChargingStartDto {
 export class ChargingStopDto {
   @ApiProperty() @IsString() @Length(8, 150) idempotencyKey!: string;
 }
+export class ChargingStartResponseDto {
+  @ApiProperty({ format: 'uuid' }) sessionId!: string;
+  @ApiProperty({ format: 'uuid' }) commandId!: string;
+  @ApiProperty({ enum: ['START_REQUESTED'] }) status!: 'START_REQUESTED';
+}
+export class ChargingStopResponseDto {
+  @ApiProperty({ format: 'uuid' }) sessionId!: string;
+  @ApiProperty({ format: 'uuid' }) commandId!: string;
+  @ApiProperty({ enum: ['STOP_REQUESTED'] }) status!: 'STOP_REQUESTED';
+}
 export class ChargingListQueryDto {
   @ApiPropertyOptional({ type: 'integer', default: 1 }) @Type(() => Number) @IsInt() @Min(1) @Max(1000000) page = 1;
   @ApiPropertyOptional({ type: 'integer', default: 20 }) @Type(() => Number) @IsInt() @Min(1) @Max(100) limit = 20;

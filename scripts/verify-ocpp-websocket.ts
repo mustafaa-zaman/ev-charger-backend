@@ -2,6 +2,8 @@
 import 'dotenv/config';
 import 'reflect-metadata';
 import assert from 'node:assert/strict';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { isDeepStrictEqual } from 'node:util';
 import { once } from 'node:events';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import pg from 'pg';
@@ -160,6 +162,7 @@ const { OcppAdmissionState } = await import('../dist/modules/ocpp/ocpp-admission
 const { PrismaService } = await import('../dist/database/prisma.service.js');
 const { AdminConfigurationService } = await import('../dist/modules/admin/admin-configuration.service.js');
 const { AdminActionsService } = await import('../dist/modules/admin/admin-actions.service.js');
+const { StaffControlsService } = await import('../dist/modules/admin/staff-controls.service.js');
 const { ChargingEvidenceStore } = await import('../dist/modules/charging/charging-evidence.store.js');
 const { connectorStartEligible } = await import('../dist/modules/ocpp/connector-start-eligibility.js');
 const { ChargingService } = await import('../dist/modules/charging/charging.service.js');
@@ -266,8 +269,12 @@ try {
   const config=app.get(AdminConfigurationService);
   const gateway=app.get(OcppGatewayService);
   await owner.query(`INSERT INTO platform_settings(id,country_code,currency,
-    charging_rate_per_kwh,deferred_billing_enabled)
-    VALUES($1,'IN','INR',10,true)`,[randomUUID()]);
+    charging_rate_per_kwh,deferred_billing_enabled,max_unpaid_charging_sessions)
+    VALUES($1,'IN','INR',10,true,100)
+    ON CONFLICT (country_code,currency) DO UPDATE SET
+      charging_rate_per_kwh=EXCLUDED.charging_rate_per_kwh,
+      deferred_billing_enabled=EXCLUDED.deferred_billing_enabled,
+      max_unpaid_charging_sessions=EXCLUDED.max_unpaid_charging_sessions`,[randomUUID()]);
   process.env.OCPP_COMMAND_KEY_BASE64=randomBytes(32).toString('base64');
   const unaffectedOrg=randomUUID(),unaffectedStation=randomUUID();
   await owner.query(`INSERT INTO organizations(id,name,slug,country_code,
@@ -289,6 +296,7 @@ try {
     standard:'IEC_62196_T2',powerType:'AC_3_PHASE'});
   await config.commissionCharger(adminId,unaffected.id);
   await config.capability(adminId,unaffected.id,{capabilityKey:'remoteStart',isSupported:true});
+  await config.capability(adminId,unaffected.id,{capabilityKey:'remoteStop',isSupported:true});
   const unaffectedQr=await config.issueQr(adminId,{stationId:unaffectedStation,
     evseId:unaffectedEvse.id,connectorId:unaffectedPort.id});
   for(const [version,protocol] of [['1.6J','ocpp1.6'],['2.0.1','ocpp2.0.1']] as const){
@@ -373,6 +381,7 @@ try {
       isSupported:version==='1.6J'});
     await config.capability(adminId,registered.id,{capabilityKey:'remoteStart',
       isSupported:true});
+    await config.capability(adminId,registered.id,{capabilityKey:'remoteStop',isSupported:true});
     await owner.query(`UPDATE charging_devices SET last_connected_at=now()-interval '7 minutes'
       WHERE id=$1`,[registered.id]);
     const idleStatusAt=new Date(Date.now()-6*60_000);
@@ -1302,6 +1311,116 @@ try {
       await owner.query("UPDATE charging_sessions SET status='FAILED' WHERE id=$1",[blocked.sessionId]);
       console.log(`PASS ${version} start checks ${change} at the final socket boundary`);
     }
+    {
+      const name=`cancel-${version.replaceAll('.','')}-${fixture}`;
+      const charger=await config.provisionCharger(adminId,{stationId:station,identity:name,
+        protocolVersion:version});
+      const evse=await config.addEvse(adminId,charger.id,{evseUid:name,numericId:1});
+      const port=await config.addConnector(adminId,charger.id,{evseId:evse.id,connectorNumber:1,
+        standard:'IEC_62196_T2',powerType:'AC_3_PHASE'});
+      await config.commissionCharger(adminId,charger.id);
+      const outbox=app.get(OcppCommandOutbox);
+      const received:number[]=[];
+      let socket:WebSocket,reply:'accept'|'drop'='accept';
+      const reconnect=async()=>{
+        socket=await opened(connect(name,protocol,charger.password));
+        socket.on('message',(raw:WebSocket.RawData)=>{
+          const frame=JSON.parse(raw.toString()) as [number,string,string,{reservationId:number}];
+          if(frame[0]!==2||frame[2]!=='CancelReservation')return;
+          received.push(frame[3].reservationId);
+          if(frame[3].reservationId===901)return;
+          if(reply==='drop')socket.terminate();
+          else socket.send(JSON.stringify([3,frame[1],{status:'Accepted'}]));
+        });
+        assert.equal((await exchange(socket,[2,`cancel-boot-${randomUUID().slice(0,8)}`,
+          'BootNotification',boot[3]]))[0],3);
+        await until(async()=>gateway.isLocalChargerReady(charger.id,version));
+      };
+      const until=async(done:()=>Promise<boolean>)=>{
+        for(let attempt=0;!await done();attempt++){
+          if(attempt===400)throw new Error('Reservation cancellation fixture timed out');
+          await new Promise(resolve=>setTimeout(resolve,50));
+        }
+      };
+      const drop=async()=>{
+        socket.terminate();
+        await until(async()=>!gateway.isLocalChargerReady(charger.id,version));
+      };
+      const book=async(ocppId:number)=>{
+        const id=randomUUID();
+        await owner.query(`INSERT INTO reservations(id,organization_id,user_id,station_id,
+          charging_device_id,evse_id,connector_id,reservation_code,status,starts_at,ends_at,
+          policy_snapshot,currency) VALUES($1,$2,$3,$4,$5,$6,$7,$8,'CONFIRMED',
+          now()+interval '20 minutes',now()+interval '1 hour',$9,'INR')`,
+        [id,organization,customer,station,charger.id,evse.id,port.id,
+          `${ocppId}-${name}`,JSON.stringify({ocppReservationId:ocppId})]);
+        return id;
+      };
+      const cancel=async(id:string)=>{
+        const result=await app.get(ReservationsService).cancel(customer,id);
+        assert.ok(result.commandId);
+        return result.commandId;
+      };
+      const state=async(id:string)=>(await owner.query(`SELECT c.status,c.error_code,
+        c.sent_at IS NOT NULL AS sent,r.status AS booking FROM charger_commands c
+        JOIN reservations r ON r.id=(c.command_payload->>'reservationId')::uuid
+        WHERE c.id=$1`,[id])).rows[0];
+      const deliver=async(id:string)=>until(()=>outbox.dispatch(id));
+      const times=(ocppId:number)=>received.filter(value=>value===ocppId).length;
+      const waiting={status:'PENDING',error_code:null,sent:false,booking:'CONFIRMED'};
+      const done={status:'ACKNOWLEDGED',error_code:null,sent:true,booking:'CANCELLED'};
+
+      await reconnect();
+      // One unanswered CALL keeps the charger queue busy past the 15 s wait.
+      const held=assert.rejects(gateway.sendCommand(charger.id,version,'CancelReservation',
+        {reservationId:901},60_000));
+      await until(async()=>times(901)===1);
+      const queued=await cancel(await book(77));
+      assert.equal(await outbox.dispatch(queued),true);
+      assert.deepEqual(await state(queued),waiting);
+      // Second attempt: the socket drops while the CALL is still queued.
+      await new Promise(resolve=>setTimeout(resolve,5_100));
+      const dropped=outbox.dispatch(queued);
+      await until(async()=>(await state(queued)).status==='SENDING');
+      await new Promise(resolve=>setTimeout(resolve,300));
+      await drop();
+      await Promise.all([held,dropped]);
+      assert.equal(await dropped,true);
+      assert.deepEqual(await state(queued),waiting);
+      assert.equal(times(77),0);
+      await reconnect();
+      await deliver(queued);
+      assert.equal(await outbox.dispatch(queued),false);
+      assert.equal(times(77),1);
+      assert.deepEqual(await state(queued),done);
+      console.log(`PASS ${version} unsent CancelReservation survives a busy queue and dropped socket, delivered once`);
+
+      await drop();
+      const offline=await cancel(await book(78));
+      assert.equal(await outbox.dispatch(offline),false);
+      assert.deepEqual(await state(offline),waiting);
+      await reconnect();
+      await deliver(offline);
+      assert.equal(times(78),1);
+      assert.deepEqual(await state(offline),done);
+      console.log(`PASS ${version} offline customer cancellation is delivered once after reconnect`);
+
+      reply='drop';
+      const unanswered=await cancel(await book(79));
+      await deliver(unanswered);
+      reply='accept';
+      await until(async()=>!gateway.isLocalChargerReady(charger.id,version));
+      await reconnect();
+      await new Promise(resolve=>setTimeout(resolve,5_100));
+      assert.equal(await outbox.dispatch(unanswered),false);
+      assert.equal(times(79),1);
+      assert.deepEqual(await state(unanswered),{status:'UNKNOWN',
+        error_code:'COMMAND_OUTCOME_UNKNOWN',sent:true,booking:'CONFIRMED'});
+      await owner.query("UPDATE reservations SET status='EXPIRED' WHERE charging_device_id=$1 AND status='CONFIRMED'",
+        [charger.id]);
+      await drop();
+      console.log(`PASS ${version} sent but unanswered CancelReservation is never resent`);
+    }
     // Hold the serialized socket with one unanswered CALL. The next start is
     // claimed but cannot cross the final send boundary before its DB deadline.
     const blockerFrame=once(dynamic,'message');
@@ -1669,6 +1788,131 @@ try {
   assert.deepEqual((await owner.query('SELECT * FROM charging_sessions WHERE id=$1',[activeSession16])).rows[0],
     sessionBefore16);
   console.log('PASS refused 1.6 MeterValues are acknowledged as stored evidence without touching billing');
+
+  // OCPP 1.6 §3.7.1 and 2.0.1 E13: after a database failure the exact transaction frame is
+  // processed again under its message ID, whether or not the failed transaction had committed.
+  {
+    type Fault='rolled back'|'committed';
+    const { ChargingInvoiceAccrualService } =
+      await import('../dist/modules/charging/charging-invoice-accrual.service.js');
+    const database=app.get(PrismaService),transact=database.withPlatformTransaction.bind(database);
+    const evidence=app.get(ChargingEvidenceStore),ingest=evidence.ingest.bind(evidence);
+    // Only the armed frame's own evidence write carries the fault; background work never does.
+    const faults=new AsyncLocalStorage<Fault>();
+    let armed:{id:string;fault:Fault}|undefined;
+    const faulty=<T>(id:string,work:()=>Promise<T>)=>armed?.id===id?faults.run(armed.fault,work):work();
+    database.withPlatformTransaction=async work=>{
+      const fault=faults.getStore();
+      const result=await transact(async tx=>{
+        const value=await work(tx);
+        if(fault==='rolled back')throw new Error('Simulated database failure');
+        return value;
+      });
+      if(fault==='committed')throw new Error('Simulated lost commit reply');
+      return result;
+    };
+    evidence.ingest=item=>faulty(item.eventKey.split(':').at(-1)!,()=>ingest(item));
+    meterStore.recordMeterEvidence=(...args)=>faulty(args[1],()=>recordMeter(...args));
+    try{
+      for(const [version,protocol] of [['1.6J','ocpp1.6'],['2.0.1','ocpp2.0.1']] as const){
+        const is16=version==='1.6J',identity=`retry-${version.replaceAll('.','')}-${fixture}`;
+        const unit=await config.provisionCharger(adminId,{stationId:station,identity,protocolVersion:version});
+        const evse=await config.addEvse(adminId,unit.id,{evseUid:identity,numericId:1});
+        const port=await config.addConnector(adminId,unit.id,{evseId:evse.id,connectorNumber:1,
+          standard:'IEC_62196_T2',powerType:'AC_3_PHASE'});
+        await config.commissionCharger(adminId,unit.id);
+        const ws=await opened(connect(identity,protocol,unit.password));
+        assert.equal((await exchange(ws,[2,`${identity}-boot`,'BootNotification',is16?
+          {chargePointVendor:'Fixture',chargePointModel:'Retry'}:
+          {chargingStation:{vendorName:'Fixture',model:'Retry'},reason:'PowerUp'}]))[0],3);
+        for(const [index,[fault,booked]] of ([['rolled back',false],['committed',false],
+          ['rolled back',true],['committed',true]] as const).entries()){
+          // Also the 2.0.1 transaction ID, which the schema limits to 36 characters.
+          const name=`${identity}-${index}`;
+          const idTag=randomUUID().slice(0,20),token=randomUUID(),authorization=randomUUID();
+          const session=randomUUID(),booking=booked?randomUUID():null;
+          const place=[organization,customer,station,unit.id,evse.id,port.id];
+          await owner.query(`INSERT INTO charging_tokens(id,user_id,token_uid_hash,token_type,status)
+            VALUES($1,$2,$3,'APP','ACTIVE')`,[token,customer,createHash('sha256').update(idTag).digest('hex')]);
+          await owner.query(`INSERT INTO charging_authorizations(id,charging_token_id,organization_id,user_id,
+            station_id,charging_device_id,evse_id,connector_id,authorization_method,status,authorized_at,expires_at)
+            VALUES($1,$2,$3,$4,$5,$6,$7,$8,'APP','AUTHORIZED',now()-interval '5 minutes',now()+interval '1 hour')`,
+          [authorization,token,...place]);
+          if(booking)await owner.query(`INSERT INTO reservations(id,reservation_code,organization_id,user_id,
+            station_id,charging_device_id,evse_id,connector_id,status,starts_at,ends_at,policy_snapshot,
+            reservation_fee,currency) VALUES($1,$2,$3,$4,$5,$6,$7,$8,'CONFIRMED',
+              now()-interval '5 minutes',now()+interval '30 minutes','{}'::jsonb,0,'INR')`,
+          [booking,`RT-${booking.slice(0,24)}`,...place]);
+          await owner.query(`INSERT INTO charging_sessions(id,charging_token_id,authorization_id,reservation_id,
+            organization_id,user_id,station_id,charging_device_id,evse_id,connector_id,status,start_source)
+            VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'START_REQUESTED','APP')`,
+          [session,token,authorization,booking,...place]);
+          await owner.query(`INSERT INTO session_tariff_snapshots(id,organization_id,charging_session_id,
+            currency,snapshot,calculated_at) VALUES($1,$2,$3,'INR',$4::jsonb,now())`,
+          [randomUUID(),organization,session,JSON.stringify({version:1,legal:{supplierName:'Synthetic Test Operator'},
+            components:[{type:'ENERGY',unit:'KWH',stepSizeWh:1,pricePerUnit:'7.000000',
+              taxRateFraction:'0',taxInclusive:false}]})]);
+          const base=Date.now()-1000;
+          let transactionId:string|number=name;
+          const at=(step:number)=>new Date(base+step*100).toISOString();
+          const event=(eventType:string,seqNo:number,context:string,extra={})=>(value:number)=>{
+            const timestamp=at(seqNo);
+            return {eventType,seqNo,timestamp,triggerReason:'Trigger',transactionInfo:{transactionId},
+              evse:{id:1,connectorId:1},meterValue:[{timestamp,sampledValue:[{value,context}]}],...extra};
+          };
+          const steps:Array<[action:string,wh:number,body:(wh:number)=>object]>=is16?[
+            ['StartTransaction',1000,meterStart=>({connectorId:1,idTag,meterStart,timestamp:at(0)})],
+            ['MeterValues',1500,wh=>({connectorId:1,transactionId,meterValue:[{timestamp:at(1),
+              sampledValue:[{value:String(wh),unit:'Wh'}]}]})],
+            ['StopTransaction',2000,meterStop=>({transactionId,meterStop,timestamp:at(2)})],
+          ]:[
+            ['TransactionEvent',1000,event('Started',0,'Transaction.Begin',{idToken:{idToken:idTag,type:'Central'}})],
+            ['TransactionEvent',1500,event('Updated',1,'Sample.Periodic')],
+            ['TransactionEvent',2000,event('Ended',2,'Transaction.End')],
+          ];
+          for(const [step,[action,wh,body]] of steps.entries()){
+            const id=`${name}-${step}`,label=`${id} ${action}, ${fault}, ${booked?'booked':'walk-in'}`,frame=[2,id,action,body(wh)];
+            armed={id,fault};
+            const failed=await exchange(ws,frame);
+            armed=undefined;
+            assert.deepEqual(failed.slice(0,3),[4,id,'InternalError'],label);
+            assert.equal((await exchange(ws,[2,id,action,body(wh+1)]))[2],'ProtocolError',label);
+            const accepted=await exchange(ws,frame);
+            assert.equal(accepted[0],3,`${label}: ${JSON.stringify(accepted)}`);
+            if(step===0){
+              const answer=accepted[2] as {transactionId?:number;idTagInfo?:{status:string};
+                idTokenInfo?:{status:string}};
+              assert.equal((answer.idTagInfo??answer.idTokenInfo)?.status,'Accepted',label);
+              transactionId=answer.transactionId??transactionId;
+            }
+            assert.deepEqual(await exchange(ws,frame),accepted,label);
+          }
+          await app.get(ChargingInvoiceAccrualService).accrue(session);
+          assert.deepEqual((await owner.query(`SELECT s.status,s.protocol_transaction_id AS transaction,
+            s.energy_kwh::float AS energy,r.status AS booking,
+            (SELECT array_agg(e.event_type ORDER BY e.occurred_at) FROM charging_session_events e
+              WHERE e.charging_session_id=s.id AND e.event_type LIKE 'TRANSACTION_%') AS events,
+            (SELECT array_agg(m.value::float ORDER BY m.value) FROM meter_values m
+              WHERE m.charging_session_id=s.id) AS meters,
+            (SELECT count(*)::int FROM reservation_events e WHERE e.reservation_id=r.id) AS booking_events,
+            (SELECT array_agg(i.status||' '||i.grand_total::float) FROM invoices i
+              WHERE i.charging_session_id=s.id) AS invoices
+            FROM charging_sessions s LEFT JOIN reservations r ON r.id=s.reservation_id WHERE s.id=$1`,
+          [session])).rows[0],{status:'COMPLETED',transaction:String(transactionId),energy:1,
+            booking:booked?'COMPLETED':null,events:['TRANSACTION_STARTED','TRANSACTION_ENDED'],
+            meters:[1000,1500,2000],booking_events:booked?2:0,invoices:['ISSUED 7']},name);
+        }
+        const retired=once(ws,'close');
+        ws.close();
+        await retired;
+        console.log(`PASS ${version} start, meter and stop resent after a database failure are processed once`);
+      }
+    }finally{
+      database.withPlatformTransaction=transact;
+      evidence.ingest=ingest;
+      meterStore.recordMeterEvidence=recordMeter;
+    }
+  }
   assert.equal((await exchange(v16,[2,'owned-power-16','MeterValues',{
     connectorId:1,transactionId:42,
     meterValue:[{timestamp:new Date().toISOString(),
@@ -2403,6 +2647,393 @@ try {
     WHERE charging_session_id=$1`,[extra201Sessions[5]])).rows[0].n,0);
   console.log('PASS 2.0.1 multi-connector Updated correlation, duplicate replay and reconnect');
   await runCertificationCases({app,owner,url,fixture,organization,station,adminId,opened,exchange});
+  const forceEvse=randomUUID(),forceConnector=randomUUID(),forceBooking=randomUUID();
+  const forceSession=randomUUID(),forceTransaction=`tx-force-201-${fixture}`;
+  await owner.query(`INSERT INTO evses(id,organization_id,station_id,charging_device_id,
+    evse_uid,evse_numeric_id,status) VALUES($1,$2,$3,$4,'force-201',9,'AVAILABLE')`,
+  [forceEvse,organization,station,device201]);
+  await owner.query(`INSERT INTO connectors(id,organization_id,station_id,charging_device_id,
+    evse_id,connector_number,connector_standard,power_type,current_status,last_status_at)
+    VALUES($1,$2,$3,$4,$5,1,'IEC_62196_T2','AC_3_PHASE','AVAILABLE',now())`,
+  [forceConnector,organization,station,device201,forceEvse]);
+  await owner.query(`INSERT INTO reservations(id,organization_id,user_id,station_id,
+    charging_device_id,evse_id,connector_id,reservation_code,status,starts_at,ends_at,
+    policy_snapshot,reservation_fee,currency)
+    VALUES($1,$2,$3,$4,$5,$6,$7,$8,'ACTIVE',
+      now()-interval '10 minutes',now()+interval '10 minutes','{}',0,'INR')`,
+  [forceBooking,organization,customer,station,device201,forceEvse,forceConnector,
+    `force-201-${fixture}`]);
+  await owner.query(`INSERT INTO charging_sessions(id,organization_id,user_id,station_id,
+    charging_device_id,evse_id,connector_id,reservation_id,status,start_source,
+    protocol_transaction_id,started_at,start_meter_wh)
+    VALUES($1,$2,$3,$4,$5,$6,$7,$8,'CHARGING','APP',$9,
+      now()-interval '10 minutes',100)`,
+  [forceSession,organization,customer,station,device201,forceEvse,forceConnector,
+    forceBooking,forceTransaction]);
+  await owner.query(`UPDATE charging_devices SET last_heartbeat_at=now()
+    WHERE id=$1`,[device201]);
+  assert.equal((await app.get(StaffControlsService).forceClose(adminId,forceSession,
+    'Fresh Available after physical stop')).status,'FAILED');
+  const forceUpdated={eventType:'Updated',timestamp:new Date().toISOString(),
+    triggerReason:'MeterValuePeriodic',seqNo:1,
+    transactionInfo:{transactionId:forceTransaction},evse:{id:9,connectorId:1}};
+  const forceFrames=[
+    ['force-meter-201',{...forceUpdated,meterValue:[{
+      timestamp:new Date().toISOString(),sampledValue:[{value:150}]}]}],
+    ['force-meterless-201',{...forceUpdated,seqNo:2}],
+    ['force-ended-201',{eventType:'Ended',timestamp:new Date().toISOString(),
+      triggerReason:'EVDeparted',seqNo:3,
+      transactionInfo:{transactionId:forceTransaction},evse:{id:9,connectorId:1}}],
+  ] as const;
+  for(const [messageId,payload] of forceFrames){
+    assert.deepEqual(await exchange(resumed201,[2,messageId,'TransactionEvent',payload]),
+      [3,messageId,{}]);
+  }
+  const forcedEvidence=await owner.query(`SELECT message_id,processing_status
+    FROM charger_events WHERE charging_device_id=$1 AND action='TransactionEvent'
+      AND message_id=ANY($2::text[]) ORDER BY message_id`,
+  [device201,forceFrames.map(frame=>frame[0])]);
+  assert.deepEqual(forcedEvidence.rows,forceFrames.map(frame=>({message_id:frame[0],
+    processing_status:'PROCESSED'})).sort((a,b)=>a.message_id.localeCompare(b.message_id)));
+  const forceState=await owner.query(`SELECT s.status,s.failure_code,
+    s.start_meter_wh::text AS start_meter_wh,s.end_meter_wh,
+    r.status AS reservation_status,
+    (SELECT count(*)::int FROM meter_values WHERE charging_session_id=s.id) AS meters,
+    (SELECT count(*)::int FROM invoices WHERE charging_session_id=s.id) AS invoices
+    FROM charging_sessions s JOIN reservations r ON r.id=s.reservation_id WHERE s.id=$1`,
+  [forceSession]);
+  assert.deepEqual(forceState.rows[0],{status:'FAILED',failure_code:'OPERATOR_FORCE_CLOSED',
+    start_meter_wh:'100.000000',end_meter_wh:null,reservation_status:'COMPLETED',
+    meters:0,invoices:0});
+  console.log('PASS late 2.0.1 metered Updated, meterless Updated and Ended after force-close');
+
+  // Charger clock differs from the server. Start times are offsets from the server's own
+  // authorized_at, so the 5-minute limit is tested exactly whatever the machine load.
+  const { ChargingInvoiceAccrualService } =
+    await import('../dist/modules/charging/charging-invoice-accrual.service.js');
+  const minute=60_000,behind=-4*minute-50_000,ahead=4*minute+50_000;
+  let clockSerial=0;
+  for(const version of ['1.6J','2.0.1'] as const){
+    const v16=version==='1.6J';
+    /** A commissioned charger with its own customer, whose clock is `offset` ms from ours. */
+    const clockUnit=async(offset:number)=>{
+      const tag=`clock-${++clockSerial}-${fixture}`,user=randomUUID();
+      await owner.query("INSERT INTO users(id,first_name,email,status) VALUES($1,'Clock',$2,'ACTIVE')",
+        [user,`${tag}@example.test`]);
+      const device=await config.provisionCharger(adminId,{stationId:station,identity:tag,protocolVersion:version});
+      const evse=await config.addEvse(adminId,device.id,{evseUid:tag,numericId:1});
+      const connector=await config.addConnector(adminId,device.id,{evseId:evse.id,connectorNumber:1,
+        standard:'CHADEMO',powerType:'DC'});
+      await config.commissionCharger(adminId,device.id);
+      for(const capabilityKey of ['remoteStart','remoteStop','reserveNow','cancelReservation'])
+        await config.capability(adminId,device.id,{capabilityKey,isSupported:true});
+      const ws=await opened(connect(tag,v16?'ocpp1.6':'ocpp2.0.1',device.password));
+      const calls:Array<[string,Record<string,unknown>]>=[];
+      ws.on('message',(raw:WebSocket.RawData)=>{
+        const [type,id,action,payload]=JSON.parse(raw.toString()) as [number,string,string,Record<string,unknown>];
+        if(type!==2||!/Start|Reserve/.test(action))return;
+        calls.push([action,payload]);
+        ws.send(JSON.stringify([3,id,{status:'Accepted'}]));
+      });
+      const unit={offset,seq:0,transaction:`tx-${tag}` as string|number,ws,user,evse:evse.id,
+        connector:connector.id};
+      const at=()=>new Date(Date.now()+unit.offset).toISOString();
+      const send=async(action:string,payload:unknown)=>{
+        await new Promise(resolve=>setTimeout(resolve,10));
+        return exchange(ws,[2,`${tag}-${++clockSerial}`,action,payload]);
+      };
+      const status=async(state:string,connectorId=1,timestamp=at())=>(await send('StatusNotification',v16
+        ?{connectorId,status:state,errorCode:state==='Faulted'?'GroundFailure':'NoError',timestamp}
+        :{evseId:1,connectorId,connectorStatus:state,timestamp}))[0]===3;
+      /** The connector's stored state, then what customers see on the station and in the search. */
+      const shown=async()=>{
+        const query=new StationListQueryDto();
+        Object.assign(query,{availability:'AVAILABLE',connectorStandard:'CHADEMO'});
+        const stations=app.get(StationsService);
+        return [(await owner.query('SELECT current_status FROM connectors WHERE id=$1',
+          [connector.id])).rows[0].current_status,
+        (await stations.chargers(station)).find(row=>row.id===device.id)!.evses[0]!.connectors[0]!.status,
+        (await stations.list(query)).data.some(row=>row.id===station)];
+      };
+      const deliver=async(idempotencyKey:string)=>{
+        const command=(await owner.query('SELECT id FROM charger_commands WHERE idempotency_key LIKE $1',
+          [`%${idempotencyKey}`])).rows[0].id as string;
+        await app.get(OcppCommandOutbox).dispatch(command);
+        for(let attempt=0;(await owner.query('SELECT status FROM charger_commands WHERE id=$1',
+          [command])).rows[0].status!=='ACKNOWLEDGED';attempt++){
+          assert.ok(attempt<200,`${tag} command was not acknowledged`);
+          await new Promise(resolve=>setTimeout(resolve,25));
+        }
+        return calls.at(-1)![1];
+      };
+      const request=async()=>{
+        const idempotencyKey=`${tag}-${++clockSerial}`;
+        const {sessionId}=await app.get(OcppCustomerStartService).requestStart(user,
+          {connectorId:connector.id,idempotencyKey});
+        const call=await deliver(idempotencyKey);
+        const authorizedAt=(await owner.query(`SELECT a.authorized_at FROM charging_authorizations a
+          JOIN charging_sessions s ON s.authorization_id=a.id WHERE s.id=$1`,[sessionId])).rows[0].authorized_at as Date;
+        return {sessionId,call,startAt:new Date(authorizedAt.getTime()+unit.offset).toISOString()};
+      };
+      const start=async({call,startAt}:Awaited<ReturnType<typeof request>>)=>{
+        const reply=(await send(v16?'StartTransaction':'TransactionEvent',v16
+          ?{connectorId:1,idTag:call.idTag,meterStart:1000,timestamp:startAt}
+          :{eventType:'Started',timestamp:startAt,triggerReason:'RemoteStart',seqNo:unit.seq++,
+            transactionInfo:{transactionId:unit.transaction,remoteStartId:call.remoteStartId},
+            evse:{id:1,connectorId:1},idToken:call.idToken,meterValue:[{timestamp:startAt,
+              sampledValue:[{value:1000,context:'Transaction.Begin'}]}]}))[2] as
+          {transactionId?:number;idTagInfo?:{status:string};idTokenInfo?:{status:string}};
+        if(v16)unit.transaction=reply.transactionId!;
+        return (reply.idTagInfo??reply.idTokenInfo)?.status;
+      };
+      /** Stops at 2000 Wh and returns the settled session and its issued invoice. */
+      const finish=async(sessionId:string)=>{
+        const time=at();
+        assert.equal((await send(v16?'StopTransaction':'TransactionEvent',v16
+          ?{transactionId:unit.transaction,meterStop:2000,timestamp:time}
+          :{eventType:'Ended',timestamp:time,triggerReason:'RemoteStop',seqNo:unit.seq++,
+            transactionInfo:{transactionId:unit.transaction},evse:{id:1,connectorId:1},
+            meterValue:[{timestamp:time,sampledValue:[{value:2000,context:'Transaction.End'}]}]}))[0],3);
+        await app.get(ChargingInvoiceAccrualService,{strict:false}).accrue(sessionId);
+        return (await owner.query(`SELECT s.status,s.energy_kwh::float AS kwh,i.status AS invoice,
+          i.grand_total::float AS total FROM charging_sessions s JOIN invoices i ON i.charging_session_id=s.id
+          WHERE s.id=$1`,[sessionId])).rows;
+      };
+      for(let attempt=0;(await owner.query('SELECT connection_status FROM charging_devices WHERE id=$1',
+        [device.id])).rows[0].connection_status!=='CONNECTED';attempt++){
+        assert.ok(attempt<200,`${tag} connection was not recorded`);
+        await new Promise(resolve=>setTimeout(resolve,25));
+      }
+      // As in the certification cases: the Docker database clock can step backwards.
+      await owner.query(`UPDATE charging_devices SET last_connected_at=last_connected_at-interval '1 minute'
+        WHERE id=$1`,[device.id]);
+      assert.equal((await send('BootNotification',v16?{chargePointVendor:'Fixture',chargePointModel:'Clock'}
+        :{chargingStation:{vendorName:'Fixture',model:'Clock'},reason:'PowerUp'}))[0],3);
+      return Object.assign(unit,{send,status,shown,deliver,request,start,finish});
+    };
+    const available=['AVAILABLE','AVAILABLE',true];
+    const billed=[{status:'COMPLETED',kwh:1,invoice:'ISSUED',total:10}];
+    const sessionState=async(id:string)=>(await owner.query(
+      'SELECT status FROM charging_sessions WHERE id=$1',[id])).rows[0].status;
+
+    for(const offset of [behind,ahead]){
+      const unit=await clockUnit(offset);
+      assert.equal(await unit.status('Available'),true);
+      assert.deepEqual(await unit.shown(),available);
+      const started=await unit.request();
+      assert.equal(await unit.start(started),'Accepted',`${version} ${offset}`);
+      assert.deepEqual(await unit.finish(started.sessionId),billed);
+      assert.equal(await unit.status('Available'),true);
+      assert.deepEqual(await unit.shown(),available);
+      unit.ws.terminate();
+    }
+    { // Beyond the limit: behind refuses the start, ahead refuses the status.
+      const unit=await clockUnit(behind-20_000);
+      assert.equal(await unit.status('Available'),true);
+      const started=await unit.request();
+      assert.equal(await unit.start(started),'Invalid');
+      assert.equal(await sessionState(started.sessionId),'START_REQUESTED');
+      unit.offset=ahead+20_000;
+      assert.equal(await unit.status('Faulted'),false);
+      unit.ws.terminate();
+    }
+    console.log(`PASS ${version} charger clock within 5 minutes starts and bills; beyond it is refused`);
+
+    { // Tolerance never extends an expiry.
+      const unit=await clockUnit(-4*minute);
+      await unit.status('Available');
+      const started=await unit.request();
+      await owner.query(`UPDATE charging_tokens SET valid_from=$2::timestamptz-interval '1 hour',
+        valid_until=$2::timestamptz-interval '1 second'
+        WHERE id=(SELECT charging_token_id FROM charging_sessions WHERE id=$1)`,
+      [started.sessionId,started.startAt]);
+      assert.equal(await unit.start(started),'Invalid');
+      assert.equal(await sessionState(started.sessionId),'START_REQUESTED');
+      unit.ws.terminate();
+    }
+    if(!v16){ // Without a token or remoteStartId, an earlier start is another transaction.
+      const unit=await clockUnit(-minute);
+      await unit.status('Available');
+      const {sessionId,startAt}=await unit.request();
+      assert.equal((await unit.send('TransactionEvent',{eventType:'Started',timestamp:startAt,
+        triggerReason:'CablePluggedIn',seqNo:0,transactionInfo:{transactionId:unit.transaction},
+        evse:{id:1,connectorId:1}}))[2],'PropertyConstraintViolation');
+      assert.equal(await sessionState(sessionId),'START_REQUESTED');
+      unit.ws.terminate();
+    }
+    { // A start on a booking.
+      const unit=await clockUnit(-4*minute);
+      await unit.status('Available');
+      const startsAt=Math.ceil((Date.now()+20_000)/(5*minute))*5*minute;
+      const booking=await app.get(ReservationsService).create(unit.user,{evseId:unit.evse,
+        startsAt:new Date(startsAt).toISOString(),endsAt:new Date(startsAt+5*minute).toISOString(),
+        idempotencyKey:`clock-booking-${++clockSerial}-${fixture}`});
+      await unit.deliver(`RESERVE:${booking.id}`);
+      await owner.query("UPDATE reservations SET starts_at=now()-interval '10 seconds' WHERE id=$1",
+        [booking.id]);
+      const started=await unit.request();
+      assert.equal(await unit.start(started),'Accepted');
+      assert.deepEqual(await unit.finish(started.sessionId),billed);
+      assert.equal((await owner.query('SELECT status FROM reservations WHERE id=$1',
+        [booking.id])).rows[0].status,'COMPLETED');
+      unit.ws.terminate();
+    }
+    console.log(`PASS ${version} charger clock behind: booking starts; expired${v16?'':' or uncorrelated'} start is refused`);
+
+    { // Charger time orders statuses: a late Available never clears a newer fault.
+      const unit=await clockUnit(4*minute);
+      const refused=()=>assert.rejects(unit.request(),{code:'CONNECTOR_UNAVAILABLE'});
+      const faulted=['FAULTED','FAULTED',false];
+      const late=(ms:number)=>new Date(Date.now()+4*minute-ms).toISOString();
+      await unit.status('Available');
+      assert.equal(await unit.status('Faulted'),true);
+      assert.deepEqual(await unit.shown(),faulted);
+      for(const ms of [10_000,4*minute]){
+        await unit.status('Available',1,late(ms));
+        assert.deepEqual(await unit.shown(),faulted);
+      }
+      await refused();
+      await unit.status('Available');
+      assert.deepEqual(await unit.shown(),available);
+      // An equal time cannot replace the first status either.
+      const same=new Date(Date.now()+unit.offset).toISOString();
+      await unit.status(v16?'Charging':'Occupied',1,same);
+      await unit.status('Available',1,same);
+      assert.equal((await unit.shown())[0],v16?'CHARGING':'UNKNOWN');
+      // A fault wins at an equal time, in whichever order the two arrive.
+      for(const order of [['Faulted','Available'],['Available','Faulted']]){
+        await unit.status('Available');
+        assert.deepEqual(await unit.shown(),available);
+        const tied=new Date(Date.now()+unit.offset).toISOString();
+        for(const state of order)await unit.status(state,1,tied);
+        assert.deepEqual(await unit.shown(),faulted,`connector ${order.join()}`);
+        await refused();
+      }
+      await unit.status('Available');
+      if(v16){
+        await unit.status('Faulted',0);
+        for(const ms of [10_000,4*minute])await unit.status('Available',0,late(ms));
+        assert.deepEqual(await unit.shown(),['AVAILABLE','UNKNOWN',false]);
+        await refused();
+        for(const order of [['Faulted','Available'],['Available','Faulted']]){
+          await unit.status('Available',0);
+          assert.deepEqual(await unit.shown(),available);
+          const tied=new Date(Date.now()+unit.offset).toISOString();
+          for(const state of order)await unit.status(state,0,tied);
+          assert.deepEqual(await unit.shown(),['AVAILABLE','UNKNOWN',false],order.join());
+          await refused();
+        }
+        await unit.status('Available',0);
+        assert.deepEqual(await unit.shown(),available);
+      }
+      // Once the clock is corrected a fault applies at once, and still only a newer time clears it.
+      unit.offset=0;
+      if(v16){
+        await unit.status('Faulted',0);
+        await unit.status('Available',0,late(10_000));
+        assert.deepEqual(await unit.shown(),['AVAILABLE','UNKNOWN',false]);
+        await refused();
+      }
+      await unit.status('Faulted');
+      await unit.status('Available',1,late(10_000));
+      assert.deepEqual(await unit.shown(),v16?['FAULTED','UNKNOWN',false]:faulted);
+      await refused();
+      unit.ws.terminate();
+    }
+    console.log(`PASS ${version} late Available never clears a newer fault, before or after a clock correction`);
+
+    { // A corrected clock must not block the charger: the held status is requested again.
+      const unit=await clockUnit(12_000);
+      await unit.status('Available');
+      if(v16)await unit.status('Faulted',0);
+      await unit.status('Faulted');
+      unit.offset=0;
+      const asked:unknown[]=[];
+      unit.ws.on('message',(raw:WebSocket.RawData)=>{
+        const [type,id,action,payload]=JSON.parse(raw.toString()) as [number,string,string,{connectorId?:number}];
+        if(type!==2||action!=='TriggerMessage')return;
+        asked.push(payload);
+        unit.ws.send(JSON.stringify([3,id,{status:'Accepted'}]));
+        void unit.status('Available',v16?payload.connectorId??0:1);
+      });
+      if(v16)await unit.status('Available',0);
+      await unit.status('Available');
+      assert.deepEqual(await unit.shown(),v16?['FAULTED','UNKNOWN',false]:['FAULTED','FAULTED',false]);
+      for(let attempt=0;!isDeepStrictEqual(await unit.shown(),available);attempt++){
+        assert.ok(attempt<100,`${version} status was not recovered`);
+        await new Promise(resolve=>setTimeout(resolve,250));
+      }
+      assert.deepEqual(asked,v16?[{requestedMessage:'StatusNotification'},
+        {requestedMessage:'StatusNotification',connectorId:1}]:
+        [{requestedMessage:'StatusNotification',evse:{id:1,connectorId:1}}]);
+      const started=await unit.request();
+      assert.equal(await unit.start(started),'Accepted');
+      assert.deepEqual(await unit.finish(started.sessionId),billed);
+      unit.ws.terminate();
+    }
+    console.log(`PASS ${version} status held behind a corrected clock is requested once and charging resumes`);
+
+    for(const target of v16?[0,1]:[1]){ // A tie is settled by asking the charger, not by guessing.
+      const unit=await clockUnit(0);
+      await unit.status('Available');
+      let asked=0;
+      unit.ws.on('message',(raw:WebSocket.RawData)=>{
+        const [type,id,action]=JSON.parse(raw.toString()) as [number,string,string];
+        if(type!==2||action!=='TriggerMessage')return;
+        asked++;
+        unit.ws.send(JSON.stringify([3,id,{status:'Accepted'}]));
+        void unit.status('Available',target);
+      });
+      const tied=new Date().toISOString();
+      await unit.status('Faulted',target,tied);
+      await unit.status('Available',target,tied);
+      assert.deepEqual(await unit.shown(),target?['FAULTED','FAULTED',false]:
+        ['AVAILABLE','UNKNOWN',false]);
+      for(let attempt=0;!isDeepStrictEqual(await unit.shown(),available);attempt++){
+        assert.ok(attempt<40,'Tied status was not recovered');
+        await new Promise(resolve=>setTimeout(resolve,250));
+      }
+      assert.equal(asked,1);
+      unit.ws.terminate();
+    }
+    console.log(`PASS ${version} fault wins an equal timestamp until the charger reports again`);
+
+    // Without TriggerMessage support there is no fresh evidence, so the charger stays blocked
+    // until it reports a newer status itself.
+    await Promise.all((['Rejected','NotImplemented','CALLERROR','silent'] as const).map(async(answer,index)=>{
+      await new Promise(resolve=>setTimeout(resolve,index*300));
+      const unit=await clockUnit(3_000);
+      let asked=0;
+      unit.ws.on('message',(raw:WebSocket.RawData)=>{
+        const [type,id,action]=JSON.parse(raw.toString()) as [number,string,string];
+        if(type!==2||action!=='TriggerMessage')return;
+        asked++;
+        if(answer==='CALLERROR')unit.ws.send(JSON.stringify([4,id,'NotImplemented','',{}]));
+        else if(answer!=='silent')unit.ws.send(JSON.stringify([3,id,{status:answer}]));
+      });
+      const targets=v16?[1,0]:[1];
+      for(const target of targets)await unit.status('Available',target);
+      for(const target of targets)await unit.status('Faulted',target);
+      unit.offset=0;
+      for(const target of targets)await unit.status('Available',target);
+      const blocked=v16?['FAULTED','UNKNOWN',false]:['FAULTED','FAULTED',false];
+      for(let attempt=0;asked<targets.length;attempt++){
+        assert.ok(attempt<100,`${version} ${answer}: current status was not requested`);
+        await new Promise(resolve=>setTimeout(resolve,250));
+      }
+      await new Promise(resolve=>setTimeout(resolve,1_000));
+      assert.deepEqual((await unit.shown()).slice(0,2),blocked.slice(0,2),answer);
+      await assert.rejects(unit.request(),{code:'CONNECTOR_UNAVAILABLE'});
+      for(const target of targets)await unit.status('Available',target);
+      assert.deepEqual((await unit.shown()).slice(0,2),available.slice(0,2),answer);
+      const started=await unit.request();
+      assert.equal(await unit.start(started),'Accepted',answer);
+      assert.deepEqual(await unit.finish(started.sessionId),billed);
+      assert.equal(asked,targets.length,answer);
+      unit.ws.terminate();
+    }));
+    console.log(`PASS ${version} charger without TriggerMessage stays blocked until it reports a newer status`);
+  }
   const closed = Promise.all([once(replacement,'close'),once(resumed201,'close')]);
   replacement.close(); resumed201.close();
   await closed;

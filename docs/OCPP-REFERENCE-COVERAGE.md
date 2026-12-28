@@ -55,8 +55,9 @@ a same-to-same copy of either reference is justified.
 The existing wallet balances, payment intents, payment methods, captured
 payment/refund tables, invoice settlements, tax rules and financial ledger
 remain. Completed usage is invoiced at an assigned tariff (or temporary
-10-per-kWh fallback), 0% tax, and shown as an unpaid amount due on the
-wallet endpoint. Spendable wallet principal is not silently modified.
+10-per-kWh fallback), with configured tax and an immutable invoice snapshot.
+The wallet endpoint shows the unpaid amount due. Spendable wallet principal
+is not silently modified.
 The card provider is the only deferred integration; existing accounting
 tables and financial guards are preserved.
 

@@ -17,6 +17,8 @@ model QrCode {
   station          Station    @relation("R_qr_codes_station_id_organization_id_stations", fields: [station_id, organization_id], references: [id, organization_id], onDelete: Restrict, onUpdate: NoAction, map: "fk_qr_codes_station_id_organization_id_stations")
 
   @@unique([public_code_hash], map: "uq_qr_codes_public_code_hash")
+  @@index([created_at(sort: Desc), id(sort: Asc)], map: "ix_qr_codes_created_at_id")
+  @@index([station_id, created_at(sort: Desc), id(sort: Asc)], map: "ix_qr_codes_station_id_created_at_id")
   @@map("qr_codes")
 }
 

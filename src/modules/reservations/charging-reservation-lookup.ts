@@ -10,6 +10,16 @@ import type { Prisma } from '../../generated/prisma/client.js';
  */
 export const CHARGING_RESERVATION_LOOKAHEAD_MS = 15 * 60_000;
 
+export async function reservationCancellationPending(tx:Prisma.TransactionClient,
+  deviceId:string,reservationId:string):Promise<boolean>{
+  const command=await tx.chargerCommand.findFirst({where:{
+    charging_device_id:deviceId,
+    idempotency_key:{startsWith:'CANCEL_RES:'+reservationId},
+    status:{in:['PENDING','SENDING','ACKNOWLEDGED','UNKNOWN']},
+  },select:{id:true}});
+  return Boolean(command);
+}
+
 export function findRelevantChargingReservations(
   tx: Prisma.TransactionClient,
   evseId: string,

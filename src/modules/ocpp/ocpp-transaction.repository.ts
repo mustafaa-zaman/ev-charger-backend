@@ -24,6 +24,19 @@ export interface MeterEvidenceBatch {
 export class OcppTransactionRepository {
   constructor(private readonly prisma: PrismaService) {}
 
+  async forcedClosed(identity:ChargerIdentity,transactionId:string,
+    connectorNumber?:number,evseNumericId?:number):Promise<boolean>{
+    const rows=await this.prisma.withPlatformTransaction(tx=>
+      tx.chargingSession.findMany({where:{organization_id:identity.organizationId,
+        charging_device_id:identity.id,protocol_transaction_id:transactionId,
+        status:'FAILED',failure_code:'OPERATOR_FORCE_CLOSED',
+        ...(connectorNumber!==undefined||evseNumericId!==undefined?{connector:{
+          ...(connectorNumber!==undefined?{connector_number:connectorNumber}:{}),
+          ...(evseNumericId!==undefined?{evse:{evse_numeric_id:evseNumericId}}:{}),
+        }}:{})},select:{id:true},take:2}));
+    return rows.length===1;
+  }
+
   async stageLateStartIncident(identity:ChargerIdentity,messageId:string,
     raw:unknown,sessionId:string,connectorId:string):Promise<void>{
     await this.prisma.withPlatformTransaction(async tx=>{
@@ -220,7 +233,8 @@ export class OcppTransactionRepository {
       tx.chargingSession.findMany({where:{
         organization_id:identity.organizationId,charging_device_id:identity.id,
         protocol_transaction_id:transactionId,
-        status:{in:['CHARGING','STOP_REQUESTED']},
+        OR:[{status:{in:['CHARGING','STOP_REQUESTED']}},
+          {status:'FAILED',failure_code:'OPERATOR_FORCE_CLOSED'}],
         ...(connectorNumber!==undefined||evseNumericId!==undefined?
           {connector:{
             ...(connectorNumber!==undefined?{connector_number:connectorNumber}:{}),
@@ -307,30 +321,50 @@ export class OcppTransactionRepository {
 
   async recordUnmetered16(identity:ChargerIdentity,messageId:string,raw:unknown,
     transactionId:string,connectorNumber:number):Promise<void>{
-    const sessions=await this.prisma.withPlatformTransaction(tx=>tx.chargingSession.findMany({
-      where:{organization_id:identity.organizationId,charging_device_id:identity.id,
+    await this.recordUnattributedMeter(identity,messageId,raw,'MeterValues',async tx=>{
+      const sessions=await tx.chargingSession.findMany({where:{
+        organization_id:identity.organizationId,charging_device_id:identity.id,
         protocol_transaction_id:transactionId,
         connector:{connector_number:connectorNumber},
-        status:{in:['CHARGING','STOP_REQUESTED','COMPLETED']}},
-      select:{id:true},take:2,
-    }));
-    if(sessions.length!==1)throw new UnmatchedTransactionEvidenceError(
-      'Unknown transaction identity for meter telemetry');
-    await this.recordUnattributedMeter(identity,messageId,raw);
+        OR:[{status:{in:['CHARGING','STOP_REQUESTED','COMPLETED']}},
+          {status:'FAILED',failure_code:'OPERATOR_FORCE_CLOSED'}]},
+        select:{id:true},take:2});
+      if(sessions.length!==1)throw new UnmatchedTransactionEvidenceError(
+        'Unknown transaction identity for meter telemetry');
+    });
   }
 
   private async recordUnattributedMeter(identity:ChargerIdentity,messageId:string,
-    raw:unknown,action='MeterValues'):Promise<void>{
+    raw:unknown,action='MeterValues',verify?:(tx:Prisma.TransactionClient)=>Promise<void>):
+    Promise<void>{
     await this.prisma.withPlatformTransaction(async tx=>{
       await fenceOcppEvidence(tx,identity.id,identity.connectionEpoch);
       await tx.$queryRaw`SELECT 1 FROM (SELECT pg_advisory_xact_lock(
         hashtextextended(${identity.id+':'+action+':'+messageId},0))) AS locked`;
-      const previous=await tx.chargerEvent.findFirst({where:{
+      if(verify)await verify(tx);
+      await this.writeUnattributedMeter(tx,identity,messageId,raw,action);
+    });
+  }
+
+  private async writeUnattributedMeter(tx:Prisma.TransactionClient,
+    identity:ChargerIdentity,messageId:string,raw:unknown,action:string,
+    prior?:{id:string;payload:Prisma.JsonValue;processing_status:string},
+    fromPending=false,response:Record<string,unknown>={}):Promise<void>{
+      const previous=prior??await tx.chargerEvent.findFirst({where:{
         charging_device_id:identity.id,action,
         message_id:messageId,direction:'IN',
-      },select:{payload:true}});
+      },select:{id:true,payload:true,processing_status:true}});
       const audit=sanitizedOcppAudit(raw);
       if(previous){
+        if(fromPending&&previous.processing_status==='PENDING'){
+          await tx.chargerEvent.update({where:{id:previous.id},data:{
+            processing_status:'PROCESSED',processed_at:new Date(),error:null,
+            payload: {
+              ...(previous.payload as Record<string,unknown>),response,
+            } as Prisma.InputJsonValue,
+          }});
+          return;
+        }
         if((previous.payload as {fingerprint?:string}).fingerprint !==
             (audit as {fingerprint:string}).fingerprint) {
           throw new UnmatchedTransactionEvidenceError('Telemetry message replay conflict');
@@ -343,7 +377,6 @@ export class OcppTransactionRepository {
         message_id:messageId,direction:'IN',payload:audit,
         received_at:new Date(),processed_at:new Date(),processing_status:'PROCESSED',
       }});
-    });
   }
 
   /** A charger may flush a final MeterValues frame after StopTransaction.
@@ -436,7 +469,8 @@ export class OcppTransactionRepository {
       const sessions = await tx.chargingSession.findMany({where:{
         organization_id:identity.organizationId,charging_device_id:identity.id,
         protocol_transaction_id:evidence.protocolTransactionId,
-        status:{in:['CHARGING','STOP_REQUESTED','COMPLETED']},
+        OR:[{status:{in:['CHARGING','STOP_REQUESTED','COMPLETED']}},
+          {status:'FAILED',failure_code:'OPERATOR_FORCE_CLOSED'}],
         ...(evidence.connectorNumber!==undefined||evidence.evseNumericId!==undefined?
           {connector:{
             ...(evidence.connectorNumber!==undefined?
@@ -455,8 +489,17 @@ export class OcppTransactionRepository {
         select: { status: true, start_meter_wh: true, organization_id: true,
           station_id: true, evse_id: true, connector_id: true,
           charging_device_id: true, protocol_transaction_id: true,
+          failure_code:true,
           started_at:true,stopped_at:true,
           end_meter_wh:true,energy_kwh:true } });
+      if(current?.status==='FAILED'&&
+          current.failure_code==='OPERATOR_FORCE_CLOSED'&&
+          current.protocol_transaction_id===evidence.protocolTransactionId&&
+          current.charging_device_id===identity.id&&current.connector_id===connectorId){
+        await this.writeUnattributedMeter(tx,identity,messageId,raw,action,
+          prior??undefined,fromPending,response);
+        return;
+      }
       const completed=current?.status==='COMPLETED';
       if (!current || !['CHARGING','STOP_REQUESTED','COMPLETED'].includes(current.status) ||
           (completed && (current.stopped_at===null ||

@@ -191,5 +191,6 @@ model ChargerEvent {
 
   @@unique([id, organization_id], map: "uq_charger_events_id_organization_id")
   @@index([charging_device_id, received_at(sort: Desc)], map: "ix_charger_events_charging_device_id_received_at_DESC")
+  @@index([charging_device_id, action, message_id], map: "ix_charger_events_device_action_message")
   @@map("charger_events")
 }

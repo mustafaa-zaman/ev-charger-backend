@@ -1,4 +1,5 @@
 import type { Prisma } from '../../generated/prisma/client.js';
+import { MAX_METER_CLOCK_SKEW_MS } from './transaction-evidence.js';
 
 type Port = { id:string; charging_device_id:string;
   evse_id?:string;
@@ -19,7 +20,7 @@ export async function connectorHardwareEvidenceSafe(tx:Prisma.TransactionClient,
   },select:{id:true}});
   if(incident)return false;
   if (!port.last_status_at || !connectedAt ||
-      port.last_status_at.getTime()>Date.now()+60_000) return false;
+      port.last_status_at.getTime()>Date.now()+MAX_METER_CLOCK_SKEW_MS) return false;
   // Charger timestamps order physical events; server receipt establishes that
   // the accepted frame belongs to this connection despite clock skew.
   const received=await tx.$queryRaw<Array<{created_at:Date}>>`
@@ -46,7 +47,8 @@ export async function connectorHardwareEvidenceSafe(tx:Prisma.TransactionClient,
         SELECT payload->>'status' AS status FROM charger_events
         WHERE charging_device_id=${port.charging_device_id}::uuid
           AND action='ControllerStatus' AND direction='IN'
-        ORDER BY (payload->>'reportedAt')::timestamptz DESC, received_at DESC LIMIT 1`
+        ORDER BY (payload->>'reportedAt')::timestamptz DESC,
+          (payload->>'status'='AVAILABLE'), received_at DESC LIMIT 1`
         .then(controller=>!controller[0]||controller[0].status==='AVAILABLE');
       controllerCache?.set(port.charging_device_id,ready);
     }
