@@ -11,6 +11,7 @@ import { quoteChargingSession } from '../charging/charging-billing.js';
 import { connectorStartEligible } from './connector-start-eligibility.js';
 import { env } from '../../config/env.js';
 import { withDatabaseWorkload } from '../../database/database-admission.js';
+import { snapshotCommissionTerms } from '../organization-finance/organization-ledger.js';
 import { adjustAcceptedReservationCancellation } from '../reservations/reservation-receivable-adjustment.js';
 import { queueCancelReservationCommand } from '../reservations/cancel-reservation-command.js';
 
@@ -793,6 +794,7 @@ export class OcppCommandOutbox {
             }});
             // Existing RLS permits invoice_items insertion ONLY while the
             // parent invoice is DRAFT. Issue atomically after lines exist.
+            await snapshotCommissionTerms(tx,invoice.id);
             await tx.invoice.update({where:{id:invoice.id},data:{
               status:'ISSUED',issued_at:new Date(),
             }});

@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { Prisma } from '../../generated/prisma/client.js';
+import { postOrganizationRefund } from '../organization-finance/organization-ledger.js';
 
 type ReservationInvoiceBalance = {
   grand_total: Prisma.Decimal;
@@ -68,6 +69,7 @@ export async function adjustReservationInvoice(tx: Prisma.TransactionClient, inp
       wallet_transaction_id:movement.id,credit_amount:refund,currency:invoice.currency,
       posted_at:input.at},
   ]});
+  await postOrganizationRefund(tx,invoice.id,movement.id);
 }
 
 /** Preserve the first customer request time even when hardware answers later. */

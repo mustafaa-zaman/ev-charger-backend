@@ -6,6 +6,7 @@ import { PrismaService } from '../../database/prisma.service.js';
 import { ProviderOrderError, ProviderTemporaryError, type PaymentProvider, type ProviderOrder,
   type ProviderPayment } from './payment-provider.js';
 import { configuredPaymentProvider } from './payment-provider.factory.js';
+import { postOrganizationSettlement } from '../organization-finance/organization-ledger.js';
 
 type Initiate = { purpose: 'WALLET_TOPUP' | 'INVOICE'; amount?: string; currency?: string;
   invoiceId?: string; idempotencyKey: string };
@@ -410,7 +411,7 @@ export class PaymentCheckoutService implements OnModuleInit, OnModuleDestroy {
         }
         const allocated = await tx.invoiceSettlement.findFirst({ where: { payment_id: attempt.id } });
         if (!allocated) {
-          await tx.invoiceSettlement.create({ data: { invoice_id: invoice.id, user_id: current.user_id,
+          const settlement = await tx.invoiceSettlement.create({ data: { invoice_id: invoice.id, user_id: current.user_id,
             payment_id: attempt.id, currency: current.currency, amount_applied: current.amount,
             applied_at: new Date(), idempotency_key: `payment:${attempt.id}` } });
           const group = randomUUID();
@@ -426,6 +427,7 @@ export class PaymentCheckoutService implements OnModuleInit, OnModuleDestroy {
           ] });
           await tx.invoice.update({ where: { id: invoice.id },
             data: { status: due(invoice).equals(current.amount) ? 'PAID' : 'PARTIALLY_PAID' } });
+          await postOrganizationSettlement(tx, settlement.id);
         }
       }
       await tx.paymentIntent.update({ where: { id: current.id }, data: { status: 'CAPTURED' } });
@@ -693,6 +695,7 @@ export class PaymentCheckoutService implements OnModuleInit, OnModuleDestroy {
           currency: invoice.currency, posted_at: new Date() },
       ] });
       await tx.invoice.update({ where: { id: invoiceId }, data: { status: 'PAID' } });
+      await postOrganizationSettlement(tx, settlement.id);
       return { invoiceId, settlementId: settlement.id, status: 'PAID' };
     });
     if ('alreadyCredited' in result)
