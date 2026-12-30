@@ -537,6 +537,15 @@ test('CPO management uses non-owner RLS, scoped roles, audit and existing workfl
         `/chargers/${chargerId}/connectors/${connectorId}`,tokens.admin,
         {standard:'NACS'});
       assert.equal(blockedSpec.statusCode,409,blockedSpec.body);
+      // Another spelling of the stored standard is not a compatibility change.
+      await owner.query("UPDATE connectors SET connector_standard='CCS2' WHERE id=$1",[connectorId]);
+      const sameSpec=await adminCall('PATCH',
+        `/chargers/${chargerId}/connectors/${connectorId}`,tokens.admin,{standard:'ccs2'});
+      assert.equal(sameSpec.statusCode,200,sameSpec.body);
+      assert.equal(sameSpec.json().data.standard,'IEC_62196_T2_COMBO');
+      assert.equal((await adminCall('PATCH',
+        `/chargers/${chargerId}/connectors/${connectorId}`,tokens.admin,
+        {standard:'CCS'})).statusCode,400);
       assert.equal((await owner.query('SELECT max_power_kw FROM connectors WHERE id=$1',
         [connectorId])).rows[0].max_power_kw,'125.5000');
       assert.equal((await adminCall('PATCH',
@@ -734,7 +743,7 @@ test('CPO management uses non-owner RLS, scoped roles, audit and existing workfl
       assert.deepEqual(adminChargers,[{id:chargerId,manufacturer:'ABB',
         model:'Terra 54',connectionStatus:'UNKNOWN',evses:[{id:evseId,
           evseNumericId:1,status:'UNKNOWN',connectors:[{id:connectorId,
-            connectorNumber:1,standard:'CCS2',powerType:'DC',
+            connectorNumber:1,standard:'IEC_62196_T2_COMBO',powerType:'DC',
             maxPowerKw:'125.5000',status:'UNKNOWN'}]}]}]);
       assert.equal((await adminCall('PATCH',`/organizations/${org}/settings`,
         tokens.admin,{publicStationListing:true,reservationEnabled:true,

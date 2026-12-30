@@ -9,6 +9,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import pg from 'pg';
 import WebSocket from 'ws';
 import { runCertificationCases } from './ocpp-certification-cases.js';
+import { runMultiConnectorCases } from './ocpp-multi-connector-cases.js';
 import { Test } from '@nestjs/testing';
 import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
 import { hashChargerPassword } from '../src/modules/ocpp/charger-password.js';
@@ -2647,6 +2648,7 @@ try {
     WHERE charging_session_id=$1`,[extra201Sessions[5]])).rows[0].n,0);
   console.log('PASS 2.0.1 multi-connector Updated correlation, duplicate replay and reconnect');
   await runCertificationCases({app,owner,url,fixture,organization,station,adminId,opened,exchange});
+  await runMultiConnectorCases({app,owner,url,fixture,station,adminId,opened,exchange});
   const forceEvse=randomUUID(),forceConnector=randomUUID(),forceBooking=randomUUID();
   const forceSession=randomUUID(),forceTransaction=`tx-force-201-${fixture}`;
   await owner.query(`INSERT INTO evses(id,organization_id,station_id,charging_device_id,
@@ -2748,7 +2750,7 @@ try {
       /** The connector's stored state, then what customers see on the station and in the search. */
       const shown=async()=>{
         const query=new StationListQueryDto();
-        Object.assign(query,{availability:'AVAILABLE',connectorStandard:'CHADEMO'});
+        Object.assign(query,{availability:'AVAILABLE',connectorStandard:'CHAdeMO'});
         const stations=app.get(StationsService);
         return [(await owner.query('SELECT current_status FROM connectors WHERE id=$1',
           [connector.id])).rows[0].current_status,

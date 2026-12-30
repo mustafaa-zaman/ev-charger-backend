@@ -1,12 +1,13 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
 import { IsIn, IsInt, IsNumber, IsOptional, IsString, IsUUID, Length, Matches, Max, Min } from 'class-validator';
+import { CONNECTOR_STANDARD_SCHEMA, IsConnectorStandard } from '../../common/connector-standard.js';
 export class StationListQueryDto {
   @ApiPropertyOptional({ type: 'integer', default: 1 }) @Type(() => Number) @IsInt() @Min(1) @Max(1000000) page = 1;
   @ApiPropertyOptional({ type: 'integer', default: 20 }) @Type(() => Number) @IsInt() @Min(1) @Max(100) limit = 20;
   @ApiPropertyOptional() @IsOptional() @IsString() @Length(1, 100) q?: string;
   @ApiPropertyOptional({ example: 'IN' }) @IsOptional() @Matches(/^[A-Z]{2}$/) countryCode?: string;
-  @ApiPropertyOptional() @IsOptional() @IsString() @Length(1, 40) connectorStandard?: string;
+  @ApiPropertyOptional(CONNECTOR_STANDARD_SCHEMA) @IsOptional() @IsConnectorStandard() connectorStandard?: string;
   @ApiPropertyOptional() @Type(() => Number) @IsOptional() @IsNumber() @Min(0) @Max(1000) minPowerKw?: number;
   @ApiPropertyOptional({ enum: ['AVAILABLE'] }) @IsOptional() @IsIn(['AVAILABLE']) availability?: 'AVAILABLE';
   @ApiPropertyOptional({ enum: ['name', 'createdAt'], default: 'name' })

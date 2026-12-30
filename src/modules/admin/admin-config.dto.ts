@@ -3,6 +3,7 @@ import { Transform } from 'class-transformer';
 import { IsBoolean, IsIn, IsInt, IsNumber, ValidateIf,
   IsString, IsUUID, Length, Matches, Max, Min } from 'class-validator';
 import { IsAbsoluteDateTime } from '../../common/absolute-datetime.js';
+import { CONNECTOR_STANDARD_SCHEMA, IsConnectorStandard } from '../../common/connector-standard.js';
 
 export class AdminOrganizationCreateDto {
   @ApiProperty() @IsString() @Length(2,200) name!:string;
@@ -99,7 +100,7 @@ export class AdminEvseCreateDto {
 export class AdminConnectorCreateDto {
   @ApiProperty() @IsUUID() evseId!:string;
   @ApiProperty() @IsInt() @Min(1) @Max(100) connectorNumber!:number;
-  @ApiProperty() @IsString() @Length(3,40) standard!:string;
+  @ApiProperty(CONNECTOR_STANDARD_SCHEMA) @IsConnectorStandard() standard!:string;
   @ApiProperty() @IsIn(['AC_1_PHASE','AC_3_PHASE','DC']) powerType!:string;
   @ApiPropertyOptional({description:'Positive kW, up to four decimal places; decimal(12,4)'})
   @Transform(({value}) => typeof value === 'number' ? String(value) : value)
@@ -108,8 +109,8 @@ export class AdminConnectorCreateDto {
   maxPowerKw?:string;
 }
 export class AdminConnectorUpdateDto {
-  @ApiPropertyOptional() @ValidateIf((_, value) => value !== undefined)
-  @IsString() @Length(3,40) standard?:string;
+  @ApiPropertyOptional(CONNECTOR_STANDARD_SCHEMA) @ValidateIf((_, value) => value !== undefined)
+  @IsConnectorStandard() standard?:string;
   @ApiPropertyOptional() @ValidateIf((_, value) => value !== undefined)
   @IsIn(['AC_1_PHASE','AC_3_PHASE','DC']) powerType?:string;
   @ApiPropertyOptional({description:'Positive kW, up to four decimal places; decimal(12,4)'})

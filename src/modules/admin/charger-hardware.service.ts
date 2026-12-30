@@ -1,5 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { ApiException } from '../../common/api-exception.js';
+import { sameConnectorStandard } from '../../common/connector-standard.js';
 import { PrismaService } from '../../database/prisma.service.js';
 import { lockDeviceLifecycle } from '../ocpp/device-lifecycle-lock.js';
 import type { AdminEvseCreateDto,AdminConnectorCreateDto,
@@ -14,10 +15,8 @@ export class ChargerHardwareService extends AdminConfigAccess {
       await tx.$queryRaw`SELECT 1 FROM (SELECT pg_advisory_xact_lock(
         hashtextextended(${deviceId+':mapping'},0))) AS locked`;
       const device=await tx.chargingDevice.findUnique({where:{id:deviceId},
-        select:{organization_id:true,station_id:true,protocol_version:true}});
+        select:{organization_id:true,station_id:true}});
       if(!device)throw new ApiException('CHARGER_NOT_FOUND','Charger missing',404);
-      if(device.protocol_version==='1.6J'&&b.numericId!==1)
-        throw new ApiException('INVALID_EVSE_MAPPING','OCPP 1.6J uses logical EVSE 1',400);
       if(await tx.evse.findFirst({where:{charging_device_id:deviceId,
         evse_numeric_id:b.numericId},select:{id:true}}))
         throw new ApiException('EVSE_MAPPING_CONFLICT','Physical EVSE number already mapped',409);
@@ -69,7 +68,7 @@ export class ChargerHardwareService extends AdminConfigAccess {
           power_type:true,max_power_kw:true}});
       if(!current)throw new ApiException('CONNECTOR_NOT_FOUND','Connector missing',404);
       const changesCompatibility=
-        (b.standard!==undefined&&b.standard!==current.connector_standard)||
+        (b.standard!==undefined&&!sameConnectorStandard(b.standard,current.connector_standard))||
         (b.powerType!==undefined&&b.powerType!==current.power_type);
       if(changesCompatibility){
         if(await tx.chargingSession.count({where:{connector_id:id,
