@@ -102,6 +102,35 @@ test('Swagger serves executable numeric query parameters across the API', async 
       for(const field of fields)assert.ok(served.components.schemas[model]?.properties?.[field],
         `${model}.${field} missing from Swagger`);
     }
+    for(const [method,path,status,model,fields] of [
+      ['patch','/api/v1/admin/organizations/{id}/commission','200','CommissionResponseDto',
+        ['organizationId','configured','commissionRatePercent']],
+      ['get','/api/v1/admin/finance/organizations','200','FinanceOrganizationResponseDto',
+        ['organizationName','organizationStatus','accounts']],
+      ['get','/api/v1/admin/finance/entries/{id}','200','AdminFinanceEntryResponseDto',
+        ['type','grossAmount','taxAmount','commissionAmount','payableAmount','currency','recordedByUserId']],
+      ['post','/api/v1/admin/finance/statements','201','FinanceStatementDetailResponseDto',
+        ['openingBalance','closingBalance','outstandingPayable','eligiblePayoutAmount','payouts']],
+      ['post','/api/v1/admin/finance/statements/{id}/payout','201','AdminFinanceEntryResponseDto',
+        ['statementId','bankReference','bankEventAt']],
+      ['post','/api/v1/admin/finance/payouts/{id}/reversal','201','AdminFinanceEntryResponseDto',
+        ['reversalType','reversesEntryId']],
+      ['get','/api/v1/organizations/{organizationId}/finance/summary','200','FinanceSummaryResponseDto',
+        ['commissionRatePercent','accounts']],
+    ]){
+      const schema=served.paths[path]?.[method]?.responses?.[status]?.content?.['application/json']?.schema;
+      const data=schema?.allOf?.[1]?.properties?.data;
+      assert.equal(data?.$ref??data?.items?.$ref,`#/components/schemas/${model}`,
+        `${method} ${path} must document its ${status} data`);
+      for(const field of fields)assert.ok(served.components.schemas[model]?.properties?.[field],
+        `${model}.${field} missing from Swagger`);
+    }
+    assert.equal(served.components.schemas.FinanceEntryResponseDto?.properties?.recordedByUserId,undefined,
+      'Owners must not receive the administrator identity');
+    for(const path of ['/api/v1/admin/finance/statements/{id}/export',
+      '/api/v1/organizations/{organizationId}/finance/statements/{statementId}/export'])
+      assert.ok(served.paths[path]?.get?.responses?.['200']?.content?.['text/csv'],
+        `${path} must document its CSV body`);
     for(const [path,status,model,fields] of [
       ['/api/v1/reservations','201','ReservationResponseDto',
         ['id','stationId','evseId','status','startsAt','endsAt','reservationFee',

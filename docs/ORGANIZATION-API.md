@@ -12,7 +12,7 @@ transaction as the read. Suspended organizations have no CPO API access.
 | --- | --- | --- | --- |
 | Profile, dashboard, stations, chargers, tariffs, reservations, sessions, operations reports | Yes | Yes | Assigned stations only |
 | Billing settings and staff | Yes | Yes | No |
-| Invoices and revenue report | Yes | No | No |
+| Invoices, revenue report and organization finance | Yes | No | No |
 
 OWNER and MANAGER require `ALL_STATIONS`. OPERATOR requires
 `ASSIGNED_STATIONS`. The exact 12 permission keys are defined in
@@ -54,6 +54,9 @@ All routes below are `GET /api/v1/organizations/:organizationId/...`.
 - `/charging/sessions`, `/charging/sessions/:sessionId`
 - `/invoices`, `/invoices/:invoiceId`
 - `/reports/charging`, `/reports/stations`, `/reports/revenue`
+- `/finance/summary`, `/finance/entries`, `/finance/stations`
+- `/finance/statements`, `/finance/statements/:statementId`,
+  `/finance/statements/:statementId/export` (CSV)
 
 List routes use `page` and `limit` (maximum 100). Report filters `from` and
 `to` must be supplied together as an ISO time range of at most 366
@@ -68,7 +71,9 @@ and is available only to OWNER.
 Revenue reports group by currency. `invoiced` is the sum of issued invoice
 grand totals, `collected` is applied customer invoice settlements, `credited`
 is issued credit notes, and `outstanding` is invoiced minus collected minus
-credited. These are customer invoice accounting figures, not CPO payouts.
+credited. These are customer invoice accounting figures, not CPO payouts;
+earnings, commission, statements and payouts are under `/finance` and described in
+[organization finance](ORGANIZATION-FINANCE.md).
 Negative outstanding remains visible if existing accounting data is inconsistent;
 this read API does not alter billing records.
 

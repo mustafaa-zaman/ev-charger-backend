@@ -771,7 +771,7 @@ These are **not missing ideas**; they are policies and external capabilities tha
 | Payment provider | Selected processors by market and supported payment modes |
 | Wallet model | Applicable regulatory classification, limits, funds handling and refund policy |
 | Taxes and invoicing | Correct local tax treatment and required legal invoice fields by jurisdiction |
-| Platform monetization | Charging commission, SaaS subscription, operator fees or a combination |
+| Platform monetization | A commission rate per organization with manual payout records is implemented. The actual rates, SaaS subscription and other operator fees remain open |
 | Support responsibilities | Which issues belong to the operator, partner or central platform team |
 | Customer reviews | Whether only verified sessions qualify and what moderation policy applies |
 | UI languages | Initial launch language(s) and subsequent localization priorities |

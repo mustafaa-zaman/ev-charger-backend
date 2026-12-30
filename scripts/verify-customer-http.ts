@@ -1605,8 +1605,27 @@ try {
     stations:near,chargers:d1,reservations:reservation,
     qr:qrId,payments:payment,invoices:invoice,
     tariffs:configuredTariffId,'platform-settings':platformId};
+  // Finance reads need posted entries and finalized statements, and an export writes one
+  // audit row. The dedicated HTTP test proves each of them on its own database.
+  const financeAdminHttpProof=new Map([
+    ['GET /api/v1/admin/organizations/{id}/commission','Rate 200; unknown organization 404'],
+    ['PATCH /api/v1/admin/organizations/{id}/commission','Rate stored with prior and new value in the audit; invalid rate 400'],
+    ['GET /api/v1/admin/finance/organizations','Current month per organization and currency'],
+    ['GET /api/v1/admin/finance/entries','Exact entry amounts; invalid filters 400'],
+    ['GET /api/v1/admin/finance/entries/{id}','One entry 200; unknown entry 404'],
+    ['GET /api/v1/admin/finance/stations','Station totals match posted entries'],
+    ['GET /api/v1/admin/finance/unreconciled','Collections without an entry are listed'],
+    ['GET /api/v1/admin/finance/statements','Finalized statements 200'],
+    ['POST /api/v1/admin/finance/statements','Finalized once; repeat returns the same statement; open month 409'],
+    ['GET /api/v1/admin/finance/statements/preview','Open month totals; unknown organization 404'],
+    ['GET /api/v1/admin/finance/statements/{id}','Eligible and outstanding amounts verified'],
+    ['GET /api/v1/admin/finance/statements/{id}/export','CSV 200 with one audit row; formulas neutralized'],
+    ['POST /api/v1/admin/finance/statements/{id}/payout','Payout stored once with audit; wrong organization, currency or amount 409'],
+    ['POST /api/v1/admin/finance/payouts/{id}/reversal','Reversal stored once with evidence and audit; unknown payout 404'],
+  ]);
   for(const [path,methods] of Object.entries(openApi.paths)) {
-    if(!path.startsWith('/api/v1/admin/')||!methods?.get)continue;
+    if(!path.startsWith('/api/v1/admin/')||!methods?.get||
+      financeAdminHttpProof.has(`GET ${path}`))continue;
     let target=path.slice('/api/v1'.length);
     if(path.includes('{id}')){
       const parts=path.split('/');
@@ -1790,6 +1809,12 @@ try {
     ['POST /api/v1/admin/reservations/{id}/cancel',
       'Admin cancellation: authorized 201, customer 403, invalid reason 400'],
   ]);
+  const financeOrgHttpProof=new Map(['summary','entries','stations','statements',
+    'statements/{statementId}','statements/{statementId}/export'].map(route=>[
+    `GET /api/v1/organizations/{organizationId}/finance/${route}`,
+    'Owner 200; manager, operator, suspended owner, admin and foreign owner 403',
+  ]));
+  for(const [key,value] of financeOrgHttpProof) organizationHttpProof.set(key,value);
   for(const [key,value] of managementHttpProof) organizationHttpProof.set(key,value);
   for(const [key,value] of staffOrgHttpProof) organizationHttpProof.set(key,value);
   const firstOwnerKey='POST /api/v1/admin/organizations/{id}/owner';
@@ -1798,10 +1823,12 @@ try {
     [firstOwnerKey,firstOwnerProof]]);
   const integrationProof = new Map([...reservationHttpProof,...chargingHttpProof,
     ...authHttpProof,...paymentHttpProof,...organizationRouteEvidence,
-    ...managementAdminHttpProof,...staffAdminHttpProof]);
+    ...managementAdminHttpProof,...staffAdminHttpProof,...financeAdminHttpProof]);
   const integrationScript = (key:string) => staffOrgHttpProof.has(key)||
     staffAdminHttpProof.has(key) ? key.includes('/reservations/')?
       'scripts/verify-reservations.ts':'scripts/verify-charging-evidence.ts' :
+    financeAdminHttpProof.has(key)||financeOrgHttpProof.has(key) ?
+    'tests/organization-finance-http-isolated-db.test.ts' :
     managementAdminHttpProof.has(key) ||
     key.includes('/stations/{stationId}/closures') || managementHttpProof.has(key) ?
     'tests/organization-management-isolated-db.test.ts' : organizationRouteEvidence.has(key) ?
@@ -1838,6 +1865,8 @@ try {
       'Manager 403; deferredBillingEnabled mass assignment 400'],
     ['GET /api/v1/organizations/{organizationId}/support/tickets/{ticketId}',
       'Platform-only ticket 404; internal message excluded'],
+    ['POST /api/v1/admin/finance/statements',
+      'Invalid month or currency and total mass assignment 400 without a write'],
   ] as const) negativeProof.set(key,evidence);
   const adminListRoutes = new Set([
     '/api/v1/admin/users', '/api/v1/admin/organizations', '/api/v1/admin/stations',
@@ -1849,6 +1878,9 @@ try {
     '/api/v1/admin/invoices', '/api/v1/admin/reviews',
     '/api/v1/admin/tariffs','/api/v1/admin/tariffs/assignments',
     '/api/v1/admin/support/tickets', '/api/v1/admin/audit-logs',
+    '/api/v1/admin/finance/organizations','/api/v1/admin/finance/entries',
+    '/api/v1/admin/finance/stations','/api/v1/admin/finance/unreconciled',
+    '/api/v1/admin/finance/statements','/api/v1/admin/finance/statements/preview',
   ]);
   const customerListRoutes = new Set([
     '/api/v1/users/me/sessions','/api/v1/vehicles',
@@ -1870,6 +1902,10 @@ try {
     negative?:string) => {
     if(staffOrgHttpProof.has(key))return 'PASS: CPO staff control, role, tenant and input';
     if(staffAdminHttpProof.has(key))return 'PASS: Admin staff control, role and input';
+    if(financeAdminHttpProof.has(key)&&!!negative)
+      return method==='get'?
+        'PASS: Super Admin control, customer denial, input and DB integrity':
+        'PASS: Admin management mutation, role denial, invalid input and audit integrity';
     if(managementAdminHttpProof.has(key)&&!!negative)
       return 'PASS: Admin management mutation, role denial, invalid input and audit integrity';
     if(managementHttpProof.has(key))
@@ -2055,7 +2091,7 @@ try {
           : 'CI: owner, operator and cross-organization roles tested';
       const proof = routeProof.get(key);
       const negative = negativeProof.get(key);
-      routeRows.push(`| ${method.toUpperCase()} | \`${path}\` | JWT | ${path.startsWith('/api/v1/admin/') ? 'SUPER_ADMIN' : organizationHttpProof.has(key) ? 'ORGANIZATION' : 'Authenticated'} | ${isMutation ? 'PASS: 401; no DB change' : 'PASS: 401'} | ${roleResult} | ${authorizedProof.has(key) ? `PASS: ${authorizedProof.get(key)}` : integrationProof.has(key) ? `CI: ${integrationProof.get(key)}` : proof ? 'PASS: owner 200' : '—'} | ${proof ? `PASS: ${proof}` : staffOrgHttpProof.has(key) || staffAdminHttpProof.has(key) ? `CI: ${integrationProof.get(key)}` : managementAdminHttpProof.has(key) ? `CI: ${managementAdminHttpProof.get(key)}` : managementHttpProof.has(key) ? key.includes('/closures/{closureId}') ? 'CI: targeted management routes deny OPERATOR and foreign organization; denied writes leave audits and messages unchanged' : 'CI: all 23 routes deny OPERATOR and foreign organization; denied writes leave audits and messages unchanged' : organizationHttpProof.has(key) ? 'CI: owner/operator scope and cross-organization 403; inaccessible station 404' : key===firstOwnerKey ? 'CI: verified existing user assigned by Super Admin; duplicate blocked' : externalOwnership.has(key) ? `CI: ${externalOwnership.get(key)}` : integrationProof.has(key) && (chargingHttpProof.has(key) || reservationHttpProof.has(key) || paymentHttpProof.has(key) && key!=='GET /api/v1/payments/providers') ? `CI: ${integrationProof.get(key)}` : 'Not assessed here'} | ${negative ? `PASS: ${negative}` : '—'} | scripts/verify-customer-http.ts${integrationProof.has(key) ? `; ${integrationScript(key)}` : externalOwnership.has(key) ? '; scripts/verify-auth-http.ts' : ''} | ${gateStatus(key,method,path,proof,negative)} |`);
+      routeRows.push(`| ${method.toUpperCase()} | \`${path}\` | JWT | ${path.startsWith('/api/v1/admin/') ? 'SUPER_ADMIN' : organizationHttpProof.has(key) ? 'ORGANIZATION' : 'Authenticated'} | ${isMutation ? 'PASS: 401; no DB change' : 'PASS: 401'} | ${roleResult} | ${authorizedProof.has(key) ? `PASS: ${authorizedProof.get(key)}` : integrationProof.has(key) ? `CI: ${integrationProof.get(key)}` : proof ? 'PASS: owner 200' : '—'} | ${proof ? `PASS: ${proof}` : staffOrgHttpProof.has(key) || staffAdminHttpProof.has(key) ? `CI: ${integrationProof.get(key)}` : managementAdminHttpProof.has(key) ? `CI: ${managementAdminHttpProof.get(key)}` : financeAdminHttpProof.has(key) || financeOrgHttpProof.has(key) ? `CI: ${integrationProof.get(key)}` : managementHttpProof.has(key) ? key.includes('/closures/{closureId}') ? 'CI: targeted management routes deny OPERATOR and foreign organization; denied writes leave audits and messages unchanged' : 'CI: all 23 routes deny OPERATOR and foreign organization; denied writes leave audits and messages unchanged' : organizationHttpProof.has(key) ? 'CI: owner/operator scope and cross-organization 403; inaccessible station 404' : key===firstOwnerKey ? 'CI: verified existing user assigned by Super Admin; duplicate blocked' : externalOwnership.has(key) ? `CI: ${externalOwnership.get(key)}` : integrationProof.has(key) && (chargingHttpProof.has(key) || reservationHttpProof.has(key) || paymentHttpProof.has(key) && key!=='GET /api/v1/payments/providers') ? `CI: ${integrationProof.get(key)}` : 'Not assessed here'} | ${negative ? `PASS: ${negative}` : '—'} | scripts/verify-customer-http.ts${integrationProof.has(key) ? `; ${integrationScript(key)}` : externalOwnership.has(key) ? '; scripts/verify-auth-http.ts' : ''} | ${gateStatus(key,method,path,proof,negative)} |`);
     }
   }
   assert.deepEqual(foundOrganizationRoutes,new Set(organizationHttpProof.keys()),

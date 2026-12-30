@@ -71,6 +71,7 @@ OCPP is the first external integration priority. OCPP 1.6J and 2.0.1 have distin
 - Charging: authorization, QR resolution, physical session state machine, idempotency and reconciliation.
 - Reservations: operator policy, charger capability, EVSE-level booking and exclusion constraints.
 - Pricing and finance: tariffs and snapshots, region-aware tax, provider payments, wallet posting, invoice settlement and refunds.
+- Organization finance: commission rate, organization earnings, monthly statements and records of manual bank payouts.
 - Customer services: vehicles, favorites, reviews, promotions, notifications and support.
 - Future external networks: a clean OCPI/partner API interface for location, tariff, capability, session and CDR exchange once an agreement exists.
 
@@ -107,6 +108,8 @@ Use the organization's reusable policy, station availability and actual charger 
 ### Finance
 
 Provider payment intents and attempts are separate from wallet transactions. Verify incoming payment webhook signatures and deduplicate provider events. Wallet debits use transaction locks, nonnegative balance checks and immutable balanced postings. Invoice settlements explicitly reference either a captured provider payment or a posted wallet debit; multiple allocations may fund one invoice. Refunds and credit notes preserve original records. Payment, billing and physical charging statuses stay separate.
+
+The transaction that settles or refunds an invoice also posts the organization's earnings entry, so either both exist or neither does. PostgreSQL triggers calculate tax and commission from the invoice snapshot. An interval worker closes completed months under a per-organization advisory lock, so several backend instances can run it safely. The backend records bank transfers that an administrator made; it never moves money to an organization. See [organization finance](ORGANIZATION-FINANCE.md).
 
 ## Data and reliability rules
 

@@ -26,6 +26,7 @@ model Station {
   created_at                DateTime                             @default(now()) @db.Timestamptz(6)
   updated_at                DateTime                             @default(now()) @updatedAt @db.Timestamptz(6)
   charging_devices          ChargingDevice[]                     @relation("R_charging_devices_station_id_organization_id_stations")
+  financial_entries         OrganizationFinancialEntry[]         @relation("R_org_financial_entries_station")
   qr_codes                  QrCode[]                             @relation("R_qr_codes_station_id_organization_id_stations")
   reservation_policies      ReservationPolicy[]                  @relation("R_reservation_policies_station_id_organization_id_stations")
   station_staff_assignments StationStaffAssignment[]             @relation("R_station_staff_assignments_station_id_organization_id_stations")

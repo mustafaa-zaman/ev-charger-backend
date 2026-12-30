@@ -20,6 +20,8 @@ model Organization {
   charging_tokens          ChargingToken[]          @relation("R_charging_tokens_issuer_organization_id_organizations")
   coupons                  Coupon[]                 @relation("R_coupons_organization_id_organizations")
   financial_ledger_entries FinancialLedgerEntry[]   @relation("R_financial_ledger_entries_organization_id_organizations")
+  financial_entries        OrganizationFinancialEntry[] @relation("R_org_financial_entries_organization")
+  statements               OrganizationStatement[]  @relation("R_organization_statements_organization")
   invoices                 Invoice[]                @relation("R_invoices_organization_id_organizations")
   organization_invitations OrganizationInvitation[] @relation("R_organization_invitations_organization_id_organizations")
   organization_members     OrganizationMember[]     @relation("R_organization_members_organization_id_organizations")
@@ -54,6 +56,7 @@ model OrganizationSetting {
   cancellation_fee_override Decimal? @db.Decimal(20, 6)
   tax_rate_override Decimal? @db.Decimal(7, 4)
   tax_inclusive_override Boolean?
+  commission_rate_percent Decimal? @db.Decimal(7, 4)
   notification_settings  Json         @default("{}") @db.JsonB
   branding_settings      Json         @default("{}") @db.JsonB
   created_at             DateTime     @default(now()) @db.Timestamptz(6)

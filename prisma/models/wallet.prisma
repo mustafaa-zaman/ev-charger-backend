@@ -46,6 +46,7 @@ model WalletTransaction {
   reverses_transaction     WalletTransaction?     @relation("R_wallet_transactions_reverses_transaction_id_wallet_id_wallet_transactions", fields: [reverses_transaction_id, wallet_id], references: [id, wallet_id], onDelete: Restrict, onUpdate: NoAction, map: "fk_wallet_transactions_reverses_transaction_id_wa_7baf52e25e")
   wallet_transactions      WalletTransaction[]    @relation("R_wallet_transactions_reverses_transaction_id_wallet_id_wallet_transactions")
   financial_ledger_entries FinancialLedgerEntry[] @relation("R_financial_ledger_entries_wallet_transaction_id_wallet_transactions")
+  organization_entries     OrganizationFinancialEntry[] @relation("R_org_financial_entries_wallet_transaction")
 
   @@unique([id, user_id, currency], map: "uq_wallet_transactions_id_user_id_currency")
   @@unique([id, wallet_id], map: "uq_wallet_transactions_id_wallet_id")

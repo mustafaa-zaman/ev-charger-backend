@@ -1,5 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { PrismaService } from '../../database/prisma.service.js';
+import { snapshotCommissionTerms } from '../organization-finance/organization-ledger.js';
 import { ChargingDraftInvoiceService } from './charging-draft-invoice.service.js';
 
 /**
@@ -26,6 +27,7 @@ export class ChargingInvoiceAccrualService {
       if (invoice.status === 'DRAFT') {
         const firstItem=await tx.invoiceItem.findFirst({where:{invoice_id:invoice.id},
           select:{tax_rate:true},orderBy:{id:'asc'}});
+        await snapshotCommissionTerms(tx,invoice.id);
         await tx.invoice.update({where:{id:invoice.id},data:{
           status:'ISSUED',invoice_number:`CHG-${sessionId}`,issued_at:new Date(),
         }});
