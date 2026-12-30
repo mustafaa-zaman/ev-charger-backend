@@ -23,6 +23,8 @@ model User {
   coupon_redemptions                   CouponRedemption[]          @relation("R_coupon_redemptions_user_id_users")
   device_push_tokens                   DevicePushToken[]           @relation("R_device_push_tokens_user_id_users")
   financial_ledger_entries             FinancialLedgerEntry[]      @relation("R_financial_ledger_entries_user_id_users")
+  recorded_financial_entries           OrganizationFinancialEntry[] @relation("R_org_financial_entries_recorded_by_user")
+  finalized_statements                 OrganizationStatement[]     @relation("R_organization_statements_finalized_by_user")
   invoices                             Invoice[]                   @relation("R_invoices_user_id_users")
   notification_preferences             NotificationPreference[]    @relation("R_notification_preferences_user_id_users")
   notifications                        Notification[]              @relation("R_notifications_user_id_users")

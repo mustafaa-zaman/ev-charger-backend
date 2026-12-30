@@ -23,6 +23,7 @@ model Invoice {
   charging_session    ChargingSession?    @relation("R_invoices_charging_session_id_user_id_organization_id_charging_sessions", fields: [charging_session_id, user_id, organization_id], references: [id, user_id, organization_id], onDelete: Restrict, onUpdate: NoAction, map: "fk_invoices_charging_session_id_user_id_organizat_5193199b92")
   reservation         Reservation?        @relation("R_invoices_reservation_id_user_id_organization_id_reservations", fields: [reservation_id, user_id, organization_id], references: [id, user_id, organization_id], onDelete: Restrict, onUpdate: NoAction, map: "fk_invoices_reservation_id_user_id_organization_i_969bb8a9b2")
   credit_notes        CreditNote[]        @relation("R_credit_notes_invoice_id_currency_invoices")
+  organization_entries OrganizationFinancialEntry[] @relation("R_org_financial_entries_invoice")
   invoice_items       InvoiceItem[]       @relation("R_invoice_items_invoice_id_invoices")
   organization        Organization        @relation("R_invoices_organization_id_organizations", fields: [organization_id], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_invoices_organization_id_organizations")
   user                User                @relation("R_invoices_user_id_users", fields: [user_id], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_invoices_user_id_users")
@@ -68,6 +69,7 @@ model InvoiceSettlement {
   invoice               Invoice            @relation("R_invoice_settlements_invoice_id_user_id_currency_invoices", fields: [invoice_id, user_id, currency], references: [id, user_id, currency], onDelete: Restrict, onUpdate: NoAction, map: "fk_invoice_settlements_invoice_id_user_id_currency_invoices")
   payment               Payment?           @relation("R_invoice_settlements_payment_id_user_id_currency_payments", fields: [payment_id, user_id, currency], references: [id, user_id, currency], onDelete: Restrict, onUpdate: NoAction, map: "fk_invoice_settlements_payment_id_user_id_currency_payments")
   wallet_transaction    WalletTransaction? @relation("R_invoice_settlements_wallet_transaction_id_user_id_currency_wallet_transactions", fields: [wallet_transaction_id, user_id, currency], references: [id, user_id, currency], onDelete: Restrict, onUpdate: NoAction, map: "fk_invoice_settlements_wallet_transaction_id_user_4cb46e919d")
+  organization_entries  OrganizationFinancialEntry[] @relation("R_org_financial_entries_settlement")
 
   @@unique([invoice_id, idempotency_key], map: "uq_invoice_settlements_invoice_id_idempotency_key")
   @@index([invoice_id, applied_at], map: "ix_invoice_settlements_invoice_id_applied_at")
@@ -88,4 +90,76 @@ model CreditNote {
   @@unique([credit_note_number], map: "uq_credit_notes_credit_note_number")
   @@index([invoice_id], map: "ix_credit_notes_invoice_id")
   @@map("credit_notes")
+}
+
+/// Immutable monthly totals. The insert trigger verifies every amount.
+model OrganizationStatement {
+  id                   String                       @id @default(uuid()) @db.Uuid
+  organization_id      String                       @db.Uuid
+  currency             String                       @db.Char(3)
+  statement_month      DateTime                     @db.Date
+  timezone             String                       @db.VarChar(60)
+  period_start         DateTime                     @db.Timestamptz(6)
+  period_end           DateTime                     @db.Timestamptz(6)
+  opening_balance      Decimal                      @db.Decimal(20, 6)
+  gross_collected      Decimal                      @db.Decimal(20, 6)
+  gross_refunded       Decimal                      @db.Decimal(20, 6)
+  tax_collected        Decimal                      @db.Decimal(20, 6)
+  tax_refunded         Decimal                      @db.Decimal(20, 6)
+  commission_earned    Decimal                      @db.Decimal(20, 6)
+  commission_reversed  Decimal                      @db.Decimal(20, 6)
+  payouts_total        Decimal                      @db.Decimal(20, 6)
+  payouts_reversed     Decimal                      @db.Decimal(20, 6)
+  closing_balance      Decimal                      @db.Decimal(20, 6)
+  finalized_at         DateTime                     @default(now()) @db.Timestamptz(6)
+  finalized_by_user_id String?                      @db.Uuid
+  created_at           DateTime                     @default(now()) @db.Timestamptz(6)
+  organization         Organization                 @relation("R_organization_statements_organization", fields: [organization_id], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  finalized_by_user    User?                        @relation("R_organization_statements_finalized_by_user", fields: [finalized_by_user_id], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  entries              OrganizationFinancialEntry[] @relation("R_org_financial_entries_statement")
+
+  @@unique([organization_id, currency, statement_month], map: "uq_organization_statements_month")
+  @@unique([id, organization_id, currency], map: "uq_organization_statements_tenant")
+  @@map("organization_statements")
+}
+
+/// Append-only organization subledger. Insert with raw SQL: the insert trigger
+/// calculates station, rate, tax, commission, payable amount and posting time.
+model OrganizationFinancialEntry {
+  id                      String                       @id @default(uuid()) @db.Uuid
+  organization_id         String                       @db.Uuid
+  currency                String                       @db.Char(3)
+  entry_type              String                       @db.VarChar(20)
+  station_id              String?                      @db.Uuid
+  invoice_id              String?                      @db.Uuid
+  invoice_settlement_id   String?                      @db.Uuid
+  wallet_transaction_id   String?                      @db.Uuid
+  statement_id            String?                      @db.Uuid
+  reverses_entry_id       String?                      @db.Uuid
+  reversal_type           String?                      @db.VarChar(20)
+  commission_rate_percent Decimal?                     @db.Decimal(7, 4)
+  gross_amount            Decimal                      @default(0) @db.Decimal(20, 6)
+  tax_amount              Decimal                      @db.Decimal(20, 6)
+  commission_amount       Decimal                      @db.Decimal(20, 6)
+  payable_amount          Decimal                      @db.Decimal(20, 6)
+  bank_reference          String?                      @db.VarChar(100)
+  bank_event_at           DateTime?                    @db.Timestamptz(6)
+  recorded_by_user_id     String?                      @db.Uuid
+  idempotency_key         String?                      @db.VarChar(150)
+  reason                  String?                      @db.VarChar(500)
+  posted_at               DateTime                     @db.Timestamptz(6)
+  created_at              DateTime                     @default(now()) @db.Timestamptz(6)
+  organization            Organization                 @relation("R_org_financial_entries_organization", fields: [organization_id], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  station                 Station?                     @relation("R_org_financial_entries_station", fields: [station_id, organization_id], references: [id, organization_id], onDelete: Restrict, onUpdate: NoAction, map: "fk_org_financial_entries_station")
+  invoice                 Invoice?                     @relation("R_org_financial_entries_invoice", fields: [invoice_id, currency], references: [id, currency], onDelete: Restrict, onUpdate: NoAction, map: "fk_org_financial_entries_invoice")
+  invoice_settlement      InvoiceSettlement?           @relation("R_org_financial_entries_settlement", fields: [invoice_settlement_id], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  wallet_transaction      WalletTransaction?           @relation("R_org_financial_entries_wallet_transaction", fields: [wallet_transaction_id], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  statement               OrganizationStatement?       @relation("R_org_financial_entries_statement", fields: [statement_id, organization_id, currency], references: [id, organization_id, currency], onDelete: Restrict, onUpdate: NoAction, map: "fk_org_financial_entries_statement")
+  reverses_entry          OrganizationFinancialEntry?  @relation("R_org_financial_entries_reversal", fields: [reverses_entry_id, organization_id, currency], references: [id, organization_id, currency], onDelete: Restrict, onUpdate: NoAction, map: "fk_org_financial_entries_reversal")
+  reversals               OrganizationFinancialEntry[] @relation("R_org_financial_entries_reversal")
+  recorded_by_user        User?                        @relation("R_org_financial_entries_recorded_by_user", fields: [recorded_by_user_id], references: [id], onDelete: Restrict, onUpdate: NoAction)
+
+  @@unique([id, organization_id, currency], map: "uq_org_financial_entries_tenant")
+  @@index([organization_id, currency, posted_at(sort: Desc), id], map: "org_financial_entries_period_ix")
+  @@map("organization_financial_entries")
 }
