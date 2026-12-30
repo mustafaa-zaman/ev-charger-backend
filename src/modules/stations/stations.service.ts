@@ -3,11 +3,13 @@ import { Prisma } from '../../generated/prisma/client.js';
 import { PrismaService } from '../../database/prisma.service.js';
 import { ApiException } from '../../common/api-exception.js';
 import { paginated } from '../../common/api-response.js';
+import { storedConnectorStandards } from '../../common/connector-standard.js';
 import { AuthService } from '../auth/auth.service.js';
 import type { NearbyQueryDto, StationListQueryDto } from './stations.dto.js';
 import { organizationBillingSettings } from '../charging/billing-settings.js';
 import { MAX_METER_CLOCK_SKEW_MS } from '../ocpp/transaction-evidence.js';
 import { ChargingTariffSnapshotService } from '../charging/charging-tariff-snapshot.service.js';
+import { vehicleConnectorMatches } from '../vehicles/vehicle-compatibility.js';
 
 const stationSummary = { id: true, name: true, city: true, country_code: true,
   latitude: true, longitude: true } as const;
@@ -26,6 +28,8 @@ export class StationsService {
     @Inject(ChargingTariffSnapshotService) private readonly effectiveTariff: ChargingTariffSnapshotService) {}
 
   async list(query: StationListQueryDto, nearby?: NearbyQueryDto) {
+    const standardFilter=query.connectorStandard ? Prisma.sql`AND c.connector_standard IN (${
+      Prisma.join(storedConnectorStandards(query.connectorStandard))})` : Prisma.empty;
     // Only the availability projection needs access to private live sessions
     // and controller events. Public station rows and pagination use public RLS.
     const availableIds=query.availability ? await this.prisma.withPlatformTransaction(tx=>
@@ -34,7 +38,7 @@ export class StationsService {
         JOIN charging_devices d ON d.id=c.charging_device_id
         JOIN evses e ON e.id=c.evse_id
         WHERE c.current_status='AVAILABLE' AND e.status='AVAILABLE'
-          ${query.connectorStandard ? Prisma.sql`AND c.connector_standard=${query.connectorStandard}` : Prisma.empty}
+          ${standardFilter}
           ${query.minPowerKw !== undefined ? Prisma.sql`AND c.max_power_kw>=${query.minPowerKw}` : Prisma.empty}
           AND c.last_status_at<=now()+make_interval(secs=>${CLOCK_SKEW_SECONDS})
           AND (EXISTS (SELECT 1 FROM connector_status_history h
@@ -65,7 +69,7 @@ export class StationsService {
         SELECT 1 FROM connectors c JOIN charging_devices d ON d.id=c.charging_device_id
           JOIN evses e ON e.id=c.evse_id
         WHERE c.station_id=s.id
-        ${query.connectorStandard ? Prisma.sql`AND c.connector_standard=${query.connectorStandard}` : Prisma.empty}
+        ${standardFilter}
         ${query.minPowerKw !== undefined ? Prisma.sql`AND c.max_power_kw>=${query.minPowerKw}` : Prisma.empty}
       )`);
       const point = nearby ? Prisma.sql`ST_SetSRID(ST_MakePoint(${nearby.longitude}, ${nearby.latitude}),4326)::geography` : null;
@@ -324,8 +328,8 @@ export class StationsService {
     const declared = vehicle.vehicle_connectors;
     return { vehicleId, stationId, basis: 'USER_DECLARED', verified: false,
       matches: devices.flatMap((d) => d.evses.flatMap((e) => e.connectors.filter((c) =>
-        declared.some((v) => v.connector_standard === c.connectorStandard &&
-          (v.charging_type === 'DC' ? c.powerType === 'DC' : c.powerType.startsWith('AC'))))
+        vehicleConnectorMatches(declared, { connector_standard: c.connectorStandard,
+          power_type: c.powerType }))
         .map((c) => ({ connectorId: c.id, evseId: e.id, chargingDeviceId: d.id,
           connectorStandard: c.connectorStandard, status: c.status })))) };
   }

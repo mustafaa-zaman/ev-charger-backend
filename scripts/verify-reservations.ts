@@ -1522,7 +1522,7 @@ try{
         [compatibleVehicle,incompatibleVehicle,dcVehicle,user]);
       await owner.query(`INSERT INTO vehicle_connectors(
         vehicle_id,connector_standard,charging_type) VALUES
-        ($1,'IEC_62196_T2','AC'),($2,'CHADEMO','DC'),($3,'CCS2','DC')`,
+        ($1,'Type 2','AC'),($2,'CHADEMO','DC'),($3,'IEC_62196_T2_COMBO','DC')`,
         [compatibleVehicle,incompatibleVehicle,dcVehicle]);
       await owner.query(`INSERT INTO connectors(id,organization_id,station_id,
         charging_device_id,evse_id,connector_number,connector_standard,power_type,current_status,last_status_at)
