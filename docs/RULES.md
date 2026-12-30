@@ -5,11 +5,11 @@
 
 ## Scope and architecture
 
-1. Direct charging companies, partners and franchises share organizations, one dashboard model and one NestJS/Fastify modular monolith. No franchise hierarchy, revenue-share module or separate partner backend is implied.
+1. Direct charging companies, partners and franchises share organizations, one dashboard model and one NestJS/Fastify modular monolith. No franchise hierarchy or separate partner backend is implied. Each organization can have one platform commission rate; its earnings, statements and manual payout records follow [organization finance](ORGANIZATION-FINANCE.md).
 2. Global users can use eligible public stations across organizations. Organization membership and station assignments govern staff access; explicit platform role assignment governs Super Admin access.
 3. OCPP-connected direct chargers are initial scope. Separate OCPP 1.6J and 2.0.1 adapters normalize events. OCPI external-network integration is a future stage tied to actual agreements.
 4. Use PostgreSQL/PostGIS with Prisma and reviewed native SQL for unsupported database features. No second ORM. Remain cloud-agnostic; no initially mandatory independent gateway, worker, Redis, BullMQ or Kubernetes.
-5. Confirmed customer features include map discovery, vehicle profiles, QR/app charging, live status, tariffs, reservations, wallet, supported provider payments, invoices, history, notifications, favorites, reviews, coupons and support. Do not add fleet, subscriptions, franchise commissions, Plug & Charge certificates, V2G or advanced load management without a new approved requirement.
+5. Confirmed customer features include map discovery, vehicle profiles, QR/app charging, live status, tariffs, reservations, wallet, supported provider payments, invoices, history, notifications, favorites, reviews, coupons and support. Platform commission per organization and manual payout records are approved. Do not add fleet, subscriptions, franchise-level or multi-level commissions, automated payouts, Plug & Charge certificates, V2G or advanced load management without a new approved requirement.
 6. The Next.js PWA customer app is separate from the backend. Implemented HTTP routes use `/api/v1`; future API contracts should be versioned before implementation.
 
 ## Database and ownership
@@ -48,6 +48,7 @@
 4. Lock wallet/source/invoice rows when posting and allocating. Wallet balances cannot go negative; balanced postings and immutable movements are authoritative. An invoice may have multiple settlement sources, each explicitly linked and capped by source and invoice amount.
 5. Physically completed charging remains completed after payment failure. Invoice/payment statuses represent the outstanding financial work. Refunds, credit notes and adjustments remain traceable to original records.
 6. Taxes and invoice fields vary by jurisdiction; do not hard-code one country, currency, timezone or payment provider.
+7. Post organization earnings only in the transaction that settles or refunds the invoice, with the commission rate stored on that invoice. Entries and statements are append-only; a correction is a new entry.
 
 ## Security and operations
 

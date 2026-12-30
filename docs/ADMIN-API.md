@@ -45,6 +45,16 @@ List endpoints accept `page` (1–1,000,000), `limit` (1–100), `sortOrder` (`a
 | GET/POST | /platform-settings | List/create country and currency scoped defaults |
 | GET/PATCH | /platform-settings/:id | Inspect/update nullable default fields |
 | GET/PATCH | /organizations/:id/billing-settings | Effective billing and reservation values with source; set or reset nullable overrides |
+| GET/PATCH | /organizations/:id/commission | Read or set the commission rate for invoices issued from now on |
+| GET | /finance/organizations | Commission rate, current month and balance per organization |
+| GET | /finance/entries, /finance/entries/:id | Organization financial entries; `type=PAYOUT` is the payout history |
+| GET | /finance/stations | Collections, commission and earnings by station |
+| GET | /finance/unreconciled | Collected invoices without an organization entry |
+| GET/POST | /finance/statements | List statements or finalize one completed month |
+| GET | /finance/statements/preview, /finance/statements/:id | Open month; statement with payouts and eligible amount |
+| GET | /finance/statements/:id/export | CSV download |
+| POST | /finance/statements/:id/payout | Record a bank transfer that was already completed |
+| POST | /finance/payouts/:id/reversal | Reverse a returned, failed or wrongly recorded payout |
 | GET/POST | /tariffs | List/create organization tariffs |
 | GET/PATCH | /tariffs/:id | View/update tariff; price updates create an immutable new version |
 | PATCH | /tariffs/:id/status | Activate/deactivate a tariff |
@@ -78,5 +88,7 @@ All paths in this section use `/api/v1/admin` and require `SUPER_ADMIN`. Respons
 - `GET /invoices/:id` returns organization/customer/session/reservation references, number, status, currency, six-decimal monetary totals and item amounts, settlements, credit notes, exact outstanding amount and timestamps. Quantity and tax-rate precision retain their existing values. `GET /payments/:id` returns customer/organization/intent references, provider IDs, status, authorized/captured amounts, currency, associated wallet/session/reservation references, refund metadata and timestamps. These reads do not call the provider or modify finance; credentials, signatures, raw provider payloads and payment method tokens are excluded.
 
 `GET` and `PATCH /organizations/:id/billing-settings` return `reservationRequiredSource` alongside the other inheritance source fields. Admin management list query parameters are documented per endpoint in Swagger: unsupported `status` or `organizationId` parameters are rejected, not silently applied.
+
+Commission and `/finance` routes follow the same envelope, pagination and error rules; only the CSV export returns a file instead of the envelope. Fields, error codes and examples are in [organization finance](ORGANIZATION-FINANCE.md).
 
 The additive finance RLS policy grants verified platform transactions SELECT on all existing credit notes, including charging invoice credits, so the detail outstanding amount matches the stored settlements and credits. It grants no write permission. Separate UPDATE and DELETE closure policies retain the existing platform-admin-only RLS boundary; organization closure policies retain the existing `org.stations.manage` predicate.
