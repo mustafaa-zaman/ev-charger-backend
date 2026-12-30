@@ -4,6 +4,7 @@ import type { Prisma as PrismaType } from '../../generated/prisma/client.js';
 import { ApiException } from '../../common/api-exception.js';
 import { paginated } from '../../common/api-response.js';
 import { paginationOffset } from '../../common/pagination.js';
+import { reportWindow } from '../../common/report-window.js';
 import { PrismaService } from '../../database/prisma.service.js';
 import type { OrganizationAccess, OrganizationPermission } from '../../database/organization-permissions.js';
 import { billingSettingsResponse, organizationBillingSettings } from '../charging/billing-settings.js';
@@ -24,14 +25,6 @@ const stationAllowed = (access: OrganizationAccess, id: string) =>
 const scopedStation = (access: OrganizationAccess, id: string) => {
   if (!stationAllowed(access, id)) throw missing();
 };
-function window(q: OrganizationReportQueryDto) {
-  const from = q.from ? new Date(q.from) : null;
-  const to = q.to ? new Date(q.to) : null;
-  if (Boolean(from) !== Boolean(to) || from && to &&
-    (to <= from || to.getTime() - from.getTime() > 366 * 86_400_000))
-    throw new ApiException('INVALID_REPORT_WINDOW', 'Invalid report time range', 400);
-  return { ...(from ? { gte: from } : {}), ...(to ? { lt: to } : {}) };
-}
 
 @Injectable()
 export class OrganizationsReadService {
@@ -376,7 +369,7 @@ export class OrganizationsReadService {
     return this.run(actor, org, 'org.reports.operations.read', async (tx, access) => {
       const rows = await tx.chargingSession.groupBy({ by: ['status'],
         where: { organization_id: org, ...stationFilter(access),
-          ...(q.from || q.to ? { created_at: window(q) } : {}) },
+          ...(q.from || q.to ? { created_at: reportWindow(q) } : {}) },
         _count: { _all: true }, _sum: { energy_kwh: true },
         orderBy: { status: 'asc' } });
       return rows.map(r => ({ status: r.status, sessions: r._count._all,
@@ -395,7 +388,7 @@ export class OrganizationsReadService {
   private async finance(tx: Tx, org: string, q?: OrganizationReportQueryDto) {
     const where = { organization_id: org,
       status: { in: ['ISSUED', 'PARTIALLY_PAID', 'PAID', 'CREDITED'] },
-      ...(q?.from || q?.to ? { issued_at: window(q) } : {}) };
+      ...(q?.from || q?.to ? { issued_at: reportWindow(q) } : {}) };
     const invoices = await tx.invoice.groupBy({ by: ['currency'], where,
       _sum: { grand_total: true } });
     const settlements = await tx.invoiceSettlement.groupBy({ by: ['currency'],
