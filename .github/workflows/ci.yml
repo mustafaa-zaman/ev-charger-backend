@@ -77,6 +77,7 @@ jobs:
       - run: node --import tsx --test tests/charger-password.test.ts
       - run: node --import tsx --test tests/ocpp16-transaction-id.test.ts
       - run: node --import tsx --test tests/reservation-weekday.test.ts
+      - run: node --import tsx --test tests/organization-finance.test.ts
       - run: node --import tsx --test tests/ocpp-command-capacity.test.ts
       - run: node --import tsx --test tests/ocpp-transaction-evidence.test.ts
       - run: node --import tsx --test tests/pending-start-timeout.test.ts
@@ -90,12 +91,12 @@ jobs:
           await owner.connect();
           await owner.query("CREATE ROLE ev_charger_app LOGIN PASSWORD 'ci_app'");
           for (const name of ['ev_charger_auth_http_verify', 'ev_charger_auth_verify',
-            'ev_charger_session_verify', 'ev_charger_review_verify', 'ev_charger_customer_verify', 'ev_charger_ocpp_verify', 'ev_charger_charging_verify', 'ev_charger_lease_verify', 'ev_charger_reservations_verify', 'ev_charger_sms_auth_verify', 'ev_charger_sms_budget_verify', 'ev_payment_test', 'ev_invoice_email_test', 'ev_organization_test']) {
+            'ev_charger_session_verify', 'ev_charger_review_verify', 'ev_charger_customer_verify', 'ev_charger_ocpp_verify', 'ev_charger_charging_verify', 'ev_charger_lease_verify', 'ev_charger_reservations_verify', 'ev_charger_sms_auth_verify', 'ev_charger_sms_budget_verify', 'ev_payment_test', 'ev_invoice_email_test', 'ev_organization_test', 'ev_finance_test']) {
             await owner.query(`CREATE DATABASE ${name}`);
           }
           await owner.end();
           for (const name of ['ev_charger_auth_http_verify', 'ev_charger_auth_verify',
-            'ev_charger_session_verify', 'ev_charger_review_verify', 'ev_charger_customer_verify', 'ev_charger_ocpp_verify', 'ev_charger_charging_verify', 'ev_charger_lease_verify', 'ev_charger_reservations_verify', 'ev_charger_sms_auth_verify', 'ev_charger_sms_budget_verify', 'ev_payment_test', 'ev_invoice_email_test', 'ev_organization_test']) {
+            'ev_charger_session_verify', 'ev_charger_review_verify', 'ev_charger_customer_verify', 'ev_charger_ocpp_verify', 'ev_charger_charging_verify', 'ev_charger_lease_verify', 'ev_charger_reservations_verify', 'ev_charger_sms_auth_verify', 'ev_charger_sms_budget_verify', 'ev_payment_test', 'ev_invoice_email_test', 'ev_organization_test', 'ev_finance_test']) {
             const url = new URL(process.env.MIGRATION_DATABASE_URL);
             url.pathname = `/${name}`;
             const result = spawnSync('npx', ['prisma', 'migrate', 'deploy'], {
@@ -103,7 +104,7 @@ jobs:
             });
             if (result.status !== 0) process.exit(result.status ?? 1);
           }
-          for (const name of ['ev_payment_test', 'ev_invoice_email_test', 'ev_organization_test']) {
+          for (const name of ['ev_payment_test', 'ev_invoice_email_test', 'ev_organization_test', 'ev_finance_test']) {
             const url = new URL(process.env.MIGRATION_DATABASE_URL);
             url.pathname = `/${name}`;
             const dbOwner = new pg.Client({ connectionString: url.toString() });
@@ -132,6 +133,13 @@ jobs:
           AUTH_SIGNING_KEY_BASE64: MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=
           OTP_HASH_KEY_BASE64: MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=
         run: node --import tsx --test --test-concurrency=1 tests/organization-isolated-db.test.ts tests/organization-management-isolated-db.test.ts tests/tax-isolated-db.test.ts
+      - name: Verify organization finance on isolated PostgreSQL
+        env:
+          DATABASE_URL: postgresql://ev_charger_app:ci_app@127.0.0.1:5432/ev_finance_test
+          MIGRATION_DATABASE_URL: postgresql://postgres:ci_owner@127.0.0.1:5432/ev_finance_test
+          AUTH_SIGNING_KEY_BASE64: MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=
+          OTP_HASH_KEY_BASE64: MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=
+        run: node --import tsx --test --test-concurrency=1 tests/organization-finance-isolated-db.test.ts tests/organization-finance-http-isolated-db.test.ts
       - run: DB_VERIFY_DATABASE=ev_charger_auth_http_verify npx tsx scripts/verify-auth-http.ts
       - run: DB_VERIFY_DATABASE=ev_charger_sms_auth_verify npx tsx scripts/verify-sms-auth-http.ts
       - run: DB_VERIFY_DATABASE=ev_charger_sms_budget_verify SMS_DAILY_REQUEST_LIMIT=2 SMS_MONTHLY_REQUEST_LIMIT=10 npx tsx scripts/verify-sms-budget.ts daily
